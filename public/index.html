@@ -165,7 +165,13 @@
   </div>
 
   <div class="panel" id="panel">
-    <h2>Output per hour, last 7 days</h2>
+    <div class="billhead">
+      <h2>Output per hour, last 7 days</h2>
+      <select id="mainMode" class="msel" aria-label="Chart data">
+        <option value="shared">Shared plan</option>
+        <option value="all">All</option>
+      </select>
+    </div>
     <p>Hover any point for the exact hour and token count.</p>
     <div id="mainChart" style="height:320px"></div>
   </div>
@@ -256,14 +262,18 @@ function sparkOpts(user, data){
   };
 }
 
-const mainSeries = (d) => d.users.map(u => ({ name:u.name, data:u.hourly.map((y,j)=>[d.hour_ms[j], y]) }));
+// Bottom chart. Shared plan: users on this box, shared-plan output only. All: every user (external
+// peers included) and every plan. The choice persists per browser.
+let mainMode = localStorage.getItem("mainMode") === "all" ? "all" : "shared";
+const mainUsers = (d) => mainMode === "all" ? d.users : d.users.filter(u => !u.external);
+const mainSeries = (d) => mainUsers(d).map(u => ({ name:u.name, data:(mainMode === "all" ? (u.hourly_all || u.hourly) : u.hourly).map((y,j)=>[d.hour_ms[j], y]) }));
 function mainOpts(d){
   return {
     chart:{ type:"area", height:320, fontFamily:"inherit", background:"transparent",
       toolbar:{show:false}, animations:{ enabled:true, easing:"easeinout", speed:900,
         animateGradually:{enabled:true, delay:100}, dynamicAnimation:{enabled:true, speed:600} } },
     theme:{ mode: isDark()?"dark":"light" },
-    colors: d.users.map(u=>colorFor(u.user)),
+    colors: mainUsers(d).map(u=>colorFor(u.user)),
     series: mainSeries(d),
     stroke:{ curve:"straight", width:2, lineCap:"round" },
     fill:{ type:"gradient", gradient:{ shadeIntensity:1, opacityFrom:.28, opacityTo:.02, stops:[0,95] } },
@@ -367,6 +377,11 @@ function syncMonthly(d, animate){
   }, false, false);
   monthlyChart.updateSeries(monthlySeries(d), !!animate);
 }
+document.getElementById("mainMode").value = mainMode;
+document.getElementById("mainMode").addEventListener("change", (e) => {
+  mainMode = e.target.value; localStorage.setItem("mainMode", mainMode);
+  if (DATA) syncMain(DATA, true);
+});
 function syncMain(d, animate){
   if(!mainChart){
     mainChart = new ApexCharts(document.getElementById("mainChart"), mainOpts(d));
@@ -374,7 +389,7 @@ function syncMain(d, animate){
   }
   mainChart.updateOptions({
     theme:{ mode: isDark()?"dark":"light" },
-    colors: d.users.map(u=>colorFor(u.user))
+    colors: mainUsers(d).map(u=>colorFor(u.user))
   }, false, false);
   mainChart.updateSeries(mainSeries(d), !!animate);
 }

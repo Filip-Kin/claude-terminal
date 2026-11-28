@@ -359,6 +359,7 @@ function buildLeaderboard() {
       spark: sparkSeries(hours, now, SPARK_HOURS),
       spark_plans: sparkPlans(qPlanHours.all(user, hourKeyOf(new Date(now.getTime() - SPARK_HOURS * 3600e3))), now, SPARK_HOURS, mirror),
       hourly: sparkSeries(sharedHours, now, HOURLY_HOURS), // shared plan only; connected-plan output is not in the chart
+      hourly_all: sparkSeries(hours, now, HOURLY_HOURS), // every plan, for the bottom chart's All view
       month_output: monthOutput,
       month_weighted: Math.round(monthWeighted),
     });
