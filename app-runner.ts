@@ -16,7 +16,7 @@ import { armResume, cancelResume } from "./subscription-resume.ts";
 import { mcpServersForQuery } from "./app-mcp.ts";
 import { classifyUserRow, noticeText, type RowState } from "./user-rows.ts";
 import { sessionHolders, heldMessage } from "./session-lock.ts";
-import { isLoginPlan, loginDir, planName, readPlan, readPlans, setPlan, type PlanId } from "./plan.ts";
+import { applyPlanEnv, refreshExpiringPlans, isLoginPlan, loginDir, planName, planToken, planTokenStale, readPlan, readPlans, setPlan, type PlanId } from "./plan.ts";
 import { makeUsageCache } from "./usage-cache.ts";
 import { mergeStatus, spawnQueryOpts, type LiveStatus } from "./app-sessions.ts";
 
@@ -647,6 +647,7 @@ export class Conversation {
   private runGen = 0;           // bumped per run() so a superseded run's finally stays quiet
   private inited = false;       // an init event has been seen (the SDK session is live)
   plan: PlanId = readPlan();        // the plan the live process runs on (its token is fixed at spawn)
+  private tokenUsed?: string;     // the plan access token the live process was started with
   private runModel?: string;      // the model the live query runs on; a pick waits in pendingModel
   turnModel?: string;             // the model the last turn started on
   private pendingModel?: string; // a model change waiting for an idle boundary to be pushed to the live query
@@ -833,7 +834,7 @@ export class Conversation {
     // is replaced by a fresh one resuming this session, so the turn runs on the new token.
     const turnStart = !this.busy;
     let restarted = false;
-    if (this.running && turnStart && this.plan !== readPlan()) {
+    if (this.running && turnStart && (this.plan !== readPlan() || planTokenStale(this.plan, this.tokenUsed))) {
       tlog("plan-restart", { conv: this.id, from: this.plan });
       if (!this.resume && this.inited) this.resume = this.id;
       this.runGen++; // supersede the old run so its finally stays quiet
@@ -1160,7 +1161,8 @@ export class Conversation {
     let stored: Record<string, McpServerConfig> = {};
     if (this.mcpFile) { try { stored = await mcpServersForQuery(this.mcpFile); } catch {} }
     const spawn = spawnQueryOpts(this.spawnName, !!this.resume);
-    this.plan = readPlan(); this.runModel = this.model; // process.env carries this plan's token (plan.ts applyPlanEnv)
+    applyPlanEnv(); // the child gets the plan's current token (re-read from its credentials file)
+    this.plan = readPlan(); this.runModel = this.model; this.tokenUsed = this.plan === "shared" ? undefined : planToken(this.plan) ?? undefined;
     this.q = query({
       prompt: this.inputGen(first, cid, human),
       options: {
@@ -1987,7 +1989,8 @@ export function dropPlanUsage(id: string): void {
 }
 // Called on a timer: reads every login plan's usage, which also makes the CLI refresh its token.
 export async function refreshLoginPlans(): Promise<void> {
-  for (const p of readPlans()) if (isLoginPlan(p.id)) await planUsageCache.refresh(p.id);
+  const soon = await refreshExpiringPlans((id) => planUsageCache.refresh(id)); // expiring first
+  for (const p of readPlans()) if (isLoginPlan(p.id) && !soon.includes(p.id)) await planUsageCache.refresh(p.id);
 }
 
 // Non-blocking: returns whatever we have now and kicks a background refresh when the snapshot is

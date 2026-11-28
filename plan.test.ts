@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { accountRouter } from "./transcripts.ts";
 import { loadSamples, sharedModelOutput } from "./ration.ts";
-import { codeRefused, defaultName, ownPlanOfEnviron, setHostUser, mirrorDirOf, setPlan, readPlan, readPlans, addPlan, renamePlan, removePlan, checkName, planAt, planEnv, extractUrl, extractToken, readMirror } from "./plan.ts";
+import { codeRefused, defaultName, ownPlanOfEnviron, setHostUser, mirrorDirOf, setPlan, readPlan, readPlans, addPlan, renamePlan, removePlan, checkName, planAt, planEnv, planTokenStale, refreshExpiringPlans, loginDir, extractUrl, extractToken, readMirror } from "./plan.ts";
 
 const T0 = Date.parse("2026-11-26T12:00:00Z");
 function planDir(user: string, periods: { since: number; plan: string }[]) {
@@ -224,3 +224,19 @@ test("sign-in whose CLI writes nothing leaves no plan and no dir", async () => {
   expect(Bun.spawnSync(["ls", join(home, "plans")]).stdout.toString().trim()).toBe("");
 });
 // #endregion
+
+test("a login plan near expiry is refreshed through the CLI and stale processes are replaced", async () => {
+  const home = newHome(), NOW = 1_000_000_000_000;
+  const creds = (tok: string, exp: number) => JSON.stringify({ claudeAiOauth: { accessToken: tok, refreshToken: "r", expiresAt: exp } });
+  const dir = join(home, "plans", "abcd1234");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, ".credentials.json"), creds("OLD", NOW + 20 * 60_000)); // 20 min left
+  writeFileSync(join(home, "plans.json"), JSON.stringify({ plans: [{ id: "abcd1234", name: "P" }] }));
+  expect(planTokenStale("abcd1234", "OLD", NOW, home)).toBe(true); // a process on OLD would die within the hour
+  const stubCli = async (id: string) => writeFileSync(join(loginDir(home, id), ".credentials.json"), creds("NEW", NOW + 8 * 3_600_000)); // the CLI renews it
+  expect(await refreshExpiringPlans(stubCli, NOW, home)).toEqual(["abcd1234"]);
+  expect(planToken("abcd1234", home)).toBe("NEW");
+  expect(planTokenStale("abcd1234", "OLD", NOW, home)).toBe(true);  // replaced: the file holds a newer token
+  expect(planTokenStale("abcd1234", "NEW", NOW, home)).toBe(false); // fresh process, 8 h left
+  expect(await refreshExpiringPlans(stubCli, NOW, home)).toEqual([]); // nothing left to refresh
+});

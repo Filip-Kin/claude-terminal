@@ -57,6 +57,27 @@ function loginAccessToken(dir: string): string | null {
     return typeof t === "string" && t ? t : null;
   } catch { return null; }
 }
+// When a full-login plan's access token expires (epoch ms), or null.
+export function planTokenExpiry(id: string, home = homedir()): number | null {
+  try {
+    const e = JSON.parse(readFileSync(join(loginDir(home, id), ".credentials.json"), "utf8"))?.claudeAiOauth?.expiresAt;
+    return typeof e === "number" ? e : null;
+  } catch { return null; }
+}
+export const TOKEN_MARGIN_MS = 3_600_000; // a process must start with at least this much token life left
+// Whether a process started on `used` must be replaced before its next turn: the plan's file holds a
+// different (refreshed) token, or `used` expires within the margin. Setup-token plans never expire here.
+export function planTokenStale(id: string, used: string | undefined, now = Date.now(), home = homedir(), margin = TOKEN_MARGIN_MS): boolean {
+  if (!isLoginPlan(id, home)) return false;
+  const exp = planTokenExpiry(id, home);
+  return planToken(id, home) !== used || (exp !== null && exp - now < margin);
+}
+// Asks the CLI (via refresh) to renew every login plan whose token expires within the margin.
+export async function refreshExpiringPlans(refresh: (id: string) => Promise<unknown>, now = Date.now(), home = homedir(), margin = TOKEN_MARGIN_MS): Promise<string[]> {
+  const ids = readPlans(home).filter((p) => isLoginPlan(p.id, home) && (planTokenExpiry(p.id, home) ?? Infinity) - now < margin).map((p) => p.id);
+  for (const id of ids) { try { await refresh(id); } catch (e) { console.error("[plan] refresh failed:", id, (e as Error).message); } }
+  return ids;
+}
 // Whether a plan is a full-login plan (needs its config dir for the usage query).
 export const isLoginPlan = (id: string, home = homedir()): boolean => ID_RE.test(id) && loginAccessToken(loginDir(home, id)) !== null;
 // A full-login plan's current access token (the CLI keeps it fresh), else the plan's setup-token.
