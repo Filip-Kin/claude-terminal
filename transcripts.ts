@@ -5,7 +5,7 @@
 // The nested rule matters: some tracked users' project dirs live UNDER another user's dataDir
 // (stonkbot and sleeper both sit inside filip's ~/.claude/projects). Their transcripts must be
 // counted as those users, not as the owner, so the owner's walk excludes them.
-import { readdirSync, statSync, readFileSync } from "node:fs";
+import { readdirSync, statSync, readFileSync, readSync } from "node:fs";
 import { join } from "node:path";
 
 export interface CollectorConfig {
@@ -140,34 +140,94 @@ export function recordLogin(cfg: CollectorConfig, db: Db, now = Date.now()): voi
   db.query("INSERT OR REPLACE INTO login_periods (since_ms, email) VALUES (?, ?)").run(now, email);
 }
 
-// user -> the row a record belongs to. Before the first recorded period everything is billed.
-export function accountRouter(cfg: CollectorConfig, db: Db, planDir = HOST_PLAN_DIR): (user: string, file: string, iso: string) => string {
+// #region turn clock
+// A plan's token is fixed when a Claude process starts, and app-runner.ts replaces an idle process
+// only at the start of a turn when the selected plan changed (the plan-restart in send). So every
+// record of a turn ran on the plan selected when that turn's prompt arrived, even if the person
+// switched plans mid-turn. A record is therefore judged at its turn's prompt time, not its own.
+export function isPromptRecord(rec: any): boolean {
+  if (rec?.type !== "user" || rec.isSidechain || rec.isMeta) return false;
+  const c = rec.message?.content;
+  return typeof c === "string" || (Array.isArray(c) && c.some((b: any) => b?.type !== "tool_result"));
+}
+const promptMs = (rec: any): number | null => { const t = Date.parse(rec?.timestamp || ""); return isFinite(t) ? t : null; };
+// The prompt time in force at byte `start` of an open transcript: the last prompt record before it
+// (read backwards in chunks), or null when there is none.
+export function lastPromptBefore(fd: number, start: number): number | null {
+  const CH = 1 << 20;
+  let end = start, carry = "";
+  while (end > 0) {
+    const from = Math.max(0, end - CH), buf = Buffer.allocUnsafe(end - from);
+    readSync(fd, buf, 0, buf.length, from);
+    const lines = (buf.toString("utf8") + carry).split("\n");
+    carry = from > 0 ? lines.shift()! : "";
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (!lines[i].includes('"user"')) continue;
+      try { const r = JSON.parse(lines[i]); if (isPromptRecord(r)) { const t = promptMs(r); if (t != null) return t; } } catch { /* partial */ }
+    }
+    end = from;
+  }
+  return null;
+}
+// One per file read: feed every parsed record in order; at() is the time to judge that record by.
+export function turnClock(fd: number, start: number): { at: (rec: any) => number } {
+  let cur: number | null | undefined;
+  return {
+    at(rec) {
+      if (isPromptRecord(rec)) { const t = promptMs(rec); if (t != null) cur = t; }
+      if (cur === undefined) cur = start > 0 ? lastPromptBefore(fd, start) : null;
+      const own = promptMs(rec);
+      return cur != null && (own == null || cur <= own) ? cur : own ?? Date.now();
+    },
+  };
+}
+// #endregion
+
+// user -> the row a record belongs to. Before the first recorded period everything is billed. `at`
+// is the time to judge by (the record's turn start, see turn clock); it defaults to the record's own.
+export function accountRouter(cfg: CollectorConfig, db: Db, planDir = HOST_PLAN_DIR): (user: string, file: string, iso: string, at?: number) => string {
   const base = boxRouter(cfg, db);
   // A guest on a connected plan (plan.ts mirror on the host): from that moment its records are another
   // plan's tokens, so they land on the unbilled "<user>_work" row and leave the shared sums.
   const cache = new Map<string, Period[]>();
-  return (user, file, iso) => {
-    const r = base(user, file, iso);
+  return (user, file, iso, at) => {
+    const r = base(user, file, iso, at);
     if (isWorkUser(r)) return r;
     let ps = cache.get(user);
     if (!ps) { ps = hostPeriods(user, planDir); cache.set(user, ps); }
     if (!ps.length) return r;
-    let t = Date.parse(iso);
+    let t = at ?? Date.parse(iso);
     if (!isFinite(t)) t = Date.now();
     return planAt(ps, t) !== "shared" ? r + WORK_SUFFIX : r;
   };
 }
 
-function boxRouter(cfg: CollectorConfig, db: Db): (user: string, file: string, iso: string) => string {
+// The plan id a record's tokens ran on: "shared", a connected plan's id, or "box" (the box CLI login
+// on an unbilled account, which has no plan id). Same judging time as accountRouter.
+export function planRouter(cfg: CollectorConfig, db: Db, planDir = HOST_PLAN_DIR): (user: string, file: string, iso: string, at?: number) => string {
+  const route = accountRouter(cfg, db, planDir);
+  const cache = new Map<string, Period[]>();
+  return (user, file, iso, at) => {
+    if (!isWorkUser(route(user, file, iso, at))) return "shared";
+    let ps = cache.get(user);
+    if (!ps) { ps = hostPeriods(user, planDir); cache.set(user, ps); }
+    let t = at ?? Date.parse(iso);
+    if (!isFinite(t)) t = Date.now();
+    const p = planAt(ps, t);
+    return p !== "shared" ? p : "box";
+  };
+}
+
+function boxRouter(cfg: CollectorConfig, db: Db): (user: string, file: string, iso: string, at?: number) => string {
   const bl = cfg.boxLogin;
   if (!bl) return (u) => u;
   const periods = (db.query("SELECT since_ms, email FROM login_periods ORDER BY since_ms").all() as any[])
     .map((r) => ({ since: Number(r.since_ms), billed: r.email === bl.billedEmail }));
   if (!periods.some((p) => !p.billed)) return (u) => u;
   const root = cfg.dataDir.endsWith("/") ? cfg.dataDir : cfg.dataDir + "/";
-  return (user, file, iso) => {
+  return (user, file, iso, at) => {
     if (!file.startsWith(root)) return user;
-    let t = Date.parse(iso);
+    let t = at ?? Date.parse(iso);
     if (!isFinite(t)) t = Date.now();
     let billed = true;
     for (const p of periods) { if (p.since <= t) billed = p.billed; else break; }

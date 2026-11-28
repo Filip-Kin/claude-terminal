@@ -16,7 +16,7 @@ export type PlanId = string; // "shared" or a connected plan's id
 export type PlanInfo = { id: string; name: string };
 export type Period = { since: number; plan: PlanId };
 export type Mirror = { plan: PlanId; plans: PlanInfo[]; periods: Period[] };
-export const HOST_PLAN_DIR = "/var/lib/claude-terminal/guest-plan";
+export const HOST_PLAN_DIR = process.env.CT_HOST_PLAN_DIR || "/var/lib/claude-terminal/guest-plan"; // env: tests
 export const GUEST_MIRROR_DIR = "/plan";
 export const IN_GUEST = existsSync("/opt/google-mcp/src/index.ts");
 export const NAME_MAX = 40;
@@ -189,22 +189,31 @@ export function hostMirror(user: string, dir = HOST_PLAN_DIR): Mirror {
   return /^[a-z0-9_-]+$/i.test(user) ? readMirror(join(dir, user)) : { plan: "shared", plans: [], periods: [] };
 }
 export const hostPeriods = (user: string, dir = HOST_PLAN_DIR): Period[] => hostMirror(user, dir).periods;
-export const hostPlan = (user: string, dir = HOST_PLAN_DIR): PlanId => planAt(hostPeriods(user, dir), Date.now());
+export const hostPlan = (user: string, dir = HOST_PLAN_DIR, at = Date.now()): PlanId => planAt(hostPeriods(user, dir), at);
 
 const environOf = (pid: number): string[] => {
   try { return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0"); } catch { return []; /* gone or unreadable */ }
 };
 // Whether a process's environ marks it as running on a connected plan: CT_PLAN set to anything but
 // "shared" (a child this server started), or GUEST_USER (a guest container, set by add-guest.sh)
-// whose mirror says a non-shared plan.
-export function ownPlanOfEnviron(environ: string[], dir = HOST_PLAN_DIR): boolean {
+// whose mirror says a non-shared plan when the process started (its token is fixed then, not now).
+export function ownPlanOfEnviron(environ: string[], dir = HOST_PLAN_DIR, startMs = Date.now()): boolean {
   const ct = environ.find((e) => e.startsWith("CT_PLAN="));
   if (ct && ct.slice(8) !== "" && ct.slice(8) !== "shared") return true;
   const kv = environ.find((e) => e.startsWith("GUEST_USER="));
   const user = kv ? kv.slice(11) : "";
-  return !!user && hostPlan(user, dir) !== "shared";
+  return !!user && hostPlan(user, dir, startMs) !== "shared";
 }
-export const ownPlanPid = (pid: number, dir = HOST_PLAN_DIR): boolean => ownPlanOfEnviron(environOf(pid), dir);
+// When a process started, in ms since the epoch (/proc/<pid>/stat field 22 in clock ticks after boot).
+function startMsOf(pid: number): number {
+  try {
+    const f = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const ticks = Number(f.slice(f.lastIndexOf(")") + 2).split(" ")[19]);
+    const btime = Number(/^btime (\d+)/m.exec(readFileSync("/proc/stat", "utf8"))?.[1]);
+    return isFinite(ticks) && isFinite(btime) ? (btime + ticks / 100) * 1000 : Date.now();
+  } catch { return Date.now(); }
+}
+export const ownPlanPid = (pid: number, dir = HOST_PLAN_DIR): boolean => ownPlanOfEnviron(environOf(pid), dir, startMsOf(pid));
 // #endregion
 
 // #region sign-in

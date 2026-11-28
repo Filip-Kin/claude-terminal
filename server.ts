@@ -125,18 +125,18 @@ function sparkSeries(hours: Map<string, any>, now: Date, n: number): number[] {
   }
   return vals;
 }
-// Each hour's unbilled output attributed to the plan the mirror's periods say was selected at that
-// hour's start: one series per plan with output in the window, in the order first used.
-function sparkPlans(ownHours: Map<string, any>, now: Date, n: number, mirror: Mirror): { id: string; name: string; data: number[] }[] {
+// One series per connected plan with output in the window, in the order first used. Each hour's
+// numbers are that plan's own output (hourly_plan, judged per record), never an hour-start lookup.
+function sparkPlans(rows: { plan: string; hour_utc: string; output: number }[], now: Date, n: number, mirror: Mirror): { id: string; name: string; data: number[] }[] {
   const out = new Map<string, number[]>();
-  for (let i = 0; i < n; i++) {
-    const at = new Date(now.getTime() - (n - 1 - i) * 3600e3);
-    const output = ownHours.get(hourKeyOf(at))?.output || 0;
-    const plan = planAt(mirror.periods, Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), at.getUTCDate(), at.getUTCHours()));
-    if (!output || plan === "shared") continue;
-    let data = out.get(plan);
-    if (!data) out.set(plan, (data = new Array(n).fill(0)));
-    data[i] += output;
+  const idx = new Map<string, number>();
+  for (let i = 0; i < n; i++) idx.set(hourKeyOf(new Date(now.getTime() - (n - 1 - i) * 3600e3)), i);
+  for (const r of [...rows].sort((a, b) => (a.hour_utc < b.hour_utc ? -1 : a.hour_utc > b.hour_utc ? 1 : 0))) {
+    const i = idx.get(r.hour_utc);
+    if (i == null || !r.output || r.plan === "shared" || r.plan === "box") continue;
+    let data = out.get(r.plan);
+    if (!data) out.set(r.plan, (data = new Array(n).fill(0)));
+    data[i] += r.output;
   }
   return [...out].map(([id, data]) => ({ id, name: mirror.plans.find((p) => p.id === id)?.name ?? "Removed plan", data }));
 }
@@ -154,6 +154,7 @@ function splitCents(amounts: Record<string, number>, pot: number): Record<string
 
 const qUsers = db?.query("SELECT user FROM cumulative ORDER BY user") as any;
 const qHours = db?.query("SELECT hour_utc, total, output FROM hourly WHERE user = ?") as any;
+const qPlanHours = db?.query("SELECT plan, hour_utc, output FROM hourly_plan WHERE user = ? AND hour_utc >= ?") as any;
 const qCum = db?.query("SELECT * FROM cumulative WHERE user = ?") as any;
 const qMeta = db?.query("SELECT * FROM meta WHERE user = ?") as any;
 // Per-user, per-month, per-model output for the weighted-token metric. Lazy: model_usage only
@@ -313,7 +314,6 @@ function buildLeaderboard() {
   const hide = new Set<string>(cfg.leaderboardHide || []);
   for (const user of bases) {
     const hours = new Map<string, any>();
-    const ownHours = new Map<string, any>(); // the unbilled connected-plan row's hours alone
     let outTotal = 0, tokTotal = 0, sessions = 0, last: string | null = null, monthOutput = 0, monthWeighted = 0;
     const models = new Set<string>();
     for (const row of [user, user + WORK_SUFFIX]) {
@@ -324,7 +324,6 @@ function buildLeaderboard() {
         const h = hours.get(r.hour_utc) || { total: 0, output: 0 };
         h.total += r.total; h.output += r.output;
         hours.set(r.hour_utc, h);
-        if (!billed) { const o = ownHours.get(r.hour_utc) || { total: 0, output: 0 }; o.total += r.total; o.output += r.output; ownHours.set(r.hour_utc, o); }
         const mk = r.hour_utc.slice(0, 7);
         if (billed) (byMonth[mk] ??= {})[user] = (byMonth[mk][user] || 0) + r.output;
         if (mk === monthPrefix) rowMonth += r.output;
@@ -356,7 +355,7 @@ function buildLeaderboard() {
       last_used: last,
       active,
       spark: sparkSeries(hours, now, SPARK_HOURS),
-      spark_plans: sparkPlans(ownHours, now, SPARK_HOURS, mirror),
+      spark_plans: sparkPlans(qPlanHours.all(user, hourKeyOf(new Date(now.getTime() - SPARK_HOURS * 3600e3))), now, SPARK_HOURS, mirror),
       hourly: sparkSeries(hours, now, HOURLY_HOURS),
       month_output: monthOutput,
       month_weighted: Math.round(monthWeighted),

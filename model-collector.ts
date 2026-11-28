@@ -17,7 +17,7 @@
 // must never disturb token collection.
 import { openSync, fstatSync, readSync, closeSync } from "node:fs";
 import { openDb } from "./db.ts";
-import { minuteKey, trackedUsers, userTranscripts, accountRouter, type CollectorConfig } from "./transcripts.ts";
+import { minuteKey, trackedUsers, userTranscripts, accountRouter, turnClock, type CollectorConfig } from "./transcripts.ts";
 
 // IF NOT EXISTS so this ships on the next collector tick with no migration and no service
 // restart, the same way subscription_samples did.
@@ -98,6 +98,7 @@ export async function sampleModelUsage(configPath: string): Promise<void> {
           const lastNl = buf.lastIndexOf(0x0a);
           if (lastNl === -1) continue;
           const consumed = buf.subarray(0, lastNl + 1);
+          const clock = turnClock(fd, start);
           for (const raw of consumed.toString("utf8").split("\n")) {
             if (!raw.trim()) continue;
             let rec: any;
@@ -106,10 +107,11 @@ export async function sampleModelUsage(configPath: string): Promise<void> {
             } catch {
               continue;
             }
+            const at = clock.at(rec); // every record, so prompts move the turn start
             const usage = rec.message?.usage;
             if (!usage || typeof usage !== "object") continue;
             const model = String(rec.message?.model || "unknown");
-            const key = routeOf(user, f, rec.timestamp || "") + "\t" + minuteKey(rec.timestamp || "") + "\t" + model;
+            const key = routeOf(user, f, rec.timestamp || "", at) + "\t" + minuteKey(rec.timestamp || "") + "\t" + model;
             const b = delta.get(key) || zero();
             let lineTotal = 0;
             for (const [name, src] of Object.entries(TOKEN_KEYS)) {

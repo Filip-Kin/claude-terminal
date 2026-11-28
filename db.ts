@@ -12,6 +12,17 @@ CREATE TABLE IF NOT EXISTS hourly (
   output   INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (user, hour_utc)
 );
+-- Hourly tokens per plan the tokens ran on: "shared", a connected plan's id, or "box" (the box login
+-- on an unbilled account). user is the person (never the "_work" row). Judged per record at its turn
+-- start (transcripts.ts turn clock).
+CREATE TABLE IF NOT EXISTS hourly_plan (
+  user     TEXT NOT NULL,
+  plan     TEXT NOT NULL,
+  hour_utc TEXT NOT NULL,
+  total    INTEGER NOT NULL DEFAULT 0,
+  output   INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user, plan, hour_utc)
+);
 CREATE TABLE IF NOT EXISTS cumulative (
   user           TEXT PRIMARY KEY,
   input          INTEGER NOT NULL DEFAULT 0,
