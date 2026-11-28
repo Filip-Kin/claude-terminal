@@ -16,7 +16,8 @@ import { armResume, cancelResume } from "./subscription-resume.ts";
 import { mcpServersForQuery } from "./app-mcp.ts";
 import { classifyUserRow, noticeText, type RowState } from "./user-rows.ts";
 import { sessionHolders, heldMessage } from "./session-lock.ts";
-import { planName, readPlan, setPlan, type PlanId } from "./plan.ts";
+import { isLoginPlan, loginDir, planName, readPlan, readPlans, setPlan, type PlanId } from "./plan.ts";
+import { makeUsageCache } from "./usage-cache.ts";
 import { mergeStatus, spawnQueryOpts, type LiveStatus } from "./app-sessions.ts";
 
 // Turn logging, paired with the "[turn] accept" lines app-server writes. An accept with no matching
@@ -1924,6 +1925,20 @@ function startControlQuery() {
   });
 }
 
+function parseUsage(u: any): SubscriptionUsage {
+  const rl = u?.rate_limits || {};
+  const win = (w: any): SubscriptionWindow | null => (w ? { utilization: typeof w.utilization === "number" ? w.utilization : null, resetsAt: w.resets_at || null } : null);
+  const modelScoped: ModelScopedWindow[] = Array.isArray(rl.model_scoped)
+    ? rl.model_scoped.map((m: any) => ({ displayName: String(m?.display_name || ""), utilization: typeof m?.utilization === "number" ? m.utilization : null, resetsAt: m?.resets_at || null }))
+    : [];
+  return {
+    available: !!u?.rate_limits_available, subscription: u?.subscription_type || null,
+    fiveHour: win(rl.five_hour), sevenDay: win(rl.seven_day),
+    sevenDayOauthApps: win(rl.seven_day_oauth_apps), sevenDayOpus: win(rl.seven_day_opus), sevenDaySonnet: win(rl.seven_day_sonnet),
+    modelScoped, fetchedAt: Date.now(),
+  };
+}
+
 async function refreshSubscriptionUsage(): Promise<void> {
   if (subRefreshing) return;
   subRefreshing = true;
@@ -1931,20 +1946,48 @@ async function refreshSubscriptionUsage(): Promise<void> {
     if (!ctrlQuery) startControlQuery();
     await Promise.race([ctrlReady, new Promise((r) => setTimeout(r, 8000))]);
     if (!ctrlQuery) return;
-    const u: any = await ctrlQuery.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET();
-    const rl = u?.rate_limits || {};
-    const win = (w: any): SubscriptionWindow | null => (w ? { utilization: typeof w.utilization === "number" ? w.utilization : null, resetsAt: w.resets_at || null } : null);
-    const modelScoped: ModelScopedWindow[] = Array.isArray(rl.model_scoped)
-      ? rl.model_scoped.map((m: any) => ({ displayName: String(m?.display_name || ""), utilization: typeof m?.utilization === "number" ? m.utilization : null, resetsAt: m?.resets_at || null }))
-      : [];
-    subCache = {
-      available: !!u?.rate_limits_available, subscription: u?.subscription_type || null,
-      fiveHour: win(rl.five_hour), sevenDay: win(rl.seven_day),
-      sevenDayOauthApps: win(rl.seven_day_oauth_apps), sevenDayOpus: win(rl.seven_day_opus), sevenDaySonnet: win(rl.seven_day_sonnet),
-      modelScoped, fetchedAt: Date.now(),
-    };
+    subCache = parseUsage(await ctrlQuery.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET());
   } catch { /* keep the last snapshot */ }
   finally { subRefreshing = false; }
+}
+
+// Per connected plan: its own control query on that plan's full-login config dir (an env token
+// cannot read usage), one per plan id, cached per plan. The CLI refreshes the login's token as a
+// side effect of the call, so polling also keeps planToken() fresh.
+const planCtl = new Map<string, any>();
+async function fetchPlanUsage(id: string): Promise<SubscriptionUsage | null> {
+  if (!isLoginPlan(id)) return null;
+  try { mkdirSync(SUB_CWD, { recursive: true }); } catch { /* */ }
+  let q = planCtl.get(id);
+  if (!q) {
+    let release = () => {};
+    const gen = (async function* (): AsyncGenerator<SDKUserMessage> { await new Promise<void>((r) => { release = r; }); })();
+    const env = { ...process.env, CLAUDE_CONFIG_DIR: loginDir(homedir(), id), CLAUDE_CODE_OAUTH_TOKEN: undefined, CT_PLAN: undefined };
+    q = query({ prompt: gen, options: { cwd: SUB_CWD, permissionMode: "bypassPermissions", allowDangerouslySkipPermissions: true, env } as any });
+    planCtl.set(id, q);
+    const ready = new Promise<void>((resolve) => {
+      (async () => {
+        try { for await (const m of q) { if ((m as any)?.type === "system" && (m as any)?.subtype === "init") resolve(); } }
+        catch { /* control query died */ }
+        finally { if (planCtl.get(id) === q) planCtl.delete(id); release(); resolve(); }
+      })();
+    });
+    await Promise.race([ready, new Promise((r) => setTimeout(r, 8000))]);
+  }
+  const u = parseUsage(await q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET());
+  return u.available ? u : null;
+}
+const planUsageCache = makeUsageCache<SubscriptionUsage>(fetchPlanUsage, SUB_TTL);
+// The connected plan's own limits, non-blocking (null until the first fetch lands).
+export const getPlanUsage = (id: string): SubscriptionUsage | null => planUsageCache.get(id);
+export function dropPlanUsage(id: string): void {
+  planUsageCache.drop(id);
+  const q = planCtl.get(id); planCtl.delete(id);
+  try { q?.close?.(); } catch { /* gone */ }
+}
+// Called on a timer: reads every login plan's usage, which also makes the CLI refresh its token.
+export async function refreshLoginPlans(): Promise<void> {
+  for (const p of readPlans()) if (isLoginPlan(p.id)) await planUsageCache.refresh(p.id);
 }
 
 // Non-blocking: returns whatever we have now and kicks a background refresh when the snapshot is

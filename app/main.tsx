@@ -1001,11 +1001,11 @@ function fmtResetIn(iso?: string | null): string {
 const PENDING_TIP = "Applies from your next message";
 
 // #region plan (the person's plans and the connect-your-plan sign-in, state from /app/api/plan)
-type PlanInfo = { plans: { id: string; label: string }[]; plan: string; signin?: "flow" | "token" };
+type PlanInfo = { plans: { id: string; label: string; login?: boolean }[]; plan: string; signin?: "flow" | "token" };
 const SIGNIN_FAILED = "Sign-in failed";
 
 /** One connected plan: its name, editable in place (saved on Enter or leaving the field), and Disconnect. */
-function PlanRow({ plan, busy, onRename, onDisconnect }: { plan: { id: string; label: string }; busy: boolean; onRename: (id: string, name: string) => void; onDisconnect: (id: string) => void }) {
+function PlanRow({ plan, busy, onRename, onDisconnect }: { plan: { id: string; label: string; login?: boolean }; busy: boolean; onRename: (id: string, name: string) => void; onDisconnect: (id: string) => void }) {
   const [draft, setDraft] = useState(plan.label);
   useEffect(() => setDraft(plan.label), [plan.label]);
   const save = () => { const n = draft.trim(); if (n && n !== plan.label) onRename(plan.id, n); else setDraft(plan.label); };
@@ -1013,6 +1013,7 @@ function PlanRow({ plan, busy, onRename, onDisconnect }: { plan: { id: string; l
     <div className="settings-row">
       <input className="settings-select settings-name" value={draft} maxLength={40} autoComplete="off" spellCheck={false} disabled={busy} aria-label="Plan name"
         onChange={(e) => setDraft(e.target.value)} onBlur={save} onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }} />
+      {plan.login === false && <span className="settings-row-desc">Sign in again</span>}
       <button className="settings-select" disabled={busy} onClick={() => onDisconnect(plan.id)}>Disconnect</button>
     </div>
   );
@@ -1131,6 +1132,33 @@ function RationTrackBar({ track, name, own }: { track: RationTrack; name: string
     <div className={"ration-bar" + (spent ? " spent" : "") + (own !== null ? " own" : "")} role="progressbar" aria-label={name} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(frac * 100)}>
       <div className="ration-fill" style={{ width: `${spent ? 100 : frac * 100}%` }} />
       <span className="ration-label">{label}</span>
+    </div>
+  );
+}
+
+type PlanUsage = { name?: string; fiveHour?: { utilization: number | null; resetsAt: string | null } | null; sevenDay?: { utilization: number | null; resetsAt: string | null } | null; error?: string; pending?: boolean };
+const hhmm = (iso: string | null | undefined): string | null => {
+  const t = iso ? Date.parse(iso) : NaN;
+  return isNaN(t) ? null : new Intl.DateTimeFormat("en-GB", { timeZone: "America/Detroit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(t);
+};
+/** The connected plan's own limits: "Name · 5h NN% · Week NN% · resets HH:MM" (the nearer reset, America/Detroit). */
+function PlanLimitsBar({ name }: { name: string }) {
+  const [u, setU] = useState<PlanUsage | null>(null);
+  useEffect(() => {
+    const pull = () => fetch("/app/api/plan/usage").then((r) => r.json()).then((d) => setU(d)).catch(() => setU({ error: "Plan limits unavailable" }));
+    pull();
+    const t = setInterval(pull, 30000);
+    return () => clearInterval(t);
+  }, [name]);
+  const pct = (w?: { utilization: number | null } | null) => (w?.utilization != null ? `${Math.round(w.utilization)}%` : null);
+  const resets = [u?.fiveHour?.resetsAt, u?.sevenDay?.resetsAt].filter((x): x is string => !!x).sort((a, b) => Date.parse(a) - Date.parse(b));
+  const parts = [name, u?.fiveHour ? `5h ${pct(u.fiveHour) ?? "-"}` : null, u?.sevenDay ? `Week ${pct(u.sevenDay) ?? "-"}` : null, resets.length ? `resets ${hhmm(resets[0])}` : null].filter(Boolean);
+  const label = u?.error ? `${name} · ${u.error}` : parts.join(" · ");
+  return (
+    <div className="ration-bars">
+      <div className={"ration-bar own" + (u?.error ? " spent" : "")} role="status" aria-label={name}>
+        <span className="ration-label">{label}</span>
+      </div>
     </div>
   );
 }
@@ -3229,7 +3257,7 @@ function App() {
       </aside>
 
       <main className="main">
-        <RationBar fableSelected={fableSelected} own={ownPlanLabel} />
+        {ownPlanLabel !== null ? <PlanLimitsBar name={ownPlanLabel} /> : <RationBar fableSelected={fableSelected} own={null} />}
         <div className="topbar">
           <button className="icon-btn" onClick={() => setDrawer((d) => !d)} aria-label="Menu">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" strokeWidth="2" strokeLinecap="round" /></svg>

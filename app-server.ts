@@ -13,10 +13,12 @@ import { loadMcp, upsertServer, removeServer, mcpServersForQuery } from "./app-m
 import { listMemory, readMemory, writeMemory, listSkills, readSkill, writeSkill, setSkillEnabled, type MemSkillCtx } from "./app-mem-skills";
 import { listSpawned, getSpawnedTranscript, type SpawnedCtx } from "./spawned";
 import { readRation, rationLine } from "./ration";
-import { addPlan, applyPlanEnv, cancelSignin, defaultName, finishSignin, readPlan, readPlans, removePlan, renamePlan, setPlan, signinMode, startSignin, validateToken } from "./plan";
+import { addPlan, applyPlanEnv, cancelSignin, defaultName, finishSignin, isLoginPlan, planName, readPlan, readPlans, removePlan, renamePlan, setPlan, signinMode, startSignin, validateToken } from "./plan";
 
 applyPlanEnv(); // new Claude children inherit the active plan's token
-import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, onAppSession, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier } from "./app-runner";
+// A login plan's token is refreshed by the CLI during its usage query; poll every 5 min, then re-read the token for new children.
+setInterval(() => { void refreshLoginPlans().then(() => applyPlanEnv()).catch(() => {}); }, 5 * 60_000);
+import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, onAppSession, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier } from "./app-runner";
 import { sessionHolders, heldMessage } from "./session-lock";
 
 // Curated Kokoro voices (validated against the local TTS sidecar). Default af_heart matches the
@@ -498,7 +500,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   // --- API ---
   // Plans: Shared (the injected or logged-in token) plus any number of connected plans, one selected per person.
   const planBody = () => ({
-    plans: [{ id: "shared", label: "Shared" }, ...readPlans().map((p) => ({ id: p.id, label: p.name }))],
+    plans: [{ id: "shared", label: "Shared" }, ...readPlans().map((p) => ({ id: p.id, label: p.name, login: isLoginPlan(p.id) }))],
     plan: readPlan(), signin: signinMode(),
   });
   const planErr = (error: string) => jsonRes({ error }, ctx, req, 400);
@@ -508,6 +510,15 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     if (typeof b.plan !== "string") return planErr("Bad plan");
     const err = setPlan(b.plan);
     return err ? planErr(err) : jsonRes(planBody(), ctx, req);
+  }
+  // The active connected plan's own 5-hour and weekly limits. Per person: this process serves one person.
+  if (req.method === "GET" && path === "/app/api/plan/usage") {
+    const id = readPlan();
+    if (id === "shared") return jsonRes({ plan: "shared" }, ctx, req);
+    const name = planName(id) ?? "Plan";
+    if (!isLoginPlan(id)) return jsonRes({ plan: id, name, error: "Plan limits unavailable" }, ctx, req);
+    const u = getPlanUsage(id);
+    return jsonRes(u ? { plan: id, name, fiveHour: u.fiveHour, sevenDay: u.sevenDay } : { plan: id, name, pending: true }, ctx, req);
   }
   if (req.method === "POST" && path === "/app/api/plan/signin" && signinMode() === "flow") {
     const url = await startSignin();
@@ -534,6 +545,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   if (planRoute && req.method === "DELETE") {
     cancelSignin();
     const err = removePlan(planRoute[1]);
+    if (!err) dropPlanUsage(planRoute[1]);
     return err ? planErr(err) : jsonRes(planBody(), ctx, req);
   }
   if (req.method === "GET" && path === "/app/api/models") {

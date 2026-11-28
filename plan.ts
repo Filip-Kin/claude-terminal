@@ -3,12 +3,14 @@
 // token under a name the person gives it. Same module on the host and in each guest. State lives in
 // the person's home ($HOME):
 //   $HOME/plans.json        { plans: [{ id, name }] }
-//   $HOME/plan-tokens/<id>  the token, mode 600, never logged
+//   $HOME/plan-tokens/<id>  the token, mode 600, never logged (older plans from `claude setup-token`)
+//   $HOME/plans/<id>/       a full `claude auth login` config dir (.credentials.json); the CLI refreshes it
+//                           and the usage query reads it. A plan with this file is a "login" plan.
 //   $HOME/plan              "shared" | a plan id
 // The selection is mirrored to plan.json with the plan names and the period history the collectors
 // and the ration timer read on the host: a guest writes /plan (a host-readable bind mount of
 // /var/lib/claude-terminal/guest-plan/<user>), the host writes that directory for its own user directly.
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -48,8 +50,20 @@ function writePlans(plans: PlanInfo[], home: string): void {
   writeFileSync(tmp, JSON.stringify({ plans }) + "\n");
   renameSync(tmp, plansFile(home));
 }
+export const loginDir = (home: string, id: string) => join(home, "plans", id);
+function loginAccessToken(dir: string): string | null {
+  try {
+    const t = JSON.parse(readFileSync(join(dir, ".credentials.json"), "utf8"))?.claudeAiOauth?.accessToken;
+    return typeof t === "string" && t ? t : null;
+  } catch { return null; }
+}
+// Whether a plan is a full-login plan (needs its config dir for the usage query).
+export const isLoginPlan = (id: string, home = homedir()): boolean => ID_RE.test(id) && loginAccessToken(loginDir(home, id)) !== null;
+// A full-login plan's current access token (the CLI keeps it fresh), else the plan's setup-token.
 export function planToken(id: string, home = homedir()): string | null {
   if (!ID_RE.test(id)) return null;
+  const t = loginAccessToken(loginDir(home, id));
+  if (t) return t;
   try { return readFileSync(tokenFile(home, id), "utf8").trim() || null; } catch { return null; }
 }
 export const planName = (id: string, home = homedir()): string | null => readPlans(home).find((p) => p.id === id)?.name ?? null;
@@ -159,6 +173,7 @@ export function removePlan(id: string, home = homedir(), mirrorDir: string | nul
   if (readSelection(home) === id) { const err = setPlan("shared", home, mirrorDir, now); if (err) return err; }
   writePlans(plans.filter((p) => p.id !== id), home);
   try { unlinkSync(tokenFile(home, id)); } catch { /* already gone */ }
+  try { rmSync(loginDir(home, id), { recursive: true, force: true }); } catch { /* already gone */ }
   syncMirror(home, mirrorDir, now);
   return null;
 }
@@ -217,8 +232,8 @@ export const ownPlanPid = (pid: number, dir = HOST_PLAN_DIR): boolean => ownPlan
 // #endregion
 
 // #region sign-in
-// `claude setup-token` prints a sign-in link, waits for the pasted code and prints the token. It
-// needs a terminal, so it runs in a pty (Bun.Terminal).
+// `claude auth login` (run with CLAUDE_CONFIG_DIR=$HOME/plans/<id>) prints a sign-in link, waits for
+// the pasted code and writes .credentials.json there. It needs a terminal, so it runs in a pty (Bun.Terminal).
 export const signinMode = (): "flow" | "token" => (typeof (Bun as any).Terminal === "function" ? "flow" : "token");
 const SIGNIN_MS = 10 * 60_000;
 const ANSI = /\x1b\[[0-9;?>]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[78]/g;
@@ -238,7 +253,7 @@ export function defaultName(home = homedir()): string {
   for (let i = 1; ; i++) { const n = i === 1 ? "Plan" : `Plan ${i}`; if (!taken.has(n.toLowerCase())) return n; }
 }
 
-type Signin = { proc: any; out: string; wake: (() => void) | null; timer: ReturnType<typeof setTimeout> };
+type Signin = { id: string; dir: string; keep?: boolean; proc: any; out: string; wake: (() => void) | null; timer: ReturnType<typeof setTimeout> };
 let signin: Signin | null = null;
 
 // Kill the running sign-in child and forget it. Safe to call with none running.
@@ -246,6 +261,7 @@ export function cancelSignin(): void {
   const s = signin; signin = null;
   if (!s) return;
   clearTimeout(s.timer);
+  if (!s.keep) try { rmSync(s.dir, { recursive: true, force: true }); } catch { /* none */ }
   try { s.proc.kill(); } catch { /* exited */ }
   try { s.proc.terminal?.close?.(); } catch { /* closed */ }
 }
@@ -260,18 +276,20 @@ async function until<T>(s: Signin, check: () => T | null, ms: number): Promise<T
   }
 }
 // Starts a sign-in, replacing any running one, and returns the link to open, or null.
-export async function startSignin(cmd: string[] = ["claude", "setup-token"], cwd = homedir()): Promise<string | null> {
+export async function startSignin(cmd: string[] = ["claude", "auth", "login"], cwd = homedir(), home = homedir(), mirrorDir: string | null = mirrorDirOf()): Promise<string | null> {
   cancelSignin();
-  const env = { ...(process.env as Record<string, string>), TERM: "xterm-256color" };
+  const id = newId(home, mirrorDir), dir = loginDir(home, id);
+  const env = { ...(process.env as Record<string, string>), TERM: "xterm-256color", CLAUDE_CONFIG_DIR: dir };
   delete env.CLAUDE_CODE_OAUTH_TOKEN; delete env.CT_PLAN;
   let s!: Signin;
   try {
+    mkdirSync(dir, { recursive: true, mode: 0o770 });
     const proc = Bun.spawn(cmd, {
       cwd, env,
       terminal: { cols: 500, rows: 50, data(_t: unknown, d: Uint8Array) { if (signin === s) { s.out = (s.out + new TextDecoder().decode(d)).slice(-64_000); s.wake?.(); } } },
     } as any);
-    s = { proc, out: "", wake: null, timer: setTimeout(cancelSignin, SIGNIN_MS) };
-  } catch (e) { console.error("[plan] sign-in start failed:", (e as Error).message); return null; }
+    s = { id, dir, proc, out: "", wake: null, timer: setTimeout(cancelSignin, SIGNIN_MS) };
+  } catch (e) { console.error("[plan] sign-in start failed:", (e as Error).message); try { rmSync(dir, { recursive: true, force: true }); } catch { /* none */ } return null; }
   signin = s;
   void s.proc.exited.then(() => { if (signin === s) { s.wake?.(); } });
   const url = await until(s, () => extractUrl(s.out), 30_000);
@@ -292,12 +310,17 @@ export async function finishSignin(code: string, home = homedir(), mirrorDir: st
     await until(s, () => (s.out.length > from ? true : null), 5_000);
     s.proc.terminal.write("\r");
   } catch { cancelSignin(); return { error: "Sign-in failed" }; }
-  const got = await until(s, () => extractToken(s.out.slice(from)) ?? (codeRefused(s.out.slice(from)) ? "refused" : null), 60_000);
+  const got = await until(s, () => (loginAccessToken(s.dir) ? "ok" : codeRefused(s.out.slice(from)) ? "refused" : null), 60_000);
   const screen = stripAnsi(s.out.slice(from)).replace(/sk-ant-[A-Za-z0-9_-]+/g, "sk-ant-<redacted>").replace(/\s+/g, " ").slice(-600);
+  if (got === "ok") { await Promise.race([s.proc.exited, new Promise((r) => setTimeout(r, 5_000))]); s.keep = true; }
+  const { id } = s;
   cancelSignin();
   if (got === "refused") return { error: "Code not accepted. Log in again" };
-  if (!got) { console.error("[plan] sign-in: no token on the sign-in screen within 60 s. Screen:", screen); return { error: "Sign-in failed" }; }
-  if (!(await validateToken(got))) { console.error("[plan] sign-in: the new token failed its check"); return { error: "Sign-in failed" }; }
-  return addPlan(defaultName(home), got, home, mirrorDir);
+  if (!got) { console.error("[plan] sign-in: no credentials written within 60 s. Screen:", screen); return { error: "Sign-in failed" }; }
+  const n = checkName(defaultName(home), home);
+  if ("error" in n) { try { rmSync(loginDir(home, id), { recursive: true, force: true }); } catch { /* none */ } return n; }
+  writePlans([...readPlans(home), { id, name: n.name }], home);
+  syncMirror(home, mirrorDir, Date.now()); // names only; a plan is not in use until selected
+  return { id };
 }
 // #endregion

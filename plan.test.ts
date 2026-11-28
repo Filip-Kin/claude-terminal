@@ -172,3 +172,55 @@ test("default plan names take the first free number", () => {
   writeFileSync(join(home, "plans.json"), JSON.stringify({ plans: [{ id: "aaaaaaaa", name: "plan" }, { id: "bbbbbbbb", name: "Plan 2" }] }));
   expect(defaultName(home)).toBe("Plan 3");
 });
+
+// #region full-login plans
+import { isLoginPlan, planToken, startSignin, finishSignin, signinMode } from "./plan.ts";
+import { makeUsageCache } from "./usage-cache.ts";
+import { existsSync } from "node:fs";
+
+test("usage cache: two plan ids keep two separate snapshots", async () => {
+  const calls: string[] = [];
+  const c = makeUsageCache<{ id: string }>(async (k) => { calls.push(k); return { id: k }; }, 1000);
+  expect(c.get("aaaaaaaa")).toBeNull(); // cold: null now, fetch started
+  expect(c.get("bbbbbbbb")).toBeNull();
+  await Promise.all([c.refresh("aaaaaaaa"), c.refresh("bbbbbbbb")]);
+  expect(c.get("aaaaaaaa")).toEqual({ id: "aaaaaaaa" });
+  expect(c.get("bbbbbbbb")).toEqual({ id: "bbbbbbbb" });
+  c.drop("aaaaaaaa");
+  expect(c.get("bbbbbbbb")).toEqual({ id: "bbbbbbbb" });
+});
+
+test("sign-in with a stubbed CLI: login dir gets credentials, plan is a login plan, token comes from them", async () => {
+  if (signinMode() !== "flow") return;
+  const home = newHome(), mirror = mkdtempSync(join(tmpdir(), "mirror-")), stub = join(newHome(), "stub.sh");
+  writeFileSync(stub, `#!/bin/bash
+echo "Visit https://claude.ai/oauth/authorize?code=true&x=1 to sign in"
+read -r c
+echo '{"claudeAiOauth":{"accessToken":"sk-ant-oat01-LOGINTOKEN","refreshToken":"r","expiresAt":9999999999999}}' > "$CLAUDE_CONFIG_DIR/.credentials.json"
+`, { mode: 0o755 });
+  const url = await startSignin([stub], home, home, mirror);
+  expect(url).toStartWith("https://claude.ai/oauth/authorize");
+  const r = await finishSignin("abcdefgh12345678", home, mirror);
+  if ("error" in r) throw new Error(r.error);
+  expect(isLoginPlan(r.id, home)).toBe(true);
+  expect(readPlans(home)).toEqual([{ id: r.id, name: "Plan" }]);
+  expect(planToken(r.id, home)).toBe("sk-ant-oat01-LOGINTOKEN");
+  expect(setPlan(r.id, home, mirror, 5)).toBeNull();
+  expect(planEnv(home)).toEqual({ CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-LOGINTOKEN", CT_PLAN: r.id });
+  expect(readMirror(mirror).periods).toEqual([{ since: 5, plan: r.id }]); // attribution keys on the plan id
+  expect(removePlan(r.id, home, mirror, 6)).toBeNull();
+  expect(existsSync(join(home, "plans", r.id))).toBe(false);
+});
+
+test("sign-in whose CLI writes nothing leaves no plan and no dir", async () => {
+  if (signinMode() !== "flow") return;
+  const home = newHome(), mirror = mkdtempSync(join(tmpdir(), "mirror-")), stub = join(newHome(), "stub.sh");
+  writeFileSync(stub, `#!/bin/bash\necho "https://claude.ai/oauth/authorize?x=1"\nread -r c\necho "OAuth error: bad code"\nsleep 5\n`, { mode: 0o755 });
+  await startSignin([stub], home, home, mirror);
+  const r = await finishSignin("abcdefgh12345678", home, mirror);
+  expect("error" in r).toBe(true);
+  expect(readPlans(home)).toEqual([]);
+  expect(existsSync(join(home, "plans"))).toBe(true);
+  expect(Bun.spawnSync(["ls", join(home, "plans")]).stdout.toString().trim()).toBe("");
+});
+// #endregion
