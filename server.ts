@@ -314,6 +314,7 @@ function buildLeaderboard() {
   const hide = new Set<string>(cfg.leaderboardHide || []);
   for (const user of bases) {
     const hours = new Map<string, any>();
+    const sharedHours = new Map<string, any>(); // the shared (billed) row alone: the bottom chart's data
     let outTotal = 0, tokTotal = 0, sessions = 0, last: string | null = null, monthOutput = 0, monthWeighted = 0;
     const models = new Set<string>();
     for (const row of [user, user + WORK_SUFFIX]) {
@@ -324,6 +325,7 @@ function buildLeaderboard() {
         const h = hours.get(r.hour_utc) || { total: 0, output: 0 };
         h.total += r.total; h.output += r.output;
         hours.set(r.hour_utc, h);
+        if (billed) sharedHours.set(r.hour_utc, { total: r.total, output: r.output });
         const mk = r.hour_utc.slice(0, 7);
         if (billed) (byMonth[mk] ??= {})[user] = (byMonth[mk][user] || 0) + r.output;
         if (mk === monthPrefix) rowMonth += r.output;
@@ -356,7 +358,7 @@ function buildLeaderboard() {
       active,
       spark: sparkSeries(hours, now, SPARK_HOURS),
       spark_plans: sparkPlans(qPlanHours.all(user, hourKeyOf(new Date(now.getTime() - SPARK_HOURS * 3600e3))), now, SPARK_HOURS, mirror),
-      hourly: sparkSeries(hours, now, HOURLY_HOURS),
+      hourly: sparkSeries(sharedHours, now, HOURLY_HOURS), // shared plan only; connected-plan output is not in the chart
       month_output: monthOutput,
       month_weighted: Math.round(monthWeighted),
     });

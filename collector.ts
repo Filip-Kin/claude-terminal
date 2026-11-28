@@ -12,6 +12,7 @@ import { openSync, fstatSync, readSync, closeSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { openDb } from "./db.ts";
 import { hourKey, trackedUsers as listUsers, userTranscripts, recordLogin, accountRouter, planRouter, turnClock } from "./transcripts.ts";
+import { backfillHourlyPlan, BACKFILL_MARKER } from "./plan-backfill.ts";
 import { sampleModelUsage } from "./model-collector.ts";
 import { sampleCloudCost } from "./cost-collector.ts";
 import { sampleExternalPeers } from "./external-collector.ts";
@@ -176,6 +177,13 @@ for (const user of trackedUsers) {
   } catch (e) {
     console.error(`collect ${user} failed:`, e);
   }
+}
+// One-time rebuild of the last 9 days of hourly_plan from the transcripts (rows written before the
+// table existed), run here because guest transcripts are readable only by this process.
+try {
+  if (!db.query("SELECT 1 FROM meta WHERE user = ?").get(BACKFILL_MARKER)) console.log("hourly_plan backfill rows:", backfillHourlyPlan(cfg, db as any, 9));
+} catch (e) {
+  console.error("hourly_plan backfill failed:", e);
 }
 db.close();
 

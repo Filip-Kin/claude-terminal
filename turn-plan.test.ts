@@ -55,3 +55,23 @@ test("a guest process started before a switch to a connected plan is still on th
   expect(ownPlanOfEnviron(["GUEST_USER=michel"], dir, 500)).toBe(false);
   expect(ownPlanOfEnviron(["GUEST_USER=michel"], dir, 1500)).toBe(true);
 });
+
+test("backfill rebuilds hourly_plan from transcripts up to the cursor, once", () => {
+  const root = mkdtempSync(join(tmpdir(), "bf-"));
+  const planDir = join(root, "plan"), dataDir = join(root, "projects", "p");
+  mkdirSync(join(planDir, "owner"), { recursive: true }); mkdirSync(dataDir, { recursive: true });
+  writeFileSync(join(planDir, "owner", "plan.json"), JSON.stringify({ plan: "shared", plans: [], periods: [{ since: T0 + 30 * 60_000, plan: "aaaaaaaa" }] }));
+  writeFileSync(join(dataDir, "s.jsonl"), [prompt(5), reply(6, 100), prompt(40), reply(41, 700)].join("\n") + "\n");
+  const cfgPath = join(root, "config.json");
+  writeFileSync(cfgPath, JSON.stringify({ owner: "owner", dataDir: join(root, "projects"), db: join(root, "u.db"), port: 1 }));
+  const env = { ...process.env, CT_HOST_PLAN_DIR: planDir };
+  const go = () => { const r = Bun.spawnSync(["bun", "run", join(import.meta.dir, "collector.ts"), cfgPath], { env }); if (r.exitCode) throw new Error(r.stderr.toString()); return r.stdout.toString(); };
+  go();
+  const db = new Database(join(root, "u.db"));
+  db.query("DELETE FROM hourly_plan").run(); db.query("DELETE FROM meta WHERE user = '<plan-backfill>'").run();
+  const out = go();
+  expect(out).toContain("hourly_plan backfill rows: 2");
+  expect(byPlan(db.query("SELECT plan, output FROM hourly_plan").all() as any)).toEqual({ shared: 100, aaaaaaaa: 700 });
+  go(); // marker set: no second pass, no double count
+  expect(byPlan(db.query("SELECT plan, output FROM hourly_plan").all() as any)).toEqual({ shared: 100, aaaaaaaa: 700 });
+});
