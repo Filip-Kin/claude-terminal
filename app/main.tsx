@@ -695,6 +695,17 @@ class ConvStore {
   deadSocket(now = Date.now()): boolean { return !!this.es && this.lastHb > 0 && now - this.lastHb > HB_DEAD; }
 
   // ---- hydration + reconcile (the cache-vs-network policy) ----
+  // The model this conversation runs on, from a /conversation answer. Model events carry no item, so
+  // the item fold drops them: a reloaded page showed the new-chat default for every chat that was not
+  // streaming, instead of the model that chat ran on (Ian, 2026-11-29). The server's per-chat choice
+  // wins; an older chat with no stored choice falls back to the transcript's last model event.
+  adoptModel(d: { model?: string | null; modelChoice?: string | null; live?: boolean; events?: AppEvent[] }) {
+    let evModel: string | null = null;
+    for (const e of d.events || []) if (e.t === "model" && e.model) evModel = e.model;
+    const m = d.modelChoice || evModel || d.model;
+    if (d.live && d.model) this.runModel = d.model;
+    if (m && m !== this.model) { this.model = m; this.signal(); }
+  }
   hydrate(items: Item[], meta: { busy?: boolean; cwd?: string | null; evCount?: number }) {
     // A thinking timer that was live when the cache was written is stale now, whatever the clock
     // says: one read "Thinking 382m" the evening after a restart. Freeze every one on the way in.
@@ -848,7 +859,7 @@ class ConvManager {
   }
   private async seed(s: ConvStore) {
     if (s.hydrated || s.items.length) return;
-    try { const d = await api.conversation(s.id); if (!s.hydrated && !s.items.length) s.hydrate((d.events || []).reduce((a: Item[], e: AppEvent) => applyEvent(a, e), [] as Item[]), { busy: d.busy, cwd: d.cwd }); } catch { /* live events still build it */ }
+    try { const d = await api.conversation(s.id); s.adoptModel(d); if (!s.hydrated && !s.items.length) s.hydrate((d.events || []).reduce((a: Item[], e: AppEvent) => applyEvent(a, e), [] as Item[]), { busy: d.busy, cwd: d.cwd }); } catch { /* live events still build it */ }
   }
   private evict(activeId: string | null) {
     if (this.stores.size <= this.CAP) return;
@@ -2447,6 +2458,7 @@ function App() {
       const useDelta = s.evCount > 0 && !s.evDirty && !missingIds;
       const d = await api.conversation(id, useDelta ? s.evCount : 0);
       if (activeStoreRef.current !== s) return; // user switched away while we fetched
+      s.adoptModel(d);
       // Delta path: the server only sent what we were missing, so fold it instead of rebuilding. Skips
       // reconcile entirely, which is safe because appending can't discard local state the way a full
       // replace can. `delta:false` (no cursor, or a cursor the server couldn't honour) falls through to
