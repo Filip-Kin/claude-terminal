@@ -18,6 +18,7 @@ import { classifyUserRow, noticeText, type RowState } from "./user-rows.ts";
 import { sessionHolders, heldMessage } from "./session-lock.ts";
 import { applyPlanEnv, refreshExpiringPlans, isLoginPlan, loginDir, planName, planToken, planTokenStale, readPlan, readPlans, setPlan, type PlanId } from "./plan.ts";
 import { makeUsageCache } from "./usage-cache.ts";
+import { loginExpiresSoon, renewLogin } from "./login-renew.ts";
 import { mergeStatus, spawnQueryOpts, type LiveStatus } from "./app-sessions.ts";
 
 // Turn logging, paired with the "[turn] accept" lines app-server writes. An accept with no matching
@@ -1941,14 +1942,28 @@ function parseUsage(u: any): SubscriptionUsage {
   };
 }
 
+function closeControlQuery(): void {
+  const q = ctrlQuery; ctrlQuery = null; ctrlReady = null;
+  try { q?.close?.(); } catch { /* gone */ }
+}
+
 async function refreshSubscriptionUsage(): Promise<void> {
   if (subRefreshing) return;
   subRefreshing = true;
   try {
+    // The process keeps the token it started with: renew a token near expiry, then restart it.
+    if (loginExpiresSoon(SUB_CONFIG_DIR)) { await renewLogin(SUB_CONFIG_DIR); closeControlQuery(); }
     if (!ctrlQuery) startControlQuery();
     await Promise.race([ctrlReady, new Promise((r) => setTimeout(r, 8000))]);
     if (!ctrlQuery) return;
-    subCache = parseUsage(await ctrlQuery.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET());
+    const u = parseUsage(await ctrlQuery.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET());
+    if (!u.available) {
+      // An expired in-memory token reads as unavailable, not as an error: renew and restart next tick.
+      console.error("[usage] shared limits unavailable; renewing login and restarting the control query");
+      await renewLogin(SUB_CONFIG_DIR); closeControlQuery();
+      if (subCache?.available) return; // keep the last good reading until the restart lands
+    }
+    subCache = u;
   } catch { /* keep the last snapshot */ }
   finally { subRefreshing = false; }
 }
@@ -1960,6 +1975,9 @@ const planCtl = new Map<string, any>();
 async function fetchPlanUsage(id: string): Promise<SubscriptionUsage | null> {
   if (!isLoginPlan(id)) return null;
   try { mkdirSync(SUB_CWD, { recursive: true }); } catch { /* */ }
+  const dir = loginDir(homedir(), id);
+  const closePlanCtl = () => { const old = planCtl.get(id); planCtl.delete(id); try { old?.close?.(); } catch { /* gone */ } };
+  if (loginExpiresSoon(dir)) { await renewLogin(dir); closePlanCtl(); }
   let q = planCtl.get(id);
   if (!q) {
     let release = () => {};
@@ -1977,6 +1995,7 @@ async function fetchPlanUsage(id: string): Promise<SubscriptionUsage | null> {
     await Promise.race([ready, new Promise((r) => setTimeout(r, 8000))]);
   }
   const u = parseUsage(await q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET());
+  if (!u.available) { console.error("[usage] plan limits unavailable; renewing login and restarting:", id); await renewLogin(dir); closePlanCtl(); }
   return u.available ? u : null;
 }
 const planUsageCache = makeUsageCache<SubscriptionUsage>(fetchPlanUsage, SUB_TTL);

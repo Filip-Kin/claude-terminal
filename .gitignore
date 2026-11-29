@@ -8,3 +8,4 @@ node_modules/
 *.db-shm
 phone/speaker/.venv/
 __pycache__/
+.tmp-renew-*
