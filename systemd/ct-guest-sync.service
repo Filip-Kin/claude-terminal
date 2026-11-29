@@ -1,0 +1,14 @@
+[Unit]
+Description=claude-terminal guests: rebuild the guest image and move every guest onto it once idle
+After=network-online.target media-nas.mount docker.service
+Wants=network-online.target
+Requires=media-nas.mount
+
+[Service]
+Type=oneshot
+User=filip
+UMask=0002
+WorkingDirectory=/home/filip/guest-claude
+# waits up to 24 h for busy guests (a guest is recreated only with no chat running)
+ExecStart=/home/filip/guest-claude/update-guests.sh --follow
+TimeoutStartSec=25h

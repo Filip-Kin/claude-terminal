@@ -1,0 +1,9 @@
+[Unit]
+Description=Start ct-guest-sync after every /app frontend build (bun run build:app writes version.txt)
+
+[Path]
+PathChanged=/media/nas/filip/ncdata/filip/files/Projects/claude-terminal/public/app/version.txt
+Unit=ct-guest-sync.service
+
+[Install]
+WantedBy=multi-user.target

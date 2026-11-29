@@ -14,7 +14,8 @@
 #      commit, restart claude-terminal.service, re-run the bypass check through the LIVE /app.
 #      Fails -> git revert, reinstall, restart, push notification. Passes -> git push.
 #   3. update-guests.sh: rebuild the image when the SDK changed or the image is a week old, `claude
-#      update` every guest, recreate only idle guests (busy ones wait for the next night).
+#      update` every guest, recreate only idle guests (busy ones go to ct-guest-sync.service, which
+#      recreates each as soon as it is idle).
 #   4. One push notification when something changed or failed; silence on a no-op night.
 #
 # The terminal CLI (~/.local/bin/claude) self-updates (native installer) and is not touched here.
@@ -119,6 +120,7 @@ updated=$(echo "$gout" | grep -c "Successfully updated")
 pending=$(echo "$gout" | sed -n 's/^PENDING \([0-9]*\).*/\1/p')
 [ -n "$recreated" ] && summary="${summary:+$summary; }guests recreated: $recreated"
 [ "$updated" -gt 0 ] && summary="${summary:+$summary; }guest CLI updated x$updated"
-[ -n "$pending" ] && summary="${summary:+$summary; }$pending guest(s) busy, next night"
+# busy guests: hand off to ct-guest-sync, which recreates each one as soon as it is idle
+[ -n "$pending" ] && { sudo -n systemctl start --no-block ct-guest-sync.service || true; summary="${summary:+$summary; }$pending guest(s) busy, update once idle"; }
 [ -n "$summary" ] && notify "claude-terminal updated" "$summary"
 log "done: ${summary:-nothing to do}"
