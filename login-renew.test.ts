@@ -24,5 +24,7 @@ test("renewLogin reports success only when the CLI moved the expiry forward", as
   chmodSync(stub, 0o755);
   expect(await renewLogin(dir, [stub])).toBe(true);
   expect(loginExpiresAt(dir)).toBe(999999);
-  expect(await renewLogin(dir, ["true"])).toBe(false); // expiry unchanged
+  expect(await renewLogin(dir, ["true"])).toBe(false); // expiry unchanged and long past
+  const fresh = mk(Date.now() + 5 * 3600_000);
+  expect(await renewLogin(fresh, ["true"])).toBe(true); // nothing to renew: still good for hours
 });

@@ -1916,8 +1916,12 @@ function startControlQuery() {
   try { mkdirSync(SUB_CWD, { recursive: true }); } catch { /* */ }
   let release = () => {};
   const gen = (async function* (): AsyncGenerator<SDKUserMessage> { await new Promise<void>((r) => { release = r; }); })();
-  const env = existsSync(join(SUB_CONFIG_DIR, ".credentials.json")) ? { ...process.env, CLAUDE_CONFIG_DIR: SUB_CONFIG_DIR } : undefined;
-  const q: any = query({ prompt: gen, options: { cwd: SUB_CWD, permissionMode: "bypassPermissions", allowDangerouslySkipPermissions: true, ...(env ? { env } : {}) } });
+  // applyPlanEnv puts the active plan's token in process.env, and an env token overrides the config
+  // dir login. A setup token cannot read usage, so it must never reach this query (2026-11-28 12:24:
+  // the host switched to a connected plan and the shared limits read "unavailable" for 22 h).
+  const env: Record<string, string | undefined> = { ...process.env, CLAUDE_CODE_OAUTH_TOKEN: undefined, CT_PLAN: undefined };
+  if (existsSync(join(SUB_CONFIG_DIR, ".credentials.json"))) env.CLAUDE_CONFIG_DIR = SUB_CONFIG_DIR;
+  const q: any = query({ prompt: gen, options: { cwd: SUB_CWD, permissionMode: "bypassPermissions", allowDangerouslySkipPermissions: true, env } });
   ctrlQuery = q;
   ctrlReady = new Promise<void>((resolve) => {
     (async () => {

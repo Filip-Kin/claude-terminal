@@ -34,8 +34,9 @@ export async function renewLogin(dir: string, cmd: string[] = ["claude", "auth",
     return false;
   }
   const after = loginExpiresAt(dir);
-  const ok = after !== null && (before === null || after > before);
-  if (!ok) console.error("[usage] login renew did not move the expiry:", dir);
+  // ok: the expiry moved forward, or the token was already good for longer than the margin.
+  const ok = after !== null && (before === null || after > before || after - Date.now() > RENEW_MARGIN_MS);
+  if (!ok) console.error("[usage] login renew left an expiring token:", dir);
   return ok;
 }
 // #endregion
