@@ -72,6 +72,12 @@ const seenSends = new Map<string, { at: number; id: string }>();
 // dir so no collector or conversation list ever reads it).
 const DELETED_DIR = join(process.env.HOME || "/home/filip", ".local/state/claude-terminal/deleted");
 const SEND_DEDUP_TTL_MS = 2 * 60 * 1000;
+// The last model a transcript ran on (replayTranscript ends with one). Sent as `model` for a chat
+// with no stored choice, so a cached reload that fetches a delta with no events still shows it.
+function lastModelEvent(events: AppEvent[]): string | null {
+  for (let i = events.length - 1; i >= 0; i--) { const e = events[i]; if (e.t === "model") return e.model; }
+  return null;
+}
 function dedupSeen(cid: unknown): { id: string } | null {
   if (typeof cid !== "string" || !cid) return null;
   const now = Date.now();
@@ -1040,7 +1046,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       events: delta ? events.slice(since) : partial.length ? [...events, ...partial] : events,
       delta, evTotal: events.length, partial: partial.length > 0,
       live: !!live, busy: !!live?.busy, pendingAsks: live?.listPendingAsks() || [],
-      epoch: live?.epoch ?? null, seq: live?.seq ?? -1, phase: live?.phase ?? "idle", model: live?.turnModel ?? chosen ?? null,
+      epoch: live?.epoch ?? null, seq: live?.seq ?? -1, phase: live?.phase ?? "idle", model: live?.turnModel ?? chosen ?? lastModelEvent(events),
       modelChoice: live?.model ?? chosen ?? null, plan: live?.plan ?? null,
     }, ctx, req);
   }
