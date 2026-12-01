@@ -481,6 +481,11 @@ body.theme-light .md pre { background: #f3eee7; }
 .net-banner.sending { background: #24201b; color: var(--text-2); }
 .net-banner.warn { background: #3a2c17; color: #f0cf9c; }
 .send-ticks-row { display: flex; justify-content: flex-end; margin: 1px 3px 2px 0; }
+/* A message held for the running answer to end: dimmed, with a line under it saying what it waits for. */
+.bubble-user.held { opacity: .55; border-style: dashed; }
+.user-note { align-self: flex-end; max-width: 88%; margin: 3px 3px 2px 0; font-size: 12px; line-height: 1.35; color: var(--text-3); text-align: right; }
+.user-note a { color: inherit; text-decoration: underline; cursor: pointer; }
+.user-note a:hover { color: var(--text-2); }
 .ticks { display: inline-flex; align-items: center; height: 12px; color: var(--text-3); transition: color .2s; }
 .ticks.read { color: var(--accent); }
 .ticks.queued { color: #F59E0B; font-size: 11px; line-height: 1; }
