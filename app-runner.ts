@@ -1948,9 +1948,10 @@ async function parseTranscript(path: string, stats: { imageBytes: number } = { i
       if (v.kind === "notice") out.push({ t: "notice", kind: "info", text: v.text });
       else if (v.kind === "user") out.push({ t: "user", text: txt, midTurn: true, ...(a.source_uuid ? { uuid: String(a.source_uuid) } : {}) });
     } else if (o.type === "system" && hookBlockNotice(o)) {
-      // The blocked message first (not a turn and not an edit target, hence midTurn), then why.
+      // The blocked message first, then why. A grey line, not a bubble: the block record carries no
+      // origin stamp, so nothing on disk proves a person typed it (user-rows.ts).
       const txt = hookBlockedPrompt(o);
-      if (txt && classifyUserRow(txt, o.origin, !!o.isMeta, rowState).kind === "user") out.push({ t: "user", text: txt, midTurn: true });
+      if (txt && !txt.startsWith("<")) out.push({ t: "notice", kind: "info", text: noticeText(txt) });
       out.push({ t: "notice", kind: "error", text: hookBlockNotice(o)! });
     } else if (o.type === "system" && o.subtype === "task_notification" && o.tool_use_id) {
       out.push({ t: "agent_done", id: String(o.tool_use_id), status: o.status || "completed", summary: o.summary ? String(o.summary).slice(0, 400) : undefined });
