@@ -287,3 +287,95 @@ test("sessionOfFile, usablePlan, chatPlanEnv, and CT_PLAN deciding over the gues
   expect(ownPlanOfEnviron(["GUEST_USER=ian", "CT_PLAN=abcd1234"], dir, 1500)).toBe(true);
 });
 // #endregion
+
+// #region reconnect keeps the plan id
+import { placeLogin, storedAccount, mirrorPlanName } from "./plan.ts";
+const ACC = (org: string, email: string) => JSON.stringify({ oauthAccount: { organizationUuid: org, emailAddress: email } });
+function freshLogin(home: string, id: string, token: string, org: string | null, email = "a@b.c") {
+  const d = loginDir(home, id);
+  mkdirSync(d, { recursive: true });
+  writeFileSync(join(d, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: token, refreshToken: "r", expiresAt: 9999999999999 } }));
+  if (org) writeFileSync(join(d, ".claude.json"), ACC(org, email));
+}
+const mustPlace = async (id: string, acc: string | null, home: string, mirror: string) => { const r = await placeLogin(id, acc, home, mirror); if ("error" in r) throw new Error(r.error); return r.id; };
+
+test("storedAccount reads org and email from the login dir", () => {
+  const home = newHome();
+  freshLogin(home, "aaaaaaaa", "t1", "org1", "Filip@X.com");
+  expect(storedAccount(loginDir(home, "aaaaaaaa"))).toBe("org1|filip@x.com");
+  freshLogin(home, "bbbbbbbb", "t2", null);
+  expect(storedAccount(loginDir(home, "bbbbbbbb"))).toBeNull();
+});
+
+test("remove then reconnect of the same account gets the old id and name; usage keeps one name", async () => {
+  const home = newHome(), mirror = mkdtempSync(join(tmpdir(), "mirror-"));
+  freshLogin(home, "aaaaaaaa", "t1", "org1");
+  const a = await mustPlace("aaaaaaaa", storedAccount(loginDir(home, "aaaaaaaa")), home, mirror);
+  expect(renamePlan(a, "Work", home, mirror, 1)).toBeNull();
+  expect(setPlan(a, home, mirror, 2)).toBeNull();
+  expect(removePlan(a, home, mirror, 3)).toBeNull();
+  expect(readMirror(mirror).retired).toEqual([{ id: a, name: "Work", account: "org1|a@b.c" }]);
+  expect(mirrorPlanName(readMirror(mirror), a)).toBe("Work");
+  freshLogin(home, "cccccccc", "t2", "org1");
+  const back = await mustPlace("cccccccc", "org1|a@b.c", home, mirror);
+  expect(back).toBe(a);
+  expect(readPlans(home)).toEqual([{ id: a, name: "Work", account: "org1|a@b.c" }]);
+  expect(planToken(a, home)).toBe("t2");
+  expect(existsSync(loginDir(home, "cccccccc"))).toBe(false);
+  expect(readMirror(mirror).retired).toEqual([]);
+});
+
+test("signing in again to a connected account renews its credentials and adds no plan", async () => {
+  const home = newHome(), mirror = mkdtempSync(join(tmpdir(), "mirror-"));
+  freshLogin(home, "aaaaaaaa", "old", "org1");
+  const a = await mustPlace("aaaaaaaa", "org1|a@b.c", home, mirror);
+  freshLogin(home, "dddddddd", "new", "org1");
+  expect(await mustPlace("dddddddd", "org1|a@b.c", home, mirror)).toBe(a);
+  expect(readPlans(home).map((p) => p.id)).toEqual([a]);
+  expect(planToken(a, home)).toBe("new");
+  expect(planTokenStale(a, "old", 0, home)).toBe(true); // a chat on the old token moves before its next turn
+  expect(existsSync(loginDir(home, "dddddddd"))).toBe(false);
+  expect(existsSync(loginDir(home, a) + ".old")).toBe(false);
+});
+
+test("another account is a new plan; an unknown account never matches", async () => {
+  const home = newHome(), mirror = mkdtempSync(join(tmpdir(), "mirror-"));
+  freshLogin(home, "aaaaaaaa", "t1", "org1");
+  await mustPlace("aaaaaaaa", "org1|a@b.c", home, mirror);
+  freshLogin(home, "eeeeeeee", "t2", "org2");
+  expect(await mustPlace("eeeeeeee", "org2|a@b.c", home, mirror)).toBe("eeeeeeee");
+  freshLogin(home, "ffffffff", "t3", null);
+  expect(await mustPlace("ffffffff", null, home, mirror)).toBe("ffffffff");
+  expect(readPlans(home).map((p) => p.name)).toEqual(["Plan", "Plan 2", "Plan 3"]);
+});
+
+test("a reconnect whose old name is taken gets a default name", async () => {
+  const home = newHome(), mirror = mkdtempSync(join(tmpdir(), "mirror-"));
+  freshLogin(home, "aaaaaaaa", "t1", "org1");
+  const a = await mustPlace("aaaaaaaa", "org1|a@b.c", home, mirror);
+  expect(removePlan(a, home, mirror, 3)).toBeNull();
+  const other = mustAdd("Plan", home, mirror);
+  freshLogin(home, "gggggggg", "t2", "org1");
+  expect(await mustPlace("gggggggg", "org1|a@b.c", home, mirror)).toBe(a);
+  expect(readPlans(home)).toEqual([{ id: other, name: "Plan" }, { id: a, name: "Plan 2", account: "org1|a@b.c" }]);
+});
+// #endregion
+
+test("sign-in with a stubbed CLI: remove and sign in again to the same account keeps the id", async () => {
+  if (signinMode() !== "flow") return;
+  const home = newHome(), mirror = mkdtempSync(join(tmpdir(), "mirror-")), stub = join(newHome(), "stub.sh");
+  writeFileSync(stub, `#!/bin/bash
+echo "Visit https://claude.ai/oauth/authorize?code=true&x=1 to sign in"
+read -r c
+echo '${ACC("org9", "me@x.y")}' > "$CLAUDE_CONFIG_DIR/.claude.json"
+echo '{"claudeAiOauth":{"accessToken":"sk-ant-oat01-T'$RANDOM'","refreshToken":"r","expiresAt":9999999999999}}' > "$CLAUDE_CONFIG_DIR/.credentials.json"
+`, { mode: 0o755 });
+  const signIn = async () => { await startSignin([stub], home, home, mirror); const r = await finishSignin("abcdefgh12345678", home, mirror); if ("error" in r) throw new Error(r.error); return r.id; };
+  const a = await signIn();
+  expect(renamePlan(a, "Work", home, mirror, 1)).toBeNull();
+  expect(await signIn()).toBe(a); // reauth while connected
+  expect(removePlan(a, home, mirror, 2)).toBeNull();
+  expect(await signIn()).toBe(a); // remove and reconnect
+  expect(readPlans(home)).toEqual([{ id: a, name: "Work", account: "org9|me@x.y" }]);
+  expect(Bun.spawnSync(["ls", join(home, "plans")]).stdout.toString().trim()).toBe(a);
+});

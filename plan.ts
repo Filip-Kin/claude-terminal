@@ -17,9 +17,11 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 export type PlanId = string; // "shared" or a connected plan's id
-export type PlanInfo = { id: string; name: string };
+export type PlanInfo = { id: string; name: string; account?: string }; // account: "<org uuid>|<email>" of a login plan
 export type Period = { since: number; plan: PlanId };
-export type Mirror = { plan: PlanId; plans: PlanInfo[]; periods: Period[]; sessions: Record<string, Period[]> };
+// A disconnected login plan: kept so the same account signing in again gets its old id and name back.
+export type Retired = { id: string; name: string; account: string };
+export type Mirror = { plan: PlanId; plans: PlanInfo[]; periods: Period[]; sessions: Record<string, Period[]>; retired: Retired[] };
 export const HOST_PLAN_DIR = process.env.CT_HOST_PLAN_DIR || "/var/lib/claude-terminal/guest-plan"; // env: tests
 export const GUEST_MIRROR_DIR = "/plan";
 export const IN_GUEST = existsSync("/opt/google-mcp/src/index.ts");
@@ -58,6 +60,28 @@ function loginAccessToken(dir: string): string | null {
     const t = JSON.parse(readFileSync(join(dir, ".credentials.json"), "utf8"))?.claudeAiOauth?.accessToken;
     return typeof t === "string" && t ? t : null;
   } catch { return null; }
+}
+// The account a login config dir is signed in to, as "<org uuid>|<email>": from the oauthAccount the
+// CLI stores in .claude.json, else null.
+export function storedAccount(dir: string): string | null {
+  try {
+    const a = JSON.parse(readFileSync(join(dir, ".claude.json"), "utf8"))?.oauthAccount;
+    return typeof a?.organizationUuid === "string" && typeof a?.emailAddress === "string" ? `${a.organizationUuid}|${a.emailAddress.toLowerCase()}` : null;
+  } catch { return null; }
+}
+// storedAccount, else what `claude auth status` reports for the dir (orgId and email), else null.
+export async function accountOf(dir: string, statusCmd: string[] = ["claude", "auth", "status"]): Promise<string | null> {
+  const got = storedAccount(dir);
+  if (got) return got;
+  try {
+    const env = { ...(process.env as Record<string, string>), CLAUDE_CONFIG_DIR: dir };
+    delete env.CLAUDE_CODE_OAUTH_TOKEN; delete env.CT_PLAN;
+    const p = Bun.spawn(statusCmd, { env, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+    const kill = setTimeout(() => p.kill(), 30_000);
+    const out = await new Response(p.stdout).text(); await p.exited; clearTimeout(kill);
+    const d = JSON.parse(out);
+    return typeof d?.orgId === "string" && typeof d?.email === "string" ? `${d.orgId}|${d.email.toLowerCase()}` : null;
+  } catch (e) { console.error("[plan] account lookup failed:", (e as Error).message); return null; }
 }
 // When a full-login plan's access token expires (epoch ms), or null.
 export function planTokenExpiry(id: string, home = homedir()): number | null {
@@ -137,8 +161,9 @@ export function readMirror(dir = GUEST_MIRROR_DIR): Mirror {
       plans: Array.isArray(d.plans) ? d.plans.filter((p: any) => p && typeof p.id === "string" && typeof p.name === "string") : [],
       periods: periodsOf(d.periods),
       sessions,
+      retired: Array.isArray(d.retired) ? d.retired.filter((r: any) => r && ID_RE.test(r.id) && typeof r.name === "string" && typeof r.account === "string") : [],
     };
-  } catch { return { plan: "shared", plans: [], periods: [], sessions: {} }; }
+  } catch { return { plan: "shared", plans: [], periods: [], sessions: {}, retired: [] }; }
 }
 function writeMirror(mirrorDir: string, m: Mirror): void {
   const tmp = join(mirrorDir, ".plan.json.tmp");
@@ -147,15 +172,15 @@ function writeMirror(mirrorDir: string, m: Mirror): void {
 }
 // Writes the mirror for the selected plan: the plan names, and a new period when the plan changed.
 // Returns an error line, or null. A null mirror dir (host user not set) is unavailable.
-function syncMirror(home: string, mirrorDir: string | null, now: number): string | null {
+function syncMirror(home: string, mirrorDir: string | null, now: number, retire?: (r: Retired[]) => Retired[]): string | null {
   if (!mirrorDir) return "Plan sync unavailable";
   if (!existsSync(mirrorDir)) {
     if (IN_GUEST) return "Plan sync unavailable";
     try { mkdirSync(mirrorDir, { recursive: true }); } catch (e) { console.error("[plan] mirror dir failed:", (e as Error).message); return "Plan sync unavailable"; }
   }
-  const plan = readPlan(home), { periods, sessions } = readMirror(mirrorDir);
+  const plan = readPlan(home), { periods, sessions, retired } = readMirror(mirrorDir);
   if ((periods[periods.length - 1]?.plan ?? "shared") !== plan) periods.push({ since: now, plan });
-  try { writeMirror(mirrorDir, { plan, plans: readPlans(home), periods, sessions }); }
+  try { writeMirror(mirrorDir, { plan, plans: readPlans(home), periods, sessions, retired: retire ? retire(retired) : retired }); }
   catch (e) { console.error("[plan] mirror write failed:", (e as Error).message); return "Plan sync unavailable"; }
   return null;
 }
@@ -182,7 +207,8 @@ export function setPlan(plan: PlanId, home = homedir(), mirrorDir: string | null
 const readSelection = (home: string): string => { try { return readFileSync(selectionFile(home), "utf8").trim() || "shared"; } catch { return "shared"; } };
 // An unused id: not a listed plan and not in the mirror's history, so a plan id is never reused.
 function newId(home: string, mirrorDir: string | null): string {
-  const used = new Set([...readPlans(home).map((p) => p.id), ...(mirrorDir ? readMirror(mirrorDir).periods.map((p) => p.plan) : [])]);
+  const m = mirrorDir ? readMirror(mirrorDir) : null;
+  const used = new Set([...readPlans(home).map((p) => p.id), ...(m ? [...m.periods.map((p) => p.plan), ...m.retired.map((r) => r.id)] : [])]);
   for (;;) {
     let id = ""; for (let i = 0; i < 8; i++) id += "abcdefghijklmnopqrstuvwxyz0123456789"[Math.floor(Math.random() * 36)];
     if (!used.has(id)) return id;
@@ -207,19 +233,21 @@ export function renamePlan(id: string, rawName: unknown, home = homedir(), mirro
   if (!plans.some((p) => p.id === id)) return "No such plan";
   const n = checkName(rawName, home, id);
   if ("error" in n) return n.error;
-  writePlans(plans.map((p) => (p.id === id ? { id, name: n.name } : p)), home);
+  writePlans(plans.map((p) => (p.id === id ? { ...p, name: n.name } : p)), home);
   syncMirror(home, mirrorDir, now);
   return null;
 }
 // Disconnects a plan and deletes its token; a selected plan goes back to Shared first. Returns an error line, or null.
+// A login plan's account is kept in the mirror's retired list, so signing in again to it reuses the id.
 export function removePlan(id: string, home = homedir(), mirrorDir: string | null = mirrorDirOf(), now = Date.now()): string | null {
-  const plans = readPlans(home);
-  if (!plans.some((p) => p.id === id)) return "No such plan";
+  const plans = readPlans(home), info = plans.find((p) => p.id === id);
+  if (!info) return "No such plan";
   if (readSelection(home) === id) { const err = setPlan("shared", home, mirrorDir, now); if (err) return err; }
+  const account = info.account ?? storedAccount(loginDir(home, id));
   writePlans(plans.filter((p) => p.id !== id), home);
   try { unlinkSync(tokenFile(home, id)); } catch { /* already gone */ }
   try { rmSync(loginDir(home, id), { recursive: true, force: true }); } catch { /* already gone */ }
-  syncMirror(home, mirrorDir, now);
+  syncMirror(home, mirrorDir, now, (r) => (account ? [...r.filter((x) => x.id !== id && x.account !== account), { id, name: info.name, account }] : r));
   return null;
 }
 // One real call with the token; non-zero exit means the token does not work.
@@ -246,7 +274,7 @@ export function planAt(periods: Period[], ms: number): PlanId {
   return plan;
 }
 export function hostMirror(user: string, dir = HOST_PLAN_DIR): Mirror {
-  return /^[a-z0-9_-]+$/i.test(user) ? readMirror(join(dir, user)) : { plan: "shared", plans: [], periods: [], sessions: {} };
+  return /^[a-z0-9_-]+$/i.test(user) ? readMirror(join(dir, user)) : { plan: "shared", plans: [], periods: [], sessions: {}, retired: [] };
 }
 // The plan a record ran on: the plan its chat's process started on when the chat has a note at or
 // before that time, else the person's selection then (terminal tabs, and chats from before the notes).
@@ -257,6 +285,8 @@ export function planOfRecord(m: Mirror, sessionId: string | null, ms: number): P
 // The session id in a transcript path: <id>.jsonl, or <id>/subagents/agent-*.jsonl.
 const UUID_G = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
 export const sessionOfFile = (file: string): string | null => file.match(UUID_G)?.pop() ?? null;
+// A plan id's name in a mirror: a connected plan's, else a disconnected one's, else "Removed plan".
+export const mirrorPlanName = (m: Mirror, id: string): string => m.plans.find((p) => p.id === id)?.name ?? m.retired.find((r) => r.id === id)?.name ?? "Removed plan";
 export const hostPeriods = (user: string, dir = HOST_PLAN_DIR): Period[] => hostMirror(user, dir).periods;
 export const hostPlan = (user: string, dir = HOST_PLAN_DIR, at = Date.now()): PlanId => planAt(hostPeriods(user, dir), at);
 
@@ -372,9 +402,41 @@ export async function finishSignin(code: string, home = homedir(), mirrorDir: st
   cancelSignin();
   if (got === "refused") return { error: "Code not accepted. Log in again" };
   if (!got) { console.error("[plan] sign-in: no credentials written within 60 s. Screen:", screen); return { error: "Sign-in failed" }; }
+  return placeLogin(id, await accountOf(loginDir(home, id)), home, mirrorDir);
+}
+// Files a fresh sign-in (its config dir under `id`) by account, so usage stays on one plan id per account:
+// an account that is connected now gets the new credentials in its own dir (running chats on it move to
+// the new token before their next turn); an account connected before gets its old id and name back;
+// any other account becomes a new plan under a default name.
+export async function placeLogin(id: string, account: string | null, home = homedir(), mirrorDir: string | null = mirrorDirOf()): Promise<{ id: string } | { error: string }> {
+  const fresh = loginDir(home, id), plans = readPlans(home);
+  const drop = () => { try { rmSync(fresh, { recursive: true, force: true }); } catch { /* none */ } };
+  if (account) {
+    for (const p of plans) {
+      if (!isLoginPlan(p.id, home) || (p.account ?? (await accountOf(loginDir(home, p.id)))) !== account) continue;
+      try {
+        const old = loginDir(home, p.id), aside = `${old}.old`;
+        renameSync(old, aside); renameSync(fresh, old); rmSync(aside, { recursive: true, force: true });
+      } catch (e) { console.error("[plan] credential swap failed:", p.id, (e as Error).message); drop(); return { error: "Sign-in failed" }; }
+      writePlans(plans.map((q) => (q.id === p.id ? { ...q, account } : q)), home);
+      syncMirror(home, mirrorDir, Date.now());
+      console.error("[plan] sign-in renewed plan", p.id);
+      return { id: p.id };
+    }
+    const back = mirrorDir ? readMirror(mirrorDir).retired.find((r) => r.account === account) : undefined;
+    if (back && !plans.some((p) => p.id === back.id) && !existsSync(loginDir(home, back.id))) {
+      const named = checkName(back.name, home), n = "error" in named ? checkName(defaultName(home), home) : named;
+      if ("error" in n) { drop(); return n; }
+      try { renameSync(fresh, loginDir(home, back.id)); } catch (e) { console.error("[plan] reconnect move failed:", back.id, (e as Error).message); drop(); return { error: "Sign-in failed" }; }
+      writePlans([...plans, { id: back.id, name: n.name, account }], home);
+      syncMirror(home, mirrorDir, Date.now(), (r) => r.filter((x) => x.id !== back.id));
+      console.error("[plan] sign-in reconnected plan", back.id);
+      return { id: back.id };
+    }
+  }
   const n = checkName(defaultName(home), home);
-  if ("error" in n) { try { rmSync(loginDir(home, id), { recursive: true, force: true }); } catch { /* none */ } return n; }
-  writePlans([...readPlans(home), { id, name: n.name }], home);
+  if ("error" in n) { drop(); return n; }
+  writePlans([...plans, account ? { id, name: n.name, account } : { id, name: n.name }], home);
   syncMirror(home, mirrorDir, Date.now()); // names only; a plan is not in use until selected
   return { id };
 }

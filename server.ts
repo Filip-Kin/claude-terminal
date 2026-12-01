@@ -7,7 +7,7 @@
 // transcripts itself. HOME-relative for the per-instance terminal bits (tab-registry, settings,
 // tmux), so the same binary runs for the host owner and inside each guest container.
 import { isWorkUser, WORK_SUFFIX } from "./transcripts.ts";
-import { hostMirror, planAt, setHostUser, type Mirror } from "./plan.ts";
+import { hostMirror, mirrorPlanName, planAt, setHostUser, type Mirror } from "./plan.ts";
 import { mkdir, rename, chmod } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join, dirname } from "node:path";
@@ -138,7 +138,7 @@ function sparkPlans(rows: { plan: string; hour_utc: string; output: number }[], 
     if (!data) out.set(r.plan, (data = new Array(n).fill(0)));
     data[i] += r.output;
   }
-  return [...out].map(([id, data]) => ({ id, name: mirror.plans.find((p) => p.id === id)?.name ?? "Removed plan", data }));
+  return [...out].map(([id, data]) => ({ id, name: mirrorPlanName(mirror, id), data }));
 }
 function splitCents(amounts: Record<string, number>, pot: number): Record<string, number> {
   const total = Object.values(amounts).reduce((a, b) => a + b, 0);
@@ -348,7 +348,7 @@ function buildLeaderboard() {
       host: (cfg.hosts || []).includes(user),
       billed: present.has(user),
       plan,
-      tag: plan === "shared" ? null : mirror.plans.find((p) => p.id === plan)?.name ?? "Removed plan",
+      tag: plan === "shared" ? null : mirrorPlanName(mirror, plan),
       output_5h: rolling(hours, "output", now),
       output_total: outTotal,
       tokens_total: tokTotal,
