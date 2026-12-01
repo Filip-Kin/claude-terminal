@@ -25,7 +25,7 @@ import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync, mkdirS
 import { dirname } from "node:path";
 import { wakeSnapshot, RESUME_PROMPT, HOLD_PROMPT } from "./app-runner";
 
-type Snap = { convId: string; interrupted: boolean; holds: boolean; work?: string[]; cwd?: string };
+type Snap = { convId: string; interrupted: boolean; holds: boolean; work?: string[]; cwd?: string; held?: { text: string; cid?: string }[] };
 type WakeEntry = Snap & { at: number; sig?: string };
 
 const TICK_MS = 5_000;
@@ -113,6 +113,16 @@ export function installRestartWake(opts: { file: string; port: number; owner: st
         if (res.status === 409) { log(`not waking ${e.convId}: ${(await res.text()).slice(0, 200)}`); return; } // another process runs it (session-lock.ts)
         if (!res.ok) throw new Error(`HTTP ${res.status} ${(await res.text()).slice(0, 200)}`);
         log(`woke ${e.convId} (${e.interrupted ? "interrupted turn" : "background work"})`);
+        // Messages the person sent that were held for the cut-off turn to end: they join the woken turn.
+        for (const h of e.held || []) {
+          const r = await fetch(`http://127.0.0.1:${port}/app/api/start`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "Remote-User": owner },
+            body: JSON.stringify({ resume: e.convId, text: h.text, human: true, ...(h.cid ? { cid: h.cid } : {}) }),
+            signal: AbortSignal.timeout(30_000),
+          });
+          if (!r.ok) console.error(`[restart-wake] held message for ${e.convId} not sent: HTTP ${r.status}`);
+        }
       } catch (err) {
         if (attempt < RETRIES) { log(`wake ${e.convId} failed (${err}), retry ${attempt + 1}/${RETRIES}`); setTimeout(() => void wake(e, attempt + 1), RETRY_MS); }
         else console.error(`[restart-wake] gave up on ${e.convId}:`, err);

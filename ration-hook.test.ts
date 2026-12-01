@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -18,7 +18,7 @@ const reply = (model: string) => JSON.stringify({ type: "assistant", message: { 
 const slash = (model: string) => JSON.stringify({ type: "user", message: { role: "user", content: `<local-command-stdout>Set model to \`${model}\`</local-command-stdout>` } });
 const blocked = JSON.stringify({ type: "system", subtype: "informational", content: "UserPromptSubmit operation blocked by hook:\nFable ration spent" });
 let n = 0;
-function run(lines: string[], choices?: Record<string, string>): { decision?: string; reason?: string } {
+function run(lines: string[], choices?: Record<string, string>, env: Record<string, string> = {}): { decision?: string; reason?: string } {
   const id = `s${n++}`;
   const tp = join(dir, `${id}.jsonl`);
   writeFileSync(tp, lines.join("\n") + "\n");
@@ -26,7 +26,7 @@ function run(lines: string[], choices?: Record<string, string>): { decision?: st
   writeFileSync(mf, JSON.stringify(choices ? { [id]: choices.pick } : {}));
   const r = Bun.spawnSync(["bash", HOOK], {
     stdin: new TextEncoder().encode(JSON.stringify({ transcript_path: tp, session_id: id })),
-    env: { ...process.env, RATION_FILE: rationFile, CT_PLAN_FILE: join(dir, "no-plan"), CT_MODELS_FILE: mf },
+    env: { ...process.env, CT_PLAN: "", RATION_FILE: rationFile, CT_PLAN_FILE: join(dir, "no-plan"), CT_MODELS_FILE: mf, ...env },
   });
   const out = r.stdout.toString().trim();
   return out ? JSON.parse(out) : {};
@@ -60,4 +60,19 @@ test("the app's concrete pick beats the transcript; default defers to it", () =>
 
 test("no model signal: fails open", () => {
   expect(run([blocked])).toEqual({});
+});
+
+test("a chat on a connected plan is never blocked; a Shared chat is, whatever the selection says", () => {
+  const home = mkdtempSync(join(tmpdir(), "ration-hook-home-"));
+  mkdirSync(join(home, "plans", "abcd1234"), { recursive: true });
+  writeFileSync(join(home, "plans", "abcd1234", ".credentials.json"), "{}");
+  const sel = join(home, "plan");
+  writeFileSync(sel, "abcd1234\n");
+  const fable = [reply("claude-fable-5-2")];
+  expect(run(fable, undefined, { CT_PLAN: "abcd1234" })).toEqual({});
+  expect(run(fable, undefined, { CT_PLAN: "shared", CT_PLAN_FILE: sel, HOME: home }).decision).toBe("block");
+  // A terminal tab (no CT_PLAN) follows the selection: a full-login plan counts (2026-11-30: only the old token file did).
+  expect(run(fable, undefined, { CT_PLAN_FILE: sel, HOME: home })).toEqual({});
+  writeFileSync(sel, "zzzz9999\n"); // a selection with no login behind it
+  expect(run(fable, undefined, { CT_PLAN_FILE: sel, HOME: home }).decision).toBe("block");
 });

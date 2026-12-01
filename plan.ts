@@ -6,9 +6,11 @@
 //   $HOME/plan-tokens/<id>  the token, mode 600, never logged (older plans from `claude setup-token`)
 //   $HOME/plans/<id>/       a full `claude auth login` config dir (.credentials.json); the CLI refreshes it
 //                           and the usage query reads it. A plan with this file is a "login" plan.
-//   $HOME/plan              "shared" | a plan id
-// The selection is mirrored to plan.json with the plan names and the period history the collectors
-// and the ration timer read on the host: a guest writes /plan (a host-readable bind mount of
+//   $HOME/plan              "shared" | a plan id: the plan a new chat and a terminal tab start on
+// Each chat in the app runs on its own plan (app-runner.ts): its process is started with that plan's
+// token and CT_PLAN=<"shared" | plan id>. The selection is mirrored to plan.json with the plan names,
+// the period history of the selection, and per chat the plan each of its processes started on
+// (sessions). The collectors and the ration timer read it on the host: a guest writes /plan (a host-readable bind mount of
 // /var/lib/claude-terminal/guest-plan/<user>), the host writes that directory for its own user directly.
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -17,7 +19,7 @@ import { join } from "node:path";
 export type PlanId = string; // "shared" or a connected plan's id
 export type PlanInfo = { id: string; name: string };
 export type Period = { since: number; plan: PlanId };
-export type Mirror = { plan: PlanId; plans: PlanInfo[]; periods: Period[] };
+export type Mirror = { plan: PlanId; plans: PlanInfo[]; periods: Period[]; sessions: Record<string, Period[]> };
 export const HOST_PLAN_DIR = process.env.CT_HOST_PLAN_DIR || "/var/lib/claude-terminal/guest-plan"; // env: tests
 export const GUEST_MIRROR_DIR = "/plan";
 export const IN_GUEST = existsSync("/opt/google-mcp/src/index.ts");
@@ -88,13 +90,19 @@ export function planToken(id: string, home = homedir()): string | null {
   try { return readFileSync(tokenFile(home, id), "utf8").trim() || null; } catch { return null; }
 }
 export const planName = (id: string, home = homedir()): string | null => readPlans(home).find((p) => p.id === id)?.name ?? null;
-// The selected plan: "shared" unless the selection names a listed plan whose token is present.
+// A plan a process can start on: the id of a listed plan whose token is present, else "shared".
+export function usablePlan(id: unknown, home = homedir()): PlanId {
+  return typeof id === "string" && id !== "shared" && planName(id, home) && planToken(id, home) ? id : "shared";
+}
+// The selected plan: the one a new chat and a terminal tab start on.
 export function readPlan(home = homedir()): PlanId {
-  try {
-    const id = readFileSync(selectionFile(home), "utf8").trim();
-    if (id !== "shared" && planName(id, home) && planToken(id, home)) return id;
-  } catch { /* unset */ }
-  return "shared";
+  try { return usablePlan(readFileSync(selectionFile(home), "utf8").trim(), home); } catch { return "shared"; /* unset */ }
+}
+// The env a chat's process starts with on a plan: that plan's token (Shared: the injected token, or
+// none so the CLI uses its own login) and CT_PLAN, which the ration hook and the ration timer read.
+export function chatPlanEnv(plan: PlanId, home = homedir()): Record<string, string | undefined> {
+  const t = plan === "shared" ? null : planToken(plan, home);
+  return t ? { CLAUDE_CODE_OAUTH_TOKEN: t, CT_PLAN: plan } : { CLAUDE_CODE_OAUTH_TOKEN: SHARED_TOKEN, CT_PLAN: "shared" };
 }
 // A trimmed, valid, unique (ignoring case) plan name, or an error line. exceptId is the plan being renamed.
 export function checkName(raw: unknown, home = homedir(), exceptId?: string): { name: string } | { error: string } {
@@ -118,15 +126,24 @@ export function applyPlanEnv(home = homedir()): void {
   if (SHARED_TOKEN) process.env.CLAUDE_CODE_OAUTH_TOKEN = SHARED_TOKEN;
   else delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
 }
+const periodsOf = (v: unknown): Period[] => (Array.isArray(v) ? v.filter((p: any) => p && typeof p.since === "number" && typeof p.plan === "string") : []);
 export function readMirror(dir = GUEST_MIRROR_DIR): Mirror {
   try {
     const d = JSON.parse(readFileSync(join(dir, "plan.json"), "utf8"));
+    const sessions: Record<string, Period[]> = {};
+    if (d.sessions && typeof d.sessions === "object") for (const k of Object.keys(d.sessions)) { const ps = periodsOf(d.sessions[k]); if (ps.length) sessions[k] = ps; }
     return {
       plan: typeof d.plan === "string" ? d.plan : "shared",
       plans: Array.isArray(d.plans) ? d.plans.filter((p: any) => p && typeof p.id === "string" && typeof p.name === "string") : [],
-      periods: Array.isArray(d.periods) ? d.periods.filter((p: any) => p && typeof p.since === "number" && typeof p.plan === "string") : [],
+      periods: periodsOf(d.periods),
+      sessions,
     };
-  } catch { return { plan: "shared", plans: [], periods: [] }; }
+  } catch { return { plan: "shared", plans: [], periods: [], sessions: {} }; }
+}
+function writeMirror(mirrorDir: string, m: Mirror): void {
+  const tmp = join(mirrorDir, ".plan.json.tmp");
+  writeFileSync(tmp, JSON.stringify(m) + "\n", { mode: 0o644 });
+  renameSync(tmp, join(mirrorDir, "plan.json"));
 }
 // Writes the mirror for the selected plan: the plan names, and a new period when the plan changed.
 // Returns an error line, or null. A null mirror dir (host user not set) is unavailable.
@@ -136,13 +153,20 @@ function syncMirror(home: string, mirrorDir: string | null, now: number): string
     if (IN_GUEST) return "Plan sync unavailable";
     try { mkdirSync(mirrorDir, { recursive: true }); } catch (e) { console.error("[plan] mirror dir failed:", (e as Error).message); return "Plan sync unavailable"; }
   }
-  const plan = readPlan(home), periods = readMirror(mirrorDir).periods;
+  const plan = readPlan(home), { periods, sessions } = readMirror(mirrorDir);
   if ((periods[periods.length - 1]?.plan ?? "shared") !== plan) periods.push({ since: now, plan });
-  try {
-    const tmp = join(mirrorDir, ".plan.json.tmp");
-    writeFileSync(tmp, JSON.stringify({ plan, plans: readPlans(home), periods }) + "\n", { mode: 0o644 });
-    renameSync(tmp, join(mirrorDir, "plan.json"));
-  } catch (e) { console.error("[plan] mirror write failed:", (e as Error).message); return "Plan sync unavailable"; }
+  try { writeMirror(mirrorDir, { plan, plans: readPlans(home), periods, sessions }); }
+  catch (e) { console.error("[plan] mirror write failed:", (e as Error).message); return "Plan sync unavailable"; }
+  return null;
+}
+// Notes the plan a chat's process started on at a time, so its usage is counted on that plan even
+// while the person's other chats run on another. Returns an error line, or null.
+export function recordSessionPlan(sessionId: string, plan: PlanId, at = Date.now(), mirrorDir: string | null = mirrorDirOf()): string | null {
+  if (!mirrorDir || !existsSync(mirrorDir)) return "Plan sync unavailable";
+  const m = readMirror(mirrorDir), ps = m.sessions[sessionId] ?? [];
+  if (ps.length && ps[ps.length - 1].plan === plan) return null;
+  m.sessions[sessionId] = [...ps, { since: at, plan }];
+  try { writeMirror(mirrorDir, m); } catch (e) { console.error("[plan] mirror write failed:", (e as Error).message); return "Plan sync unavailable"; }
   return null;
 }
 // Selects "shared" or a connected plan. Returns an error line, or null on success.
@@ -222,20 +246,30 @@ export function planAt(periods: Period[], ms: number): PlanId {
   return plan;
 }
 export function hostMirror(user: string, dir = HOST_PLAN_DIR): Mirror {
-  return /^[a-z0-9_-]+$/i.test(user) ? readMirror(join(dir, user)) : { plan: "shared", plans: [], periods: [] };
+  return /^[a-z0-9_-]+$/i.test(user) ? readMirror(join(dir, user)) : { plan: "shared", plans: [], periods: [], sessions: {} };
 }
+// The plan a record ran on: the plan its chat's process started on when the chat has a note at or
+// before that time, else the person's selection then (terminal tabs, and chats from before the notes).
+export function planOfRecord(m: Mirror, sessionId: string | null, ms: number): PlanId {
+  const ps = sessionId ? m.sessions[sessionId] : undefined;
+  return ps && ps[0].since <= ms ? planAt(ps, ms) : planAt(m.periods, ms);
+}
+// The session id in a transcript path: <id>.jsonl, or <id>/subagents/agent-*.jsonl.
+const UUID_G = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
+export const sessionOfFile = (file: string): string | null => file.match(UUID_G)?.pop() ?? null;
 export const hostPeriods = (user: string, dir = HOST_PLAN_DIR): Period[] => hostMirror(user, dir).periods;
 export const hostPlan = (user: string, dir = HOST_PLAN_DIR, at = Date.now()): PlanId => planAt(hostPeriods(user, dir), at);
 
 const environOf = (pid: number): string[] => {
   try { return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0"); } catch { return []; /* gone or unreadable */ }
 };
-// Whether a process's environ marks it as running on a connected plan: CT_PLAN set to anything but
-// "shared" (a child this server started), or GUEST_USER (a guest container, set by add-guest.sh)
-// whose mirror says a non-shared plan when the process started (its token is fixed then, not now).
+// Whether a process's environ marks it as running on a connected plan. CT_PLAN (a chat this server
+// started) decides when set: "shared" or a plan id. Without it, GUEST_USER (a guest container, set by
+// add-guest.sh): whether its mirror says a non-shared selection when the process started (a terminal
+// tab's token is fixed then, not now).
 export function ownPlanOfEnviron(environ: string[], dir = HOST_PLAN_DIR, startMs = Date.now()): boolean {
-  const ct = environ.find((e) => e.startsWith("CT_PLAN="));
-  if (ct && ct.slice(8) !== "" && ct.slice(8) !== "shared") return true;
+  const ct = environ.find((e) => e.startsWith("CT_PLAN="))?.slice(8);
+  if (ct) return ct !== "shared";
   const kv = environ.find((e) => e.startsWith("GUEST_USER="));
   const user = kv ? kv.slice(11) : "";
   return !!user && hostPlan(user, dir, startMs) !== "shared";

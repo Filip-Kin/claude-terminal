@@ -123,7 +123,7 @@ export function userTranscripts(cfg: CollectorConfig, user: string): string[] {
 // on the personal subscription the split divides. Guests and the coach container use their own
 // token and are never routed. A transcript does not record its account, so the collector notes the
 // signed-in account each tick (login_periods) and every record is judged by its own timestamp.
-import { HOST_PLAN_DIR, hostPeriods, planAt, type Period } from "./plan.ts";
+import { HOST_PLAN_DIR, hostMirror, planOfRecord, sessionOfFile, type Mirror } from "./plan.ts";
 export const WORK_SUFFIX = "_work";
 export const isWorkUser = (u: string) => u.endsWith(WORK_SUFFIX);
 
@@ -187,18 +187,18 @@ export function turnClock(fd: number, start: number): { at: (rec: any) => number
 // is the time to judge by (the record's turn start, see turn clock); it defaults to the record's own.
 export function accountRouter(cfg: CollectorConfig, db: Db, planDir = HOST_PLAN_DIR): (user: string, file: string, iso: string, at?: number) => string {
   const base = boxRouter(cfg, db);
-  // A guest on a connected plan (plan.ts mirror on the host): from that moment its records are another
-  // plan's tokens, so they land on the unbilled "<user>_work" row and leave the shared sums.
-  const cache = new Map<string, Period[]>();
+  // A record that ran on a connected plan (plan.ts mirror on the host: per chat, else the person's
+  // selection at the time) is another plan's tokens, so it lands on the unbilled "<user>_work" row
+  // and leaves the shared sums.
+  const cache = new Map<string, Mirror>();
   return (user, file, iso, at) => {
     const r = base(user, file, iso, at);
     if (isWorkUser(r)) return r;
-    let ps = cache.get(user);
-    if (!ps) { ps = hostPeriods(user, planDir); cache.set(user, ps); }
-    if (!ps.length) return r;
+    let m = cache.get(user);
+    if (!m) { m = hostMirror(user, planDir); cache.set(user, m); }
     let t = at ?? Date.parse(iso);
     if (!isFinite(t)) t = Date.now();
-    return planAt(ps, t) !== "shared" ? r + WORK_SUFFIX : r;
+    return planOfRecord(m, sessionOfFile(file), t) !== "shared" ? r + WORK_SUFFIX : r;
   };
 }
 
@@ -206,14 +206,14 @@ export function accountRouter(cfg: CollectorConfig, db: Db, planDir = HOST_PLAN_
 // on an unbilled account, which has no plan id). Same judging time as accountRouter.
 export function planRouter(cfg: CollectorConfig, db: Db, planDir = HOST_PLAN_DIR): (user: string, file: string, iso: string, at?: number) => string {
   const route = accountRouter(cfg, db, planDir);
-  const cache = new Map<string, Period[]>();
+  const cache = new Map<string, Mirror>();
   return (user, file, iso, at) => {
     if (!isWorkUser(route(user, file, iso, at))) return "shared";
-    let ps = cache.get(user);
-    if (!ps) { ps = hostPeriods(user, planDir); cache.set(user, ps); }
+    let m = cache.get(user);
+    if (!m) { m = hostMirror(user, planDir); cache.set(user, m); }
     let t = at ?? Date.parse(iso);
     if (!isFinite(t)) t = Date.now();
-    const p = planAt(ps, t);
+    const p = planOfRecord(m, sessionOfFile(file), t);
     return p !== "shared" ? p : "box";
   };
 }

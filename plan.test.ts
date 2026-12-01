@@ -3,9 +3,9 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { accountRouter } from "./transcripts.ts";
+import { accountRouter, planRouter } from "./transcripts.ts";
 import { loadSamples, sharedModelOutput } from "./ration.ts";
-import { codeRefused, defaultName, ownPlanOfEnviron, setHostUser, mirrorDirOf, setPlan, readPlan, readPlans, addPlan, renamePlan, removePlan, checkName, planAt, planEnv, planTokenStale, refreshExpiringPlans, loginDir, extractUrl, extractToken, readMirror } from "./plan.ts";
+import { chatPlanEnv, planOfRecord, recordSessionPlan, sessionOfFile, usablePlan, codeRefused, defaultName, ownPlanOfEnviron, setHostUser, mirrorDirOf, setPlan, readPlan, readPlans, addPlan, renamePlan, removePlan, checkName, planAt, planEnv, planTokenStale, refreshExpiringPlans, loginDir, extractUrl, extractToken, readMirror } from "./plan.ts";
 
 const T0 = Date.parse("2026-11-26T12:00:00Z");
 function planDir(user: string, periods: { since: number; plan: string }[]) {
@@ -240,3 +240,50 @@ test("a login plan near expiry is refreshed through the CLI and stale processes 
   expect(planTokenStale("abcd1234", "NEW", NOW, home)).toBe(false); // fresh process, 8 h left
   expect(await refreshExpiringPlans(stubCli, NOW, home)).toEqual([]); // nothing left to refresh
 });
+
+// #region plan per chat
+const SID_A = "11111111-2222-3333-4444-555555555555", SID_B = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+test("a chat's usage is counted on the plan its process started on, not the person's selection", () => {
+  const dir = planDir("michel", [{ since: T0, plan: "abcd1234" }]); // selection: own plan from T0
+  const mdir = join(dir, "michel");
+  expect(recordSessionPlan(SID_A, "shared", T0 + 1000, mdir)).toBeNull();   // chat A runs on Shared meanwhile
+  expect(recordSessionPlan(SID_A, "shared", T0 + 2000, mdir)).toBeNull();   // same plan again: no new note
+  expect(recordSessionPlan(SID_A, "abcd1234", T0 + 9000, mdir)).toBeNull(); // then is switched
+  const m = readMirror(mdir);
+  expect(m.sessions[SID_A]).toEqual([{ since: T0 + 1000, plan: "shared" }, { since: T0 + 9000, plan: "abcd1234" }]);
+  expect(m.periods).toEqual([{ since: T0, plan: "abcd1234" }]); // the selection history is untouched
+  expect(planOfRecord(m, SID_A, T0 + 5000)).toBe("shared");
+  expect(planOfRecord(m, SID_A, T0 + 9500)).toBe("abcd1234");
+  expect(planOfRecord(m, SID_A, T0 + 500)).toBe("abcd1234");  // before the chat's first note: the selection
+  expect(planOfRecord(m, SID_B, T0 + 5000)).toBe("abcd1234"); // a chat with no note: the selection
+  expect(planOfRecord(m, null, T0 - 1)).toBe("shared");
+  const db = { query: () => ({ all: () => [], get: () => null, run: () => null }) };
+  const route = accountRouter({ dataDir: "/x" } as never, db, dir), planOf = planRouter({ dataDir: "/x" } as never, db, dir);
+  const at = new Date(T0 + 5000).toISOString();
+  expect(route("michel", `/p/enc/${SID_A}.jsonl`, at)).toBe("michel");
+  expect(route("michel", `/p/enc/${SID_A}/subagents/agent-1f.jsonl`, at)).toBe("michel");
+  expect(route("michel", `/p/enc/${SID_B}.jsonl`, at)).toBe("michel_work");
+  expect(planOf("michel", `/p/enc/${SID_A}.jsonl`, at)).toBe("shared");
+  expect(planOf("michel", `/p/enc/${SID_B}.jsonl`, at)).toBe("abcd1234");
+});
+
+test("a selection change keeps the per-chat notes", () => {
+  const home = mkdtempSync(join(tmpdir(), "plan-home-")), mirror = mkdtempSync(join(tmpdir(), "plan-mirror-"));
+  recordSessionPlan(SID_A, "shared", 5, mirror);
+  expect(setPlan("shared", home, mirror, 9)).toBeNull();
+  expect(readMirror(mirror).sessions[SID_A]).toEqual([{ since: 5, plan: "shared" }]);
+});
+
+test("sessionOfFile, usablePlan, chatPlanEnv, and CT_PLAN deciding over the guest's selection", () => {
+  expect(sessionOfFile(`/home/x/.claude/projects/-home-x/${SID_A}.jsonl`)).toBe(SID_A);
+  expect(sessionOfFile(`/p/${SID_B}/subagents/agent-ab12.jsonl`)).toBe(SID_B);
+  expect(sessionOfFile("/f")).toBeNull();
+  const home = mkdtempSync(join(tmpdir(), "plan-home-"));
+  expect(usablePlan("nosuchid", home)).toBe("shared");
+  expect(usablePlan(undefined, home)).toBe("shared");
+  expect(chatPlanEnv("shared", home).CT_PLAN).toBe("shared");
+  const dir = planDir("michel", [{ since: 1000, plan: "abcd1234" }]);
+  expect(ownPlanOfEnviron(["GUEST_USER=michel", "CT_PLAN=shared"], dir, 1500)).toBe(false); // a Shared chat of a guest whose selection is a plan
+  expect(ownPlanOfEnviron(["GUEST_USER=ian", "CT_PLAN=abcd1234"], dir, 1500)).toBe(true);
+});
+// #endregion

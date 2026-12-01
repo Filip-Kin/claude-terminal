@@ -16,7 +16,7 @@ import { armResume, cancelResume } from "./subscription-resume.ts";
 import { mcpServersForQuery } from "./app-mcp.ts";
 import { classifyUserRow, noticeText, type RowState } from "./user-rows.ts";
 import { sessionHolders, heldMessage } from "./session-lock.ts";
-import { applyPlanEnv, refreshExpiringPlans, isLoginPlan, loginDir, planName, planToken, planTokenStale, readPlan, readPlans, setPlan, type PlanId } from "./plan.ts";
+import { chatPlanEnv, recordSessionPlan, refreshExpiringPlans, isLoginPlan, loginDir, planName, planToken, planTokenStale, readPlan, readPlans, setPlan, usablePlan, type PlanId } from "./plan.ts";
 import { makeUsageCache } from "./usage-cache.ts";
 import { loginExpiresSoon, renewLogin } from "./login-renew.ts";
 import { mergeStatus, spawnQueryOpts, type LiveStatus } from "./app-sessions.ts";
@@ -44,6 +44,13 @@ export function hookBlockNotice(o: { subtype?: unknown; content?: unknown }): st
   if (!m) return null;
   const reason = m[1].trim().slice(0, 200);
   return `Not sent: ${reason || "blocked by a hook"}`;
+}
+// The prompt such a record says was blocked, without the hidden directives, else null. The CLI writes
+// no user row for it, so this record is the only place the message survives.
+export function hookBlockedPrompt(o: { subtype?: unknown; content?: unknown }): string | null {
+  if (hookBlockNotice(o) === null) return null;
+  const c = o.content as string, mark = "\n\nOriginal prompt: ", i = c.indexOf(mark);
+  return i < 0 ? null : c.slice(i + mark.length).replace(HIDDEN_STRIP, "").trim() || null;
 }
 // #endregion
 
@@ -79,7 +86,7 @@ export type AppEvent =
   | { t: "compacting"; active: boolean } // compaction started/stopped (drives the progress banner, incl. auto-compaction)
   | { t: "ask"; askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean } // Claude asks with tappable options (optionally multi-select / free-text)
   | { t: "ask_done"; askId: string; answer: string } // an ask was answered (or cancelled)
-  | { t: "user"; text: string; cid?: string; midTurn?: boolean; uuid?: string } // an echoed user turn; cid = the sender's client id, so it can match its own echo exactly; midTurn = sent while a turn was running (folded into it, not a turn of its own)
+  | { t: "user"; text: string; cid?: string; midTurn?: boolean; uuid?: string; held?: boolean; ranOn?: { model: string; plan: PlanId } } // an echoed user turn; cid = the sender's client id, so it can match its own echo exactly; midTurn = sent while a turn was running (folded into it, not a turn of its own)
   // Real token accounting for the turn (from the SDK result message): output = tokens Claude
   // actually generated this turn (thinking + text + tool-call args); in/cacheRead = context read.
   | { t: "result"; subtype: string; sessionId: string; costUsd: number; usage?: TurnUsage }
@@ -447,6 +454,7 @@ export interface ConvOpts {
   mcpFile?: string; // STATE_DIR/claude-app-mcp.json — persisted MCP servers to connect for this chat
   skills?: string[] | "all"; // which skills this chat may use (the SDK `skills` option); omit for CLI defaults
   spawnName?: string; // set for a chat started by claude-spawn: its name and its CLAUDE_SPAWNED_TAB
+  plan?: PlanId; // the plan this chat's next turn starts on; omit for the person's selection
 }
 
 // Metadata for a still-open ask_user prompt, so a reconnecting client can re-render it.
@@ -552,6 +560,8 @@ export const BUILTIN_MCP_NAMES = Object.keys(BUILTIN_MCP);
 // the concrete model every turn ran on, so without this a reopened chat could only show that.
 let modelChoiceHook: ((id: string, model: string) => void) | null = null;
 export function onModelChoice(fn: (id: string, model: string) => void) { modelChoiceHook = fn; }
+let planChoiceHook: ((id: string, plan: PlanId) => void) | null = null;
+export function onPlanChoice(fn: (id: string, plan: PlanId) => void) { planChoiceHook = fn; }
 // Every session id this runner starts or forks into (the init message). The chat list shows only
 // these plus interactive terminal tabs, so SDK runs from other apps (email agent, classifiers) that
 // share ~/.claude/projects for usage billing never appear as chats (Filip 2026-11-18).
@@ -660,8 +670,15 @@ export class Conversation {
   private forkNext = false;     // one-shot: the next run() should fork the session (edit-and-rerun)
   private runGen = 0;           // bumped per run() so a superseded run's finally stays quiet
   private inited = false;       // an init event has been seen (the SDK session is live)
-  plan: PlanId = readPlan();        // the plan the live process runs on (its token is fixed at spawn)
+  plan: PlanId;                   // the plan the live process runs on (its token is fixed at spawn)
+  planChoice: PlanId;             // the plan this chat's next turn starts on; a pick mid-turn waits here
+  private spawnAt = 0;            // when the live process was started
   private tokenUsed?: string;     // the plan access token the live process was started with
+  // Messages sent while a model or plan pick was waiting for the running turn to end. They are not
+  // folded into that turn: they run as the next turn, on the new pick (releaseHeld).
+  private held: { text: string; cid?: string; uuid: string }[] = [];
+  firstText?: string;             // a new chat's first message: its title until the transcript has one
+  readonly startedAt = Date.now();
   private runModel?: string;      // the model the live query runs on; a pick waits in pendingModel
   turnModel?: string;             // the model the last turn started on
   private pendingModel?: string; // a model change waiting for an idle boundary to be pushed to the live query
@@ -685,6 +702,7 @@ export class Conversation {
     this.notifier = opts.notifier;
     this.mcpFile = opts.mcpFile;
     this.skills = opts.skills;
+    this.plan = this.planChoice = usablePlan(opts.plan ?? readPlan());
   }
 
   // fromNow: subscribe to FUTURE events only (no buffer replay). Used when a client reopens a
@@ -781,10 +799,11 @@ export class Conversation {
   // nothing that reads the old boolean has to change on the same day.
   setPhase(phase: Phase, detail?: string) {
     if (phase === this.phase && detail === this.phaseDetail) return;
-    const wasBusy = this.busy;
+    const wasBusy = this.busy, turnEnded = phase === "idle" && this.phase !== "idle";
     this.phase = phase; this.phaseDetail = detail; this.phaseSince = Date.now();
     this.emit({ t: "status", phase, since: this.phaseSince, ...(detail ? { detail } : {}) });
     if (wasBusy !== this.busy) this.emit({ t: "busy", busy: this.busy });
+    if (turnEnded && this.held.length) void this.releaseHeld();
   }
   statusEvent(): AppEvent { return { t: "status", phase: this.phase, since: this.phaseSince, ...(this.phaseDetail ? { detail: this.phaseDetail } : {}) }; }
 
@@ -832,7 +851,31 @@ export class Conversation {
     return `<turn-context>Local time is now ${stamp}. ${gap} Use these figures for anything time-related; do not estimate elapsed time any other way.</turn-context>`;
   }
 
-  send(text: string, cid?: string, human = false) {
+  // A model or plan pick that the running process is not on yet.
+  private pickWaiting(): boolean { return (this.model || "default") !== (this.runModel || "default") || usablePlan(this.planChoice) !== this.plan; }
+
+  // The turn ended (or was stopped): put a waiting model pick on the live query, then run the held
+  // messages. The first starts the turn (and restarts the process on a new plan); the rest join it.
+  private async releaseHeld() {
+    await this.applyPendingModel();
+    const held = this.held; this.held = [];
+    for (const m of held) this.send(m.text, m.cid, true, m.uuid);
+  }
+
+  // The held messages, for the restart record: a restart re-sends them after it wakes the chat.
+  heldMessages(): { text: string; cid?: string }[] { return this.held.map(({ text, cid }) => ({ text, ...(cid ? { cid } : {}) })); }
+  // The held messages as events, for a screen that opens the chat while they wait (they are in no transcript).
+  heldEvents(): AppEvent[] { return this.held.map(({ text, cid, uuid }) => ({ t: "user", text, uuid, ...(cid ? { cid } : {}), held: true })); }
+
+  // `release` is the uuid of a held message being run now: it is never held again.
+  send(text: string, cid?: string, human = false, release?: string) {
+    if (human && !release && !this.closed && this.running && this.phase !== "idle" && this.pickWaiting()) {
+      const uuid = messageId(cid);
+      this.held.push({ text, cid, uuid });
+      tlog("held", { conv: this.id });
+      this.emit({ t: "user", text, uuid, ...(cid ? { cid } : {}), held: true });
+      return;
+    }
     // A closed conversation can still be in the map: the reaper skips one that has a watcher, and a
     // client tab reconnects to it. Dropping the turn here meant messages were "accepted" and then
     // silently never ran (a chat closed overnight would not start in the morning). Reopen instead:
@@ -848,14 +891,15 @@ export class Conversation {
     // is replaced by a fresh one resuming this session, so the turn runs on the new token.
     const turnStart = !this.busy;
     let restarted = false;
-    if (this.running && turnStart && (this.plan !== readPlan() || planTokenStale(this.plan, this.tokenUsed))) {
+    const want = usablePlan(this.planChoice);
+    if (this.running && turnStart && (this.plan !== want || planTokenStale(this.plan, this.tokenUsed))) {
       tlog("plan-restart", { conv: this.id, from: this.plan });
       if (!this.resume && this.inited) this.resume = this.id;
       this.runGen++; // supersede the old run so its finally stays quiet
       try { this.q?.close(); } catch { /* */ }
       this.q = null; this.running = false; this.waiter = undefined;
       this.pendingModel = undefined; // the fresh query starts on this.model
-      this.plan = readPlan(); this.runModel = this.model;
+      this.plan = want; this.runModel = this.model;
       restarted = true;
     }
     if (turnStart) {
@@ -871,9 +915,9 @@ export class Conversation {
     try { cancelResume(this.id); } catch { /* */ }
     const midTurn = this.running; // folded into the running turn by the SDK, not a turn of its own
     this.runStart = this.log.length; // a new turn begins here (replay boundary for late subscribers)
-    const uuid = messageId(cid);
+    const uuid = release ?? messageId(cid);
     if (!human) this.emit({ t: "notice", kind: "info", text: machineNotice(text) });
-    else this.emit({ t: "user", text, uuid, ...(cid ? { cid } : {}), ...(midTurn ? { midTurn } : {}) });
+    else this.emit({ t: "user", text, uuid, ...(cid ? { cid } : {}), ...(midTurn ? { midTurn } : {}), ...(release ? { ranOn: { model: this.turnModel || "default", plan: this.plan } } : {}) });
     this.setPhase(this.inited ? "waiting" : "starting");
     const msg = userMsg(text + "\n\n" + this.turnContext(), human, uuid);
     // Arm the hung-query watchdog before dispatching. A dead subprocess answers neither a live waiter
@@ -942,21 +986,29 @@ export class Conversation {
     if (!this.id.startsWith("new-")) modelChoiceHook?.(this.id, model); // a new chat persists at init
     if (!this.busy) await this.applyPendingModel();
   }
+  // Change the plan for THIS conversation. A plan's token is fixed when the process starts, so the
+  // pick applies at the next turn start (the plan-restart in send), like a model picked mid-turn.
+  setPlanChoice(plan: PlanId) {
+    this.planChoice = usablePlan(plan);
+    if (this.inited) planChoiceHook?.(this.id, this.planChoice); // a new chat persists at init
+  }
   // Push a queued model change to the live query. Only safe when the query is up and idle. On the
   // transient "not ready" error it stays pending and is retried at the next idle boundary; it is never
   // surfaced as a thread error, because a control-plane hiccup is not something the user said.
   private async applyPendingModel() {
     if (!this.pendingModel || !this.q || !this.inited || this.closed || this.busy) return;
     const m = this.pendingModel;
-    try { await this.q.setModel(m); this.pendingModel = undefined; this.runModel = m; }
-    catch (e: any) { tlog("setmodel-defer", { conv: this.id, msg: String(e?.message || e).slice(0, 80) }); }
+    this.pendingModel = undefined; // taken: a second caller at the same idle boundary must not push it again
+    try { await this.q.setModel(m); this.runModel = m; }
+    catch (e: any) { this.pendingModel ??= m; tlog("setmodel-defer", { conv: this.id, msg: String(e?.message || e).slice(0, 80) }); }
   }
 
-  // The selected plan's token stopped working: go back to the shared plan and say so. The next
-  // message restarts this conversation under the shared token.
+  // This chat's plan token stopped working: put the chat (and the selection, when it is that plan)
+  // back on the shared plan and say so. The next message restarts this conversation under the shared token.
   private ownPlanExpired() {
     const name = planName(this.plan) ?? "Plan";
-    setPlan("shared");
+    this.setPlanChoice("shared");
+    if (readPlan() === this.plan) setPlan("shared");
     this.emit({ t: "error", message: `${name} sign-in expired. Switched to Shared` });
     this.setPhase("idle");
   }
@@ -1175,15 +1227,17 @@ export class Conversation {
     let stored: Record<string, McpServerConfig> = {};
     if (this.mcpFile) { try { stored = await mcpServersForQuery(this.mcpFile); } catch {} }
     const spawn = spawnQueryOpts(this.spawnName, !!this.resume);
-    applyPlanEnv(); // the child gets the plan's current token (re-read from its credentials file)
-    this.plan = readPlan(); this.runModel = this.model; this.tokenUsed = this.plan === "shared" ? undefined : planToken(this.plan) ?? undefined;
+    // The child gets this chat's plan and that plan's current token (re-read from its credentials file).
+    this.plan = usablePlan(this.planChoice); this.runModel = this.model; this.tokenUsed = this.plan === "shared" ? undefined : planToken(this.plan) ?? undefined;
+    this.spawnAt = Date.now();
+    if (first !== undefined && human && !this.resume && !this.inited) this.firstText = first;
     this.q = query({
       prompt: this.inputGen(first, cid, human),
       options: {
         cwd: this.cwd,
         // Replace Claude Code's bare "Continue from where you left off." with a prompt that says a
         // restart interrupted the turn and to pick the work back up (see RESUME_PROMPT).
-        env: { ...(process.env as Record<string, string>), CLAUDE_CODE_RESUME_PROMPT: RESUME_PROMPT, ...spawn.env },
+        env: { ...process.env, ...chatPlanEnv(this.plan), CLAUDE_CODE_RESUME_PROMPT: RESUME_PROMPT, ...spawn.env },
         ...(spawn.extraArgs ? { extraArgs: spawn.extraArgs } : {}),
         ...(this.model ? { model: this.model } : {}),
         ...(this.resume ? { resume: this.resume } : {}),
@@ -1298,6 +1352,10 @@ export class Conversation {
           this.emit({ t: "model", model: chosen });
           this.emit({ t: "plan", plan: this.plan });
           if (this.model && anyM.session_id) modelChoiceHook?.(anyM.session_id, this.model);
+          // The plan this process runs on, for the usage counters (by session and start time), and
+          // the chat's pick, so a reopened chat comes back on its own plan.
+          recordSessionPlan(String(anyM.session_id || this.id), this.plan, this.spawnAt);
+          planChoiceHook?.(String(anyM.session_id || this.id), this.planChoice);
           if (this.phase === "starting") this.setPhase("waiting");
           // An MCP server that failed to connect is the classic silent pre-model stall. Say so.
           // needs-auth / disabled are standing states (a plugin nobody signed in to), posted on every
@@ -1541,6 +1599,11 @@ export function getOrCreate(key: string | null, opts: ConvOpts): Conversation {
 }
 
 export function get(key: string): Conversation | undefined { return conversations.get(key); }
+// Chats started here whose first message is known: the list shows one from the moment it is sent,
+// before its transcript exists or has a title.
+export function startedChats(): { id: string; text: string; cwd: string; at: number }[] {
+  return [...new Set(conversations.values())].filter((c) => c.firstText && !c.isClosed()).map((c) => ({ id: c.id, text: c.firstText!, cwd: c.cwd, at: c.startedAt }));
+}
 // Stop a conversation and forget it, so the next open builds a fresh one (new epoch) from the
 // transcript. Used before the transcript is cut (delete-from-here): the old process must not write
 // to it again, and clients holding the old log must reload rather than resume into it.
@@ -1595,14 +1658,15 @@ function cliSessionStatuses(): Record<string, LiveStatus> {
 
 // Chats a restart right now would cut off: mid-turn (or parked on a question, whose answer would be
 // lost), or idle but holding background work. restart-wake.ts records these on SIGTERM.
-export function wakeSnapshot(): { convId: string; interrupted: boolean; holds: boolean; work: string[]; cwd: string }[] {
-  const out: { convId: string; interrupted: boolean; holds: boolean; work: string[]; cwd: string }[] = [];
+export function wakeSnapshot(): { convId: string; interrupted: boolean; holds: boolean; work: string[]; cwd: string; held?: { text: string; cid?: string }[] }[] {
+  const out: ReturnType<typeof wakeSnapshot> = [];
   for (const c of new Set(conversations.values())) {
     if (c.isClosed()) continue;
     const s = c.statusInfo();
     const interrupted = s.busy || s.waiting;
     const holds = c.holdsWork();
-    if (interrupted || holds) out.push({ convId: c.id, interrupted, holds, work: c.workSummary(), cwd: c.cwd });
+    const held = c.heldMessages();
+    if (interrupted || holds) out.push({ convId: c.id, interrupted, holds, work: c.workSummary(), cwd: c.cwd, ...(held.length ? { held } : {}) });
   }
   return out;
 }
@@ -1884,6 +1948,9 @@ async function parseTranscript(path: string, stats: { imageBytes: number } = { i
       if (v.kind === "notice") out.push({ t: "notice", kind: "info", text: v.text });
       else if (v.kind === "user") out.push({ t: "user", text: txt, midTurn: true, ...(a.source_uuid ? { uuid: String(a.source_uuid) } : {}) });
     } else if (o.type === "system" && hookBlockNotice(o)) {
+      // The blocked message first (not a turn and not an edit target, hence midTurn), then why.
+      const txt = hookBlockedPrompt(o);
+      if (txt && classifyUserRow(txt, o.origin, !!o.isMeta, rowState).kind === "user") out.push({ t: "user", text: txt, midTurn: true });
       out.push({ t: "notice", kind: "error", text: hookBlockNotice(o)! });
     } else if (o.type === "system" && o.subtype === "task_notification" && o.tool_use_id) {
       out.push({ t: "agent_done", id: String(o.tool_use_id), status: o.status || "completed", summary: o.summary ? String(o.summary).slice(0, 400) : undefined });

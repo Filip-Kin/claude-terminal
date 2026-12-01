@@ -104,7 +104,8 @@ type AppEvent =
   | { t: "compacting"; active: boolean; _seq?: number }
   | { t: "ask"; askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean; _seq?: number }
   | { t: "ask_done"; askId: string; answer: string; _seq?: number }
-  | { t: "user"; text: string; cid?: string; midTurn?: boolean; uuid?: string; _seq?: number }
+  | { t: "user"; text: string; cid?: string; midTurn?: boolean; uuid?: string; held?: boolean; ranOn?: { model: string; plan: string }; _seq?: number }
+  | { t: "convs" }                                                     // the chat list changed (a chat was created): refresh the sidebar
   | { t: "result"; subtype: string; sessionId: string; costUsd: number; usage?: TurnUsage; _seq?: number }
   | { t: "notice"; kind: "task" | "peer" | "info" | "skill" | "error"; text: string; from?: string; status?: string; _seq?: number }
   | { t: "busy"; busy: boolean; _seq?: number }
@@ -127,7 +128,7 @@ type SubscriptionWin = { utilization: number | null; resetsAt: string | null };
 type Subscription = { available: boolean; subscription: string | null; fiveHour: SubscriptionWin | null; sevenDay: SubscriptionWin | null } | null;
 
 type Item =
-  | { kind: "user"; text: string; midTurn?: boolean; uuid?: string }
+  | { kind: "user"; text: string; midTurn?: boolean; uuid?: string; held?: boolean; ranOn?: { model: string; plan: string } } // held: waiting for the running answer to end, then runs on the new model or plan pick
   | { kind: "assistant"; text: string; usage?: TurnUsage; bid?: string }
   | { kind: "thinking"; text: string; tokens?: number; started?: number; elapsed?: number; _peak?: number; _base?: number; bid?: string }
   | { kind: "tool"; id: string; name: string; input: unknown; result?: unknown; isError?: boolean; progress?: { tokens?: number; toolUses?: number; durationMs?: number; lastTool?: string }; done?: "completed" | "failed" | "stopped" }
@@ -382,7 +383,7 @@ function applyEvent(items: Item[], e: AppEvent): Item[] {
       // A loaded skill arrives as a user message that dumps the whole skill file. Render a compact card.
       const sk = skillLoadName(e.text);
       if (sk) return [...items, { kind: "notice", noticeKind: "skill", text: sk }];
-      return [...items, { kind: "user", text: sanitizeUserText(e.text), ...(e.midTurn ? { midTurn: true } : {}), ...(e.uuid ? { uuid: e.uuid } : {}) }];
+      return [...items, { kind: "user", text: sanitizeUserText(e.text), ...(e.midTurn ? { midTurn: true } : {}), ...(e.uuid ? { uuid: e.uuid } : {}), ...(e.held ? { held: true } : {}), ...(e.ranOn ? { ranOn: e.ranOn } : {}) }];
     }
     case "text":
     case "text_delta": {
@@ -491,6 +492,7 @@ export interface StoreHooks {
   onEvent: (store: ConvStore, e: AppEvent) => void;      // raw event tap (voice mode + stall clock)
   onContext: (store: ConvStore) => void;                 // refresh the context gauge
   onResync: (store: ConvStore) => void;                  // the runner's log is a different epoch than our cursor: reload from the transcript
+  onList: () => void;                                    // the chat list changed on the server
 }
 
 // How long an unacknowledged optimistic user turn keeps the conversation "busy" once the SERVER has
@@ -512,6 +514,7 @@ class ConvStore {
   phaseDetail: string | undefined = undefined;
   model: string | null = null;  // what THIS conversation runs on (init / model events / replay), not the picker default
   runModel: string | null = null; // the model the live process runs on: only init / model events set it, a pick does not
+  plan: string | null = null;     // the plan THIS conversation's next message runs on (replay / init / plan events / a pick)
   runPlan: string | null = null;  // the plan the live process runs on: init / plan events only
   ctx: { used: number; max?: number } | null = null; // context occupancy from the stream; the ring reads this
   busy = false;
@@ -575,6 +578,7 @@ class ConvStore {
   // ---- event reduction (the single applyEvent per conversation) ----
   ingest(e: AppEvent) {
     if (e.t === "hb") return; // lastHb already stamped in onmessage
+    if (e.t === "convs") { this.mgr.hooks?.onList(); return; }
     if (e.t === "hello") {
       if (e.resync) {
         // Our cursor belongs to a log this runner never had (it restarted). Drop it and reload.
@@ -602,7 +606,7 @@ class ConvStore {
       case "init":
         if (e.sessionId && e.sessionId !== this.id) this.mgr.rebind(this, e.sessionId);
         if (e.model) { this.model = e.model; this.runModel = e.model; }
-        if (e.plan) this.runPlan = e.plan;
+        if (e.plan) { this.plan = e.plan; this.runPlan = e.plan; }
         this.mgr.hooks?.onInit(this, e.sessionId);
         return;
       case "status": {
@@ -621,7 +625,7 @@ class ConvStore {
       }
       case "context": this.ctx = { used: e.used, max: e.max ?? this.ctx?.max }; this.signal(); this.mgr.hooks?.onContext(this); return;
       case "model": this.model = e.model; this.runModel = e.model; this.signal(); return;
-      case "plan": this.runPlan = e.plan; this.signal(); return;
+      case "plan": this.plan = e.plan; this.runPlan = e.plan; this.signal(); return;
       case "busy": if (this.busy !== e.busy) { this.busy = e.busy; if (!e.busy) { this.items = freezeOpen(this.items); this.touch(); } else this.signal(); } return;
       case "compacting":
         this.compacting = e.active; this.compactStart = e.active ? (this.compactStart || Date.now()) : 0; this.signal(); return;
@@ -634,6 +638,16 @@ class ConvStore {
         // agent's turn, and simply appends: with block ids a reply in progress keeps growing in its
         // own block above it, so there is nothing to pin or tag any more.
         const clean = sanitizeUserText(e.text);
+        // A held message, or a held message now running: it is one bubble (by its id) whose state
+        // changes. Running, it moves to the end, under the answer it waited for.
+        if (e.held || e.ranOn) {
+          const pe = e.cid ? this.pendingEcho.findIndex((p) => p.cid === e.cid) : -1;
+          if (pe !== -1) { this.pendingEcho.splice(pe, 1); if (this.sendState === "sending") this.setSendState("delivered"); }
+          const at = this.items.findIndex((x) => x.kind === "user" && !!x.uuid && (x.uuid === e.uuid || x.uuid === e.cid));
+          const rest = at === -1 ? this.items : [...this.items.slice(0, at), ...this.items.slice(at + 1)];
+          this.items = e.held && at !== -1 ? this.items.map((x, k) => (k === at ? { ...x, held: true } : x)) : applyEvent(e.ranOn ? freezeOpen(rest) : rest, e);
+          this.touch(); return;
+        }
         const i = e.cid ? this.pendingEcho.findIndex((p) => p.cid === e.cid) : this.pendingEcho.findIndex((p) => p.text === clean);
         if (i !== -1) { this.pendingEcho.splice(i, 1); if (this.sendState === "sending") this.setSendState("delivered"); return; }
         const last = this.items[this.items.length - 1];
@@ -699,7 +713,9 @@ class ConvStore {
   // the item fold drops them: a reloaded page showed the new-chat default for every chat that was not
   // streaming, instead of the model that chat ran on (Ian, 2026-11-29). The server's per-chat choice
   // wins; an older chat with no stored choice falls back to the transcript's last model event.
-  adoptModel(d: { model?: string | null; modelChoice?: string | null; live?: boolean; events?: AppEvent[] }) {
+  adoptModel(d: { model?: string | null; modelChoice?: string | null; plan?: string | null; planChoice?: string | null; live?: boolean; events?: AppEvent[] }) {
+    if (d.live && d.plan) this.runPlan = d.plan;
+    if (d.planChoice && d.planChoice !== this.plan) { this.plan = d.planChoice; this.signal(); }
     let evModel: string | null = null;
     for (const e of d.events || []) if (e.t === "model" && e.model) evModel = e.model;
     const m = d.modelChoice || evModel || d.model;
@@ -1153,14 +1169,14 @@ const hhmm = (iso: string | null | undefined): string | null => {
   return isNaN(t) ? null : new Intl.DateTimeFormat("en-GB", { timeZone: "America/Detroit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(t);
 };
 /** The connected plan's own limits: "Name · 5h NN% · Week NN% · resets HH:MM" (the nearer reset, America/Detroit). */
-function PlanLimitsBar({ name }: { name: string }) {
+function PlanLimitsBar({ name, plan }: { name: string; plan: string }) {
   const [u, setU] = useState<PlanUsage | null>(null);
   useEffect(() => {
-    const pull = () => fetch("/app/api/plan/usage").then((r) => r.json()).then((d) => setU(d)).catch(() => setU({ error: "Plan limits unavailable" }));
+    const pull = () => fetch("/app/api/plan/usage?plan=" + encodeURIComponent(plan)).then((r) => r.json()).then((d) => setU(d)).catch(() => setU({ error: "Plan limits unavailable" }));
     pull();
     const t = setInterval(pull, 30000);
     return () => clearInterval(t);
-  }, [name]);
+  }, [name, plan]);
   const pct = (w?: { utilization: number | null } | null) => (w?.utilization != null ? `${Math.round(w.utilization)}%` : null);
   const resets = [u?.fiveHour?.resetsAt, u?.sevenDay?.resetsAt].filter((x): x is string => !!x).sort((a, b) => Date.parse(a) - Date.parse(b));
   const parts = [name, u?.fiveHour ? `5h ${pct(u.fiveHour) ?? "-"}` : null, u?.sevenDay ? `Week ${pct(u.sevenDay) ?? "-"}` : null, resets.length ? `resets ${hhmm(resets[0])}` : null].filter(Boolean);
@@ -1462,7 +1478,7 @@ function UserAttachments({ images, files, convId }: { images: string[]; files: s
   );
 }
 
-function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact, sendStatus, reading, busy }: { items: Item[]; i: number; busy?: boolean; onAnswer: (askId: string, answer: string) => void; convId: string | null; onMenu?: (x: number, y: number, text: string, kind: "user" | "assistant", i: number, extra?: { link?: string; code?: string }) => void; onOpenArtifact?: (a: Artifact) => void; sendStatus?: ConvStore["sendState"]; reading?: "generating" | "playing" }) {
+function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact, sendStatus, reading, busy, note, onSendNow }: { items: Item[]; i: number; busy?: boolean; note?: string; onSendNow?: () => void; onAnswer: (askId: string, answer: string) => void; convId: string | null; onMenu?: (x: number, y: number, text: string, kind: "user" | "assistant", i: number, extra?: { link?: string; code?: string }) => void; onOpenArtifact?: (a: Artifact) => void; sendStatus?: ConvStore["sendState"]; reading?: "generating" | "playing" }) {
   const it = items[i];
   // Read-aloud feedback for THIS message: a "generating voice…" spinner from the tap until the first
   // audio actually plays (Kokoro TTS can take a moment), then a subtle "playing" state until it ends.
@@ -1504,10 +1520,11 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
     const { images, files, body } = parseUserText(it.text);
     return (
       <div className="msg">
-        <div className="bubble-user" {...menuBind(body || it.text, "user")}>
+        <div className={"bubble-user" + (it.held ? " held" : "")} {...menuBind(body || it.text, "user")}>
           <UserAttachments images={images} files={files} convId={convId} />
           {body && <div className="bubble-user-text">{body}</div>}
         </div>
+        {note && <div className="user-note">{note}{it.held && onSendNow && <> <a href="#" onClick={(e) => { e.preventDefault(); onSendNow(); }}>Send now</a></>}</div>}
         {raPill}
         {sendStatus && <div className="send-ticks-row"><SendTicks state={sendStatus} /></div>}
       </div>
@@ -1591,7 +1608,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
 // identity, so only the tail re-renders.
 const MessageBlock = React.memo(MessageBlockInner, (a, b) => {
   if (a.busy !== b.busy) return false; // a thinking timer's liveness depends on it
-  if (a.i !== b.i || a.convId !== b.convId || a.sendStatus !== b.sendStatus || a.reading !== b.reading) return false;
+  if (a.i !== b.i || a.convId !== b.convId || a.sendStatus !== b.sendStatus || a.reading !== b.reading || a.note !== b.note) return false;
   if (a.onAnswer !== b.onAnswer || a.onMenu !== b.onMenu || a.onOpenArtifact !== b.onOpenArtifact) return false;
   if (a.items === b.items) return true;
   // isLast (ThinkingCard) and turnFinal both read off the end of the list.
@@ -1653,14 +1670,15 @@ function App() {
   const isRealConv = !!activeStore && !activeStore.id.startsWith("new-") && !activeStore.id.startsWith("pending-");
   const rawModel = isRealConv && activeStore!.model ? activeStore!.model : defaultModel;
   const model = canonicalModelId(rawModel, [...models, ...moreModels]);
-  // The person's plans and selection (one for every open conversation). A failed poll keeps the last good value.
+  // The person's plans and selection (the plan a new chat starts on). A failed poll keeps the last good value.
   const [planInfo, setPlanInfo] = useState<PlanInfo | null>(null);
   // Pending: a prompt is running and the selection differs from what that prompt runs on. With no
   // prompt running the selection is what the next message uses, so nothing is pending.
   const modelPending = busy && isRealConv && !!activeStore!.runModel && canonicalModelId(activeStore!.runModel!, [...models, ...moreModels]) !== model;
-  const planPending = busy && isRealConv && !!activeStore!.runPlan && !!planInfo && activeStore!.runPlan !== planInfo.plan;
+  // The plan the open chat's next message runs on: its own pick, else the selection (new chat, or a chat from before per-chat plans).
+  const activePlan = (isRealConv && activeStore!.plan) || planInfo?.plan || "shared";
+  const planPending = busy && isRealConv && !!activeStore!.runPlan && activeStore!.runPlan !== activePlan;
   const fableSelected = /fable/i.test(rawModel) || /fable/i.test(model);
-  const activePlan = (isRealConv && activeStore!.runPlan) || planInfo?.plan || "shared";
   const ownPlanLabel = activePlan === "shared" ? null : planInfo?.plans.find((p) => p.id === activePlan)?.label ?? "Plan";
   const [input, setInput] = useState<string>(() => { try { return loadDraft(new URLSearchParams(location.search).get("c")); } catch { return ""; } });
   const editChipsRef = useRef(false); // the composer chips came from an edited turn (cleared on chat switch)
@@ -2324,9 +2342,10 @@ function App() {
   useEffect(() => {
     manager.hooks = {
       onInit: (store, sid) => {
-        if (store === activeStoreRef.current) { activeIdRef.current = sid; history.replaceState(null, "", `/app?c=${sid}`); }
+        if (store === activeStoreRef.current) { activeIdRef.current = sid; history.replaceState(null, "", `/app?c=${sid}`); } // an edit forks to a new id
         setTimeout(refreshConvs, 400);
       },
+      onList: refreshConvs,
       onResult: () => setTimeout(refreshConvs, 500),
       onEvent: (store, e) => {
         // Release messages typed during THIS store's compaction, before the active-store guard below:
@@ -2640,7 +2659,7 @@ function App() {
     // instead of posting the same turn twice, and so the server's echo of this turn matches it exactly.
     const cid = newId();
     s!.addOptimisticUser(text, cid); // renders the turn, flips busy, sets sendState "sending"
-    const body = { text, cid, resume: s!.id.startsWith("new-") ? undefined : s!.id, model: (s!.id.startsWith("new-") ? modelRef.current : s!.model) || undefined, cwd: cwdRef.current || undefined, voice: opts?.voice || undefined };
+    const body = { text, cid, resume: s!.id.startsWith("new-") ? undefined : s!.id, model: (s!.id.startsWith("new-") ? modelRef.current : s!.model) || undefined, plan: s!.plan || undefined, cwd: cwdRef.current || undefined, voice: opts?.voice || undefined };
     const queue = async () => {
       await offline.enqueueSend(body); offline.requestBackgroundSync(); offline.queueCount().then(setQueued);
       // A chat STARTED offline has no server id yet, so it wouldn't show anywhere. Drop a local
@@ -2658,7 +2677,13 @@ function App() {
       // "sending" forever. A redelivery is deduped by cid, so the timeout can't double-send.
       if (s!.connected && !s!.id.startsWith("new-")) { await withTimeout(api.send({ id: s!.id, text, cid })); if (s!.sendState === "sending") s!.setSendState("delivered"); return s!.id; }
       const r = await withTimeout(api.start(body));
-      if (r?.id) { manager.rebind(s!, r.id); activeIdRef.current = r.id; s!.connect(false); if (s!.sendState === "sending") s!.setSendState("delivered"); return r.id; }
+      if (r?.id) {
+        // The chat exists from this answer on: its address and its sidebar row do not wait for the process to start.
+        manager.rebind(s!, r.id);
+        if (s === activeStoreRef.current) { activeIdRef.current = r.id; history.replaceState(null, "", `/app?c=${r.id}`); }
+        refreshConvs();
+        s!.connect(false); if (s!.sendState === "sending") s!.setSendState("delivered"); return r.id;
+      }
       if (r?.error) s!.sendRefused(String(r.error)); else s!.setBusy(false);
       return null;
     } catch { await queue(); return null; } // network died / timed out mid-send -> queue for reconnect
@@ -2907,11 +2932,17 @@ function App() {
     setDefaultModel(m); localStorage.setItem("ct-app-model", m); // new-chat page: the default for future chats
   };
 
-  /** Selects a plan for the person; the response is the whole plan state, an error leaves the selection as it was. */
+  /** Picks a plan: for the open chat from its next message, and as the plan new chats start on. An error leaves both as they were. */
   const onPickPlan = async (id: string) => {
     setPlanMenuOpen(false);
-    if (id === planInfo?.plan) return;
-    try { const d = await api.planPost("", { plan: id }); if (d?.plans) setPlanInfo(d); } catch { /* the next poll shows the real selection */ }
+    if (id === activePlan) return;
+    const s = activeStoreRef.current, real = !!s && !s.id.startsWith("new-") && !s.id.startsWith("pending-");
+    try {
+      const d = await api.planPost("", { plan: id, ...(real ? { id: s!.id } : {}) });
+      if (!d?.plans) return;
+      setPlanInfo(d);
+      if (real) { s!.plan = id; s!.signal(); }
+    } catch { /* the next poll shows the real selection */ }
   };
 
   const startRename = () => { if (!activeId) return; setTitleDraft(convs.find((c) => c.sessionId === activeId)?.title || ""); setEditingTitle(true); };
@@ -2974,6 +3005,15 @@ function App() {
   // Collapsed pill: drop any "(…)" qualifier so it stays short and single-line (e.g. "Default
   // (recommended)" -> "Default"). The dropdown row keeps the full name + description.
   const modelBtnLabel = modelLabel.replace(/\s*\([^)]*\)\s*$/, "").trim() || modelLabel;
+  // The line under a held message (what it waits for and what it will run on, from the picks as they
+  // are now) and under one that was held (what it ran on). The plan is named only to a person with one.
+  const shortModel = (id: string) => { const all = [...models, ...moreModels]; const l = all.find((m) => m.id === canonicalModelId(id, all))?.label || prettyModel(id); return l.replace(/\s*\([^)]*\)\s*$/, "").trim() || l; };
+  const planLabelOf = (id: string) => planInfo?.plans.find((p) => p.id === id)?.label || (id === "shared" ? "Shared" : "Plan");
+  const hasPlans = !!planInfo && planInfo.plans.length > 1;
+  const heldOn = [modelPending ? modelBtnLabel : null, planPending ? planLabelOf(activePlan) : null].filter(Boolean).join(" · ");
+  const heldNote = "Held until this answer finishes" + (heldOn ? ", then runs on " + heldOn : "") + ".";
+  const ranNotes = items.map((it) => (it.kind === "user" && it.ranOn ? "Ran on " + shortModel(it.ranOn.model) + (hasPlans ? " · " + planLabelOf(it.ranOn.plan) : "") : "")).join("\n");
+  const sendHeldNow = useCallback(() => { const s = activeStoreRef.current; if (s) void api.interrupt(s.id); }, []);
 
   // sidebar grouping — favorites pulled into their own section, the rest grouped by recency
   const favConvs = useMemo(() => convs.filter((c) => favorites.has(c.sessionId)).sort((a, b) => b.mtime - a.mtime), [convs, favorites]);
@@ -3041,6 +3081,7 @@ function App() {
   // it. Blocks before the window are not mounted at all; scrolling up grows it from memory.
   const sendState = activeStore?.sendState ?? null;
   const threadNodes = useMemo(() => {
+    const ranNoteAt = ranNotes.split("\n");
     const nodes: React.ReactNode[] = [];
     // Plain tools collapse into an accordion; subagent/workflow (Task) tools stay standalone
     // (rich activity card); TodoWrite is hidden here (the pinned checklist replaces it).
@@ -3080,10 +3121,10 @@ function App() {
       }
       const tr = thinkingRun(items, i, liveThinkIdx);
       if (tr) { nodes.push(<ThinkingCard key={"th" + i} it={tr.merged} isLast={false} busy={busy} />); i = tr.end - 1; continue; }
-      nodes.push(<MessageBlock key={i} items={items} i={i} busy={busy} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={setArtifact} sendStatus={i === lastUserIdx ? sendState : null} reading={reading?.i === i ? reading.phase : undefined} />);
+      nodes.push(<MessageBlock key={i} items={items} i={i} busy={busy} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={setArtifact} sendStatus={i === lastUserIdx ? sendState : null} reading={reading?.i === i ? reading.phase : undefined} note={cur.kind !== "user" ? undefined : cur.held ? heldNote : cur.ranOn ? ranNoteAt[i] : undefined} onSendNow={sendHeldNow} />);
     }
     return nodes;
-  }, [items, visible, busy, activeId, sendState, reading, answerAsk, onMsgMenu, setArtifact]);
+  }, [items, visible, busy, activeId, sendState, reading, answerAsk, onMsgMenu, setArtifact, heldNote, ranNotes, sendHeldNow]);
 
   return (
     <div className={"app" + (drawer ? " drawer-open" : "")} onTouchStart={onAppTouchStart} onTouchMove={onAppTouchMove} onTouchEnd={onAppTouchEnd}>
@@ -3269,7 +3310,7 @@ function App() {
       </aside>
 
       <main className="main">
-        {ownPlanLabel !== null ? <PlanLimitsBar name={ownPlanLabel} /> : <RationBar fableSelected={fableSelected} own={null} />}
+        {ownPlanLabel !== null ? <PlanLimitsBar name={ownPlanLabel} plan={activePlan} /> : <RationBar fableSelected={fableSelected} own={null} />}
         <div className="topbar">
           <button className="icon-btn" onClick={() => setDrawer((d) => !d)} aria-label="Menu">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" strokeWidth="2" strokeLinecap="round" /></svg>
@@ -3407,14 +3448,14 @@ function App() {
             {planInfo && planInfo.plans.length > 1 && (
               <div className="model-picker up">
                 <button className={"model-btn" + (planPending ? " pending" : "")} title={planPending ? PENDING_TIP : undefined} onClick={() => { setMenuOpen(false); setPlanMenuOpen((o) => !o); }}>
-                  <span>{planInfo.plans.find((p) => p.id === planInfo.plan)?.label || planInfo.plan}</span>
+                  <span>{planInfo.plans.find((p) => p.id === activePlan)?.label || activePlan}</span>
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none"><path d="M6 9l6 6 6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
                 </button>
                 {planMenuOpen && (
                   <div className="model-menu" onMouseLeave={() => setPlanMenuOpen(false)}>
                     {planInfo.plans.map((p) => (
                       <button key={p.id} className="model-row" onClick={() => onPickPlan(p.id)}>
-                        <span className="model-line">{p.label}{p.id === planInfo.plan && <span className="dot">●</span>}</span>
+                        <span className="model-line">{p.label}{p.id === activePlan && <span className="dot">●</span>}</span>
                       </button>
                     ))}
                   </div>

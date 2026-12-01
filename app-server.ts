@@ -13,12 +13,12 @@ import { loadMcp, upsertServer, removeServer, mcpServersForQuery } from "./app-m
 import { listMemory, readMemory, writeMemory, listSkills, readSkill, writeSkill, setSkillEnabled, type MemSkillCtx } from "./app-mem-skills";
 import { listSpawned, getSpawnedTranscript, type SpawnedCtx } from "./spawned";
 import { readRation, rationLine } from "./ration";
-import { addPlan, applyPlanEnv, cancelSignin, defaultName, finishSignin, isLoginPlan, planName, readPlan, readPlans, removePlan, renamePlan, setPlan, signinMode, startSignin, validateToken } from "./plan";
+import { addPlan, applyPlanEnv, cancelSignin, defaultName, finishSignin, isLoginPlan, planName, readPlan, readPlans, removePlan, renamePlan, setPlan, signinMode, startSignin, usablePlan, validateToken } from "./plan";
 
 applyPlanEnv(); // new Claude children inherit the active plan's token
 // A login plan's token is refreshed by the CLI during its usage query; poll every 5 min, then re-read the token for new children.
 setInterval(() => { void refreshLoginPlans().then(() => applyPlanEnv()).catch(() => {}); }, 5 * 60_000);
-import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, onAppSession, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier } from "./app-runner";
+import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, onPlanChoice, startedChats, hookBlockedPrompt, onAppSession, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier } from "./app-runner";
 import { sessionHolders, heldMessage } from "./session-lock";
 
 // Curated Kokoro voices (validated against the local TTS sidecar). Default af_heart matches the
@@ -100,10 +100,22 @@ async function loadModelChoices(file: string): Promise<Record<string, string>> {
   catch { modelChoices = {}; }
   return modelChoices!;
 }
+// The plan each chat's next turn starts on, by session id: same shape and place as the model choices.
+// Read at boot, written on a pick and at each process start.
+let planChoices: Record<string, string> = {};
+let planChoicesFile = "";
+function savePlanChoice(id: string, plan: string) {
+  if (planChoices[id] === plan) return;
+  planChoices[id] = plan;
+  void Bun.write(planChoicesFile, JSON.stringify(planChoices)).catch(() => {});
+}
 function ensureModelChoices(ctx: AppCtx) {
   if (modelChoicesFile) return;
   const file = join(dirname(ctx.mcpFile), "claude-app-models.json"); // beside the other claude-app-* state
   modelChoicesFile = file;
+  planChoicesFile = join(dirname(ctx.mcpFile), "claude-app-plans.json");
+  try { const o = JSON.parse(readFileSync(planChoicesFile, "utf8")); if (o && typeof o === "object") planChoices = o; } catch { /* none yet */ }
+  onPlanChoice(savePlanChoice);
   onModelChoice((id, model) => {
     void loadModelChoices(file).then((m) => {
       if (m[id] === model) return;
@@ -194,7 +206,7 @@ async function saveReads(file: string) { if (readMap) await Bun.write(file, JSON
 // #region AI conversation titles — a short Haiku summary instead of the first line of the message.
 // Generated once per conversation (in the background off the list path) and cached server-side so it
 // syncs across devices and never regenerates. A user rename still wins over it.
-const HIDDEN_TAG = /\s*<(voice-mode|turn-context)>[\s\S]*?<\/\1>\s*/g; // mirror app-runner's HIDDEN_STRIP
+const HIDDEN_TAG = /\s*<(voice-mode|turn-context|title-request)>[\s\S]*?<\/\1>\s*/g; // mirror app-runner's HIDDEN_STRIP
 let autoTitleMap: Record<string, string> | null = null;
 const titleInFlight = new Set<string>();
 async function loadAutoTitles(file: string): Promise<Record<string, string>> {
@@ -345,6 +357,8 @@ async function readConvMeta(path: string): Promise<ConvMeta> {
       txt = txt.replace(HIDDEN_TAG, "").trim(); // drop the appended <turn-context>/<voice-mode> block
       if (txt && !txt.startsWith("<")) first = txt.replace(/\s+/g, " ").slice(0, 400);
     }
+    // A first message a hook blocked has no user row: its text is in the block record.
+    if (!first && o.type === "system") { const txt = hookBlockedPrompt(o); if (txt) first = txt.replace(/\s+/g, " ").slice(0, 400); }
     if (!aiTitle && o.type === "assistant" && o.message) {
       const c = o.message.content;
       const txt = Array.isArray(c) ? c.map((b: any) => (b?.type === "text" ? b.text : "")).join("") : (typeof c === "string" ? c : "");
@@ -391,13 +405,20 @@ const shortCid = (c: unknown) => (typeof c === "string" && c ? c.slice(0, 8) : "
 // gap, which is exactly the resume path any dropped connection already uses.
 const MAX_STREAM_MS = 3 * 60_000; // was 10 min. Behind Zoraxy a client's leaked subscriber only reaps on THIS timer (cancel/abort never fire), so at any reconnect rate the pile = rate x lifetime; 3 min keeps it small while the resume cursor makes the extra reconnects invisible.
 
+// Every open stream also hears that the chat list changed (a chat was created), so each screen with
+// a chat open refreshes its sidebar at once. Not a conversation event: not logged, no _seq.
+const listListeners = new Set<() => void>();
+function notifyListChanged() { for (const fn of listListeners) { try { fn(); } catch {} } }
+
 function sseStream(conv: ReturnType<typeof getOrCreate>, ctx: AppCtx, req: Request, fromNow = false): Response {
   let unsub = () => {};
+  let onList: (() => void) | null = null;
   let ping: ReturnType<typeof setInterval> | null = null;
   let life: ReturnType<typeof setTimeout> | null = null;
   const cleanup = () => {
     if (ping) { clearInterval(ping); ping = null; }
     if (life) { clearTimeout(life); life = null; }
+    if (onList) { listListeners.delete(onList); onList = null; }
     unsub(); unsub = () => {};
   };
   // EventSource replays its own last id on an automatic reconnect. The URL can't change between
@@ -449,6 +470,8 @@ function sseStream(conv: ReturnType<typeof getOrCreate>, ctx: AppCtx, req: Reque
       // JavaScript, so the client could not tell a quiet stream from a dead one and guessed with a
       // timer. If the client is gone the enqueue throws (caught) and the stream is torn down.
       ping = setInterval(() => { try { controller.enqueue(enc2.encode(`data: {"t":"hb"}\n\n`)); } catch { cleanup(); } }, 15_000);
+      onList = () => { try { controller.enqueue(enc2.encode(`data: {"t":"convs"}\n\n`)); } catch { cleanup(); } };
+      listListeners.add(onList);
       // Bun aborts the request signal when it notices the client is gone (covers what cancel misses).
       try { req.signal.addEventListener("abort", () => shut("abort"), { once: true }); } catch { /* no signal on this runtime */ }
       // Retire the stream on schedule so a socket we cannot prove is dead cannot leak forever.
@@ -504,7 +527,8 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   }
 
   // --- API ---
-  // Plans: Shared (the injected or logged-in token) plus any number of connected plans, one selected per person.
+  // Plans: Shared (the injected or logged-in token) plus any number of connected plans. Each chat runs
+  // on its own; `plan` here is the selection, the plan a new chat starts on.
   const planBody = () => ({
     plans: [{ id: "shared", label: "Shared" }, ...readPlans().map((p) => ({ id: p.id, label: p.name, login: isLoginPlan(p.id) }))],
     plan: readPlan(), signin: signinMode(),
@@ -514,12 +538,19 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   if (req.method === "POST" && path === "/app/api/plan") {
     let b: any = {}; try { b = await req.json(); } catch {}
     if (typeof b.plan !== "string") return planErr("Bad plan");
+    // A pick changes the selection, and with `id` that chat: from its next turn (app-runner setPlanChoice).
     const err = setPlan(b.plan);
-    return err ? planErr(err) : jsonRes(planBody(), ctx, req);
+    if (err) return planErr(err);
+    if (typeof b.id === "string" && /^[A-Za-z0-9-]{6,}$/.test(b.id)) {
+      get(b.id)?.setPlanChoice(b.plan);
+      savePlanChoice(b.id, usablePlan(b.plan));
+    }
+    return jsonRes(planBody(), ctx, req);
   }
-  // The active connected plan's own 5-hour and weekly limits. Per person: this process serves one person.
+  // A connected plan's own 5-hour and weekly limits: ?plan=<id> (the open chat's), else the selection.
   if (req.method === "GET" && path === "/app/api/plan/usage") {
-    const id = readPlan();
+    const asked = new URL(req.url).searchParams.get("plan");
+    const id = asked ? usablePlan(asked) : readPlan();
     if (id === "shared") return jsonRes({ plan: "shared" }, ctx, req);
     const name = planName(id) ?? "Plan";
     if (!isLoginPlan(id)) return jsonRes({ plan: id, name, error: "Plan limits unavailable" }, ctx, req);
@@ -923,6 +954,19 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       out.push({ sessionId: r.sessionId, title, cwd: meta.cwd, mtime: r.mtime, project: r.project });
     }
     const hasMore = i < rows.length;
+    // A chat exists from the moment its first message is sent: until its transcript has a title of
+    // its own, the first page lists it under that message.
+    if (offset === 0) {
+      const present = new Set(out.map((o) => o.sessionId));
+      for (const c of startedChats()) {
+        if (present.has(c.id) || ctx.historyHide.some((h) => (c.cwd || "").startsWith(h))) continue;
+        const t = findTranscript(ctx, c.id);
+        if (t && pickTitle(c.id, await convMeta(t.path), titles, autoTitles)) continue; // listed from its transcript, on its own page
+        const title = c.text.replace(HIDDEN_TAG, "").replace(/\s+/g, " ").trim().slice(0, 400);
+        if (title) out.push({ sessionId: c.id, title, cwd: c.cwd, mtime: c.at, project: "" });
+      }
+      out.sort((a, b) => b.mtime - a.mtime);
+    }
     // First page always carries the favorited conversations too — even if a starred chat has aged
     // out of the recent window it must never vanish from the Favorites section.
     let favorites: ConvRow[] = [];
@@ -1005,10 +1049,12 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   if (req.method === "GET" && path.startsWith("/app/api/conversation/")) {
     const id = decodeURIComponent(path.slice("/app/api/conversation/".length));
     const found = findTranscript(ctx, id);
-    if (!found) return jsonRes({ error: "not found" }, ctx, req, 404);
-    const events = await replayTranscript(found.path);
-    const meta = await convMeta(found.path);
     const live = get(id);
+    // A chat whose first message was just sent has no transcript until its process is up: it opens
+    // (on any screen) with that message, and the stream carries the rest.
+    if (!found && !live?.firstText) return jsonRes({ error: "not found" }, ctx, req, 404);
+    const events = found ? await replayTranscript(found.path) : [{ t: "user", text: live!.firstText!.replace(HIDDEN_TAG, "") } as AppEvent];
+    const meta: ConvMeta = found ? await convMeta(found.path) : { title: null, cwd: live!.cwd, first: live!.firstText };
     const chosen = (await loadModelChoices(modelChoicesFile))[id];
     if (chosen && !live) {
       // Swap the trailing concrete-model event for the user's choice (same index, so delta cursors hold).
@@ -1039,15 +1085,16 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     let partial: AppEvent[] = [];
     if (!delta && live?.busy) {
       const done = new Set(events.filter((e) => e.t === "text" || e.t === "thinking").slice(-20).map((e) => (e as { text: string }).text));
-      partial = live.openBlocks().filter((e) => !done.has((e as { text: string }).text));
+      partial = [...live.openBlocks().filter((e) => !done.has((e as { text: string }).text)), ...live.heldEvents()];
     }
     return jsonRes({
       sessionId: id, cwd: meta.cwd, title: meta.aiTitle || meta.title || meta.first,
       events: delta ? events.slice(since) : partial.length ? [...events, ...partial] : events,
-      delta, evTotal: events.length, partial: partial.length > 0,
+      delta, evTotal: events.length, partial: partial.length > 0 || !found, // no transcript: not a transcript cursor either
       live: !!live, busy: !!live?.busy, pendingAsks: live?.listPendingAsks() || [],
       epoch: live?.epoch ?? null, seq: live?.seq ?? -1, phase: live?.phase ?? "idle", model: live?.turnModel ?? chosen ?? lastModelEvent(events),
       modelChoice: live?.model ?? chosen ?? null, plan: live?.plan ?? null,
+      planChoice: usablePlan(live?.planChoice ?? planChoices[id] ?? readPlan()),
     }, ctx, req);
   }
 
@@ -1077,11 +1124,14 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     // if already live under this session id, just send into it
     const existing = resume ? get(resume) : undefined;
     if (existing) { tlog("accept", { route: "start", conv: existing.id, cid: shortCid(b.cid), chars: text.length, mode: "resumed-live" }); existing.setClientTz(b.tz); existing.send(text, typeof b.cid === "string" ? b.cid : undefined, human); dedupRecord(b.cid, existing.id); return jsonRes({ id: existing.id, resumed: true }, ctx, req); }
-    const conv = getOrCreate(resume || null, { cwd, model, resume, spawnName: resume ? loadSpawned(ctx)[resume] : undefined, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile });
+    // The chat's plan: the sender's pick, else the plan this chat was last set to, else the selection.
+    const plan: string | undefined = typeof b.plan === "string" ? b.plan : resume ? planChoices[resume] : undefined;
+    const conv = getOrCreate(resume || null, { cwd, model, plan, resume, spawnName: resume ? loadSpawned(ctx)[resume] : undefined, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile });
     tlog("accept", { route: "start", conv: conv.id, cid: shortCid(b.cid), chars: text.length, mode: resume ? "resume" : "new" });
     conv.setClientTz(b.tz);
     void conv.run(text, typeof b.cid === "string" ? b.cid : undefined, human);
     dedupRecord(b.cid, conv.id);
+    if (!resume) notifyListChanged(); // a new chat exists from this moment, on every screen
     return jsonRes({ id: conv.id, cwd, model: model || null, epoch: conv.epoch }, ctx, req);
   }
 
@@ -1093,7 +1143,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const rawText = String(b.text ?? "").trim();
     if (!rawText) return jsonRes({ error: "empty message" }, ctx, req, 400);
     // A connected plan never draws on the shared ration. Shared: the weekly track, and the Fable track for a Fable model.
-    const tracks = readPlan() !== "shared" ? null : readRation()?.tracks;
+    const tracks = usablePlan(conv.planChoice) !== "shared" ? null : readRation()?.tracks;
     if (tracks?.weekly?.active && tracks.weekly.spent) return jsonRes({ error: rationLine(tracks.weekly) }, ctx, req, 429);
     if (/fable/i.test(conv.model ?? "") && tracks?.fable?.active && tracks.fable.spent) return jsonRes({ error: rationLine(tracks.fable, "Fable ration") }, ctx, req, 429);
     if (dedupSeen(b.cid)) { tlog("dedup", { route: "send", conv: conv.id, cid: shortCid(b.cid) }); return jsonRes({ ok: true, id: conv.id, deduped: true }, ctx, req); } // redelivery -> ack, don't re-send
