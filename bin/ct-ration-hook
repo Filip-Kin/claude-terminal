@@ -19,9 +19,23 @@ if [ "$wspent" = true ] && [ "$wactive" = true ]; then
   exit 0
 fi
 [ "$fspent" = true ] && [ "$factive" = true ] || exit 0
-# The model of the session's last assistant record (hook input carries transcript_path).
-tp=$(jq -r '.transcript_path // empty' 2>/dev/null)
-[ -r "$tp" ] || exit 0
-model=$(tail -n 200 "$tp" | jq -r 'select(.type=="assistant") | .message.model // empty' 2>/dev/null | grep -v '^<synthetic>$' | tail -n 1)
-case "$model" in *[Ff]able*) jq -n --arg r "Fable ration spent${flabel:+ · next at $flabel}" '{decision:"block",reason:$r}';; esac
+# The session's CURRENT model. Hook input carries transcript_path and session_id.
+# 1. The app's chosen model (claude-app-models.json, written the moment the selector changes): a
+#    concrete pick decides; "default" does not (it resolves to the CLI default), so fall through.
+# 2. The newest of the last real assistant record and the last /model "Set model to X" record.
+#    A reply cannot happen while blocked, so the assistant record alone would deadlock a switch.
+inp=$(cat)
+sid=$(printf '%s' "$inp" | jq -r '.session_id // empty' 2>/dev/null)
+tp=$(printf '%s' "$inp" | jq -r '.transcript_path // empty' 2>/dev/null)
+model=
+mf=${CT_MODELS_FILE:-$HOME/.claude/claude-app-models.json}
+if [ -n "$sid" ] && [ -r "$mf" ]; then
+  pick=$(jq -r --arg s "$sid" '.[$s] // empty' "$mf" 2>/dev/null)
+  case "$pick" in ""|default) ;; *) model=$pick;; esac
+fi
+if [ -z "$model" ]; then
+  [ -r "$tp" ] || exit 0
+  model=$(tail -n 200 "$tp" | jq -r 'if .type=="assistant" then (.message.model // empty | select(. != "<synthetic>")) elif .type=="user" then ((.message.content | strings | select(startswith("<local-command-stdout>Set model to"))) // empty) else empty end' 2>/dev/null | tail -n 1)
+fi
+case "$model" in *[Ff]able*) jq -n --arg r "Fable ration spent${flabel:+ · next at $flabel}. Switch to Opus 5.5" '{decision:"block",reason:$r}';; esac
 exit 0
