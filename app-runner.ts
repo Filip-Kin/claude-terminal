@@ -34,6 +34,19 @@ function tlog(event: string, fields: Record<string, unknown>): void {
 // snake_case fields; the .jsonl transcript writes the SAME event as `compactMetadata` with
 // camelCase fields. Reading only one shape is why a replayed/reloaded compaction lost its numbers
 // and fell back to a bare "conversation compacted" line instead of the "freed Nk tokens" card.
+// #region hook-blocked prompts
+// A UserPromptSubmit hook that blocks leaves a system/informational record ("UserPromptSubmit
+// operation blocked by hook:\n<reason>\n\nOriginal prompt: ..."). The prompt is dropped, no reply
+// follows, and the chat showed the message as sent. Returns the one-line error to show, else null.
+export function hookBlockNotice(o: { subtype?: unknown; content?: unknown }): string | null {
+  if (o.subtype !== "informational" || typeof o.content !== "string") return null;
+  const m = o.content.match(/^UserPromptSubmit operation blocked by hook:\s*\n([^\n]*)/);
+  if (!m) return null;
+  const reason = m[1].trim().slice(0, 200);
+  return `Not sent: ${reason || "blocked by a hook"}`;
+}
+// #endregion
+
 function compactMeta(o: any): { trigger: "manual" | "auto"; preTokens?: number; postTokens?: number; durationMs?: number } {
   const md = o?.compact_metadata || o?.compactMetadata || {};
   const num = (...vals: unknown[]): number | undefined => { for (const v of vals) if (typeof v === "number" && isFinite(v)) return v; return undefined; };
@@ -72,7 +85,7 @@ export type AppEvent =
   | { t: "result"; subtype: string; sessionId: string; costUsd: number; usage?: TurnUsage }
   // A background/peer event surfaced in the thread: a subagent task settling, or a message from
   // another of Filip's running sessions (peer-send-message). kind drives how it renders.
-  | { t: "notice"; kind: "task" | "peer" | "info" | "skill"; text: string; from?: string; status?: string }
+  | { t: "notice"; kind: "task" | "peer" | "info" | "skill" | "error"; text: string; from?: string; status?: string }
   | { t: "busy"; busy: boolean }
   | { t: "error"; message: string }
   | { t: "closed" }
@@ -1353,6 +1366,10 @@ export class Conversation {
             this.emit({ t: "notice", kind: "task", text: String(anyM.summary || "background task") + extra, status: String(anyM.status || "done") });
           }
         }
+        else if (anyM.subtype === "informational" && hookBlockNotice(anyM)) {
+          this.emit({ t: "notice", kind: "error", text: hookBlockNotice(anyM)! });
+          tlog("hook-blocked", { conv: this.id, text: hookBlockNotice(anyM) });
+        }
         else if (anyM.subtype === "notification") {
           const isPeer = anyM.triggeredBy === "peer-send-message" || anyM.provenance === "peer-send-message";
           this.emit({ t: "notice", kind: isPeer ? "peer" : "info", text: String(anyM.text || ""), from: anyM.from || anyM.sender });
@@ -1866,6 +1883,8 @@ async function parseTranscript(path: string, stats: { imageBytes: number } = { i
       const v = classifyUserRow(txt, a.origin ?? o.origin, !!(a.isMeta ?? o.isMeta), rowState);
       if (v.kind === "notice") out.push({ t: "notice", kind: "info", text: v.text });
       else if (v.kind === "user") out.push({ t: "user", text: txt, midTurn: true, ...(a.source_uuid ? { uuid: String(a.source_uuid) } : {}) });
+    } else if (o.type === "system" && hookBlockNotice(o)) {
+      out.push({ t: "notice", kind: "error", text: hookBlockNotice(o)! });
     } else if (o.type === "system" && o.subtype === "task_notification" && o.tool_use_id) {
       out.push({ t: "agent_done", id: String(o.tool_use_id), status: o.status || "completed", summary: o.summary ? String(o.summary).slice(0, 400) : undefined });
     } else if (o.type === "system" && o.subtype === "compact_boundary") {
