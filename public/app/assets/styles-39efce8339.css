@@ -351,6 +351,7 @@ body.theme-light .md pre { background: #f3eee7; }
 .notice-ic { flex: 0 0 auto; opacity: .8; }
 .notice-peer { border-color: var(--accent); }
 .notice-peer .notice-ic { color: var(--accent); }
+.notice-error { border-color: var(--danger); color: var(--danger); }
 .notice-text { min-width: 0; word-break: break-word; }
 .skill-card { display: inline-flex; align-items: center; gap: 7px; margin: 6px 0; padding: 6px 11px; border-radius: 999px; font-size: 12.5px; background: var(--bg-2); border: 1px solid var(--line); color: var(--text-2); }
 .skill-ic { flex: 0 0 auto; display: inline-flex; color: var(--accent); }
