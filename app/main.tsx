@@ -110,6 +110,7 @@ type AppEvent =
   | { t: "notice"; kind: "task" | "peer" | "info" | "skill" | "error"; text: string; from?: string; status?: string; _seq?: number }
   | { t: "busy"; busy: boolean; _seq?: number }
   | { t: "error"; message: string; _seq?: number }
+  | { t: "plan_reauth"; plan: string; name: string; _seq?: number } // this chat's plan needs a sign-in
   | { t: "closed"; _seq?: number }
   | { t: "hello"; epoch: string; seq: number; resync: boolean }        // first frame of every stream: the log's identity + cursor
   | { t: "hb" }                                                        // liveness, every 15s while the socket is up
@@ -134,6 +135,7 @@ type Item =
   | { kind: "tool"; id: string; name: string; input: unknown; result?: unknown; isError?: boolean; progress?: { tokens?: number; toolUses?: number; durationMs?: number; lastTool?: string }; done?: "completed" | "failed" | "stopped" }
   | { kind: "ask"; askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean; answered?: string }
   | { kind: "notice"; noticeKind: "task" | "peer" | "info" | "skill" | "error"; text: string; from?: string; status?: string }
+  | { kind: "reauth"; plan: string; name: string } // sign-in card for a plan whose token died
   | { kind: "compact"; savedTokens?: number; durationMs?: number; pctBefore?: number; pctAfter?: number };
 // #endregion
 
@@ -452,6 +454,7 @@ function applyEvent(items: Item[], e: AppEvent): Item[] {
       return [...items, { kind: "compact", savedTokens: saved || undefined, durationMs: e.durationMs, pctBefore, pctAfter }];
     }
     case "notice": return [...items, { kind: "notice", noticeKind: e.kind, text: e.text, from: e.from, status: e.status }];
+    case "plan_reauth": return [...items, { kind: "reauth", plan: e.plan, name: e.name }];
     case "result": {
       // Stamp the turn's real token usage onto the most recent assistant block so the summary can
       // show it (output = tokens Claude actually generated, incl. thinking + tool-call args).
@@ -1027,6 +1030,48 @@ function fmtResetIn(iso?: string | null): string {
 // when it resets. Colour is status-only feedback (amber ≥80%, red ≥95%). Weekly window in the tooltip.
 const PENDING_TIP = "Applies from your next message";
 
+// #region reauth card (a chat whose plan token died and could not be renewed: sign in again, same plan)
+/** Sign-in card in the chat: log in (new tab), paste the code. The same account keeps its plan id, so the chat stays on the plan. */
+function ReauthCard({ name }: { name: string }) {
+  const [link, setLink] = useState<string | null>(null);
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const run = async (req: () => Promise<any>, ok: (d: any) => void) => {
+    setBusy(true); setErr(null);
+    try { const d = await req(); if (d?.error) setErr(d.error); else ok(d); }
+    catch (e) { console.error("[reauth]", e); setErr(SIGNIN_FAILED); }
+    setBusy(false);
+  };
+  const login = () => {
+    const tab = window.open("", "_blank");
+    void run(() => api.planPost("/signin").then((d) => { if (d?.error) tab?.close(); return d; }), (d) => {
+      if (tab) { tab.opener = null; tab.location.href = d.url; }
+      setLink(d.url);
+    });
+  };
+  const submit = () => void run(() => api.planPost("/signin/code", { code: code.trim() }).then((d) => { if (d?.error) { setLink(null); setCode(""); } return d; }), () => setDone(true));
+  return (
+    <div className="notice notice-error">
+      <span className="notice-ic">!</span>
+      <span className="notice-text">
+        {name} sign-in expired
+        {done ? <> · Signed in</> : !link ? (
+          <> <button className="settings-select" disabled={busy} onClick={login}>{busy ? "Opening" : "Log in"}</button></>
+        ) : (
+          <> <input className="settings-select" value={code} autoComplete="off" spellCheck={false} autoFocus disabled={busy} aria-label="Code" onChange={(e) => setCode(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter" && code.trim()) submit(); }} />
+          {" "}<button className="settings-select" disabled={busy || !code.trim()} onClick={submit}>{busy ? "Checking" : "Submit"}</button>
+          {" "}<a href={link} target="_blank" rel="noreferrer">Sign-in page</a></>
+        )}
+        {err ? ` · ${err}` : ""}
+      </span>
+    </div>
+  );
+}
+// #endregion
+
 // #region plan (the person's plans and the connect-your-plan sign-in, state from /app/api/plan)
 type PlanInfo = { plans: { id: string; label: string; login?: boolean }[]; plan: string; signin?: "flow" | "token" };
 const SIGNIN_FAILED = "Sign-in failed";
@@ -1554,6 +1599,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
     if (isSpawnTabTool(it.name, it.input)) return <><ToolCard it={it} /><SpawnTabButton it={it} convId={convId} /></>;
     return <ToolCard it={it} />;
   }
+  if (it.kind === "reauth") return <ReauthCard name={it.name} />;
   if (it.kind === "notice") {
     if (it.noticeKind === "skill") {
       return (

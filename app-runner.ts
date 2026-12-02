@@ -16,7 +16,7 @@ import { armResume, cancelResume } from "./subscription-resume.ts";
 import { mcpServersForQuery } from "./app-mcp.ts";
 import { classifyUserRow, noticeText, type RowState } from "./user-rows.ts";
 import { sessionHolders, heldMessage } from "./session-lock.ts";
-import { chatPlanEnv, recordSessionPlan, refreshExpiringPlans, isLoginPlan, loginDir, planName, planToken, planTokenStale, readPlan, readPlans, setPlan, usablePlan, type PlanId } from "./plan.ts";
+import { chatPlanEnv, recordSessionPlan, refreshExpiringPlans, isLoginPlan, loginDir, planName, planToken, planTokenStale, planTokenExpiry, readPlan, readPlans, setPlan, usablePlan, type PlanId } from "./plan.ts";
 import { makeUsageCache } from "./usage-cache.ts";
 import { loginExpiresSoon, renewLogin } from "./login-renew.ts";
 import { mergeStatus, spawnQueryOpts, type LiveStatus } from "./app-sessions.ts";
@@ -95,6 +95,8 @@ export type AppEvent =
   | { t: "notice"; kind: "task" | "peer" | "info" | "skill" | "error"; text: string; from?: string; status?: string }
   | { t: "busy"; busy: boolean }
   | { t: "error"; message: string }
+  // This chat's plan needs a sign-in (token dead and not renewable): the client shows a sign-in card.
+  | { t: "plan_reauth"; plan: string; name: string }
   | { t: "closed" }
   // First frame on every SSE: which live log this is and how far it has got. A client that carries a
   // cursor from a different epoch (the runner restarted) is told to reload rather than fold a stale
@@ -665,6 +667,7 @@ export class Conversation {
   private seqCounter = 0; // stable per-conversation sequence so a reconnect can dedupe
   private currentTurnText = ""; // text of the in-flight user turn — re-sent if the limit cuts it off
   private currentTurnHuman = false; // whether a person typed it, kept for the re-send
+  private lastAuthRetry = 0; // when a turn was last retried after a renewed plan token
   private pendingRateLimit: { resumeAt: number; type?: string } | null = null; // set when a turn is rejected by the subscription limit
   private forkAt?: string;      // resumeSessionAt for the next (forked) run — the kept history's last entry
   private forkNext = false;     // one-shot: the next run() should fork the session (edit-and-rerun)
@@ -1003,14 +1006,28 @@ export class Conversation {
     catch (e: any) { this.pendingModel ??= m; tlog("setmodel-defer", { conv: this.id, msg: String(e?.message || e).slice(0, 80) }); }
   }
 
-  // This chat's plan token stopped working: put the chat (and the selection, when it is that plan)
-  // back on the shared plan and say so. The next message restarts this conversation under the shared token.
-  private ownPlanExpired() {
-    const name = planName(this.plan) ?? "Plan";
-    this.setPlanChoice("shared");
-    if (readPlan() === this.plan) setPlan("shared");
-    this.emit({ t: "error", message: `${name} sign-in expired. Switched to Shared` });
+  // This chat's plan token stopped working. The chat and the selection stay on the plan (2026-12-02: a
+  // token that died at its 8 h expiry sent every chat to Shared). Renew the login: when that works the
+  // turn is retried on the new token; when it does not, or a retry fails the same way within a minute,
+  // the chat shows a sign-in card for the plan. Every outcome is in the journal ([turn] plan-auth) and
+  // the renewal attempt itself in the renew log (login-renew.ts).
+  private ownPlanAuthFailed(detail: string) {
+    const plan = this.plan, name = planName(plan) ?? "Plan";
+    const repeat = Date.now() - this.lastAuthRetry < 60_000;
     this.setPhase("idle");
+    void (async () => {
+      let renewed = false;
+      try { renewed = !repeat && isLoginPlan(plan) && await renewLogin(loginDir(homedir(), plan), undefined, "chat-auth-failed"); }
+      catch (e) { tlog("plan-auth-error", { conv: this.id, plan, msg: JSON.stringify(String((e as Error)?.message ?? e).slice(0, 200)) }); }
+      tlog("plan-auth", { conv: this.id, plan, renewed, repeat, login: isLoginPlan(plan), tokenLeftMin: Math.round(((planTokenExpiry(plan) ?? 0) - Date.now()) / 60_000), detail: JSON.stringify(detail.slice(0, 160)) });
+      if (renewed && this.currentTurnText && this.id) {
+        this.lastAuthRetry = Date.now();
+        armResume({ convId: this.id, text: this.currentTurnText, resumeAt: Date.now() + 2000, createdAt: Date.now() });
+        this.emit({ t: "notice", kind: "info", text: `${name} token renewed. Retrying` });
+      } else {
+        this.emit({ t: "plan_reauth", plan, name });
+      }
+    })();
   }
 
   async interrupt() { try { await (this.q as any)?.interrupt?.(); } catch {} }
@@ -1470,7 +1487,7 @@ export class Conversation {
         if (anyM.message?.model === "<synthetic>") {
           const t = textOfContent(anyM.message?.content);
           if (this.plan !== "shared" && (anyM.error === "authentication_failed" || OWN_AUTH_RE.test(t))) {
-            this.ownPlanExpired();
+            this.ownPlanAuthFailed(t);
             break;
           }
           if (SESSION_LIMIT_RE.test(t)) {
