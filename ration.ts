@@ -1,5 +1,5 @@
 // Usage ration: the ONE computation. Two tracks, the shared weekly limit and the Fable model limit.
-// A track turns itself on when its limit runs more than 5 points ahead of the planned line, hands
+// A track turns itself on when its limit runs more than 10 points ahead of the planned line, hands
 // out the rest of the limit in 6 h periods (unused carries forward), and turns off at or under the
 // line or at the window reset. Usage is weighted output tokens on the shared plan.
 // Consumers (all read the file this writes): claude-ration-tick (root timer: kills Claude while the
@@ -32,7 +32,7 @@ const H = 3600_000;
 export const PERIOD_MS = 6 * H;
 export const WINDOW_MS = 7 * 24 * H;
 export const PLAN_END_BEFORE_RESET_MS = 12 * H;
-export const AUTO_ON_POINTS = 5;
+export const AUTO_ON_POINTS = 10;
 export const SAMPLE_LOOKBACK_MS = 48 * H;
 // Seed for the weekly track from the hand-written config.ration of the week of 2026-11-25.
 export const MIGRATED_WEEKLY = { start: "2026-11-25T21:00:00-05:00", startUtil: 92.58 };

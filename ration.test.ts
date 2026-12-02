@@ -30,13 +30,13 @@ test("tokens per percent: median step, null without steps", () => {
 
 // #region auto on and off
 const noSamples: Sample[] = [];
-test("auto on: exactly 5 points ahead stays off, above turns on", () => {
-  expect(nextActivation(undefined, { util: 55, resetAt: RESET }, NOW, noSamples)).toBeUndefined();
-  const a = nextActivation(undefined, { util: 55.5, resetAt: RESET }, NOW, [{ ts: T("2026-11-26T07:00:00Z"), util: 52, w: 0 }, { ts: T("2026-11-26T09:00:00Z"), util: 53, w: 0 }]);
+test("auto on: exactly 10 points ahead stays off, above turns on", () => {
+  expect(nextActivation(undefined, { util: 60, resetAt: RESET }, NOW, noSamples)).toBeUndefined();
+  const a = nextActivation(undefined, { util: 60.5, resetAt: RESET }, NOW, [{ ts: T("2026-11-26T07:00:00Z"), util: 52, w: 0 }, { ts: T("2026-11-26T09:00:00Z"), util: 53, w: 0 }]);
   expect(a).toEqual({ start: "2026-11-26T08:00:00.000Z", startUtil: 52, resetAt: RESET });
 });
 test("auto on without a sample before the start uses the current util", () => {
-  expect(nextActivation(undefined, { util: 60, resetAt: RESET }, NOW, noSamples)?.startUtil).toBe(60);
+  expect(nextActivation(undefined, { util: 65, resetAt: RESET }, NOW, noSamples)?.startUtil).toBe(65);
 });
 const act: Activation = { start: "2026-11-26T08:00:00.000Z", startUtil: 60, resetAt: RESET };
 test("auto off at or under the line, stays on above it", () => {
@@ -120,20 +120,20 @@ test("Fable null when the latest sample has no Fable entry", () => {
 
 test("end to end: weekly turns on from shared tokens, _work excluded, Fable counted only on its track", () => {
   const d = db();
-  addSample(d, NOW - 10 * H, 50, { "claude-sonnet-5": 0 }, fableScoped(20));
-  addSample(d, NOW - 8 * H, 51, { "claude-sonnet-5": 1000 }, fableScoped(20));
-  addSample(d, NOW - 6 * H, 52, { "claude-sonnet-5": 2000 }, fableScoped(20));
-  addSample(d, NOW, 56, { "claude-sonnet-5": 6000 }, fableScoped(20));
+  addSample(d, NOW - 10 * H, 56, { "claude-sonnet-5": 0 }, fableScoped(20));
+  addSample(d, NOW - 8 * H, 57, { "claude-sonnet-5": 1000 }, fableScoped(20));
+  addSample(d, NOW - 6 * H, 58, { "claude-sonnet-5": 2000 }, fableScoped(20));
+  addSample(d, NOW, 62, { "claude-sonnet-5": 6000 }, fableScoped(20));
   const use = (user: string, minute: string, model: string, out: number) => d.query("INSERT INTO model_usage VALUES (?, ?, ?, ?, ?)").run(user, minute, model, out, out);
   use("filip", "2026-11-26T07:59", "claude-sonnet-5", 50000); // before the start
   use("filip", "2026-11-26T09:00", "claude-sonnet-5", 3000);
   use("guest_work", "2026-11-26T09:00", "claude-sonnet-5", 99999);
   use("filip", "2026-11-26T10:00", "claude-fable-5-2", 100);
   const { state, activations } = computeState(d, { migrated: true }, { resetAt: RESET }, {}, NOW);
-  expect(activations.weekly).toEqual({ start: "2026-11-26T08:00:00.000Z", startUtil: 52, resetAt: RESET });
+  expect(activations.weekly).toEqual({ start: "2026-11-26T08:00:00.000Z", startUtil: 58, resetAt: RESET });
   expect(activations.fable).toBeUndefined();
-  // tokens 3000 + 100 * 4.5 = 3450 -> 3.45%, the limit moved 4: percent wins; allowance 48 / 14
-  expect(state.tracks.weekly).toMatchObject({ active: true, tokensPerPct: 1000, used: 4, allowance: 3.43, remaining: -0.57, spent: true, util: 56, planned: 50, ahead: 6 });
+  // tokens 3000 + 100 * 4.5 = 3450 -> 3.45%, the limit moved 4: percent wins; allowance 42 / 14
+  expect(state.tracks.weekly).toMatchObject({ active: true, tokensPerPct: 1000, used: 4, allowance: 3, remaining: -1, spent: true, util: 62, planned: 50, ahead: 12 });
   expect(state.tracks.fable).toMatchObject({ active: false, util: 20, planned: 50, ahead: -30, tokensPerPct: null });
 });
 // #endregion
