@@ -3,6 +3,8 @@ import { mkdtempSync, writeFileSync, chmodSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { loginExpiresAt, loginExpiresSoon, renewLogin } from "./login-renew.ts";
 
+// Tests log to a scratch file, never the production renew log.
+process.env.CT_RENEW_LOG = join(mkdtempSync(join(import.meta.dir, ".tmp-log-")), "renew.log");
 const mk = (expiresAt: number | null) => {
   const dir = mkdtempSync(join(import.meta.dir, ".tmp-renew-"));
   if (expiresAt !== null) writeFileSync(join(dir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { expiresAt } }));
