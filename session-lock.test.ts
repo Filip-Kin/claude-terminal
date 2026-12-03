@@ -5,7 +5,7 @@ import { test, expect } from "bun:test";
 import { mkdtempSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { sessionHolders, heldMessage, procInfo, type ProcInfo } from "./session-lock";
+import { sessionHolders, heldMessage, procInfo, sameProcess, type ProcInfo } from "./session-lock";
 
 const SID = "a336eb2d-64fc-4340-be3d-b445c724de35";
 const SERVER = 1411667;
@@ -73,4 +73,23 @@ test("with the real /proc: a registry entry for a live foreign process is held, 
   const dir = registry([{ ...tab, pid: process.pid, procStart: info.start }]);
   expect(sessionHolders(SID, { dir, ownPid: SERVER }).map((h) => h.pid)).toEqual([process.pid]);
   expect(sessionHolders(SID, { dir, ownPid: process.ppid })).toEqual([]);
+});
+
+// 2026-12-03: a guest container restarts its pid namespace at 1. A "busy" entry left at pid 28 by an
+// earlier container matched a thread of the new app server, so the guest read busy for a week and the
+// updater never recreated it.
+test("sameProcess: a reused pid with another start time is not the session", () => {
+  const probe = (pid: number): ProcInfo | null => (pid === 28 ? { ppid: 1, start: "500" } : null);
+  expect(sameProcess(28, "334750824", probe)).toBe(false); // stale entry, pid reused
+  expect(sameProcess(28, "500", probe)).toBe(true);        // the same process
+  expect(sameProcess(29, "500", probe)).toBe(false);       // no such process
+  expect(sameProcess(28, undefined, probe)).toBe(false);   // entry without procStart
+  expect(sameProcess("x", "500", probe)).toBe(false);
+});
+
+test("sameProcess: this process matches its own /proc start time", () => {
+  const me = procInfo(process.pid);
+  expect(me).not.toBeNull();
+  expect(sameProcess(process.pid, me!.start)).toBe(true);
+  expect(sameProcess(process.pid, String(Number(me!.start) + 1))).toBe(false);
 });

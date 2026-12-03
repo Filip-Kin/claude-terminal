@@ -42,6 +42,7 @@
 import { join, resolve, sep, dirname, basename } from "path";
 import { readdirSync, statSync, existsSync, realpathSync, readFileSync, openSync, readSync, closeSync } from "fs";
 import { replayTranscript, type AppEvent } from "./app-runner";
+import { sameProcess } from "./session-lock";
 
 // #region path guard
 // Same approach as app-mem-skills.ts (resolve + under-root test), hardened with a realpath
@@ -390,7 +391,7 @@ async function scanParent(path: string): Promise<Scan> {
 // #endregion
 
 // #region ~/.claude/sessions/*.json  (the only place a spawned tab's own identity is recorded)
-interface SessionRec { pid: number; sessionId: string; cwd: string | null; name: string | null; nameSource: string | null; tmux: string | null; status: string | null; startedAt: number | null }
+interface SessionRec { pid: number; sessionId: string; cwd: string | null; name: string | null; nameSource: string | null; tmux: string | null; status: string | null; startedAt: number | null; procStart: string | null }
 
 function readSessions(ctx: SpawnedCtx): SessionRec[] {
   const dir = join(ctx.claudeDir, "sessions");
@@ -411,6 +412,7 @@ function readSessions(ctx: SpawnedCtx): SessionRec[] {
       tmux: typeof o.tmux === "string" ? o.tmux : null,
       status: typeof o.status === "string" ? o.status : null,
       startedAt: Number(o.startedAt) || null,
+      procStart: typeof o.procStart === "string" ? o.procStart : null,
     });
   }
   return out;
@@ -461,7 +463,6 @@ function findTranscriptByName(ctx: SpawnedCtx, name: string, project: string | n
   return best?.id ?? null;
 }
 const encodeProject = (cwd: string | null) => (cwd ? cwd.replace(/[^A-Za-z0-9]/g, "-") : null);
-const pidAlive = (pid: number) => pid > 0 && existsSync(`/proc/${pid}`);
 // #endregion
 
 // #region status inference
@@ -554,7 +555,7 @@ export async function listSpawned(ctx: SpawnedCtx, sessionId: string): Promise<S
     if (!name || seenTabs.has(name)) continue;
     seenTabs.add(name);
     const rec = findSessionByName(recs, name);
-    const alive = rec ? pidAlive(rec.pid) : false;
+    const alive = rec ? sameProcess(rec.pid, rec.procStart) : false;
     const pastId = rec ? null : findTranscriptByName(ctx, name, call.cwd ? encodeProject(call.cwd) : loc.project, call.ts);
     const tabSessionId = rec?.sessionId ?? pastId;
     let bytes = 0, mtime = call.ts;

@@ -34,6 +34,18 @@ export function procInfo(pid: number): ProcInfo | null {
   return { ppid, start };
 }
 
+// Is the process that wrote a registry entry still the one at that pid? A live pid alone is not
+// enough: a guest container restarts its pid namespace at 1, so entries left by an earlier container
+// point at whatever runs at that pid now (even a thread of this server: /proc/<tid> exists too).
+// Michel's guest kept a stale "busy" entry at pid 28 for a week, so the guest updater skipped him
+// every run (2026-12-03). An entry without procStart (CLI before 2.1.23x) is never trusted.
+export function sameProcess(pid: unknown, procStart: unknown, probe: (pid: number) => ProcInfo | null = procInfo): boolean {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  if (typeof procStart !== "string" || !procStart) return false;
+  return probe(n)?.start === procStart;
+}
+
 // Live processes, other than this server's own children, that run `sessionId` now.
 export function sessionHolders(sessionId: string, opts: LockOpts = {}): SessionHolder[] {
   const dir = opts.dir ?? sessionsDir();

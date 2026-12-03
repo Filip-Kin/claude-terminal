@@ -20,6 +20,7 @@ import { chatPlanEnv, recordSessionPlan, refreshExpiringPlans, isLoginPlan, logi
 import { makeUsageCache } from "./usage-cache.ts";
 import { loginExpiresSoon, renewLogin } from "./login-renew.ts";
 import { mergeStatus, spawnQueryOpts, type LiveStatus } from "./app-sessions.ts";
+import { sameProcess } from "./session-lock.ts";
 
 // Turn logging, paired with the "[turn] accept" lines app-server writes. An accept with no matching
 // done/error/closed is a turn the runner swallowed; a done with the user still seeing nothing points at
@@ -1657,8 +1658,9 @@ function cliSessionStatuses(): Record<string, LiveStatus> {
       // was flagged terminal and every status dot would have turned violet. A real terminal tab is
       // entrypoint "cli" and carries a tmux pane reference.
       if (o.entrypoint !== "cli") continue;
-      // A crashed session leaves its last state on disk forever, so only trust a live pid.
-      if (!existsSync(`/proc/${o.pid}`)) continue;
+      // A crashed session leaves its last state on disk forever, so only trust the same live process
+      // (pid alive AND its start time matches; see sameProcess).
+      if (!sameProcess(o.pid, o.procStart)) continue;
       const busy = o.status === "busy" || o.status === "thinking";
       // `waiting` from this registry is DELIBERATELY IGNORED. The hook writes it on a notification
       // and nothing reliably clears it, so it goes stale: a tab was reported waiting for 34 minutes
