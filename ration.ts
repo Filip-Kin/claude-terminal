@@ -1,7 +1,10 @@
 // Usage ration: the ONE computation. Two tracks, the shared weekly limit and the Fable model limit.
-// A track turns itself on when its limit runs more than 10 points ahead of the planned line, hands
-// out the rest of the limit in 6 h periods (unused carries forward), and turns off at or under the
-// line or at the window reset. Usage is weighted output tokens on the shared plan.
+// The plan (0% at the window start, 100% at reset - 12 h) is cut into 6 h blocks. The budget of a
+// block is the planned utilization at the END of that block; the limit is the budget plus
+// EXTRA_POINTS. A track is spent while the limit's utilization is at or over that limit, and stays
+// spent until a later block's limit is above it. No state is kept: the same formula every minute.
+// Utilization moves in whole percent, so the tokens used since its last step are added as a fraction
+// (tokens / tokens-per-percent). Usage is weighted output tokens on the shared plan.
 // Consumers (all read the file this writes): claude-ration-tick (root timer: kills Claude while the
 // weekly track is spent), the UserPromptSubmit hook (bin/ct-ration-hook), /app/api/ration + /ration
 // (UI bar), /app send refusal.
@@ -11,31 +14,24 @@ import { makeModelWeight } from "./model-weights.ts";
 
 // #region types and constants
 export type TrackName = "weekly" | "fable";
-export type Activation = { start: string; startUtil: number; resetAt: string };
-// migrated: config.ration has been seeded once and is never read again.
-export type Activations = { weekly?: Activation; fable?: Activation; migrated?: boolean };
 export type Reading = { util: number; resetAt: string }; // the limit's current utilization and window reset
 export type Track = {
   active: boolean; spent: boolean; used: number; allowance: number; remaining: number;
   nextAt: string | null; nextAtLabel: string | null; util: number; planned: number; ahead: number; tokensPerPct: number | null;
 };
 export type RationState = { computedAt: string; tracks: { weekly: Track; fable: Track | null } };
-export type LegacyRationCfg = { resetAt?: string | null };
 type Db = { query: (q: string) => { all: (...a: unknown[]) => unknown[] } };
 
 export const RATION_DIR = "/var/lib/claude-terminal/ration";
 export const RATION_FILE = join(RATION_DIR, "ration.json");
 export const RATION_LINK = "/var/lib/claude-terminal/ration.json";
-export const ACTIVATION_FILE = join(RATION_DIR, "activation.json");
 
 const H = 3600_000;
 export const PERIOD_MS = 6 * H;
 export const WINDOW_MS = 7 * 24 * H;
 export const PLAN_END_BEFORE_RESET_MS = 12 * H;
-export const AUTO_ON_POINTS = 10;
+export const EXTRA_POINTS = 10; // the limit is the block budget plus this
 export const SAMPLE_LOOKBACK_MS = 48 * H;
-// Seed for the weekly track from the hand-written config.ration of the week of 2026-11-25.
-export const MIGRATED_WEEKLY = { start: "2026-11-25T21:00:00-05:00", startUtil: 92.58 };
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
 const isFable = (s: string) => s.toLowerCase().includes("fable");
@@ -149,84 +145,48 @@ export function latestReading(db: Db, track: TrackName): Reading | null {
 }
 // #endregion
 
-// #region activation
-/**
- * Seeds the weekly activation once from the hand-written config.ration, so the overspend of the
- * week it covers still counts. Marks the file migrated; config.ration is never read again after that.
- */
-export function migrateActivations(a: Activations, cfg: LegacyRationCfg | undefined, r: Reading | null): Activations {
-  if (a.migrated) return a;
-  if (a.weekly || !cfg) return { ...a, migrated: true };
-  const resetAt = cfg.resetAt ?? r?.resetAt;
-  if (!resetAt) return a;
-  return { ...a, migrated: true, weekly: { start: new Date(MIGRATED_WEEKLY.start).toISOString(), startUtil: MIGRATED_WEEKLY.startUtil, resetAt } };
-}
-
-/**
- * Auto off: at or under the planned line, or past the activation's reset. Auto on: more than
- * AUTO_ON_POINTS ahead of the line; start floored to the 6 h grid, startUtil the latest sample's
- * util at or before that start (else the current util).
- */
-export function nextActivation(prev: Activation | undefined, r: Reading | null, nowMs: number, samples: Sample[]): Activation | undefined {
-  if (prev && nowMs >= Date.parse(prev.resetAt)) prev = undefined;
-  if (!r) return prev;
-  const planned = plannedPct(r.resetAt, nowMs);
-  if (prev) return r.util <= planned ? undefined : prev;
-  if (r.util - planned <= AUTO_ON_POINTS || nowMs >= Date.parse(r.resetAt)) return undefined;
-  const startMs = floorToGrid(nowMs);
-  const before = samples.filter((s) => s.ts <= startMs).at(-1);
-  return { start: new Date(startMs).toISOString(), startUtil: before?.util ?? r.util, resetAt: r.resetAt };
-}
-// #endregion
-
 // #region track
-/** Off track carrying only the reading. */
-export function offTrack(r: Reading | null, nowMs: number, tokensPerPct: number | null): Track {
-  const util = r?.util ?? 0, planned = r ? r2(plannedPct(r.resetAt, nowMs)) : 0;
-  return { active: false, spent: false, used: 0, allowance: 0, remaining: 0, nextAt: null, nextAtLabel: null, util, planned, ahead: r2(util - planned), tokensPerPct };
+/** Planned utilization at the end of the 6 h block that holds nowMs (never past the plan end). */
+export function blockBudget(resetAt: string, nowMs: number): { budget: number; blockEnd: number } {
+  const blockEnd = floorToGrid(nowMs) + PERIOD_MS;
+  return { budget: plannedPct(resetAt, Math.min(blockEnd, Date.parse(resetAt) - PLAN_END_BEFORE_RESET_MS)), blockEnd };
+}
+
+/** The limit's utilization with the tokens since its last whole-percent step added, below the next step. */
+export function estimatedUtil(util: number, tokensSinceTick: number, tokensPerPct: number | null): number {
+  return tokensPerPct && tokensSinceTick > 0 ? util + Math.min(0.99, tokensSinceTick / tokensPerPct) : util;
 }
 
 /**
- * Ration while active. Used % since start = weighted tokens / tokensPerPct, unless the limit's own
- * movement (util - startUtil) is larger: usage from outside this server is not in the database.
- * Allowance: (100 - startUtil) split over the 6 h periods from start to resetAt - 12 h, one share
- * added at the start of each period.
+ * The track now. limit = block budget + EXTRA_POINTS; spent when the estimated utilization is at or
+ * over it. While spent, nextAt is the start of the first later block whose limit is above it.
  */
-export function computeTrack(act: Activation | undefined, r: Reading | null, tokensSinceStart: number, tokensPerPct: number | null, nowMs: number, tokensSinceTick = 0): Track {
-  const base = offTrack(r, nowMs, tokensPerPct);
-  if (!act || !r) return base;
-  const startMs = Date.parse(act.start);
-  const nPeriods = Math.max(1, Math.ceil((Date.parse(act.resetAt) - PLAN_END_BEFORE_RESET_MS - startMs) / PERIOD_MS));
-  const periods = Math.min(nPeriods, Math.max(1, Math.floor((nowMs - startMs) / PERIOD_MS) + 1));
-  const allowance = r2((Math.max(0, 100 - act.startUtil) / nPeriods) * periods);
-  const pct = r.util - act.startUtil;
-  // The whole-percent figure is exact at its last tick; tokens since that tick are added on top.
-  const used = r2(tokensPerPct ? Math.max(tokensSinceStart / tokensPerPct, pct + tokensSinceTick / tokensPerPct) : pct);
-  const remaining = r2(allowance - used);
-  // No next period when the allowance cannot grow: the last period, or a limit already at 100%.
-  const next = periods < nPeriods && act.startUtil < 100 ? new Date(startMs + periods * PERIOD_MS) : null;
-  return { ...base, active: true, spent: remaining <= 0, used, allowance, remaining, nextAt: next?.toISOString() ?? null, nextAtLabel: next ? hhmmDetroit(next) : null };
+export function computeTrack(r: Reading | null, tokensSinceTick: number, tokensPerPct: number | null, nowMs: number): Track {
+  if (!r) return { active: false, spent: false, used: 0, allowance: 0, remaining: 0, nextAt: null, nextAtLabel: null, util: 0, planned: 0, ahead: 0, tokensPerPct };
+  const est = estimatedUtil(r.util, tokensSinceTick, tokensPerPct);
+  const { budget, blockEnd } = blockBudget(r.resetAt, nowMs);
+  const limit = budget + EXTRA_POINTS, remaining = limit - est, spent = remaining <= 0;
+  const planned = plannedPct(r.resetAt, nowMs);
+  let next: Date | null = null;
+  if (spent) {
+    const planEnd = Date.parse(r.resetAt) - PLAN_END_BEFORE_RESET_MS;
+    for (let start = blockEnd; start < Date.parse(r.resetAt); start += PERIOD_MS) {
+      if (plannedPct(r.resetAt, Math.min(start + PERIOD_MS, planEnd)) + EXTRA_POINTS > est) { next = new Date(start); break; }
+    }
+  }
+  return { active: true, spent, used: r2(est), allowance: r2(limit), remaining: r2(remaining), nextAt: next?.toISOString() ?? null, nextAtLabel: next ? hhmmDetroit(next) : null, util: r.util, planned: r2(planned), ahead: r2(est - planned), tokensPerPct };
 }
 
-/** One tick: migrate, update both tracks' activations, and compute the state from the database. */
-export function computeState(db: Db, prev: Activations, cfg: LegacyRationCfg | undefined, modelWeights: Record<string, number>, nowMs: number): { state: RationState; activations: Activations } {
-  const weeklyReading = latestReading(db, "weekly");
-  const activations: Activations = { ...migrateActivations(prev, cfg, weeklyReading) };
+/** One tick: both tracks from the database. */
+export function computeState(db: Db, modelWeights: Record<string, number>, nowMs: number): RationState {
   const track = (name: TrackName, r: Reading | null): Track => {
     const samples = loadSamples(db, nowMs - SAMPLE_LOOKBACK_MS, modelWeights, name);
-    const act = nextActivation(activations[name], r, nowMs, samples);
-    if (act) activations[name] = act; else delete activations[name];
-    if (!act) return computeTrack(act, r, 0, measureTokensPerPct(samples), nowMs);
-    const startMs = Date.parse(act.start);
-    const tokens = sharedWeightedSince(db, startMs, modelWeights, name);
-    const tickMs = Math.max(startMs, lastTickMs(samples) ?? startMs);
-    const sinceTick = tickMs === startMs ? tokens : sharedWeightedSince(db, tickMs, modelWeights, name);
-    return computeTrack(act, r, tokens, measureTokensPerPct(samples), nowMs, sinceTick);
+    const tick = lastTickMs(samples);
+    return computeTrack(r, r && tick ? sharedWeightedSince(db, tick, modelWeights, name) : 0, measureTokensPerPct(samples), nowMs);
   };
-  const weekly = track("weekly", weeklyReading);
+  const weeklyReading = latestReading(db, "weekly");
   const fableReading = latestReading(db, "fable");
-  const fable = track("fable", fableReading);
-  return { state: { computedAt: new Date(nowMs).toISOString(), tracks: { weekly, fable: fableReading ? fable : null } }, activations };
+  return { computedAt: new Date(nowMs).toISOString(), tracks: { weekly: track("weekly", weeklyReading), fable: fableReading ? track("fable", fableReading) : null } };
 }
 // #endregion
 
@@ -257,15 +217,5 @@ export function readRation(nowMs = Date.now()): RationState | null {
 export function writeRation(s: RationState) {
   writeJsonAtomic(RATION_FILE, s);
   try { if (!existsSync(RATION_LINK) || !lstatSync(RATION_LINK).isSymbolicLink()) { try { unlinkSync(RATION_LINK); } catch {} symlinkSync("ration/ration.json", RATION_LINK); } } catch { /* best effort */ }
-}
-
-/** Persisted activations; a missing or unreadable file is no activation. */
-export function readActivations(path = ACTIVATION_FILE): Activations {
-  try { return JSON.parse(readFileSync(path, "utf8")) as Activations; } catch { return {}; }
-}
-
-/** Writes activation.json atomically. */
-export function writeActivations(a: Activations) {
-  writeJsonAtomic(ACTIVATION_FILE, a);
 }
 // #endregion

@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { Database } from "bun:sqlite";
-import { computeState, computeTrack, floorToGrid, lastTickMs, latestReading, measureTokensPerPct, migrateActivations, nextActivation, plannedPct, type Activation, type Sample } from "./ration.ts";
+import { blockBudget, computeState, computeTrack, estimatedUtil, floorToGrid, lastTickMs, latestReading, measureTokensPerPct, plannedPct, type Sample } from "./ration.ts";
 
 const RESET = "2026-11-30T07:00:00Z";
 const T = (iso: string) => Date.parse(iso);
@@ -28,67 +28,54 @@ test("tokens per percent: median step, null without steps", () => {
   expect(measureTokensPerPct([s(0, 50, 0), s(1, 51, 1000), s(2, 52, 2000), s(3, 56, 6000)])).toBe(1000);
 });
 
-// #region auto on and off
-const noSamples: Sample[] = [];
-test("auto on: exactly 10 points ahead stays off, above turns on", () => {
-  expect(nextActivation(undefined, { util: 60, resetAt: RESET }, NOW, noSamples)).toBeUndefined();
-  const a = nextActivation(undefined, { util: 60.5, resetAt: RESET }, NOW, [{ ts: T("2026-11-26T07:00:00Z"), util: 52, w: 0 }, { ts: T("2026-11-26T09:00:00Z"), util: 53, w: 0 }]);
-  expect(a).toEqual({ start: "2026-11-26T08:00:00.000Z", startUtil: 52, resetAt: RESET });
+// #region block budget and limit
+// NOW 08:00 EST is in the block 03:00 to 09:00 EST (08:00Z to 14:00Z). The plan is 156 h, so the block
+// ends 79 h in: budget 79/156 = 50.64%, limit 60.64%.
+const r = (util: number) => ({ util, resetAt: RESET });
+test("budget is the planned utilization at the END of the block", () => {
+  const b = blockBudget(RESET, NOW);
+  expect(b.blockEnd).toBe(T("2026-11-26T14:00:00Z"));
+  expect(Math.round(b.budget * 100) / 100).toBe(50.64);
+  expect(blockBudget(RESET, T("2026-11-29T18:00:00Z")).budget).toBe(100); // the last block is capped at the plan end
 });
-test("auto on without a sample before the start uses the current util", () => {
-  expect(nextActivation(undefined, { util: 65, resetAt: RESET }, NOW, noSamples)?.startUtil).toBe(65);
+test("under the limit: not spent, headroom is limit minus utilization", () => {
+  expect(computeTrack(r(60), 0, null, NOW)).toMatchObject({ active: true, spent: false, used: 60, allowance: 60.64, remaining: 0.64, nextAt: null, util: 60, planned: 50, ahead: 10 });
 });
-const act: Activation = { start: "2026-11-26T08:00:00.000Z", startUtil: 60, resetAt: RESET };
-test("auto off at or under the line, stays on above it", () => {
-  expect(nextActivation(act, { util: 50, resetAt: RESET }, NOW, noSamples)).toBeUndefined();
-  expect(nextActivation(act, { util: 51, resetAt: RESET }, NOW, noSamples)).toBe(act);
-  expect(nextActivation(act, null, NOW, noSamples)).toBe(act);
+test("over the limit: spent until the next block lifts it, the bug shape of 2026-12-02 (limit moves up in steps, not smoothly)", () => {
+  // 61 > 60.64; the block 09:00 to 15:00 EST has budget 85/156 = 54.49, limit 64.49 > 61
+  expect(computeTrack(r(61), 0, null, NOW)).toMatchObject({ spent: true, remaining: -0.36, nextAt: "2026-11-26T14:00:00.000Z", nextAtLabel: "09:00" });
+  // 66 is above 64.49 too; the block 15:00 to 21:00 EST has limit 68.33
+  expect(computeTrack(r(66), 0, null, NOW)).toMatchObject({ spent: true, nextAt: "2026-11-26T20:00:00.000Z", nextAtLabel: "15:00" });
 });
-test("window reset turns the track off and the new window starts off", () => {
-  const after = T(RESET) + H;
-  expect(nextActivation(act, null, after, noSamples)).toBeUndefined();
-  expect(nextActivation(act, { util: 2, resetAt: "2026-12-07T07:00:00Z" }, after, noSamples)).toBeUndefined();
+test("exactly at the limit is spent", () => {
+  expect(computeTrack(r(blockBudget(RESET, NOW).budget + 10), 0, null, NOW).spent).toBe(true);
 });
-// #endregion
-
-// #region track
-// act: 08:00Z to plan end 2026-11-29T19:00Z = 83 h = 14 periods of 40/14 = 2.857%
-test("carry forward across periods", () => {
-  const p1 = computeTrack(act, { util: 61, resetAt: RESET }, 2000, 1000, T(act.start) + H);
-  expect(p1).toMatchObject({ active: true, spent: false, used: 2, allowance: 2.86, remaining: 0.86, nextAt: "2026-11-26T14:00:00.000Z", nextAtLabel: "09:00" });
-  const p2 = computeTrack(act, { util: 61, resetAt: RESET }, 2000, 1000, T(act.start) + 6 * H);
-  expect(p2).toMatchObject({ allowance: 5.71, remaining: 3.71, spent: false });
-  const end = computeTrack(act, { util: 99, resetAt: RESET }, 39000, 1000, T(act.start) + 85 * H);
-  expect(end).toMatchObject({ allowance: 40, used: 39, remaining: 1, nextAt: null, nextAtLabel: null });
+test("spent with no later block that lifts it: no next time", () => {
+  const late = T("2026-11-29T18:00:00Z");
+  expect(computeTrack(r(111), 0, null, late)).toMatchObject({ spent: true, nextAt: null, nextAtLabel: null });
 });
-test("spent when remaining reaches 0, no cap on the token figure", () => {
-  expect(computeTrack(act, { util: 60, resetAt: RESET }, 3000, 1000, T(act.start) + H)).toMatchObject({ used: 3, spent: true, remaining: -0.14 });
-  expect(computeTrack(act, { util: 60, resetAt: RESET }, 1999, 1000, T(act.start) + H).used).toBe(2);
+test("the last block never spends a track under 110%", () => {
+  expect(computeTrack(r(100), 0, null, T("2026-11-29T18:00:00Z"))).toMatchObject({ spent: false, remaining: 10 });
 });
-test("percent correction wins when the limit moved more than the tokens explain", () => {
-  expect(computeTrack(act, { util: 63, resetAt: RESET }, 1000, 1000, T(act.start) + H).used).toBe(3);
-});
-test("tokens per percent unknown: percent figure alone", () => {
-  expect(computeTrack(act, { util: 62, resetAt: RESET }, 999999, null, T(act.start) + H)).toMatchObject({ used: 2, tokensPerPct: null });
-});
-test("off track reports the reading", () => {
-  expect(computeTrack(undefined, { util: 53, resetAt: RESET }, 0, 1000, NOW)).toEqual({ active: false, spent: false, used: 0, allowance: 0, remaining: 0, nextAt: null, nextAtLabel: null, util: 53, planned: 50, ahead: 3, tokensPerPct: 1000 });
-});
-test("Fable at 100 turns on with no allowance: spent", () => {
-  const a = nextActivation(undefined, { util: 100, resetAt: RESET }, NOW, noSamples)!;
-  expect(computeTrack(a, { util: 100, resetAt: RESET }, 0, null, NOW)).toMatchObject({ active: true, spent: true, allowance: 0, used: 0 });
+test("no reading: inactive, nothing spent", () => {
+  expect(computeTrack(null, 0, 1000, NOW)).toMatchObject({ active: false, spent: false, util: 0, tokensPerPct: 1000 });
 });
 // #endregion
 
-// #region migration
-test("migration seeds the weekly track once from config.ration", () => {
-  const m = migrateActivations({}, { resetAt: RESET }, null);
-  expect(m).toEqual({ migrated: true, weekly: { start: "2026-11-26T02:00:00.000Z", startUtil: 92.58, resetAt: RESET } });
-  expect(migrateActivations({ migrated: true }, { resetAt: RESET }, null)).toEqual({ migrated: true });
-  expect(migrateActivations({ weekly: act }, { resetAt: RESET }, null)).toEqual({ weekly: act, migrated: true });
-  expect(migrateActivations({}, undefined, null)).toEqual({ migrated: true });
-  expect(migrateActivations({}, { resetAt: null }, { util: 93, resetAt: RESET }).weekly?.resetAt).toBe(RESET);
-  expect(migrateActivations({}, { resetAt: null }, null)).toEqual({});
+// #region tokens since the last whole-percent step
+test("tokens since the last step add a fraction below the next step", () => {
+  expect(estimatedUtil(60, 500, 1000)).toBe(60.5);
+  expect(estimatedUtil(60, 5000, 1000)).toBe(60.99); // a whole step would already have shown
+  expect(estimatedUtil(60, 500, null)).toBe(60);
+  expect(estimatedUtil(60, 0, 1000)).toBe(60);
+});
+test("the fraction decides the block edge: 60.5 is under 60.64, 60.7 is over", () => {
+  expect(computeTrack(r(60), 500, 1000, NOW)).toMatchObject({ spent: false, used: 60.5, remaining: 0.14 });
+  expect(computeTrack(r(60), 700, 1000, NOW)).toMatchObject({ spent: true, used: 60.7 });
+});
+test("last tick time", () => {
+  expect(lastTickMs([{ ts: 1, util: 5, w: 0 }, { ts: 2, util: 5, w: 1 }, { ts: 3, util: 6, w: 2 }, { ts: 4, util: 6, w: 3 }])).toBe(3);
+  expect(lastTickMs([{ ts: 1, util: 5, w: 0 }])).toBeNull();
 });
 // #endregion
 
@@ -103,11 +90,10 @@ const fableScoped = (u: number) => JSON.stringify([{ display_name: "Fable", util
 const addSample = (d: Database, ts: number, util: number, out: Record<string, number>, scoped: string | null) =>
   d.query("INSERT INTO subscription_samples VALUES (?, ?, ?, ?, ?)").run(ts, util, RESET, JSON.stringify(out), scoped);
 
-test("no samples: weekly off at zero, Fable null, nothing activated", () => {
-  const { state, activations } = computeState(db(), {}, undefined, {}, NOW);
+test("no samples: weekly inactive at zero, Fable null", () => {
+  const state = computeState(db(), {}, NOW);
   expect(state.tracks.weekly).toMatchObject({ active: false, spent: false, util: 0, tokensPerPct: null });
   expect(state.tracks.fable).toBeNull();
-  expect(activations).toEqual({ migrated: true });
 });
 
 test("Fable null when the latest sample has no Fable entry", () => {
@@ -115,39 +101,23 @@ test("Fable null when the latest sample has no Fable entry", () => {
   addSample(d, NOW - H, 50, {}, fableScoped(10));
   addSample(d, NOW, 50, {}, JSON.stringify([{ display_name: "Other", utilization: 1, resets_at: RESET }]));
   expect(latestReading(d, "fable")).toBeNull();
-  expect(computeState(d, { migrated: true }, undefined, {}, NOW).state.tracks.fable).toBeNull();
+  expect(computeState(d, {}, NOW).tracks.fable).toBeNull();
 });
 
-test("end to end: weekly turns on from shared tokens, _work excluded, Fable counted only on its track", () => {
+test("end to end: tokens since the last step on top, _work excluded, Fable counted only on its track", () => {
   const d = db();
   addSample(d, NOW - 10 * H, 56, { "claude-sonnet-5": 0 }, fableScoped(20));
   addSample(d, NOW - 8 * H, 57, { "claude-sonnet-5": 1000 }, fableScoped(20));
   addSample(d, NOW - 6 * H, 58, { "claude-sonnet-5": 2000 }, fableScoped(20));
   addSample(d, NOW, 62, { "claude-sonnet-5": 6000 }, fableScoped(20));
   const use = (user: string, minute: string, model: string, out: number) => d.query("INSERT INTO model_usage VALUES (?, ?, ?, ?, ?)").run(user, minute, model, out, out);
-  use("filip", "2026-11-26T07:59", "claude-sonnet-5", 50000); // before the start
-  use("filip", "2026-11-26T09:00", "claude-sonnet-5", 3000);
-  use("guest_work", "2026-11-26T09:00", "claude-sonnet-5", 99999);
-  use("filip", "2026-11-26T10:00", "claude-fable-5-2", 100);
-  const { state, activations } = computeState(d, { migrated: true }, { resetAt: RESET }, {}, NOW);
-  expect(activations.weekly).toEqual({ start: "2026-11-26T08:00:00.000Z", startUtil: 58, resetAt: RESET });
-  expect(activations.fable).toBeUndefined();
-  // tokens 3000 + 100 * 4.5 = 3450 -> 3.45%, the limit moved 4: percent wins; allowance 42 / 14
-  expect(state.tracks.weekly).toMatchObject({ active: true, tokensPerPct: 1000, used: 4, allowance: 3, remaining: -1, spent: true, util: 62, planned: 50, ahead: 12 });
-  expect(state.tracks.fable).toMatchObject({ active: false, util: 20, planned: 50, ahead: -30, tokensPerPct: null });
+  use("filip", "2026-11-26T12:59", "claude-sonnet-5", 50000); // before the last step
+  use("filip", "2026-11-26T13:00", "claude-sonnet-5", 400);
+  use("guest_work", "2026-11-26T13:00", "claude-sonnet-5", 99999);
+  use("filip", "2026-11-26T13:00", "claude-fable-5-2", 100);
+  const { weekly, fable } = computeState(d, {}, NOW).tracks;
+  // 400 + 100 * 4.5 = 850 tokens at 1000 per percent: 62.85
+  expect(weekly).toMatchObject({ active: true, tokensPerPct: 1000, used: 62.85, allowance: 60.64, spent: true, util: 62, nextAt: "2026-11-26T14:00:00.000Z" });
+  expect(fable).toMatchObject({ active: true, spent: false, util: 20, used: 20, tokensPerPct: null });
 });
 // #endregion
-
-test("tokens since the last whole-percent tick are added on top of the percent figure", () => {
-  const act = { start: "2026-11-25T21:00:00-05:00", startUtil: 60, resetAt: "2026-11-30T07:00:00Z" };
-  const at = Date.parse(act.start) + 3600_000;
-  expect(computeTrack(act, { util: 61, resetAt: act.resetAt }, 500, 1000, at, 400).used).toBe(1.4);
-  expect(computeTrack(act, { util: 61, resetAt: act.resetAt }, 2000, 1000, at, 400).used).toBe(2);
-  expect(lastTickMs([{ ts: 1, util: 5, w: 0 }, { ts: 2, util: 5, w: 1 }, { ts: 3, util: 6, w: 2 }, { ts: 4, util: 6, w: 3 }])).toBe(3);
-  expect(lastTickMs([{ ts: 1, util: 5, w: 0 }])).toBeNull();
-});
-
-test("a limit already at 100% has no next period", () => {
-  const act = { start: "2026-11-26T15:00:00-05:00", startUtil: 100, resetAt: "2026-11-30T07:00:00Z" };
-  expect(computeTrack(act, { util: 100, resetAt: act.resetAt }, 0, null, Date.parse(act.start) + 3600_000)).toMatchObject({ spent: true, nextAt: null, nextAtLabel: null });
-});
