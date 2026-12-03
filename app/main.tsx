@@ -2571,15 +2571,16 @@ function App() {
       if (now - last < 3000) return; // visibilitychange and focus fire together
       last = now;
       refreshConvs();
+      syncReads(); // chats read on another device while this one slept (a resumed PWA never reloads)
       const id = activeIdRef.current;
       if (id && !id.startsWith("new-") && !id.startsWith("pending-")) void loadConv(id, undefined, { resync: true });
     };
     document.addEventListener("visibilitychange", resync);
     window.addEventListener("focus", resync);
     window.addEventListener("blur", onBlur);
-    const iv = setInterval(() => { if (document.visibilityState === "visible" && navigator.onLine) refreshConvs(); }, 60_000);
+    const iv = setInterval(() => { if (document.visibilityState === "visible" && navigator.onLine) { refreshConvs(); syncReads(); } }, 60_000);
     return () => { document.removeEventListener("visibilitychange", resync); window.removeEventListener("focus", resync); window.removeEventListener("blur", onBlur); clearInterval(iv); };
-  }, [refreshConvs, loadConv]);
+  }, [refreshConvs, loadConv, syncReads]);
 
   loadConvRef.current = loadConv;
   useEffect(() => { setOpenConversation((id) => { void loadConv(id); }); return () => setOpenConversation(null); }, [loadConv]);
