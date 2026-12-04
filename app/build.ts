@@ -34,12 +34,13 @@ const res = await Bun.build({
   minify: true,
   target: "browser",
   naming: "[name]-[hash].[ext]",
+  splitting: true, // wrapped.tsx loads on demand, as its own chunk
 });
 if (!res.success) {
   for (const l of res.logs) console.error(l);
   process.exit(1);
 }
-const jsOut = res.outputs.find((o) => o.path.endsWith(".js"));
+const jsOut = res.outputs.find((o) => o.kind === "entry-point" && o.path.endsWith(".js"));
 if (!jsOut) {
   console.error("build produced no .js output");
   process.exit(1);

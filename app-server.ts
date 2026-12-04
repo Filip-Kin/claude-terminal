@@ -12,6 +12,7 @@ import { readOrSeedAppSessions, startCwd, spawnName } from "./app-sessions";
 import { loadMcp, upsertServer, removeServer, mcpServersForQuery } from "./app-mcp";
 import { listMemory, readMemory, writeMemory, listSkills, readSkill, writeSkill, setSkillEnabled, type MemSkillCtx } from "./app-mem-skills";
 import { listSpawned, getSpawnedTranscript, type SpawnedCtx } from "./spawned";
+import { wrappedApi } from "./wrapped";
 import { readRation, rationLine } from "./ration";
 import { addPlan, applyPlanEnv, cancelSignin, defaultName, finishSignin, isLoginPlan, planName, readPlan, readPlans, removePlan, renamePlan, setPlan, signinMode, startSignin, usablePlan, validateToken } from "./plan";
 
@@ -61,6 +62,7 @@ export interface AppCtx {
   notifyAsk?: AskNotifier; // push a PWA notification when Claude asks and no client is watching
   ownerUsage?: () => { output5h: number; url: string } | null; // rolling 5h output + link to the usage page
   activeUsers?: () => number | null; // local users active on this box in the last ~15 min (null = unknown, e.g. guest sidecar with no DB)
+  configPath?: string; // config.json this server loaded; the Wrapped scan reads the same file
   subscriptionWarnPct?: number; // 5-hour utilisation at/above which the shared-limit toast fires (config.subscriptionWarnPct)
 }
 
@@ -781,6 +783,14 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       return jsonRes(r, ctx, req);
     } catch (e: any) { return jsonRes({ error: String(e?.message || e) }, ctx, req, 400); }
   }
+
+  // #region wrapped: the yearly recap. The scan runs in its own process (wrapped-scan.ts); this only reads the result and starts it.
+  if ((path === "/app/api/wrapped" || path.startsWith("/app/api/wrapped/")) && ctx.configPath) {
+    const body = req.method === "POST" && path.endsWith("/seen") ? await req.json().catch(() => null) : undefined;
+    const r = wrappedApi(req.method, new URL(req.url).searchParams, path.slice("/app/api/wrapped".length), ctx.configPath, { body });
+    return jsonRes(r.body, ctx, req, r.status);
+  }
+  // #endregion
 
   // --- Voice mode proxies (owner-gated above). Forward to the loopback Whisper/Kokoro
   //     services so the mic audio + synthesized speech never leave the box unproxied. ---

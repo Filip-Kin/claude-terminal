@@ -768,6 +768,7 @@ const appCtx: AppCtx = {
   autoTitlesFile: join(STATE_DIR, "claude-app-autotitles.json"),
   mcpFile: join(STATE_DIR, "claude-app-mcp.json"),
   claudeDir: join(HOME, ".claude"),
+  configPath: CONFIG_PATH,
   // Rolling 5-hour output tokens for the owner + a link to the usage dashboard, for the app's
   // usage chip (mirrors the terminal-side usage view). Null when there's no usage DB.
   ownerUsage: () => {

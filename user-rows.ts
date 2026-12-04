@@ -66,3 +66,35 @@ export function classifyUserRow(txt: string, origin: Origin, isMeta: boolean, st
   if (LEGACY_MACHINE_RE.test(t)) return { kind: "notice", text: "Resumed after a service restart." };
   return { kind: "user" };
 }
+
+// #region row text, shared with the transcript readers
+// Machine-added blocks appended to a user turn. Stripped everywhere a turn is displayed, compared
+// or replayed, so the user only ever sees what they actually typed.
+export const HIDDEN_STRIP = /\s*<(voice-mode|turn-context|title-request)>[\s\S]*?<\/\1>\s*/g;
+
+// When Claude loads a skill, its whole body is injected as a user message that starts with
+// "Base directory for this skill: <path>/<name>". We render a small "loaded skill" card instead of
+// the full text (which otherwise looks like the user pasted the entire skill file). Returns the
+// skill's name, or null when the text isn't a skill load.
+export function skillLoadName(txt: string): string | null {
+  if (!txt.startsWith("Base directory for this skill:")) return null;
+  const m = /^Base directory for this skill:\s*(.+)$/m.exec(txt);
+  if (!m) return null;
+  const p = m[1].trim().replace(/[/\\]+$/, "");
+  return p.split(/[/\\]/).pop() || p;
+}
+
+export function textOfContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((b: any) => (b?.type === "text" ? b.text : b?.type === "tool_result" ? textOfContent(b.content) : ""))
+      .join("");
+  }
+  return "";
+}
+
+// The injected turn is marked isMeta in the transcript. Render it as a notice, not as a message the
+// user never typed. Matches both our prompt and the CLI's default, for transcripts written before this.
+export const RESUME_PROMPT_RE = /^(The service hosting this conversation restarted|Continue from where you left off)/;
+// #endregion

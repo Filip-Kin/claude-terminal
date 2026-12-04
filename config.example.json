@@ -8,6 +8,7 @@
   "subscriptionWarnPct": 70,
   "subscriptionActiveWindowMin": 10,
   "collectSeconds": 60,
+  "timezone": "America/New_York",
   "historyHide": [
     "/path/to/an/automation/cwd"
   ],

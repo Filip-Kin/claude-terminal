@@ -16,6 +16,7 @@ import { toolDisplay } from "./toollabels";
 import { extractShopCards, ShopGallery } from "./shopcards";
 import { isTodoTool, latestTodos, TodoChecklist } from "./todos";
 import { ConnectionsModal, useMcpNeedsAuth } from "./connections";
+const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
 
 marked.setOptions({ gfm: true, breaks: true });
 
@@ -1730,6 +1731,40 @@ function App() {
   const editChipsRef = useRef(false); // the composer chips came from an edited turn (cleared on chat switch)
   const [attachments, setAttachments] = useState<{ name: string; path: string; isImage?: boolean; preview?: string }[]>([]);
   const [drawer, setDrawer] = useState(false);
+  const [wrappedOpen, setWrappedOpen] = useState<boolean>(() => new URLSearchParams(location.search).get("wrapped") === "1");
+  // Wrapped: the season's year comes from the server (wrappedSeason in wrapped.ts), as does whether it was already opened or dismissed.
+  const [wrappedYear, setWrappedYear] = useState<number | null>(null);
+  const [wrapPrompt, setWrapPrompt] = useState(false);
+  const wrapSeenHere = useRef(false); // opened or dismissed on this page: never show the prompt again, even if the POST failed
+  const recordWrappedSeen = useCallback((action: "opened" | "dismissed") => {
+    wrapSeenHere.current = true;
+    setWrapPrompt(false);
+    fetch("/app/api/wrapped/seen", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action }) })
+      .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); })
+      .catch((e) => console.error("[wrapped] seen not saved:", e));
+  }, []);
+  useEffect(() => { if (wrappedOpen) recordWrappedSeen("opened"); }, [wrappedOpen, recordWrappedSeen]); // any way of opening it: drawer, prompt, ?wrapped=1
+  useEffect(() => {
+    let dead = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const check = async () => {
+      try {
+        const r = await fetch("/app/api/wrapped/prompt");
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const j = await r.json() as { year: number; inSeason: boolean; ready: boolean; thin: boolean; seen: boolean };
+        if (dead) return;
+        setWrappedYear(j.year);
+        if (!j.inSeason || j.seen || (j.ready && j.thin)) return; // nothing to offer: stop polling
+        if (j.ready) { if (!wrapSeenHere.current) setWrapPrompt(true); return; }
+      } catch (e) {
+        console.error("[wrapped] prompt check failed:", e);
+        return;
+      }
+      if (!dead) timer = setTimeout(check, 60_000); // the scan is still running: look again in a minute
+    };
+    void check();
+    return () => { dead = true; if (timer) clearTimeout(timer); };
+  }, []);
   const [menuOpen, setMenuOpen] = useState(false);
   const [planMenuOpen, setPlanMenuOpen] = useState(false);
   useEffect(() => {
@@ -3182,6 +3217,13 @@ function App() {
           <button className="ut-dismiss" onClick={() => setUpdateAvail(false)} aria-label="Dismiss">×</button>
         </div>
       )}
+      {wrapPrompt && !wrappedOpen && wrappedYear && (
+        <div className="update-toast wrapped-toast" role="status">
+          <span>Wrapped {wrappedYear}</span>
+          <button className="ut-reload" onClick={() => setWrappedOpen(true)}>Open</button>
+          <button className="ut-dismiss" onClick={() => recordWrappedSeen("dismissed")} aria-label="Dismiss">×</button>
+        </div>
+      )}
       {limitToast && (
         <div className="limit-toast" role="status">
           <svg className="lt-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M12 9v4" /><path d="M12 17h.01" /><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" /></svg>
@@ -3289,6 +3331,11 @@ function App() {
       )}
       <div className="scrim" onClick={() => setDrawer(false)} />
       <ConnectionsModal open={connOpen} onClose={() => setConnOpen(false)} activeId={activeId} />
+      {wrappedOpen && (
+        <React.Suspense fallback={null}>
+          <WrappedOverlay year={wrappedYear ?? undefined} onClose={() => { setWrappedOpen(false); if (new URLSearchParams(location.search).get("wrapped")) { const u = new URL(location.href); u.searchParams.delete("wrapped"); history.replaceState(null, "", u); } }} />
+        </React.Suspense>
+      )}
       <aside className="sidebar">
         <div className="sb-head">
           <span className="brand">Claude</span>
@@ -3345,6 +3392,10 @@ function App() {
           )}
         </div>
         <div className="sb-foot">
+          <button className="term-link wrapped-link" onClick={() => { setWrappedOpen(true); setDrawer(false); }}>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M12 3l2.6 5.6 6.1.7-4.5 4.2 1.2 6L12 16.5 6.6 19.5l1.2-6L3.300 9.300l6.100-.7z" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" /></svg>
+            Wrapped{wrappedYear ? " " + wrappedYear : ""}
+          </button>
           <a className="term-link" href="/terminal">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M4 5h16v14H4z" stroke="currentColor" strokeWidth="1.6" /><path d="M8 10l2.5 2L8 14M12.5 14H16" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" /></svg>
             Terminal

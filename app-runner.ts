@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { armResume, cancelResume } from "./subscription-resume.ts";
 import { mcpServersForQuery } from "./app-mcp.ts";
-import { classifyUserRow, noticeText, type RowState } from "./user-rows.ts";
+import { classifyUserRow, HIDDEN_STRIP, noticeText, RESUME_PROMPT_RE, skillLoadName, textOfContent, type RowState } from "./user-rows.ts";
 import { sessionHolders, heldMessage } from "./session-lock.ts";
 import { chatPlanEnv, recordSessionPlan, refreshExpiringPlans, isLoginPlan, loginDir, planName, planToken, planTokenStale, planTokenExpiry, readPlan, readPlans, setPlan, usablePlan, type PlanId } from "./plan.ts";
 import { makeUsageCache } from "./usage-cache.ts";
@@ -402,23 +402,8 @@ const APP_UI_SYSTEM_APPEND = [
   "  present_results so the user gets product cards. Nothing here can buy anything.",
   "- mcp__google__*: the user's own Calendar, Gmail, Drive (incl. uploading and downloading any file), Sheets, Docs, Slides, Forms, Tasks and Contacts.",
 ].join("\n");
-// Machine-added blocks appended to a user turn. Stripped everywhere a turn is displayed, compared
-// or replayed, so the user only ever sees what they actually typed.
-const HIDDEN_STRIP = /\s*<(voice-mode|turn-context|title-request)>[\s\S]*?<\/\1>\s*/g;
 const TITLE_TAG = /<title>[\s\S]*?<\/title>\s*/i; // the conversation-title tag the first reply opens with
 // #endregion
-
-// When Claude loads a skill, its whole body is injected as a user message that starts with
-// "Base directory for this skill: <path>/<name>". We render a small "loaded skill" card instead of
-// the full text (which otherwise looks like the user pasted the entire skill file). Returns the
-// skill's name, or null when the text isn't a skill load.
-function skillLoadName(txt: string): string | null {
-  if (!txt.startsWith("Base directory for this skill:")) return null;
-  const m = /^Base directory for this skill:\s*(.+)$/m.exec(txt);
-  if (!m) return null;
-  const p = m[1].trim().replace(/[/\\]+$/, "");
-  return p.split(/[/\\]/).pop() || p;
-}
 
 // "3 minutes", "2 hours 10 minutes", "4 days". Coarse on purpose: the point is to stop the model
 // inventing a figure, not to give it a stopwatch.
@@ -431,16 +416,6 @@ function humanGap(ms: number): string {
   if (h < 36) return rm ? `${h} hour${h === 1 ? "" : "s"} ${rm} minute${rm === 1 ? "" : "s"}` : `${h} hour${h === 1 ? "" : "s"}`;
   const d = Math.round(h / 24);
   return `${d} day${d === 1 ? "" : "s"}`;
-}
-
-function textOfContent(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return content
-      .map((b: any) => (b?.type === "text" ? b.text : b?.type === "tool_result" ? textOfContent(b.content) : ""))
-      .join("");
-  }
-  return "";
 }
 
 // #region live conversation
@@ -480,9 +455,6 @@ export const HOLD_PROMPT = [
   "Recreate the ones that are still needed, the same way you set them up, then stop.",
   "Do not redo finished work, do not reply \"No response requested\", and do not summarise what happened.",
 ].join(" ");
-// The injected turn is marked isMeta in the transcript. Render it as a notice, not as a message the
-// user never typed. Matches both our prompt and the CLI's default, for transcripts written before this.
-const RESUME_PROMPT_RE = /^(The service hosting this conversation restarted|Continue from where you left off)/;
 // Who sent a turn is decided by the sender, never by matching its text (see user-rows.ts). Only the
 // browser marks a turn human; restart-wake, ct-redeploy, subscription-resume and ct-auto-update send
 // automated turns, which render as one grey line.

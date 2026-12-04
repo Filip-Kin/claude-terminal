@@ -207,6 +207,22 @@ bundle; an already-open tab or installed PWA polls `/app/api/version` every 60s 
 toast (which clears Cache Storage and reloads — it does not touch the shared push service worker).
 This is FTA-Buddy's version-poll + reload-toast pattern, without its cache-first shell precache.
 
+### Wrapped (`/app?wrapped=1`, drawer item "Wrapped <year>")
+
+A Stories-style yearly recap. `GET /app/api/wrapped?year=` returns the cached result, or starts
+`wrapped-scan.ts` as a detached, niced process (single-flight, re-run when the result is over 24 h
+old in the current year; `POST /app/api/wrapped/scan` forces one). The scanner reads this install's
+own transcripts (file list from `transcripts.ts`), `history.jsonl` and `usage.db` (read only). Output and a per-file cache
+go to `wrappedDir`, else the directory of `db`, else `stateDir`, else `~/.claude`. Config keys:
+`timezone` (IANA, default the box's), `wrappedDir`. A slide whose data is missing
+is skipped. The share card is drawn from the `share` block only: no prompts, no project names.
+Only human sessions count: a prompt is a row `user-rows.ts` calls the user's that also carries proof of a person
+(a human stamp, the app's turn context, or the terminal entrypoint); sessions with none, subagents of such
+sessions, `historyHide` cwds and `claude-spawn` briefs are left out of every number. Tokens come from those
+transcripts; `usage.db` fills only the days before the first transcript. From Dec 1 to Jan 31 (January shows the
+previous year) `GET /app/api/wrapped/prompt` says whether to offer Wrapped and `POST /app/api/wrapped/seen`
+records `opened` or `dismissed` in `wrapped-<user>-<year>.seen.json`.
+
 ### Hands-free voice mode
 
 The chat app has an optional phone-call-style voice mode: talk to Claude and it talks back,
