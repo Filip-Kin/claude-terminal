@@ -5,18 +5,18 @@
 // (a base64 screenshot in a tool result) is never held whole: only its first 256 and last 1024 bytes
 // are kept, which is enough to tell user from assistant and to read the trailing timestamp.
 import { openSync, readSync, closeSync } from "node:fs";
-import { basename } from "node:path";
+import { basename, dirname } from "node:path";
 import { classifyUserRow, HIDDEN_STRIP, RESUME_PROMPT_RE, skillLoadName, textOfContent, type RowState } from "./user-rows.ts";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import {
   addActivity, categorize, cleanPrompt, emptyReceipts, tzFor, projectName, scorePrompt, isSubstantive, type Tz, wordCount, type Receipts,
 } from "./wrapped-stats.ts";
 
-export const SCAN_VERSION = 7;
+export const SCAN_VERSION = 8;
 const CHUNK = 1 << 22;
 const BIG_LINE = 3 << 20;
 
-export interface DayAgg { p: number; w: number; m: number; t: number; pj: Record<string, number> }
+export interface DayAgg { p: number; w: number; m: number; t: number; o: number } // t: every token read or written, o: output tokens
 export interface ModelAgg { msgs: number; input: number; output: number; cacheRead: number; cacheWrite: number }
 export type LimitKind = "session" | "weekly" | "model" | "spend";
 // one usage-limit line: when, which limit, whether a turn was running, the reset time as written, the prompt it cut off
@@ -78,6 +78,10 @@ export interface FilePartial {
   rep: Record<string, number>; // short normalised prompts and how often each was typed
   category: string | null; // genre of the session, from its first prompts
   sessionPrompts: number;
+  cwd: string | null; // the folder the session started in (says little: see wrapped-projects.ts)
+  pts: number[]; // times of the typed prompts, in order: the turn boundaries
+  dirs: string[]; // absolute paths the tool calls touched, deduplicated
+  touch: number[]; // flat [second, dir index, weight, ...]: same dir within a minute is merged; Edit/Write weigh 3, the rest 1
   limits: LimitHit[];
 }
 
@@ -114,8 +118,9 @@ export function recordPrompt(P: FilePartial, tz: Tz, ts: number, dk: string, pro
   const lp = tz.parts(ts);
   P.hours[lp.h]++;
   P.weekdays[lp.dow]++;
-  const d = (P.days[dk] ||= { p: 0, w: 0, m: 0, t: 0, pj: {} });
-  d.p++; d.w += words; inc(d.pj, pr);
+  const d = (P.days[dk] ||= { p: 0, w: 0, m: 0, t: 0, o: 0 });
+  d.p++; d.w += words;
+  P.pts.push(ts);
   scorePrompt(P.receipts, prompt);
   if (g.n < 3) { g.text += " " + prompt.slice(0, 1500); g.n++; }
   const one = prompt.replace(/\s+/g, " ").trim();
@@ -131,7 +136,7 @@ export function newPartial(sid: string, sub: boolean): FilePartial {
     hours: new Array<number>(24).fill(0), weekdays: new Array<number>(7).fill(0), prompts: 0, words: 0, receipts: emptyReceipts(),
     interrupts: 0, absolutelyRight: 0, claudeWords: 0, models: {}, tools: {}, skills: {}, slash: {}, mcp: {}, agents: {}, langs: {},
     gitCommits: 0, gitPushes: 0, webSearches: 0, webFetches: 0, linesWritten: 0, firstPrompt: null, longest: null, shortest: null,
-    rep: {}, category: null, sessionPrompts: 0, limits: [],
+    rep: {}, category: null, sessionPrompts: 0, cwd: null, pts: [], dirs: [], touch: [], limits: [],
   };
 }
 
@@ -158,7 +163,7 @@ export function scanFile(file: string, year: number, tzName: string, hide: strin
   let afterFresh = false; // the previous entry is the person's own fresh prompt
   let lastPrompt: string | null = null;
   const g = { text: "", n: 0 };
-  const day = (k: string): DayAgg => (P.days[k] ||= { p: 0, w: 0, m: 0, t: 0, pj: {} });
+  const day = (k: string): DayAgg => (P.days[k] ||= { p: 0, w: 0, m: 0, t: 0, o: 0 });
   const projDir = (file.split("/projects/")[1] || "").split("/")[0];
   const projNow = () => P.project || projectName(cwd, projDir);
 
@@ -170,6 +175,25 @@ export function scanFile(file: string, year: number, tzName: string, hide: strin
     lastTs = addActivity(P.iv, lastTs, ts);
     return tz.dayKey(ts);
   };
+
+  // Paths a tool call touched, for the project of the turn (wrapped-projects.ts maps them at merge time).
+  const HOME = process.env.HOME || "";
+  const SKIP = ["/tmp", "/dev", "/proc", "/sys", "/usr", "/bin", "/sbin", "/lib", "/etc", "/run", "/snap", HOME + "/.claude"];
+  const dirIdx = new Map<string, number>();
+  const touchPath = (ts: number, path: string, w: number) => {
+    let p = path.startsWith("~/") ? HOME + path.slice(1) : path;
+    if (!p.startsWith("/") || p.startsWith("//") || p.length < 4 || p.includes("/node_modules")) return;
+    if (SKIP.some((x) => p === x || p.startsWith(x + "/"))) return;
+    p = p.replace(/[,.:;]+$/, "");
+    let idx = dirIdx.get(p);
+    if (idx === undefined) { if (P.dirs.length >= 600) return; idx = P.dirs.length; P.dirs.push(p); dirIdx.set(p, idx); }
+    const t = Math.floor(ts / 1000);
+    const n = P.touch.length;
+    if (n >= 3 && P.touch[n - 2] === idx && t - P.touch[n - 3] <= 60) P.touch[n - 1] += w;
+    else if (n < 90000) P.touch.push(t, idx, w);
+  };
+  const fileDir = (fp: string) => dirname(fp);
+  const BASH_PATH = /(?:^|[\s"'=(`])(~?\/[^\s"'`;|&<>()$*?{}\\]{2,})/g;
 
   const handleBig = (head: Buffer, tail: Buffer) => {
     const t = tail.toString("latin1");
@@ -236,6 +260,7 @@ export function scanFile(file: string, year: number, tzName: string, hide: strin
       // Tokens: every line with usage, no dedupe, so the totals match what collector.ts puts in usage.db.
       const input = u.input_tokens || 0, output = u.output_tokens || 0, cr = u.cache_read_input_tokens || 0, cw = u.cache_creation_input_tokens || 0;
       day(dk).t += input + output + cr + cw;
+      day(dk).o += output;
       if (model && model !== "<synthetic>") {
         const id = m.id || o.uuid || "";
         const mm = (P.models[model] ||= { msgs: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
@@ -265,6 +290,19 @@ export function scanFile(file: string, year: number, tzName: string, hide: strin
             if (/\bgit\b[^\n]*\bpush\b/.test(inp.command)) P.gitPushes++;
           }
           const fp = [inp.file_path, inp.notebook_path, inp.path].find((x): x is string => typeof x === "string");
+          if (fp) {
+            if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(name)) touchPath(ts, fileDir(fp), 3);
+            else if (name === "Read") touchPath(ts, fileDir(fp), 1);
+            else if (name === "Grep" || name === "Glob") touchPath(ts, fp, 1);
+          }
+          if (name === "Bash" && typeof inp.command === "string") {
+            let n = 0;
+            for (const m of inp.command.matchAll(BASH_PATH)) {
+              const last = m[1].split("/").pop() || "";
+              touchPath(ts, last.includes(".") ? fileDir(m[1]) : m[1], 1);
+              if (++n >= 6) break;
+            }
+          }
           if (fp && /^(Edit|Write|MultiEdit|NotebookEdit|Read)$/.test(name)) {
             const base = (fp.split("/").pop() || "").toLowerCase();
             const ext = base === "dockerfile" ? "dockerfile" : base.includes(".") ? base.split(".").pop() || "" : "";
@@ -360,6 +398,8 @@ export function scanFile(file: string, year: number, tzName: string, hide: strin
   }
 
   P.project = projNow();
+  P.cwd = cwd;
+  if (!P.human && !sub) { P.touch = []; P.dirs = []; P.pts = []; } // an automated session: nothing here is used
   if (cwd && hide.some((h) => cwd!.startsWith(h))) P.human = false; // automation cwd: like the app's history list, not a person's session
   if (!P.human || sub) P.iv = [];
   if (P.human) P.category = categorize(g.text);

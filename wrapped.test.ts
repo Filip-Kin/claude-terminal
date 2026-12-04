@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
 import {
-  addActivity, axesOf, categorize, cleanPrompt, costOf, GAP_CAP_MS, longestStreak, makeTz, mergeIntervals, isSubstantive, personality, splitLocal, totalMs,
+  addActivity, axesOf, categorize, cleanPrompt, costOf, GAP_CAP_MS, longestStreak, makeTz, mergeIntervals, isSubstantive, optionsFor, personality, splitLocal, totalMs,
 } from "./wrapped-stats.ts";
 import { buildWrapped } from "./wrapped-build.ts";
 import { newPartial, recordPrompt, scanFile, limitKind, resetText } from "./wrapped-worker.ts";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { wrappedApi, wrappedFiles, wrappedSeason } from "./wrapped.ts";
+import { makeRootResolver, turnMs, turnProjects } from "./wrapped-projects.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -155,7 +156,7 @@ test("buildWrapped: with no usage db, tokens and cost come from the transcripts"
   const P = newPartial("s1", false);
   const ts = Date.UTC(2026, 10, 2, 15, 0);
   P.first = ts; P.last = ts; P.human = true;
-  P.days[NY.dayKey(ts)] = { p: 0, w: 0, m: 1, t: 1500, pj: {} };
+  P.days[NY.dayKey(ts)] = { p: 0, w: 0, m: 1, t: 1500, o: 0 };
   P.models["claude-sonnet-5-5"] = { msgs: 1, input: 500, output: 500, cacheRead: 500, cacheWrite: 0 };
   const d = buildWrapped({ user: "u", year: 2026, tz: NY, now: 0, scanMs: 0, partials: [P], history: [], historyCount: 0, usage: null });
   expect(d.tokens?.total).toBe(1500);
@@ -376,7 +377,7 @@ test("the model ranking and share card follow main sessions; subagents that out-
 });
 test("tokens come from human transcripts; usage.db fills only the days before the first transcript", () => {
   const real = scanFixture("a3", stampedRows)!;
-  real.days = { "2026-06-10": { p: 2, w: 0, m: 3, t: 4500, pj: {} } };
+  real.days = { "2026-06-10": { p: 2, w: 0, m: 3, t: 4500, o: 0 } };
   const hourly = [
     { hour: "2026-05-30T12", total: 700_000, output: 5 }, // before the first transcript: usage fills in
     { hour: "2026-06-10T12", total: 9_000_000, output: 9 }, // transcript day: automation tokens, ignored
@@ -431,5 +432,111 @@ test("seen state: the prompt endpoint reads it, the seen endpoint writes it, per
   writeFileSync(wrappedFiles(dir, "u", 2026).json, JSON.stringify({ year: 2026, thin: true }));
   expect(get(dec)).toMatchObject({ ready: true, thin: true });
   rmSync(dir, { recursive: true, force: true });
+});
+// #endregion
+
+// #region hours quiz ranges
+test("optionsFor: one containing range, the value in the 2nd or 3rd, edges close to it", () => {
+  const reals: number[] = [];
+  for (let i = 2; i <= 20000; i++) reals.push(i);
+  for (let i = 0; i < 5000; i++) reals.push(2 + ((i * 7919) % 19998) + (i % 10) / 10); // fractional hours
+  for (const r of reals) {
+    const o = optionsFor(r);
+    const hits = o.map((x, i) => (r >= x.lo && r < x.hi ? i : -1)).filter((i) => i >= 0);
+    expect(hits.length).toBe(1);
+    expect([1, 2]).toContain(hits[0]);
+    const e = [o[0].hi, o[1].hi, o[2].hi];
+    expect(e[0] < e[1] && e[1] < e[2]).toBe(true);
+    expect(e[2]).toBeLessThanOrEqual(1.7 * r);
+    if (r >= 20) expect(e[0]).toBeGreaterThanOrEqual(0.5 * r);
+    expect(e[0]).toBeGreaterThanOrEqual(1);
+  }
+  expect(optionsFor(669).map((x) => x.label)).toEqual(["Under 500", "500 to 700", "700 to 900", "Over 900"]);
+  expect(optionsFor(5000).map((x) => x.label)).toEqual(["Under 4,000", "4,000 to 5,500", "5,500 to 7,000", "Over 7,000"]);
+  expect(optionsFor(optionsFor(40)[1].lo + 1)).toBeDefined();
+  expect(JSON.stringify(optionsFor(669))).toBe(JSON.stringify(optionsFor(669))); // a replay shows the same question
+});
+// #endregion
+
+// #region projects by turn
+const fakeFs = (files: Record<string, string | null>) => ({ exists: (p: string) => p in files, isFile: (p: string) => typeof files[p] === "string", read: (p: string) => files[p] ?? "" });
+const FS = fakeFs({
+  "/w/repoA/.git": null, "/w/repoB/.git": null, "/w/repoB/.git/worktrees/wt1": null,
+  "/w/repoB-wt/.git": "gitdir: /w/repoB/.git/worktrees/wt1\n", "/h/.git": null,
+});
+const rootOf = makeRootResolver("/h", FS);
+test("rootOf: nearest .git, worktree to its main repo, Projects folder, and what is never a project", () => {
+  expect(rootOf("/w/repoA/src/deep/x.ts")).toBe("repoA");
+  expect(rootOf("/w/repoA/does/not/exist")).toBe("repoA"); // a missing path walks up
+  expect(rootOf("/w/repoB-wt/src")).toBe("repoB"); // a git worktree counts as its main repo
+  expect(rootOf("/files/Projects/loose/a/b.md")).toBe("loose"); // no .git: the folder under Projects
+  expect(rootOf("/h")).toBeNull(); // the home directory, even with a .git in it
+  expect(rootOf("/h/notes.md")).toBeNull();
+  expect(rootOf("/h/.claude/projects/x/memory/m.md")).toBeNull();
+  expect(rootOf("/tmp/x/Projects/p/a")).toBeNull();
+  expect(rootOf("/w/repoA/node_modules/pkg/i.js")).toBeNull();
+  expect(rootOf("/nowhere/at/all")).toBeNull();
+});
+test("turnProjects: touches decide, no-tool turns inherit, leading turns look ahead 3, then the start folder", () => {
+  const ev = (ts: number, dir: string, w: number) => ({ ts, dir, w });
+  const pts = [100, 200, 300, 400, 500];
+  const p = turnProjects(pts, [ev(110, "/w/repoA/src", 3), ev(210, "/w/repoB-wt/x", 3), ev(215, "/w/repoA", 1), ev(310, "/h/.claude/memory", 3), ev(510, "/w/repoA", 1)], rootOf, null);
+  expect(p).toEqual(["repoA", "repoB", "repoB", "repoB", "repoA"]); // t1: repoB 3 beats repoA 1; t2 memory edit is no project; t3 no tools
+  expect(turnProjects([1, 2, 3, 4], [ev(3, "/w/repoA", 1)], rootOf, null)).toEqual(["repoA", "repoA", "repoA", "repoA"]); // leading turns within 3
+  expect(turnProjects([1, 2, 3, 4, 5], [ev(5, "/w/repoA", 1)], rootOf, null)).toEqual([null, "repoA", "repoA", "repoA", "repoA"]); // turn 1 is 4 turns before
+  expect(turnProjects([1, 2], [], rootOf, "repoA")).toEqual(["repoA", "repoA"]); // the start folder is a project
+  expect(turnProjects([1, 2], [], rootOf, null)).toEqual([null, null]);
+});
+test("turnMs splits a session's active time across its turns", () => {
+  expect(turnMs([0, 50, 120, 130], [10, 100])).toEqual([50 + 0, 10]); // [0,50) before turn 2's start at 100 is turn 1's (it also owns the time before it)
+  expect(turnMs([90, 110], [10, 100])).toEqual([10, 10]);
+});
+test("a chat started in the home folder is split across the repos it worked on; sums stay whole", () => {
+  const H = process.env.HOME || "/home/x";
+  const tool = (ms: number, name: string, input: Record<string, unknown>) => aRow(ms, { message: { id: "t" + ms, model: "claude-opus-5-5", role: "assistant", content: [{ type: "tool_use", name, input }], usage: { input_tokens: 10, output_tokens: 100, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } });
+  const hu = (ms: number, text: string) => uRow(ms, text, { origin: { kind: "human" }, entrypoint: "sdk-ts", cwd: H });
+  const M = 60_000;
+  const P = scanFixture("proj", [
+    hu(T0, "work on repo A and change the header component"), tool(T0 + M, "Edit", { file_path: "/w/repoA/src/a.ts", new_string: "x" }),
+    hu(T0 + 5 * M, "now the worktree of repo B please do the same thing"), tool(T0 + 6 * M, "Write", { file_path: "/w/repoB-wt/b.ts", content: "x" }),
+    hu(T0 + 10 * M, "remember this in memory for next time and keep going"), tool(T0 + 11 * M, "Write", { file_path: H + "/.claude/projects/x/memory/m.md", content: "x" }),
+    hu(T0 + 15 * M, "what do you think about it all so far then"),
+    hu(T0 + 20 * M, "go back and run the tests in repo A"), tool(T0 + 21 * M, "Bash", { command: "cd /w/repoA && bun test" }),
+  ])!;
+  expect(P.pts.length).toBe(5);
+  expect(P.dirs).toContain("/w/repoA/src");
+  expect(P.dirs.some((d) => d.includes("/.claude"))).toBe(false); // memory edits are not recorded
+  const lone = scanFixture("lone", [hu(T0, "just talking about nothing in particular here today"), aRow(T0 + M, { message: { id: "z", model: "claude-opus-5-5", role: "assistant", content: [{ type: "text", text: "ok" }], usage: { input_tokens: 1, output_tokens: 1 } } })])!;
+  const d = buildWrapped({ user: "u", year: 2026, tz: NY, now: 0, scanMs: 0, partials: [P, lone], history: [], historyCount: 0, usage: null, rootOf });
+  const byName = Object.fromEntries(d.projects.map((p) => [p.name, p.prompts]));
+  expect(byName).toEqual({ repoA: 2, repoB: 3 });
+  expect(d.projectsOutside.prompts).toBe(1);
+  expect(d.projects.reduce((s, p) => s + p.prompts, 0) + d.projectsMore.prompts + d.projectsOutside.prompts).toBe(d.prompts!.count);
+  const hrs = d.projects.reduce((s, p) => s + p.hours, 0) + d.projectsMore.hours + d.projectsOutside.hours;
+  expect(hrs).toBeCloseTo(d.active!.hours, 6);
+  expect(d.firstPrompt?.project).toBe("repoA");
+  expect(d.biggestDay?.project).toBe("repoB");
+  expect(JSON.stringify(d.share)).not.toContain("repo");
+});
+test("history.jsonl prompts use their folder: a repo counts, the home folder is outside", () => {
+  const mk = (sid: string, cwd: string) => { const P = newPartial(sid, false); P.cwd = cwd; const g = { text: "", n: 0 }; recordPrompt(P, NY, T0, NY.dayKey(T0), "please help me with the build of this thing now", "x", g); P.first = T0; P.last = T0; return P; };
+  const d = buildWrapped({ user: "u", year: 2026, tz: NY, now: 0, scanMs: 0, partials: [], history: [mk("h1", "/w/repoA"), mk("h2", "/h")], historyCount: 2, usage: null, rootOf });
+  expect(d.projects).toEqual([{ name: "repoA", prompts: 1, hours: 0 }]);
+  expect(d.projectsOutside.prompts).toBe(1);
+});
+// #endregion
+
+// #region biggest day by output
+test("the biggest day is the one with the most output tokens, not the most prompts", () => {
+  const P = newPartial("s1", false);
+  P.human = true; P.first = Date.UTC(2026, 5, 1, 12); P.last = Date.UTC(2026, 5, 2, 12);
+  P.days["2026-06-01"] = { p: 50, w: 100, m: 0, t: 9_000_000, o: 10_000 }; // many prompts, little output
+  P.days["2026-06-02"] = { p: 5, w: 10, m: 0, t: 2_000_000, o: 900_000 }; // few prompts, a lot of output
+  const sub = newPartial("s1sub", true); sub.sub = true; sub.parent = "s1";
+  sub.days["2026-06-02"] = { p: 0, w: 0, m: 0, t: 1_000_000, o: 100_000 }; // its subagent adds to that day
+  const auto = newPartial("auto", false); // automation: no human prompt, never counts
+  auto.days["2026-06-03"] = { p: 0, w: 0, m: 0, t: 99_000_000, o: 50_000_000 };
+  const d = buildWrapped({ user: "u", year: 2026, tz: NY, now: 0, scanMs: 0, partials: [P, sub, auto], history: [], historyCount: 0, usage: null, rootOf });
+  expect(d.biggestDay).toMatchObject({ date: "2026-06-02", outputTokens: 1_000_000, tokens: 3_000_000, prompts: 5 });
 });
 // #endregion

@@ -4,6 +4,7 @@
 // Rule for every block: when the data cannot support it, leave it null or empty. The UI skips a slide
 // whose block is missing or too thin. Nothing is invented.
 import type { FilePartial } from "./wrapped-worker.ts";
+import { turnMs, turnProjects, type TouchEvent } from "./wrapped-projects.ts";
 import {
   axesOf, costOf, emptyReceipts, longestStreak, median, mergeIntervals, personality, PRICE_SOURCE, splitLocal, totalMs, type Archetype, type Axes, type Receipts, type Tz,
 } from "./wrapped-stats.ts";
@@ -24,6 +25,7 @@ export interface BuildInput {
   history: FilePartial[]; // history.jsonl sessions that have no transcript
   historyCount: number;
   usage: UsageInput | null;
+  rootOf?: (path: string) => string | null; // path to project name (wrapped-projects.ts); without it no turn has a project
 }
 export interface Slice { name: string; value: number; share: number }
 export interface WrappedData {
@@ -49,7 +51,7 @@ export interface WrappedData {
     cutOff: { date: string; text: string } | null; // story only, never in share
   } | null;
   thin: boolean; // too little to tell a story: under 20 prompts, or fewer than 5 kinds of data. The prompt to open Wrapped is not shown.
-  firstPrompt: { ts: number; date: string; text: string; project: string } | null;
+  firstPrompt: { ts: number; date: string; text: string; project: string | null } | null;
   active: {
     hours: number; // hours with Claude (see wrapped-stats.ts definition)
     definition: string;
@@ -60,11 +62,16 @@ export interface WrappedData {
     streak: { length: number; start: string | null; end: string | null };
     bestMonth: number | null;
   } | null;
-  sessions: { count: number; medianMin: number; longest: { project: string; date: string; activeMin: number; prompts: number } | null } | null;
-  biggestDay: { date: string; prompts: number; tokens: number; minutes: number; project: string | null } | null;
+  sessions: { count: number; medianMin: number; longest: { project: string | null; date: string; activeMin: number; prompts: number } | null } | null;
+  // The day with the most output tokens from human sessions and their subagents (transcript days only)
+  biggestDay: { date: string; outputTokens: number; tokens: number; prompts: number; minutes: number; project: string | null } | null;
   // list: main sessions only (the model the person chose); subagents: set when they produced over 10% of all output
   models: { basis: "output tokens" | "messages"; list: { id: string; name: string; value: number; share: number }[]; from: string; subagents: { share: number; id: string; name: string } | null } | null;
+  // Real projects only, by what each turn touched (wrapped-projects.ts). Prompts and hours that belong to no project are
+  // in outside; `more` is everything below the list. projects + more + outside = all prompts, and all hours.
   projects: { name: string; prompts: number; hours: number }[];
+  projectsMore: { count: number; prompts: number; hours: number };
+  projectsOutside: { prompts: number; hours: number };
   genres: Slice[];
   skills: { name: string; count: number }[];
   slash: { name: string; count: number }[];
@@ -133,6 +140,7 @@ export function buildWrapped(inp: BuildInput): WrappedData {
   const weekdays = new Array<number>(7).fill(0);
   const rep: Record<string, number> = {};
   let firstPrompt: FilePartial["firstPrompt"] = null;
+  let firstSid = "";
   let longest: FilePartial["longest"] = null;
   let shortest: FilePartial["shortest"] = null;
   for (const p of humanSessions) {
@@ -141,7 +149,7 @@ export function buildWrapped(inp: BuildInput): WrappedData {
     for (let i = 0; i < 24; i++) hours[i] += p.hours[i];
     for (let i = 0; i < 7; i++) weekdays[i] += p.weekdays[i];
     addTo(rep, p.rep);
-    if (p.firstPrompt && (!firstPrompt || p.firstPrompt.ts < firstPrompt.ts)) firstPrompt = p.firstPrompt;
+    if (p.firstPrompt && (!firstPrompt || p.firstPrompt.ts < firstPrompt.ts)) { firstPrompt = p.firstPrompt; firstSid = p.sid; }
     if (p.longest && (!longest || p.longest.words > longest.words)) longest = p.longest;
     if (p.shortest && (!shortest || p.shortest.chars < shortest.chars || (p.shortest.chars === shortest.chars && p.shortest.ts < shortest.ts))) shortest = p.shortest;
   }
@@ -183,12 +191,12 @@ export function buildWrapped(inp: BuildInput): WrappedData {
   const activeMs = totalMs(union);
   const split = splitLocal(union, tz);
   const perDay: Record<string, { p: number; min: number; tokensOnly?: boolean }> = {};
-  const dayAll: Record<string, { p: number; t: number; pj: Record<string, number> }> = {};
+  const dayAll: Record<string, { p: number; t: number; o: number; pj: Record<string, number> }> = {};
   for (const p of all) {
     for (const [k, d] of Object.entries(p.days)) {
-      const a = (dayAll[k] ||= { p: 0, t: 0, pj: {} });
-      a.t += d.t;
-      if (p.human && !p.sub) { a.p += d.p; addTo(a.pj, d.pj); }
+      const a = (dayAll[k] ||= { p: 0, t: 0, o: 0, pj: {} });
+      a.t += d.t; a.o += d.o || 0;
+      if (p.human && !p.sub) a.p += d.p;
     }
   }
   for (const [k, a] of Object.entries(dayAll)) if (a.p > 0) perDay[k] = { p: a.p, min: Math.round(split.perDay[k] || 0) };
@@ -217,16 +225,49 @@ export function buildWrapped(inp: BuildInput): WrappedData {
   // #region sessions, projects, genres
   const sessionRows = humanSessions.map((p) => ({ p, min: totalMs(p.iv) / 60000 }));
   const longestSess = sessionRows.reduce<{ p: FilePartial; min: number } | null>((b, r) => (!b || r.min > b.min ? r : b), null);
-  const projPrompts: Record<string, number> = {};
-  const projMin: Record<string, number> = {};
   const genreCount: Record<string, number> = {};
-  for (const r of sessionRows) {
-    // prompts are credited to the folder they were typed in (a session can move between folders)
-    for (const d of Object.values(r.p.days)) addTo(projPrompts, d.pj);
-    projMin[r.p.project] = (projMin[r.p.project] || 0) + r.min;
-    if (r.p.category && r.p.category !== "Everything else") genreCount[r.p.category] = (genreCount[r.p.category] || 0) + 1;
+  for (const r of sessionRows) if (r.p.category && r.p.category !== "Everything else") genreCount[r.p.category] = (genreCount[r.p.category] || 0) + 1;
+
+  // A project per turn. Each human session's typed prompts are its turns; the tool-call paths of the session and of its
+  // subagents (matched by time) decide the project of each turn. history.jsonl sessions have no tool calls: their folder decides.
+  const rootOf = inp.rootOf ?? (() => null);
+  const subsOf = new Map<string, FilePartial[]>();
+  for (const p of kept) if (p.sub && p.parent) { const l = subsOf.get(p.parent) || []; l.push(p); subsOf.set(p.parent, l); }
+  const projPrompts: Record<string, number> = {}, projRawMs: Record<string, number> = {};
+  let outPrompts = 0, outRawMs = 0;
+  const turnProj = new Map<string, string | null>(); // "sid:ts" -> project, for the first prompt
+  const sessionProj = new Map<string, string | null>(); // sid -> the project with most of its prompts
+  for (const p of humanSessions) {
+    const pts = p.pts;
+    if (!pts.length) continue;
+    const events: TouchEvent[] = [];
+    for (const f of [p, ...(subsOf.get(p.sid) || [])]) {
+      for (let k = 0; k + 2 < f.touch.length; k += 3) events.push({ ts: f.touch[k] * 1000, dir: f.dirs[f.touch[k + 1]], w: f.touch[k + 2] });
+    }
+    const cwdProject = p.cwd ? rootOf(p.cwd) : null;
+    const proj = turnProjects(pts, events, rootOf, cwdProject);
+    const ms = turnMs(p.iv, pts);
+    const own: Record<string, number> = {};
+    for (let t = 0; t < pts.length; t++) {
+      const name = proj[t];
+      turnProj.set(`${p.sid}:${pts[t]}`, name);
+      if (name) {
+        projPrompts[name] = (projPrompts[name] || 0) + 1; projRawMs[name] = (projRawMs[name] || 0) + ms[t]; own[name] = (own[name] || 0) + 1;
+        const dk = isoDay(pts[t], tz);
+        if (dayAll[dk]) dayAll[dk].pj[name] = (dayAll[dk].pj[name] || 0) + 1;
+      } else { outPrompts++; outRawMs += ms[t]; }
+    }
+    sessionProj.set(p.sid, Object.entries(own).sort((a, b) => b[1] - a[1])[0]?.[0] ?? null);
   }
-  const projects = Object.entries(projPrompts).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([name, n]) => ({ name, prompts: n, hours: (projMin[name] || 0) / 60 }));
+  // hours: the turns' own active time, scaled so that sessions running side by side add up to the union total
+  const rawTotal = Object.values(projRawMs).reduce((a, b) => a + b, 0) + outRawMs;
+  const scale = rawTotal ? activeMs / rawTotal : 0;
+  const hoursOf = (ms: number) => (ms * scale) / 3_600_000;
+  const projAll = Object.entries(projPrompts).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([name, n]) => ({ name, prompts: n, hours: hoursOf(projRawMs[name] || 0) }));
+  const projects = projAll.slice(0, 10);
+  const rest = projAll.slice(10);
+  const projectsMore = { count: rest.length, prompts: rest.reduce((a, r) => a + r.prompts, 0), hours: rest.reduce((a, r) => a + r.hours, 0) };
+  const projectsOutside = { prompts: outPrompts, hours: hoursOf(outRawMs) };
   // #endregion
 
   // #region tool tallies
@@ -333,11 +374,12 @@ export function buildWrapped(inp: BuildInput): WrappedData {
   // #endregion
 
   // #region biggest day, coverage
-  const dayRows = Object.entries(dayAll).filter(([, a]) => a.p > 0).sort((a, b) => b[1].p - a[1].p || b[1].t - a[1].t);
+  // Ranked by output tokens. Only transcript days can win: usage.db days include automation and have no per-session split.
+  const dayRows = Object.entries(dayAll).filter(([, a]) => a.o > 0 && a.p > 0).sort((a, b) => b[1].o - a[1].o || b[1].p - a[1].p);
   const bd = dayRows[0];
   const biggestDay = bd ? {
-    date: bd[0], prompts: bd[1].p, tokens: bd[1].t, minutes: Math.round(split.perDay[bd[0]] || 0),
-    project: Object.entries(bd[1].pj).sort((a, b) => b[1] - a[1])[0]?.[0] ?? null,
+    date: bd[0], outputTokens: bd[1].o, tokens: bd[1].t, prompts: bd[1].p, minutes: Math.round(split.perDay[bd[0]] || 0),
+    project: Object.entries(bd[1].pj).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))[0]?.[0] ?? null,
   } : null;
   const tFirst = tFirstMs;
   const tLast = kept.reduce((m, p) => (p.last > m ? p.last : m), 0);
@@ -373,7 +415,7 @@ export function buildWrapped(inp: BuildInput): WrappedData {
     prompts: prompts ? { count: prompts, words, avgWords: words / prompts, comparison } : null,
     thin,
     limits: limitsBlock,
-    firstPrompt: firstPrompt ? { ts: firstPrompt.ts, date: isoDay(firstPrompt.ts, tz), text: firstPrompt.text, project: firstPrompt.project } : null,
+    firstPrompt: firstPrompt ? { ts: firstPrompt.ts, date: isoDay(firstPrompt.ts, tz), text: firstPrompt.text, project: turnProj.get(`${firstSid}:${firstPrompt.ts}`) ?? null } : null,
     active: activeKeys.length ? {
       hours: hoursWith,
       definition: "Time between messages in a session, each gap counted up to 10 minutes; overlapping sessions counted once.",
@@ -381,9 +423,9 @@ export function buildWrapped(inp: BuildInput): WrappedData {
     } : null,
     sessions: humanSessions.length ? {
       count: humanSessions.length, medianMin: medMin,
-      longest: longestSess ? { project: longestSess.p.project, date: isoDay(longestSess.p.first, tz), activeMin: Math.round(longestSess.min), prompts: longestSess.p.prompts } : null,
+      longest: longestSess ? { project: sessionProj.get(longestSess.p.sid) ?? null, date: isoDay(longestSess.p.first, tz), activeMin: Math.round(longestSess.min), prompts: longestSess.p.prompts } : null,
     } : null,
-    biggestDay, models: modelsBlock, projects, genres: slices(genreCount, 6),
+    biggestDay, models: modelsBlock, projects, projectsMore, projectsOutside, genres: slices(genreCount, 6),
     skills: top(skills, 8), slash: top(slash, 6), tools: top(tools, 8), mcp: top(mcp, 6),
     agents: { total: agentTotal, types: top(agents, 5) }, langs: slices(langs, 6), extras,
     clock: prompts ? { prompts: hours, minutes: split.perHour.map((m) => m / 60), peak, label: clockLabel, nightShare, earlyShare, weekdays, busiestWeekday } : null,

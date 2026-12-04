@@ -16,6 +16,7 @@ import { userTranscripts, type CollectorConfig } from "./transcripts.ts";
 import { buildWrapped, type UsageInput } from "./wrapped-build.ts";
 import { BUILTIN, FS_ROOTS, newPartial, recordPrompt, SCAN_VERSION, type FilePartial } from "./wrapped-worker.ts";
 import { addActivity, categorize, cleanPrompt, projectName, tzFor } from "./wrapped-stats.ts";
+import { makeRootResolver } from "./wrapped-projects.ts";
 import { wrappedDir, wrappedFiles, currentYear, type WrappedCfg, type WrappedProgress } from "./wrapped.ts";
 
 export type ScanOutput = ReturnType<typeof buildWrapped>;
@@ -176,7 +177,7 @@ function readHistory(transcriptSessions: Set<string>): { sessions: FilePartial[]
     text = text.replace(/\[Image #\d+\]/g, "").trim();
     if (!text) continue;
     let P = bySession.get(sid);
-    if (!P) { P = newPartial(sid, false); P.project = projectName(o.project); bySession.set(sid, P); gen.set(sid, { text: "", n: 0 }); }
+    if (!P) { P = newPartial(sid, false); P.project = projectName(o.project); P.cwd = o.project || null; bySession.set(sid, P); gen.set(sid, { text: "", n: 0 }); }
     const dk = tz.dayKey(ts);
     if (!P.first || ts < P.first) P.first = ts;
     if (ts > P.last) P.last = ts;
@@ -217,7 +218,7 @@ try {
   const h = readHistory(new Set(partials.filter((p) => !p.sub).map((p) => p.sid)));
   try { atomicWrite(F.cache, JSON.stringify(cache)); } catch (e) { console.error("[wrapped-scan] cache write failed:", e); }
   const data = buildWrapped({
-    user, year, tz, now: Date.now(), scanMs: Date.now() - t0, partials, history: h.sessions, historyCount: h.count, usage: readUsage(),
+    user, year, tz, now: Date.now(), scanMs: Date.now() - t0, partials, history: h.sessions, historyCount: h.count, usage: readUsage(), rootOf: makeRootResolver(),
   });
   void files;
   atomicWrite(F.json, JSON.stringify(data));

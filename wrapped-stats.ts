@@ -327,3 +327,31 @@ export function median(xs: number[]): number {
   const m = s.length >> 1;
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 }
+
+// #region guess quiz ranges
+// Four ranges for "how many hours": Under A, A to B, B to C, Over C. The real value sits in the second or the third, which of
+// the two is fixed by the value itself (a replay shows the same question). Edges are round numbers at the value's scale,
+// close to it (the example 669 gives 500, 700, 900 or 400, 600, 800).
+export interface RangeOption { label: string; lo: number; hi: number }
+const STEPS = [1, 2, 5];
+function niceStep(real: number): number {
+  const target = Math.max(1, real / 6);
+  let best = 1;
+  for (let mag = 1; mag <= 1e9; mag *= 10) for (const m of STEPS) { const s = m * mag; if (s <= target) best = s; }
+  return best;
+}
+const fnv = (s: string) => { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; };
+export function optionsFor(real: number): RangeOption[] {
+  const k = 1 + (fnv(String(Math.round(real))) % 2); // index of the range holding the real value: 1 or 2
+  const mult = k === 1 ? [0.8, 1.1, 1.4] : [0.6, 0.9, 1.2];
+  const step = niceStep(real);
+  const e = mult.map((m) => Math.max(1, Math.round((real * m) / step) * step));
+  while (e[k - 1] > real) e[k - 1] -= step; // the edge below the value is at or under it
+  while (e[k] <= real) e[k] += step; // the edge above it is over it
+  if (e[0] < 1) e[0] = 1;
+  for (let i = 1; i < 3; i++) if (e[i] <= e[i - 1]) e[i] = e[i - 1] + step;
+  const f = (n: number) => Math.round(n).toLocaleString("en-US");
+  const rs = [{ lo: 0, hi: e[0] }, { lo: e[0], hi: e[1] }, { lo: e[1], hi: e[2] }, { lo: e[2], hi: Infinity }];
+  return rs.map((r) => ({ ...r, label: r.hi === Infinity ? `Over ${f(r.lo)}` : r.lo === 0 ? `Under ${f(r.hi)}` : `${f(r.lo)} to ${f(r.hi)}` }));
+}
+// #endregion

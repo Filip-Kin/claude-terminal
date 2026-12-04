@@ -6,7 +6,7 @@
 // sideways = next or back, swipe down or X = close. Keys: arrows, Space, M, Esc.
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { WrappedData } from "../wrapped-build";
-import { AXIS_CUT } from "../wrapped-stats";
+import { AXIS_CUT, optionsFor } from "../wrapped-stats";
 import { CARD_THEMES, Soundtrack, canvasBlob, confetti, renderCard } from "./wrapped-fx";
 
 // #region data loading
@@ -68,12 +68,6 @@ const bigUnit = (n: number) => (n >= 1e9 ? "billion" : n >= 1e6 ? "million" : ""
 const clamp = (x: number, a = 0, b = 1) => Math.max(a, Math.min(b, x));
 const hash = (s: string) => { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; };
 const projLabel = (p: string) => (p === "Home" ? "Home folder" : p);
-const niceRound = (x: number): number => {
-  if (x < 20) return Math.max(1, Math.round(x));
-  const mag = Math.pow(10, Math.floor(Math.log10(x)) - 1);
-  const step = x < 100 ? 5 : mag * 5;
-  return Math.max(1, Math.round(x / step) * step);
-};
 function usePrefersReduced(): boolean {
   const [r, setR] = useState(() => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches);
   useEffect(() => {
@@ -224,7 +218,7 @@ function FirstPrompt() {
       <R d={0} className="wr-kicker">Where it started</R>
       <R d={1} className="wr-h2">Your first real prompt</R>
       <div className="wr-term">
-        <div className="wr-term-bar"><i /><i /><i /><span>{day(f.date)} · {clock24(f.ts, data.tz)} · {projLabel(f.project)}</span></div>
+        <div className="wr-term-bar"><i /><i /><i /><span>{day(f.date)} · {clock24(f.ts, data.tz)}{f.project ? " · " + projLabel(f.project) : ""}</span></div>
         <div className="wr-term-body"><span className="wr-prompt-sign">&gt; </span><Typer text={f.text} onDone={onDone} /></div>
       </div>
       <div className={"wr-after" + (typed ? " on" : "")}>
@@ -233,21 +227,6 @@ function FirstPrompt() {
       <Since iso={data.coverage.history?.from ?? data.coverage.transcripts?.from} />
     </div>
   );
-}
-
-// Four ranges, exactly one contains the real value. Which one is fixed by the value itself, so a replay
-// shows the same question.
-export function optionsFor(real: number): { label: string; lo: number; hi: number }[] {
-  const k = hash(String(Math.round(real))) % 4; // index of the range holding the real value
-  const mult = [[1.4, 2.2, 3.5], [0.55, 1.5, 2.4], [0.3, 0.6, 1.5], [0.2, 0.4, 0.8]][k];
-  const e = mult.map((m) => niceRound(real * m));
-  // rounding may push the real value out of its range: pull the edges back around it
-  if (k >= 1) e[k - 1] = Math.min(e[k - 1], Math.floor(real));
-  if (k <= 2) e[k] = Math.max(e[k], Math.floor(real) + 1);
-  for (let i = 1; i < 3; i++) if (e[i] <= e[i - 1]) e[i] = e[i - 1] + Math.max(1, Math.round(e[i - 1] * 0.25));
-  if (k >= 1 && e[k - 1] <= 0) e[k - 1] = 1;
-  const rs = [{ lo: 0, hi: e[0] }, { lo: e[0], hi: e[1] }, { lo: e[1], hi: e[2] }, { lo: e[2], hi: Infinity }];
-  return rs.map((r) => ({ ...r, label: r.hi === Infinity ? `Over ${fmt(r.lo)}` : r.lo === 0 ? `Under ${fmt(r.hi)}` : `${fmt(r.lo)} to ${fmt(r.hi)}` }));
 }
 
 function QuizHours() {
@@ -405,11 +384,13 @@ function ModelGuess() {
 function Projects() {
   const { data } = useStory();
   const rows = data.projects.slice(0, 6);
+  const out = data.projectsOutside;
   return (
     <div className="wr-col">
       <R d={0} className="wr-kicker">Home base</R>
       <R d={1} className="wr-h1">Where you spent it</R>
       <Bars rows={rows.map((p) => ({ name: projLabel(p.name), v: p.prompts, sub: `${fmt(p.prompts)} prompts` + (p.hours >= 1 ? ` · ${p.hours.toFixed(0)} h` : "") }))} />
+      {out.prompts > 0 && <R d={9} className="wr-note"><span style={{ opacity: 0.6 }}>Outside a project · {fmt(out.prompts)} prompts</span></R>}
       <Since iso={data.coverage.history?.from ?? data.coverage.transcripts?.from} />
     </div>
   );
@@ -422,13 +403,14 @@ function BiggestDay() {
     <div className="wr-col">
       <R d={0} className="wr-kicker">Your biggest day</R>
       <R d={1} className="wr-h1">{longDay(b.date)}</R>
-      <R d={2}><div className="wr-mega"><Num to={b.prompts} dur={1500} delay={500} /></div></R>
-      <R d={3} className="wr-h2">prompts in one day</R>
+      <R d={2}><div className="wr-mega"><Num to={b.outputTokens} dur={1800} delay={500} f={(n) => big(n)} /></div></R>
+      <R d={3} className="wr-h2">{bigUnit(b.outputTokens) ? bigUnit(b.outputTokens) + " " : ""}tokens written in one day</R>
       <div className="wr-chips">
-        {b.minutes >= 30 && <R d={5} className="wr-chip">{(b.minutes / 60).toFixed(1)} hours with Claude</R>}
-        {b.tokens > 0 && <R d={6} className="wr-chip">{big(b.tokens)} {bigUnit(b.tokens)} tokens</R>}
+        <R d={5} className="wr-chip">{fmt(b.prompts)} prompts</R>
+        {b.minutes >= 30 && <R d={6} className="wr-chip">{(b.minutes / 60).toFixed(1)} hours with Claude</R>}
         {b.project && <R d={7} className="wr-chip">Mostly in {projLabel(b.project)}</R>}
       </div>
+      <Since iso={data.coverage.transcripts?.from} />
     </div>
   );
 }
