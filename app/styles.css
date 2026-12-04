@@ -742,8 +742,6 @@ body.theme-light .sc-deal-high { background: rgba(192, 57, 43, .12); color: var(
 .wr-wall { display: flex; flex-wrap: wrap; gap: 5px; }
 .wr-wall i { font-style: normal; font-size: 12px; font-weight: 800; padding: 3px 7px; border-radius: 6px; background: color-mix(in srgb, var(--ac) 28%, transparent); font-variant-numeric: tabular-nums; }
 .wr-col-bar.lo i { opacity: .4; }
-.update-toast.wrapped-toast span { white-space: nowrap; }
-.update-toast.wrapped-toast { bottom: auto; top: calc(14px + env(safe-area-inset-top)); } /* the prompt to open Wrapped: the update toast's look, in the limit toast's place */
 .wr-note { font-size: 15px; font-weight: 600; opacity: .85; }
 .wr-quote { font-size: 15px; font-style: italic; opacity: .8; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .wr-since { position: absolute; left: 26px; bottom: 6px; font-size: 12px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; opacity: .55; }
@@ -863,5 +861,55 @@ body.theme-light .sc-deal-high { background: rgba(192, 57, 43, .12); color: var(
 @media (prefers-reduced-motion: reduce) {
   .wr-root *, .wr-root *::before, .wr-root *::after { animation-duration: .001s !important; animation-delay: 0s !important; animation-iteration-count: 1 !important; transition-duration: .001s !important; }
   .wr-r, .wr-opt, .wr-brow, .wr-flip, .wr-cell { opacity: 1; transform: none; }
+}
+/* the December announcement (app/wrapped-announce.tsx): above the app chrome, below the story overlay (.wr-root, 400) */
+.wa-scrim {
+  position: fixed; inset: 0; z-index: 390; display: flex; align-items: center; justify-content: center; overflow: hidden;
+  padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  background: radial-gradient(circle at 50% 45%, rgba(122, 31, 255, .28), rgba(8, 5, 14, .72) 70%); -webkit-backdrop-filter: blur(12px) saturate(1.2); backdrop-filter: blur(12px) saturate(1.2);
+  animation: wa-fade .35s ease-out both;
+}
+.wa-scrim *, .wa-scrim *::before, .wa-scrim *::after { box-sizing: border-box; }
+.wa-card {
+  position: relative; container-type: inline-size; width: min(86vw, 360px); height: min(540px, 100%); max-height: 100%; overflow: hidden; border-radius: 28px;
+  display: flex; flex-direction: column; justify-content: space-between; color: #fff; font-family: var(--font); text-align: center;
+  background: linear-gradient(160deg, var(--a), var(--b)); border: 1px solid rgba(255, 255, 255, .28);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, .2), 0 40px 120px rgba(0, 0, 0, .6), 0 0 110px rgba(255, 45, 135, .35);
+  animation: wa-pop .75s cubic-bezier(.2, 1.45, .35, 1) both; will-change: transform;
+}
+@media (min-width: 700px) { .wa-card { width: 380px; } }
+.wa-bg { border-radius: inherit; }
+.wa-bg i { animation-duration: 16s; }
+.wa-bg i:nth-child(2) { animation-duration: 21s; }
+.wa-bg i:nth-child(3) { animation-duration: 12s; }
+.wa-shine { position: absolute; inset: 0; pointer-events: none; overflow: hidden; border-radius: inherit; }
+.wa-shine::before { content: ""; position: absolute; top: -20%; bottom: -20%; left: 0; width: 45%; background: linear-gradient(100deg, transparent, rgba(255, 255, 255, .38), transparent); transform: translate3d(-160%, 0, 0) skewX(-18deg); animation: wa-sweep 1.5s cubic-bezier(.4, 0, .2, 1) .5s 1 both; }
+.wa-body { position: relative; z-index: 1; flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 28px 22px 8px; }
+.wa-card .wr-kicker { font-size: 14px; letter-spacing: .26em; text-shadow: 0 2px 14px rgba(0, 0, 0, .35); }
+.wa-card .wa-year { font-size: min(34cqw, 24dvh); line-height: .95; filter: drop-shadow(0 8px 30px rgba(0, 0, 0, .35)); }
+.wa-card .wa-line { font-size: 19px; opacity: .92; text-shadow: 0 2px 12px rgba(0, 0, 0, .3); }
+.wa-actions { position: relative; z-index: 1; flex: 0 0 auto; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 10px 22px max(20px, 4dvh); }
+.wa-card button { font-family: inherit; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.wa-open { position: relative; width: 100%; border: 0; border-radius: 99px; padding: 17px 20px; background: #fff; color: #3a0d86; font-size: 20px; font-weight: 800; letter-spacing: -.01em; transition: transform .12s; }
+.wa-open span { position: relative; z-index: 1; }
+.wa-open::after { content: ""; position: absolute; inset: -2px; border-radius: inherit; background: #ffe27a; filter: blur(14px); opacity: 0; z-index: 0; animation: wa-glow 2.4s ease-in-out 1s infinite; pointer-events: none; }
+.wa-open:active { transform: scale(.97); }
+.wa-later { border: 0; background: transparent; color: rgba(255, 255, 255, .85); font-size: 16px; font-weight: 700; padding: 10px 22px; border-radius: 99px; }
+.wa-later:hover { color: #fff; background: rgba(255, 255, 255, .14); }
+.wa-x { position: absolute; z-index: 2; top: 10px; right: 10px; width: 38px; height: 38px; border: 0; border-radius: 50%; background: rgba(0, 0, 0, .22); color: #fff; font-size: 24px; line-height: 1; display: flex; align-items: center; justify-content: center; padding: 0 0 2px; }
+.wa-x:hover { background: rgba(0, 0, 0, .4); }
+.wa-card button:focus-visible { outline: 3px solid #ffe27a; outline-offset: 3px; }
+.wa-in { opacity: 0; animation: wa-rise .7s cubic-bezier(.2, .8, .2, 1) var(--d, 0s) both; }
+@keyframes wa-fade { from { opacity: 0; } }
+@keyframes wa-pop { from { opacity: 0; transform: translate3d(0, 28px, 0) scale(.82); } to { opacity: 1; transform: none; } }
+@keyframes wa-rise { from { opacity: 0; transform: translate3d(0, 18px, 0); } to { opacity: 1; transform: none; } }
+@keyframes wa-sweep { to { transform: translate3d(420%, 0, 0) skewX(-18deg); } }
+@keyframes wa-glow { 0%, 100% { opacity: 0; } 50% { opacity: .7; } }
+@media (prefers-reduced-motion: reduce) {
+  .wa-scrim { animation: wa-fade .2s linear both; }
+  .wa-card { animation: wa-fade .2s linear both; will-change: auto; }
+  .wa-in { opacity: 1; animation: none; }
+  .wa-bg i, .wa-card .wr-grad { animation: none; }
+  .wa-shine, .wa-open::after { display: none; }
 }
 /* #endregion wrapped */

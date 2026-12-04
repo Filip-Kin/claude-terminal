@@ -16,6 +16,7 @@ import { toolDisplay } from "./toollabels";
 import { extractShopCards, ShopGallery } from "./shopcards";
 import { isTodoTool, latestTodos, TodoChecklist } from "./todos";
 import { ConnectionsModal, useMcpNeedsAuth } from "./connections";
+import { WrappedAnnounce } from "./wrapped-announce";
 const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
 
 marked.setOptions({ gfm: true, breaks: true });
@@ -1735,10 +1736,12 @@ function App() {
   // Wrapped: the season's year comes from the server (wrappedSeason in wrapped.ts), as does whether it was already opened or dismissed.
   const [wrappedYear, setWrappedYear] = useState<number | null>(null);
   const [wrapPrompt, setWrapPrompt] = useState(false);
-  const wrapSeenHere = useRef(false); // opened or dismissed on this page: never show the prompt again, even if the POST failed
+  const [wrapShow, setWrapShow] = useState(false); // the announcement is on screen (it waits for an empty composer)
+  const wrapSeenHere = useRef(false); // opened, dismissed or put off on this page: never show the prompt again, even if the POST failed
   const recordWrappedSeen = useCallback((action: "opened" | "dismissed") => {
     wrapSeenHere.current = true;
     setWrapPrompt(false);
+    setWrapShow(false);
     fetch("/app/api/wrapped/seen", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action }) })
       .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); })
       .catch((e) => console.error("[wrapped] seen not saved:", e));
@@ -1765,6 +1768,18 @@ function App() {
     void check();
     return () => { dead = true; if (timer) clearTimeout(timer); };
   }, []);
+  // Never ambush typing: the announcement waits until the composer (and any focused field) holds no text.
+  useEffect(() => {
+    if (!wrapPrompt || wrapShow) return;
+    const clear = () => {
+      if (taRef.current?.value) return false;
+      const a = document.activeElement;
+      return !((a instanceof HTMLInputElement || a instanceof HTMLTextAreaElement) && a.value);
+    };
+    if (clear()) { setWrapShow(true); return; }
+    const t = setInterval(() => { if (clear()) { clearInterval(t); setWrapShow(true); } }, 3000);
+    return () => clearInterval(t);
+  }, [wrapPrompt, wrapShow]);
   const [menuOpen, setMenuOpen] = useState(false);
   const [planMenuOpen, setPlanMenuOpen] = useState(false);
   useEffect(() => {
@@ -3217,12 +3232,8 @@ function App() {
           <button className="ut-dismiss" onClick={() => setUpdateAvail(false)} aria-label="Dismiss">×</button>
         </div>
       )}
-      {wrapPrompt && !wrappedOpen && wrappedYear && (
-        <div className="update-toast wrapped-toast" role="status">
-          <span>Wrapped {wrappedYear}</span>
-          <button className="ut-reload" onClick={() => setWrappedOpen(true)}>Open</button>
-          <button className="ut-dismiss" onClick={() => recordWrappedSeen("dismissed")} aria-label="Dismiss">×</button>
-        </div>
+      {wrapPrompt && wrapShow && !wrappedOpen && wrappedYear && (
+        <WrappedAnnounce year={wrappedYear} onOpen={() => setWrappedOpen(true)} onDismiss={() => recordWrappedSeen("dismissed")} onLater={() => { wrapSeenHere.current = true; setWrapPrompt(false); setWrapShow(false); }} />
       )}
       {limitToast && (
         <div className="limit-toast" role="status">
