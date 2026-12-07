@@ -25,6 +25,7 @@ import { startStatusPush, type StatusPayload } from "./status-push.ts";
 import { liveActivity } from "./app-runner.ts";
 import { initBstats, recordSample, countEvent, buildReport } from "./battery-stats.ts";
 import { importUserFor, applyImport } from "./claudeai-import.ts";
+import { startLink, finishLink, linkStatus, unlink } from "./claudeai-link.ts";
 
 const CONFIG_PATH = process.argv[2] || join(import.meta.dir, "config.json");
 const cfg = JSON.parse(await Bun.file(CONFIG_PATH).text());
@@ -199,6 +200,15 @@ function ensureExt() {
     };
   } catch { extQ = null; }
   return extQ;
+}
+// Live weekly percent of a linked claude.ai friend (claudeai_status, written by claudeai-link.ts).
+function claudeaiTag(user: string): string | undefined {
+  if (!db) return undefined;
+  try {
+    const r = db.query("SELECT weekly_pct, error FROM claudeai_status WHERE user = ?").get(user) as { weekly_pct: number | null; error: string | null } | null;
+    if (!r) return undefined;
+    return r.error ? "link error" : r.weekly_pct == null ? undefined : `weekly ${Math.round(r.weekly_pct)}%`;
+  } catch { return undefined; } // table not created yet
 }
 const extKey = (peer: string, user: string) => "ext_" + `${peer}_${user}`.replace(/[^A-Za-z0-9_]/g, "_");
 
@@ -431,6 +441,7 @@ function buildLeaderboard() {
         month_weighted: Math.round(weightedFor(monthPrefix, extKey(peer, user), monthOutput)),
         share_usd: null,
         month_pct: null,
+        tag: peer === "claude.ai" ? claudeaiTag(user) : undefined,
       });
     }
   }
@@ -918,6 +929,32 @@ const server = Bun.serve({
         } catch (e) {
           console.error("[claudeai-import] write failed:", e);
           return Response.json({ error: `write failed: ${(e as Error).message}` }, { status: 500 });
+        }
+      }
+      // claude.ai read-only link (claudeai-link.ts): start returns the OAuth URL, finish takes the
+      // pasted code, status/disconnect manage it. Same per-friend token as /usage/import.
+      if (req.method === "POST" && path.startsWith("/usage/oauth/")) {
+        const who = importUserFor(cfg.importTokens, req.headers.get("authorization"));
+        if (!who) return Response.json({ error: "unauthorized" }, { status: 401 });
+        const action = path.slice("/usage/oauth/".length);
+        let body: Record<string, unknown> = {};
+        try { body = (await req.json()) as Record<string, unknown>; } catch { /* empty body */ }
+        try {
+          if (action === "start") {
+            const r = startLink(who.user, String(body.plan || ""));
+            return Response.json(r, { status: "error" in r ? 400 : 200 });
+          }
+          if (action === "finish") {
+            const r = await finishLink(cfg.db, who.user, who.name, String(body.code || ""));
+            if (r.status === 200) broadcast();
+            return Response.json(r.body, { status: r.status });
+          }
+          if (action === "status") return Response.json(linkStatus(cfg.db, who.user));
+          if (action === "disconnect") { unlink(cfg.db, who.user); broadcast(); return Response.json({ ok: true }); }
+          return Response.json({ error: "unknown action" }, { status: 404 });
+        } catch (e) {
+          console.error(`[claudeai-link] ${who.user} ${action} failed:`, e);
+          return Response.json({ error: `${action} failed: ${(e as Error).message}` }, { status: 500 });
         }
       }
       // Cloud cost split (second dashboard section). Reads cloud_cost.db via its own

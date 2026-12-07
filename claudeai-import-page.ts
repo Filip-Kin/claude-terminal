@@ -43,15 +43,67 @@ async function run(file: File) {
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
     status(`Imported for ${body.name}: ${body.output.toLocaleString()} output tokens, ${body.conversations} conversations, ${body.hours} hours`);
-    ($("board") as HTMLAnchorElement).hidden = false;
   } catch (e) {
     console.error("[claudeai-import]", e);
     status(`Import failed: ${(e as Error).message}`);
   }
 }
 
-if (!token) status("Import link missing its token");
-else ($("file") as HTMLInputElement).disabled = false;
+// #region live link (claudeai-link.ts)
+const linkLine = (s: string) => { $("linkStatus").textContent = s; };
+async function oauth(action: string, body: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+  const res = await fetch(`/usage/oauth/${action}`, {
+    method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify(body),
+  });
+  const j = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) throw new Error(String(j.error || `HTTP ${res.status}`));
+  return j;
+}
+async function refreshLink() {
+  try {
+    const s = await oauth("status");
+    const on = s.connected === true;
+    $("connectBox").hidden = on;
+    $("disconnect").hidden = !on;
+    if (!on) linkLine("Not connected");
+    else if (s.error) linkLine(`Connected (${s.plan_label}), last read failed: ${s.error}`);
+    else linkLine(`Connected (${s.plan_label}): weekly ${Number(s.weekly_pct).toFixed(1)}%`);
+  } catch (e) {
+    console.error("[claudeai-link]", e);
+    linkLine(`Status failed: ${(e as Error).message}`);
+  }
+}
+const plan = $("plan") as HTMLSelectElement, connect = $("connect") as HTMLButtonElement;
+plan.addEventListener("change", () => { connect.disabled = !plan.value; });
+connect.addEventListener("click", async () => {
+  try {
+    const r = await oauth("start", { plan: plan.value });
+    window.open(String(r.url), "_blank", "noopener");
+    $("codeBox").hidden = false;
+    ($("code") as HTMLInputElement).focus();
+  } catch (e) { console.error("[claudeai-link]", e); linkLine(`Connect failed: ${(e as Error).message}`); }
+});
+$("link").addEventListener("click", async () => {
+  try {
+    linkLine("Linking…");
+    await oauth("finish", { code: ($("code") as HTMLInputElement).value });
+    ($("code") as HTMLInputElement).value = "";
+    $("codeBox").hidden = true;
+    await refreshLink();
+  } catch (e) { console.error("[claudeai-link]", e); linkLine(`Link failed: ${(e as Error).message}`); }
+});
+$("disconnect").addEventListener("click", async () => {
+  try { await oauth("disconnect"); await refreshLink(); }
+  catch (e) { console.error("[claudeai-link]", e); linkLine(`Disconnect failed: ${(e as Error).message}`); }
+});
+// #endregion
+
+if (!token) { status("Import link missing its token"); linkLine(""); }
+else {
+  ($("file") as HTMLInputElement).disabled = false;
+  plan.disabled = false;
+  refreshLink();
+}
 $("file").addEventListener("change", (ev) => {
   const f = (ev.target as HTMLInputElement).files?.[0];
   if (f) run(f);

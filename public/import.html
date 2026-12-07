@@ -9,6 +9,12 @@
   :root { color-scheme: dark light; font-family: system-ui, sans-serif; }
   body { max-width: 34rem; margin: 3rem auto; padding: 0 1rem; line-height: 1.5; }
   h1 { font-size: 1.3rem; }
+  h2 { font-size: 1.1rem; margin-top: 2.2rem; }
+  button, select, input { font: inherit; padding: .35rem .6rem; }
+  #code { width: 100%; box-sizing: border-box; margin-bottom: .5rem; }
+  #connect { margin-left: .5rem; }
+  #linkStatus { margin-bottom: .6rem; }
+  #disconnect { margin-top: .6rem; }
   label { display: block; font-weight: 600; margin: 1.2rem 0 .4rem; }
   #status { margin-top: 1rem; min-height: 1.5em; }
   a { color: #a855f7; }
@@ -19,7 +25,25 @@
 <label for="file">Export zip</label>
 <input id="file" type="file" accept=".zip,.json" disabled>
 <div id="status"></div>
-<p><a id="board" href="/usage/" hidden>Leaderboard</a></p>
+<h2>Live usage</h2>
+<div id="linkStatus"></div>
+<div id="connectBox">
+  <label for="plan">Plan</label>
+  <select id="plan" disabled>
+    <option value="" selected disabled>None</option>
+    <option value="pro">Pro</option>
+    <option value="max5">Max 5x</option>
+    <option value="max20">Max 20x</option>
+  </select>
+  <button id="connect" disabled>Connect claude.ai</button>
+  <div id="codeBox" hidden>
+    <label for="code">Code</label>
+    <input id="code" autocomplete="off" spellcheck="false" placeholder="code#state">
+    <button id="link">Link</button>
+  </div>
+</div>
+<button id="disconnect" hidden>Disconnect</button>
+<p><a id="board" href="/usage/">Leaderboard</a></p>
 <script src="/usage/claudeai-import.js"></script>
 </body>
 </html>

@@ -17,6 +17,8 @@ import { sampleModelUsage } from "./model-collector.ts";
 import { sampleCloudCost } from "./cost-collector.ts";
 import { sampleExternalPeers } from "./external-collector.ts";
 import { sampleSubscriptionUsage } from "./subscription-collector.ts";
+import { sampleClaudeaiLinks } from "./claudeai-link.ts";
+import { readRation } from "./ration.ts";
 
 const CONFIG_PATH = process.argv[2] || join(import.meta.dir, "config.json");
 const cfg = JSON.parse(await Bun.file(CONFIG_PATH).text());
@@ -220,6 +222,17 @@ try {
   await sampleCloudCost(CONFIG_PATH);
 } catch (e) {
   console.error("cloud cost sample failed:", e);
+}
+
+// claude.ai friends linked read-only (claudeai-link.ts): hourly weekly-percent read, turned into
+// estimated tokens with this box's measured tokens per 1%. Non-fatal.
+try {
+  const cfgNow = JSON.parse(await Bun.file(CONFIG_PATH).text());
+  const names: Record<string, string> = {};
+  for (const v of Object.values(cfgNow.importTokens || {}) as { user?: string; name?: string }[]) if (v?.user) names[v.user] = v.name || v.user;
+  await sampleClaudeaiLinks(cfgNow.db, names, readRation()?.tracks.weekly.tokensPerPct ?? null);
+} catch (e) {
+  console.error("claude.ai link sample failed:", e);
 }
 
 // Subscription-usage sample: record the claude.ai session (5h) + weekly (7d) rate-limit
