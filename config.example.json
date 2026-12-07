@@ -41,6 +41,9 @@
       "token": "the-exportToken-from-their-config"
     }
   ],
+  "importTokens": {
+    "long-random-token-per-friend": { "user": "friend", "name": "Friend" }
+  },
   "appName": "Claude Terminal",
   "appShort": "Claude",
   "themeColor": "#D97757",

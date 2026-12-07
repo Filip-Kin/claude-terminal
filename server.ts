@@ -24,6 +24,7 @@ import { installRestartWake } from "./restart-wake.ts";
 import { startStatusPush, type StatusPayload } from "./status-push.ts";
 import { liveActivity } from "./app-runner.ts";
 import { initBstats, recordSample, countEvent, buildReport } from "./battery-stats.ts";
+import { importUserFor, applyImport } from "./claudeai-import.ts";
 
 const CONFIG_PATH = process.argv[2] || join(import.meta.dir, "config.json");
 const cfg = JSON.parse(await Bun.file(CONFIG_PATH).text());
@@ -900,6 +901,24 @@ const server = Bun.serve({
         const qtok = new URL(req.url).searchParams.get("token") || "";
         if (bearer !== tok && qtok !== tok) return new Response("unauthorized", { status: 401 });
         return Response.json(buildExport(), { headers: { "Cache-Control": "no-store", ...cors(req) } });
+      }
+      // claude.ai usage import (claudeai-import.ts): a friend's browser posts estimated hourly output
+      // from their claude.ai export. Gated by a per-friend token in cfg.importTokens, which also
+      // picks the user and name. Public path, so the token is the only guard.
+      if (req.method === "POST" && path === "/usage/import") {
+        const who = importUserFor(cfg.importTokens, req.headers.get("authorization"));
+        if (!who) return Response.json({ error: "unauthorized" }, { status: 401 });
+        if (Number(req.headers.get("content-length") || 0) > 20_000_000) return Response.json({ error: "body over 20 MB" }, { status: 413 });
+        let payload: unknown;
+        try { payload = await req.json(); } catch { return Response.json({ error: "body is not JSON" }, { status: 400 }); }
+        try {
+          const r = applyImport(cfg.db, who, payload);
+          if (r.status === 200) { extQ = null; broadcast(); }
+          return Response.json(r.body, { status: r.status, headers: { "Cache-Control": "no-store" } });
+        } catch (e) {
+          console.error("[claudeai-import] write failed:", e);
+          return Response.json({ error: `write failed: ${(e as Error).message}` }, { status: 500 });
+        }
       }
       // Cloud cost split (second dashboard section). Reads cloud_cost.db via its own
       // module; answers { available:false, ... } gracefully until the collector has samples.

@@ -7,14 +7,17 @@
     "server": "bun run server.ts",
     "collect": "bun run collector.ts",
     "migrate": "bun run migrate-state.ts",
-    "build:app": "bun run app/build.ts"
+    "build:app": "bun run app/build.ts",
+    "build:import": "bun build claudeai-import-page.ts --outfile public/claudeai-import.js --minify --target browser"
   },
   "license": "MIT",
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.337",
     "@babel/standalone": "^8.0.4",
     "@types/katex": "^0.16.8",
+    "fflate": "^0.8.3",
     "highlight.js": "^11.12.0",
+    "js-tiktoken": "^1.0.21",
     "katex": "^0.18.7",
     "marked": "^18.0.11",
     "react": "^19.2.8",

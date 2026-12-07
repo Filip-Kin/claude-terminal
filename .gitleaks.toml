@@ -1,0 +1,7 @@
+# Default rules, plus: the claude.ai import bundle embeds the o200k tokenizer rank table, which
+# trips generic-api-key. It is generated (bun run build:import) and holds no secrets.
+[extend]
+useDefault = true
+
+[allowlist]
+paths = ['''public/claudeai-import\.js''']

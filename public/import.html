@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>claude.ai import</title>
+<style>
+  :root { color-scheme: dark light; font-family: system-ui, sans-serif; }
+  body { max-width: 34rem; margin: 3rem auto; padding: 0 1rem; line-height: 1.5; }
+  h1 { font-size: 1.3rem; }
+  label { display: block; font-weight: 600; margin: 1.2rem 0 .4rem; }
+  #status { margin-top: 1rem; min-height: 1.5em; }
+  a { color: #a855f7; }
+</style>
+</head>
+<body>
+<h1>claude.ai usage import</h1>
+<label for="file">Export zip</label>
+<input id="file" type="file" accept=".zip,.json" disabled>
+<div id="status"></div>
+<p><a id="board" href="/usage/" hidden>Leaderboard</a></p>
+<script src="/usage/claudeai-import.js"></script>
+</body>
+</html>

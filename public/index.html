@@ -404,7 +404,7 @@ function build(d){
       <div class="who">
         <span class="swatch" style="background:${c}"></span>
         <span class="name">${u.name}</span>
-        ${u.external ? `<span class="badge external">external</span>`
+        ${u.external ? (u.peer === "claude.ai" ? `<span class="badge external">claude.ai est.</span>` : `<span class="badge external">external</span>`)
           : u.host ? '<span class="badge host">host</span>' : '<span class="badge">sandbox</span>'}
         ${u.tag ? `<span class="badge">${esc(u.tag)}</span>` : ""}${u.active ? '<span class="now"><span class="pulse"></span>active</span>' : ''}
       </div>
