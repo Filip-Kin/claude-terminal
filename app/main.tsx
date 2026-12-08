@@ -1213,8 +1213,8 @@ function PlanSettings({ info, setInfo }: { info: PlanInfo | null; setInfo: (p: P
   }
   return (
     <>
+      {(connected.length > 0 || info.sharedLogin) && <div className="settings-section">Plans</div>}
       <SharedLoginRow info={info} setInfo={setInfo} />
-      {connected.length > 0 && <div className="settings-section">Plans</div>}
       {connected.map((p) => (
         <PlanRow key={p.id} plan={p} busy={busy}
           onRename={(id, n) => void run(() => api.planRename(id, n), (d) => setInfo(d))}
