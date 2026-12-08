@@ -14,12 +14,12 @@ import { listMemory, readMemory, writeMemory, listSkills, readSkill, writeSkill,
 import { listSpawned, getSpawnedTranscript, type SpawnedCtx } from "./spawned";
 import { wrappedApi } from "./wrapped";
 import { readRation, rationLine } from "./ration";
-import { IN_GUEST, addPlan, applyPlanEnv, cancelSignin, defaultName, finishSignin, isLoginPlan, planName, readPlan, readPlans, removePlan, renamePlan, setPlan, sharedLogin, signinMode, startSignin, usablePlan, validateToken } from "./plan";
+import { addPlan, applyPlanEnv, cancelSignin, defaultName, finishSignin, isLoginPlan, planName, readPlan, readPlans, removePlan, renamePlan, setPlan, signinMode, startSignin, usablePlan, validateToken } from "./plan";
 
 applyPlanEnv(); // new Claude children inherit the active plan's token
 // A login plan's token is refreshed by the CLI during its usage query; poll every 5 min, then re-read the token for new children.
 setInterval(() => { void refreshLoginPlans().then(() => applyPlanEnv()).catch(() => {}); }, 5 * 60_000);
-import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, onSharedLoginRenewed, resolveEditPoints, runningConversations, onModelChoice, onPlanChoice, startedChats, hookBlockedPrompt, onAppSession, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier } from "./app-runner";
+import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, onPlanChoice, startedChats, hookBlockedPrompt, onAppSession, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier } from "./app-runner";
 import { sessionHolders, heldMessage } from "./session-lock";
 
 // Curated Kokoro voices (validated against the local TTS sidecar). Default af_heart matches the
@@ -534,7 +534,6 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   const planBody = () => ({
     plans: [{ id: "shared", label: "Shared" }, ...readPlans().map((p) => ({ id: p.id, label: p.name, login: isLoginPlan(p.id) }))],
     plan: readPlan(), signin: signinMode(),
-    ...(IN_GUEST ? {} : { sharedLogin: sharedLogin() }),
   });
   const planErr = (error: string) => jsonRes({ error }, ctx, req, 400);
   if (req.method === "GET" && path === "/app/api/plan") return jsonRes(planBody(), ctx, req);
@@ -561,16 +560,13 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     return jsonRes(u ? { plan: id, name, fiveHour: u.fiveHour, sevenDay: u.sevenDay } : { plan: id, name, pending: true }, ctx, req);
   }
   if (req.method === "POST" && path === "/app/api/plan/signin" && signinMode() === "flow") {
-    let b: any = {}; try { b = await req.json(); } catch {}
-    const url = await startSignin(undefined, undefined, undefined, undefined, b.shared === true && !IN_GUEST);
+    const url = await startSignin();
     return url ? jsonRes({ url }, ctx, req) : planErr("Sign-in failed");
   }
   if (req.method === "POST" && path === "/app/api/plan/signin/code" && signinMode() === "flow") {
     let b: any = {}; try { b = await req.json(); } catch {}
     const r = typeof b.code === "string" ? await finishSignin(b.code) : { error: "Code not accepted" };
-    if ("error" in r) return planErr(r.error);
-    if ("shared" in r) { onSharedLoginRenewed(); return jsonRes(planBody(), ctx, req); }
-    return jsonRes({ ...planBody(), added: r.id }, ctx, req);
+    return "error" in r ? planErr(r.error) : jsonRes({ ...planBody(), added: r.id }, ctx, req);
   }
   if (req.method === "POST" && path === "/app/api/plan/token") {
     let b: any = {}; try { b = await req.json(); } catch {}

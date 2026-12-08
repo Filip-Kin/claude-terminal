@@ -18,7 +18,8 @@ import { classifyUserRow, HIDDEN_STRIP, noticeText, RESUME_PROMPT_RE, skillLoadN
 import { sessionHolders, heldMessage } from "./session-lock.ts";
 import { chatPlanEnv, recordSessionPlan, refreshExpiringPlans, isLoginPlan, loginDir, planName, planToken, planTokenStale, planTokenExpiry, readPlan, readPlans, setPlan, usablePlan, type PlanId } from "./plan.ts";
 import { makeUsageCache } from "./usage-cache.ts";
-import { effectiveUsageDir, boxLoginDir, loginExpiresSoon, renewLogin } from "./login-renew.ts";
+import { loginExpiresSoon, renewLogin } from "./login-renew.ts";
+import { fetchSharedUsage, readSharedToken, usageSource } from "./shared-usage-token.ts";
 import { mergeStatus, spawnQueryOpts, type LiveStatus } from "./app-sessions.ts";
 import { sameProcess } from "./session-lock.ts";
 
@@ -1974,6 +1975,7 @@ export interface SubscriptionUsage {
   sevenDayOauthApps: SubscriptionWindow | null; sevenDayOpus: SubscriptionWindow | null; sevenDaySonnet: SubscriptionWindow | null;
   modelScoped: ModelScopedWindow[]; // per-model weekly windows, labelled (e.g. "Fable")
   fetchedAt: number;
+  error?: string; // short reason the last year-token read failed (the reading shown is then the last good one, or unavailable)
 }
 
 const SUB_CWD = "/tmp/ct-usage"; // -tmp-ct-usage project -> excluded from the conversation list
@@ -1982,7 +1984,6 @@ let ctrlQuery: any = null;
 let ctrlReady: Promise<void> | null = null;
 let subCache: SubscriptionUsage | null = null;
 let subRefreshing = false;
-let usageDirInUse: string | null = null;
 
 // The limits shown are those of the personal Max subscription the guests, the coach and stonkbot
 // draw on, not whatever account the box's CLI login is (Filip signed it in to his work account on
@@ -1999,10 +2000,7 @@ function startControlQuery() {
   // dir login. A setup token cannot read usage, so it must never reach this query (2026-11-28 12:24:
   // the host switched to a connected plan and the shared limits read "unavailable" for 22 h).
   const env: Record<string, string | undefined> = { ...process.env, CLAUDE_CODE_OAUTH_TOKEN: undefined, CT_PLAN: undefined };
-  // The box login (no CLAUDE_CONFIG_DIR) when the usage dir has no live login.
-  const dir = effectiveUsageDir(SUB_CONFIG_DIR);
-  usageDirInUse = dir;
-  if (dir === boxLoginDir()) delete env.CLAUDE_CONFIG_DIR; else env.CLAUDE_CONFIG_DIR = dir;
+  if (existsSync(join(SUB_CONFIG_DIR, ".credentials.json"))) env.CLAUDE_CONFIG_DIR = SUB_CONFIG_DIR;
   const q: any = query({ prompt: gen, options: { cwd: SUB_CWD, permissionMode: "bypassPermissions", allowDangerouslySkipPermissions: true, env } });
   ctrlQuery = q;
   ctrlReady = new Promise<void>((resolve) => {
@@ -2028,8 +2026,10 @@ function parseUsage(u: any): SubscriptionUsage {
   };
 }
 
-// A shared sign-in replaced the box login: the next tick restarts the control query on it.
-export function onSharedLoginRenewed(): void { closeControlQuery(); }
+// The plan type the usage reply lacks: read from the usage login's credentials.
+function usageSubscription(): string | null {
+  try { const t = JSON.parse(readFileSync(join(SUB_CONFIG_DIR, ".credentials.json"), "utf8"))?.claudeAiOauth?.subscriptionType; return typeof t === "string" && t ? t : null; } catch { return null; }
+}
 function closeControlQuery(): void {
   const q = ctrlQuery; ctrlQuery = null; ctrlReady = null;
   try { q?.close?.(); } catch { /* gone */ }
@@ -2039,10 +2039,20 @@ async function refreshSubscriptionUsage(): Promise<void> {
   if (subRefreshing) return;
   subRefreshing = true;
   try {
+    // A 365-day user:profile token (bin/ct-usage-token) reads usage over HTTP: no control query, no login to renew.
+    const token = readSharedToken();
+    if (usageSource(token) === "token") {
+      closeControlQuery();
+      try { subCache = await fetchSharedUsage(token!.access_token, subCache?.subscription ?? usageSubscription()); }
+      catch (e) {
+        const reason = (e as Error).message;
+        console.error(`[usage] shared limits: ${reason}`);
+        subCache = subCache?.available ? { ...subCache, error: reason } : { available: false, subscription: null, fiveHour: null, sevenDay: null, sevenDayOauthApps: null, sevenDayOpus: null, sevenDaySonnet: null, modelScoped: [], fetchedAt: Date.now(), error: reason };
+      }
+      return;
+    }
     // The process keeps the token it started with: renew a token near expiry, then restart it.
-    const dir = effectiveUsageDir(SUB_CONFIG_DIR);
-    if (usageDirInUse !== null && usageDirInUse !== dir) closeControlQuery(); // the usage login ended or came back
-    if (loginExpiresSoon(dir)) { await renewLogin(dir); closeControlQuery(); }
+    if (loginExpiresSoon(SUB_CONFIG_DIR)) { await renewLogin(SUB_CONFIG_DIR); closeControlQuery(); }
     if (!ctrlQuery) startControlQuery();
     await Promise.race([ctrlReady, new Promise((r) => setTimeout(r, 8000))]);
     if (!ctrlQuery) return;
@@ -2050,7 +2060,7 @@ async function refreshSubscriptionUsage(): Promise<void> {
     if (!u.available) {
       // An expired in-memory token reads as unavailable, not as an error: renew and restart next tick.
       console.error("[usage] shared limits unavailable; renewing login and restarting the control query");
-      await renewLogin(dir); closeControlQuery();
+      await renewLogin(SUB_CONFIG_DIR); closeControlQuery();
       if (subCache?.available) return; // keep the last good reading until the restart lands
     }
     subCache = u;

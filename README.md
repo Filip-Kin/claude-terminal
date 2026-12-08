@@ -10,6 +10,10 @@ A companion for running [Claude Code](https://claude.com/claude-code) in the bro
 2. **Usage tracking.** A collector tails your Claude Code transcripts into a SQLite database and a
    live dashboard shows output tokens over time, a 5-hour rolling window, and (optionally) a
    monthly cost split across several tracked users.
+   The chat app's shared limits panel reads `/api/oauth/usage` with a 365-day, `user:profile`-only token
+   in `/var/lib/claude-terminal/shared-usage-token.json` (override: `CT_SHARED_USAGE_TOKEN`). Without that
+   file it falls back to a control query on `CT_USAGE_CONFIG_DIR`. Renew once a year: `bin/ct-usage-token
+   start`, open the link, then `bin/ct-usage-token finish <code#state>`.
 3. **An installable app (PWA) with notifications.** The terminal ships a web manifest, a service
    worker, and an icon, so you can install it to your home screen / desktop for a fullscreen
    window. A bell in the tab bar turns on Web Push (VAPID, no third-party service), and you get a

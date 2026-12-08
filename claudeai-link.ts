@@ -20,12 +20,12 @@ import type { Database as Db } from "bun:sqlite";
 import { IMPORT_PEER, rebuildExternal, ensureClaudeaiTables } from "./claudeai-import.ts";
 
 export const LINKS_DB = process.env.CT_CLAUDEAI_LINKS_DB || "/var/lib/claude-terminal/claudeai-links.db"; // env: tests only
-const CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"; // Claude Code CLI client
-const AUTHORIZE_URL = "https://claude.com/cai/oauth/authorize";
-const TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
-const REDIRECT = "https://platform.claude.com/oauth/code/callback";
-const USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
-const SCOPE = "user:profile";
+export const CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"; // Claude Code CLI client
+export const AUTHORIZE_URL = "https://claude.com/cai/oauth/authorize";
+export const TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
+export const REDIRECT = "https://platform.claude.com/oauth/code/callback";
+export const USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
+export const SCOPE = "user:profile";
 export const PLANS: Record<string, { label: string; size: number }> = {
   pro: { label: "Pro", size: 1 },
   max5: { label: "Max 5x", size: 5 },

@@ -8,7 +8,6 @@
 // renewed file a moment after it exits, so a check made right at exit reads the old expiry.
 // Every attempt is logged in full (exit code, CLI output, expiry before and after) to RENEW_LOG.
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 export const RENEW_MARGIN_MS = 60 * 60_000;
@@ -23,19 +22,6 @@ export function loginExpiresAt(dir: string): number | null {
     const v = JSON.parse(readFileSync(credsPath(dir), "utf8"))?.claudeAiOauth?.expiresAt;
     return typeof v === "number" ? v : null;
   } catch { return null; }
-}
-
-// The box login's config dir. The CLI keeps its .claude.json at $HOME/.claude.json for this dir, so a
-// process that uses it must not get CLAUDE_CONFIG_DIR set (that would make it read dir/.claude.json).
-export const boxLoginDir = (home = homedir()): string => join(home, ".claude");
-
-// The login the shared usage query runs on: the usage dir while it holds an access token, else the box login.
-export function effectiveUsageDir(usageDir: string, home = homedir()): string {
-  try {
-    const t = JSON.parse(readFileSync(credsPath(usageDir), "utf8"))?.claudeAiOauth?.accessToken;
-    if (typeof t === "string" && t) return usageDir;
-  } catch { /* none */ }
-  return boxLoginDir(home);
 }
 
 export const loginExpiresSoon = (dir: string, now = Date.now(), margin = RENEW_MARGIN_MS): boolean => {
@@ -62,7 +48,7 @@ export async function renewLogin(dir: string, cmd: string[] = ["claude", "auth",
   const before = loginExpiresAt(dir);
   let code: number | null = null, out = "", err = "";
   try {
-    const p = Bun.spawn(cmd, { env: { ...process.env, CLAUDE_CONFIG_DIR: dir === boxLoginDir() ? undefined : dir, CLAUDE_CODE_OAUTH_TOKEN: undefined }, stdout: "pipe", stderr: "pipe" });
+    const p = Bun.spawn(cmd, { env: { ...process.env, CLAUDE_CONFIG_DIR: dir, CLAUDE_CODE_OAUTH_TOKEN: undefined }, stdout: "pipe", stderr: "pipe" });
     const kill = setTimeout(() => p.kill(), 30_000);
     [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
     code = await p.exited; clearTimeout(kill);

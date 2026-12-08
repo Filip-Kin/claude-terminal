@@ -1,0 +1,57 @@
+#!/usr/bin/env bun
+// ct-usage-token: mint the 365-day, user:profile-only token the host's shared limits panel reads.
+//   ct-usage-token start            print the authorize URL (PKCE); saves verifier + state
+//   ct-usage-token finish <code#state>   exchange, check, write the token file
+// Run it once a year. Never prints a token.
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { AUTHORIZE_URL, CLIENT_ID, REDIRECT, SCOPE, TOKEN_URL, USAGE_URL } from "../claudeai-link.ts";
+import { SHARED_TOKEN_FILE } from "../shared-usage-token.ts";
+
+const YEAR_S = 31_536_000;
+const PENDING = join(dirname(SHARED_TOKEN_FILE), "usage-token-pending.json");
+const b64u = (b: Buffer) => b.toString("base64url");
+const die = (m: string): never => { console.error(m); process.exit(1); };
+
+function write600(path: string, data: string): void {
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, data, { mode: 0o600 });
+  chmodSync(tmp, 0o600);
+  renameSync(tmp, path);
+}
+
+async function start(): Promise<void> {
+  const verifier = b64u(randomBytes(32)), state = b64u(randomBytes(32));
+  write600(PENDING, JSON.stringify({ verifier, state, at: Date.now() }));
+  const u = new URL(AUTHORIZE_URL);
+  for (const [k, v] of Object.entries({ code: "true", client_id: CLIENT_ID, response_type: "code", redirect_uri: REDIRECT, scope: SCOPE,
+    code_challenge: b64u(createHash("sha256").update(verifier).digest()), code_challenge_method: "S256", state }))
+    u.searchParams.set(k, v);
+  console.log(u.toString());
+}
+
+async function finish(pasted: string): Promise<void> {
+  if (!existsSync(PENDING)) die("no pending login: run start first");
+  const p = JSON.parse(readFileSync(PENDING, "utf8")) as { verifier: string; state: string; at: number };
+  if (Date.now() - p.at > 15 * 60_000) die("pending login expired: run start again");
+  const [code, st] = pasted.trim().split("#");
+  if (!code) die("code missing");
+  if (st && st !== p.state) die("code is from another login");
+  const r = await fetch(TOKEN_URL, { method: "POST", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(20_000),
+    body: JSON.stringify({ grant_type: "authorization_code", code, redirect_uri: REDIRECT, client_id: CLIENT_ID, code_verifier: p.verifier, state: p.state, expires_in: YEAR_S }) });
+  const t = (await r.json().catch(() => ({}))) as { access_token?: string; refresh_token?: string; expires_in?: number; scope?: string; error?: string };
+  if (r.status !== 200 || !t.access_token) die(`token exchange failed: HTTP ${r.status} ${t.error ?? ""}`);
+  if (t.scope !== SCOPE) die(`refused: scope is "${t.scope}", expected "${SCOPE}"`);
+  const u = await fetch(USAGE_URL, { headers: { Authorization: `Bearer ${t.access_token}`, "anthropic-beta": "oauth-2025-04-20" }, signal: AbortSignal.timeout(20_000) });
+  if (u.status !== 200) die(`refused: usage HTTP ${u.status}`);
+  const now = Date.now(), life = t.expires_in ?? 0;
+  write600(SHARED_TOKEN_FILE, JSON.stringify({ access_token: t.access_token, refresh_token: t.refresh_token, scope: t.scope, minted_at: now, expires_at: now + life * 1000 }));
+  rmSync(PENDING, { force: true });
+  console.log(`lifetime ${Math.round(life / 86400)} days, scope ${t.scope}, usage HTTP ${u.status}`);
+}
+
+const [cmd, arg] = process.argv.slice(2);
+if (cmd === "start") await start();
+else if (cmd === "finish" && arg) await finish(arg);
+else die("usage: ct-usage-token start | finish <code#state>");

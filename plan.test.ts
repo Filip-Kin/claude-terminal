@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { accountRouter, planRouter } from "./transcripts.ts";
 import { loadSamples, sharedModelOutput } from "./ration.ts";
-import { chatPlanEnv, planOfRecord, recordSessionPlan, sessionOfFile, usablePlan, codeRefused, defaultName, ownPlanOfEnviron, setHostUser, mirrorDirOf, setPlan, readPlan, readPlans, addPlan, renamePlan, removePlan, checkName, planAt, planEnv, planTokenStale, refreshExpiringPlans, loginDir, extractUrl, extractToken, readMirror, sharedLogin } from "./plan.ts";
+import { chatPlanEnv, planOfRecord, recordSessionPlan, sessionOfFile, usablePlan, codeRefused, defaultName, ownPlanOfEnviron, setHostUser, mirrorDirOf, setPlan, readPlan, readPlans, addPlan, renamePlan, removePlan, checkName, planAt, planEnv, planTokenStale, refreshExpiringPlans, loginDir, extractUrl, extractToken, readMirror } from "./plan.ts";
 
 const T0 = Date.parse("2026-11-26T12:00:00Z");
 function planDir(user: string, periods: { since: number; plan: string }[]) {
@@ -222,76 +222,6 @@ test("sign-in whose CLI writes nothing leaves no plan and no dir", async () => {
   expect(readPlans(home)).toEqual([]);
   expect(existsSync(join(home, "plans"))).toBe(true);
   expect(Bun.spawnSync(["ls", join(home, "plans")]).stdout.toString().trim()).toBe("");
-});
-// #endregion
-
-// #region shared sign-in
-import { effectiveUsageDir } from "./login-renew.ts";
-const ACCT = { oauthAccount: { organizationUuid: "org-1", emailAddress: "Filip@Example.com" } };
-const SIGNIN_STUB = (acct: object | null) => `#!/bin/bash
-echo "Visit https://claude.ai/oauth/authorize?code=true&x=1 to sign in"
-read -r c
-${acct ? `echo '${JSON.stringify(acct)}' > "$CLAUDE_CONFIG_DIR/.claude.json"` : ""}
-echo '{"claudeAiOauth":{"accessToken":"NEWACCESS","refreshToken":"NEWREFRESH","expiresAt":9999999999999,"refreshTokenExpiresAt":9999999999998}}' > "$CLAUDE_CONFIG_DIR/.credentials.json"
-`;
-function boxHome(): { home: string; creds: string } {
-  const home = newHome(); mkdirSync(join(home, ".claude"));
-  writeFileSync(join(home, ".claude.json"), JSON.stringify(ACCT));
-  const creds = join(home, ".claude", ".credentials.json");
-  writeFileSync(creds, JSON.stringify({ claudeAiOauth: { accessToken: "", refreshToken: "", loginEnded: "time_limit" }, mcpOAuth: { srv: { k: 1 } } }));
-  return { home, creds };
-}
-async function sharedSignin(home: string, acct: object | null) {
-  const stub = join(newHome(), "stub.sh"); writeFileSync(stub, SIGNIN_STUB(acct), { mode: 0o755 });
-  await startSignin([stub], home, home, null, true);
-  return finishSignin("abcdefgh12345678", home, null);
-}
-
-test("shared sign-in with the box account merges claudeAiOauth, keeps mcpOAuth, makes no plan", async () => {
-  if (signinMode() !== "flow") return;
-  const { home, creds } = boxHome();
-  const r = await sharedSignin(home, { oauthAccount: { organizationUuid: "org-1", emailAddress: "filip@example.com" } });
-  expect(r).toEqual({ shared: true });
-  const f = JSON.parse(readFileSync(creds, "utf8"));
-  expect(f.claudeAiOauth.accessToken).toBe("NEWACCESS");
-  expect(f.claudeAiOauth.loginEnded).toBeUndefined();
-  expect(f.mcpOAuth).toEqual({ srv: { k: 1 } });
-  expect(statSync(creds).mode & 0o777).toBe(0o600);
-  expect(readPlans(home)).toEqual([]);
-  expect(existsSync(join(home, "plans.json"))).toBe(false);
-  expect(Bun.spawnSync(["ls", join(home, "plans")]).stdout.toString().trim()).toBe("");
-  expect(sharedLogin(home, 1)).toEqual({ ended: false, until: 9999999999998 });
-});
-
-test("shared sign-in with another account leaves the file untouched", async () => {
-  if (signinMode() !== "flow") return;
-  const { home, creds } = boxHome();
-  const before = readFileSync(creds, "utf8");
-  const r = await sharedSignin(home, { oauthAccount: { organizationUuid: "org-2", emailAddress: "other@example.com" } });
-  expect(r).toEqual({ error: "Different account" });
-  expect(readFileSync(creds, "utf8")).toBe(before);
-  expect(Bun.spawnSync(["ls", join(home, "plans")]).stdout.toString().trim()).toBe("");
-});
-
-test("sharedLogin: ended without a token, with loginEnded, past the refresh end; live otherwise", () => {
-  const { home, creds } = boxHome();
-  expect(sharedLogin(home, 5)).toEqual({ ended: true, until: null });
-  const put = (o: object) => writeFileSync(creds, JSON.stringify({ claudeAiOauth: o }));
-  put({ accessToken: "a", loginEnded: "time_limit" });
-  expect(sharedLogin(home, 5).ended).toBe(true);
-  put({ accessToken: "a", refreshTokenExpiresAt: 100 });
-  expect(sharedLogin(home, 200)).toEqual({ ended: true, until: 100 });
-  expect(sharedLogin(home, 50)).toEqual({ ended: false, until: 100 });
-  expect(sharedLogin(newHome(), 1)).toEqual({ ended: true, until: null });
-});
-
-test("effectiveUsageDir: the usage dir with a token, else the box login", () => {
-  const home = newHome(), usage = join(home, "usage"); mkdirSync(usage);
-  expect(effectiveUsageDir(usage, home)).toBe(join(home, ".claude"));
-  writeFileSync(join(usage, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "", refreshToken: "" } }));
-  expect(effectiveUsageDir(usage, home)).toBe(join(home, ".claude"));
-  writeFileSync(join(usage, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "t" } }));
-  expect(effectiveUsageDir(usage, home)).toBe(usage);
 });
 // #endregion
 
