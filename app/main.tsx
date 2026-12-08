@@ -1033,12 +1033,11 @@ function fmtResetIn(iso?: string | null): string {
 const PENDING_TIP = "Applies from your next message";
 
 // #region reauth card (a chat whose plan token died and could not be renewed: sign in again, same plan)
-/** Sign-in card in the chat: log in (new tab), paste the code. The same account keeps its plan id, so the chat stays on the plan. */
-function ReauthCard({ name }: { name: string }) {
+/** The link-and-code sign-in steps: Log in opens the authorization page in a new tab (opened in the click so the browser allows it), then the pasted code is sent. `body` is posted with the sign-in start. */
+function useSignin(body: object | undefined, onDone: (d: any) => void) {
   const [link, setLink] = useState<string | null>(null);
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
-  const [done, setDone] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const run = async (req: () => Promise<any>, ok: (d: any) => void) => {
     setBusy(true); setErr(null);
@@ -1048,12 +1047,19 @@ function ReauthCard({ name }: { name: string }) {
   };
   const login = () => {
     const tab = window.open("", "_blank");
-    void run(() => api.planPost("/signin").then((d) => { if (d?.error) tab?.close(); return d; }), (d) => {
+    void run(() => api.planPost("/signin", body).then((d) => { if (d?.error) tab?.close(); return d; }), (d) => {
       if (tab) { tab.opener = null; tab.location.href = d.url; }
       setLink(d.url);
     });
   };
-  const submit = () => void run(() => api.planPost("/signin/code", { code: code.trim() }).then((d) => { if (d?.error) { setLink(null); setCode(""); } return d; }), () => setDone(true));
+  const submit = () => void run(() => api.planPost("/signin/code", { code: code.trim() }).then((d) => { if (d?.error) { setLink(null); setCode(""); } return d; }), (d) => { setLink(null); setCode(""); onDone(d); });
+  return { link, code, setCode, busy, err, login, submit };
+}
+
+/** Sign-in card in the chat: log in (new tab), paste the code. The same account keeps its plan id, so the chat stays on the plan. */
+function ReauthCard({ name }: { name: string }) {
+  const [done, setDone] = useState(false);
+  const { link, code, setCode, busy, err, login, submit } = useSignin(undefined, () => setDone(true));
   return (
     <div className="notice notice-error">
       <span className="notice-ic">!</span>
@@ -1075,8 +1081,36 @@ function ReauthCard({ name }: { name: string }) {
 // #endregion
 
 // #region plan (the person's plans and the connect-your-plan sign-in, state from /app/api/plan)
-type PlanInfo = { plans: { id: string; label: string; login?: boolean }[]; plan: string; signin?: "flow" | "token" };
+type PlanInfo = { plans: { id: string; label: string; login?: boolean }[]; plan: string; signin?: "flow" | "token"; sharedLogin?: { ended: boolean; until: number | null } };
 const SIGNIN_FAILED = "Sign-in failed";
+const loginDate = (ms: number) => new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric" }).format(ms);
+
+/** The host's Shared login: its end date, and Log in with the same account (link, then code). */
+function SharedLoginRow({ info, setInfo }: { info: PlanInfo; setInfo: (p: PlanInfo) => void }) {
+  const sl = info.sharedLogin;
+  const { link, code, setCode, busy, err, login, submit } = useSignin({ shared: true }, (d) => setInfo(d));
+  if (!sl) return null;
+  return (
+    <>
+      <div className="settings-row">
+        <span className="settings-row-main">
+          <span className="settings-row-title">Shared</span>
+          <span className="settings-row-desc">{sl.ended ? "Sign-in expired" : sl.until === null ? "Signed in" : `Signed in until ${loginDate(sl.until)}`}</span>
+        </span>
+        {!link ? (
+          <button className="settings-select" disabled={busy} onClick={login}>{busy ? "Opening" : "Log in"}</button>
+        ) : (
+          <span className="settings-ctl">
+            <input className="settings-select" value={code} autoComplete="off" spellCheck={false} autoFocus disabled={busy} aria-label="Code" onChange={(e) => setCode(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter" && code.trim()) submit(); }} />
+            <button className="settings-select" disabled={busy || !code.trim()} onClick={submit}>{busy ? "Checking" : "Submit"}</button>
+          </span>
+        )}
+      </div>
+      {err && <div className="settings-row"><span className="settings-row-desc settings-row-err">{err}</span></div>}
+    </>
+  );
+}
 
 /** One connected plan: its name, editable in place (saved on Enter or leaving the field), and Disconnect. */
 function PlanRow({ plan, busy, onRename, onDisconnect }: { plan: { id: string; label: string; login?: boolean }; busy: boolean; onRename: (id: string, name: string) => void; onDisconnect: (id: string) => void }) {
@@ -1117,7 +1151,7 @@ function PlanSettings({ info, setInfo }: { info: PlanInfo | null; setInfo: (p: P
   const reset = () => { setTok(""); setCode(""); setLink(null); setAdded(null); setName(""); setErr(null); };
   /** A plan was connected under a default name: show the name step for it. */
   const connectedNow = (d: PlanInfo & { added: string }) => {
-    setInfo({ plans: d.plans, plan: d.plan, signin: d.signin });
+    setInfo({ plans: d.plans, plan: d.plan, signin: d.signin, sharedLogin: d.sharedLogin });
     setTok(""); setCode(""); setLink(null); setAdded(d.added); setName("");
   };
   const addedLabel = info.plans.find((x) => x.id === added)?.label;
@@ -1179,6 +1213,7 @@ function PlanSettings({ info, setInfo }: { info: PlanInfo | null; setInfo: (p: P
   }
   return (
     <>
+      <SharedLoginRow info={info} setInfo={setInfo} />
       {connected.length > 0 && <div className="settings-section">Plans</div>}
       {connected.map((p) => (
         <PlanRow key={p.id} plan={p} busy={busy}

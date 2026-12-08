@@ -338,7 +338,7 @@ export function defaultName(home = homedir()): string {
   for (let i = 1; ; i++) { const n = i === 1 ? "Plan" : `Plan ${i}`; if (!taken.has(n.toLowerCase())) return n; }
 }
 
-type Signin = { id: string; dir: string; keep?: boolean; proc: any; out: string; wake: (() => void) | null; timer: ReturnType<typeof setTimeout> };
+type Signin = { id: string; dir: string; keep?: boolean; shared?: boolean; proc: any; out: string; wake: (() => void) | null; timer: ReturnType<typeof setTimeout> };
 let signin: Signin | null = null;
 
 // Kill the running sign-in child and forget it. Safe to call with none running.
@@ -361,7 +361,7 @@ async function until<T>(s: Signin, check: () => T | null, ms: number): Promise<T
   }
 }
 // Starts a sign-in, replacing any running one, and returns the link to open, or null.
-export async function startSignin(cmd: string[] = ["claude", "auth", "login"], cwd = homedir(), home = homedir(), mirrorDir: string | null = mirrorDirOf()): Promise<string | null> {
+export async function startSignin(cmd: string[] = ["claude", "auth", "login"], cwd = homedir(), home = homedir(), mirrorDir: string | null = mirrorDirOf(), shared = false): Promise<string | null> {
   cancelSignin();
   const id = newId(home, mirrorDir), dir = loginDir(home, id);
   const env = { ...(process.env as Record<string, string>), TERM: "xterm-256color", CLAUDE_CONFIG_DIR: dir };
@@ -373,7 +373,7 @@ export async function startSignin(cmd: string[] = ["claude", "auth", "login"], c
       cwd, env,
       terminal: { cols: 500, rows: 50, data(_t: unknown, d: Uint8Array) { if (signin === s) { s.out = (s.out + new TextDecoder().decode(d)).slice(-64_000); s.wake?.(); } } },
     } as any);
-    s = { id, dir, proc, out: "", wake: null, timer: setTimeout(cancelSignin, SIGNIN_MS) };
+    s = { id, dir, shared, proc, out: "", wake: null, timer: setTimeout(cancelSignin, SIGNIN_MS) };
   } catch (e) { console.error("[plan] sign-in start failed:", (e as Error).message); try { rmSync(dir, { recursive: true, force: true }); } catch { /* none */ } return null; }
   signin = s;
   void s.proc.exited.then(() => { if (signin === s) { s.wake?.(); } });
@@ -383,7 +383,7 @@ export async function startSignin(cmd: string[] = ["claude", "auth", "login"], c
 }
 // Feeds the pasted code to the running sign-in, waits for the token or a refusal, checks the token
 // and stores it as a new plan under a default name. Returns the new plan's id, or an error line.
-export async function finishSignin(code: string, home = homedir(), mirrorDir: string | null = mirrorDirOf()): Promise<{ id: string } | { error: string }> {
+export async function finishSignin(code: string, home = homedir(), mirrorDir: string | null = mirrorDirOf()): Promise<{ id: string } | { shared: true } | { error: string }> {
   const s = signin;
   if (!s) return { error: "Sign-in expired. Log in again" };
   if (!/^[A-Za-z0-9_#.~-]{8,300}$/.test(code.trim())) return { error: "Code not accepted" };
@@ -398,11 +398,46 @@ export async function finishSignin(code: string, home = homedir(), mirrorDir: st
   const got = await until(s, () => (loginAccessToken(s.dir) ? "ok" : codeRefused(s.out.slice(from)) ? "refused" : null), 60_000);
   const screen = stripAnsi(s.out.slice(from)).replace(/sk-ant-[A-Za-z0-9_-]+/g, "sk-ant-<redacted>").replace(/\s+/g, " ").slice(-600);
   if (got === "ok") { await Promise.race([s.proc.exited, new Promise((r) => setTimeout(r, 5_000))]); s.keep = true; }
-  const { id } = s;
+  const { id } = s, isShared = !!s.shared;
   cancelSignin();
   if (got === "refused") return { error: "Code not accepted. Log in again" };
   if (!got) { console.error("[plan] sign-in: no credentials written within 60 s. Screen:", screen); return { error: "Sign-in failed" }; }
+  if (isShared) return placeSharedLogin(id, home);
   return placeLogin(id, await accountOf(loginDir(home, id)), home, mirrorDir);
+}
+// A shared sign-in: the new login replaces the box login only when it is the same account. The new
+// claudeAiOauth goes into $HOME/.claude/.credentials.json (other keys such as mcpOAuth stay), written
+// atomically with mode 600. No plan is created; the temp login dir is removed either way.
+export async function placeSharedLogin(id: string, home = homedir()): Promise<{ shared: true } | { error: string }> {
+  const fresh = loginDir(home, id);
+  const drop = () => { try { rmSync(fresh, { recursive: true, force: true }); } catch { /* none */ } };
+  try {
+    const box = storedAccount(home), got = await accountOf(fresh);
+    if (!box || !got || box !== got) { drop(); return { error: "Different account" }; }
+    const oauth = JSON.parse(readFileSync(join(fresh, ".credentials.json"), "utf8"))?.claudeAiOauth;
+    if (!oauth || typeof oauth.accessToken !== "string" || !oauth.accessToken) { drop(); return { error: "Sign-in failed" }; }
+    const dir = join(home, ".claude"), file = join(dir, ".credentials.json");
+    let cur: Record<string, unknown> = {};
+    try { cur = JSON.parse(readFileSync(file, "utf8")) ?? {}; } catch { /* no file yet */ }
+    delete (cur as { claudeAiOauth?: unknown }).claudeAiOauth;
+    mkdirSync(dir, { recursive: true });
+    const tmp = join(dir, `.credentials.json.${process.pid}.tmp`);
+    writeFileSync(tmp, JSON.stringify({ ...cur, claudeAiOauth: oauth }), { mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, file);
+    drop();
+    console.error("[plan] shared sign-in renewed the box login");
+    return { shared: true };
+  } catch (e) { console.error("[plan] shared sign-in failed:", (e as Error).message); drop(); return { error: "Sign-in failed" }; }
+}
+// The box login ("Shared" on the host) as read from $HOME/.claude/.credentials.json.
+export type SharedLogin = { ended: boolean; until: number | null };
+export function sharedLogin(home = homedir(), now = Date.now()): SharedLogin {
+  let o: { accessToken?: unknown; loginEnded?: unknown; refreshTokenExpiresAt?: unknown } | undefined;
+  try { o = JSON.parse(readFileSync(join(home, ".claude", ".credentials.json"), "utf8"))?.claudeAiOauth; } catch { /* none */ }
+  const until = typeof o?.refreshTokenExpiresAt === "number" ? o.refreshTokenExpiresAt : null;
+  const ended = !o || typeof o.accessToken !== "string" || !o.accessToken || !!o.loginEnded || (until !== null && until < now);
+  return { ended, until };
 }
 // Files a fresh sign-in (its config dir under `id`) by account, so usage stays on one plan id per account:
 // an account that is connected now gets the new credentials in its own dir (running chats on it move to
