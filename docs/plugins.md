@@ -1,8 +1,26 @@
 # Plug-ins
 
-A plug-in adds tools, routes, chat cards and widgets to the chat app (/app) without changing this
-repo. API version 1. Code: `plugins.ts` (server), `app/pluginhost.tsx` and `app/plugin-api.ts`
-(front end), `app/build.ts` (bundling). Example: `plugin-fixtures/echo`.
+A plug-in changes the chat app (/app) without changing this repo. API version 1. Code: `plugins.ts`
+(server), `app/pluginhost.tsx` and `app/plugin-api.ts` (front end), `app/build.ts` (bundling).
+Examples: `plugin-fixtures/echo` (every slot), `plugin-fixtures/fake-llm` (a model provider),
+`plugins/sign-pdf` (a real one).
+
+| Slot | Where | What it adds |
+|---|---|---|
+| tools | server.ts `ctx.tool` | MCP tools for Claude |
+| widgets | plugin.json + app.tsx `widgets` | a chat card that returns data as a tool result |
+| cards | app.tsx `cards` | a card for one of the plug-in's tools |
+| routes | server.ts `ctx.route` | `/app/api/p/<id>/*` |
+| prompt | server.ts `ctx.prompt` | system prompt lines |
+| hooks | server.ts `ctx.hooks.preToolUse/postToolUse` | refuse, rewrite or watch tool calls; a gate can show a widget and wait |
+| providers | server.ts `ctx.provider` | another model family (Codex) |
+| collectors | collector.ts | usage rows, run by the collector timer |
+| panels | app.tsx `panels` | a window beside the chat, opened from the sidebar |
+| themes, shells | plugin.json `themes` + styles.css + app.tsx `shells` | a theme; a shell wraps the whole app while it is on |
+| composer | app.tsx `composer` | buttons in the composer, a rewrite of each prompt |
+| settings | app.tsx `settings` | a section in Settings |
+| viewers | app.tsx `viewers` | opens a local file link in a panel |
+| terminal | overlay.js | script appended to the terminal overlay |
 
 ## Where plug-ins load from
 
@@ -79,6 +97,51 @@ export default defineAppPlugin({ widgets: { "signature-pad": Pad }, cards: { sig
 - `done` is set after submit or cancel, and on a reloaded chat: render read-only then.
 - A card replaces the plain tool card for one of the plug-in's own tools.
 - A render error shows one line in the card; the chat keeps working.
+
+## Hooks
+
+```ts
+ctx.hooks.preToolUse("^mcp__google__gmail_send$", async (ev, call) => {
+  const r = await call.showWidget("compose", { draft: ev.input }, "Email");
+  if ("cancelled" in r) return { decision: "deny", reason: "Not sent" };
+  return { decision: "allow", input: r.data as Record<string, unknown> };
+}, { failClosed: true, timeoutSec: 900 });
+```
+
+`failClosed` refuses the tool when the hook throws. Without it a failing hook lets the call through.
+
+## Providers
+
+`ctx.provider({ id, label, models, owns, query })`. `query({ prompt, options })` returns an async
+iterable of Agent SDK messages plus `close()` (and optional `interrupt()`, `setModel()`):
+
+- `system` / `init` with `session_id` first
+- text as `stream_event` deltas (`message_start`, `content_block_start`, `content_block_delta`,
+  `content_block_stop`); the chat renders text from these, not from the `assistant` message
+- `assistant` messages carry `tool_use` blocks; `user` messages carry `tool_result` blocks
+- `result` ends each turn
+
+Write the transcript to `options.transcriptDir/<project>/<session id>.jsonl` in Claude Code's JSONL
+format (`type: user|assistant`, `message`, `sessionId`, `cwd`, `timestamp`, `uuid`). The chat list,
+reopening, search and delete read it there; the usage collectors do not. A saved chat keeps its
+provider: picking a model from another provider answers "Model from another provider: new chat needed".
+
+## Collectors
+
+`collector.ts` default-exports `(ctx: CollectorCtx) => void | Promise<void>`; `ctx.db` is the usage
+database. It runs every collector tick, in the collector process.
+
+## An install on main plus its own plug-ins
+
+1. Clone this repo; never edit it. Put config in config.json (ignored by git).
+2. Put the plug-ins in their own git repo; list its folder in `pluginDirs`.
+3. Install `systemd/ct-update.service` and `.timer` with `CT_REPO=<clone>` in /etc/default/ct-update.
+   The service user needs `sudo -n systemctl restart claude-terminal.service`.
+
+`bin/ct-update` stages origin/main and the plug-in repos' upstreams in scratch worktrees, loads every
+plug-in, builds the app with them and runs plugins.test.ts. Only then, with no chat mid-turn, it
+fast-forwards, rebuilds, restarts and checks that the new build is served and every plug-in still loads.
+A failure rolls back and notifies (`CT_NOTIFY`, else claude-notify).
 
 ## Trust
 

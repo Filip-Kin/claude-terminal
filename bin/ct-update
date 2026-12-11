@@ -98,6 +98,25 @@ log "staged plug-ins:"; echo "$pc"
   || fail "app build failed with the plug-ins: $(tail -3 "$STAGE/build.err" | tr '\n' ' ')"
 ( cd "$STAGE/core" && timeout 300 bun test plugins.test.ts >"$STAGE/test.out" 2>&1 ) \
   || fail "plugins.test.ts failed on origin/main: $(grep -m1 '(fail)' "$STAGE/test.out")"
+# Boot the staged server on a spare port with scratch state (no push, no usage page) and ask it for
+# its plug-ins and the app shell: a crash at start shows here, not after the restart.
+sport=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+jq --argjson p "$sport" --arg s "$STAGE/state" '.port=$p | .host="127.0.0.1" | .stateDir=$s | .statusPush=false | .usagePage=false | del(.db)' "$STAGE/config.json" > "$STAGE/boot.json"
+( cd "$STAGE/core" && exec env -u PORT timeout 120 bun run server.ts "$STAGE/boot.json" ) >"$STAGE/boot.log" 2>&1 &
+boot_pid=$!
+booted=0
+for _ in $(seq 1 60); do
+  curl -sf -m 3 "http://127.0.0.1:$sport/app/api/version" -H "Remote-User: $OWNER" >/dev/null 2>&1 && { booted=1; break; }
+  kill -0 "$boot_pid" 2>/dev/null || break
+  sleep 1
+done
+sboot=$(curl -s -m 5 "http://127.0.0.1:$sport/app/api/plugins" -H "Remote-User: $OWNER" | jq -r '[.plugins[]? | select(.status=="failed") | .id] | join(" ")')
+shell=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$sport/app" -H "Remote-User: $OWNER")
+kill "$boot_pid" 2>/dev/null; wait "$boot_pid" 2>/dev/null
+[ "$booted" = 1 ] || fail "the new version does not start: $(grep -m1 -i 'error' "$STAGE/boot.log" || tail -1 "$STAGE/boot.log")"
+[ -z "$sboot" ] || fail "plug-ins fail in the started server: $sboot"
+[ "$shell" = 200 ] || fail "the started server answers /app with $shell"
+log "staged server started on :$sport, plug-ins loaded, /app 200"
 # #endregion
 
 # #region 4: wait for idle chats
