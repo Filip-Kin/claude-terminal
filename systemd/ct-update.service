@@ -1,0 +1,15 @@
+# claude-terminal update for an install that runs main plus its own plug-ins (bin/ct-update).
+# Install: copy both files to /etc/systemd/system/, put CT_REPO=<checkout> and User in
+# /etc/default/ct-update and a drop-in, then `systemctl enable --now ct-update.timer`.
+# The user needs `sudo -n systemctl restart claude-terminal.service` without a password.
+[Unit]
+Description=claude-terminal update: main plus plug-ins, staged check, rollback on failure
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/default/ct-update
+ExecStart=/bin/bash -c 'exec "$CT_REPO/bin/ct-update"'
+# waits up to 3 h for busy chats
+TimeoutStartSec=4h

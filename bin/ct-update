@@ -1,0 +1,157 @@
+#!/bin/bash
+# ct-update: keep an install that runs claude-terminal's main branch plus its own plug-ins current.
+# For installs other than Filip's box (his box uses ct-auto-update). Run by a timer (systemd/ct-update.*)
+# or by hand. Nothing in the checkout is edited by hand: the install's own changes live in plug-ins
+# (config.json pluginDirs, each usually its own git repo) and in config.json, which git ignores.
+#
+# Steps:
+#   1. Refuse when the checkout has local edits or local commits (they would block a fast-forward and
+#      are lost work waiting to happen). public/app is the build output and is not counted.
+#   2. Fetch origin/main and every plug-in repo's upstream. Nothing new: exit quietly.
+#   3. Stage: a scratch worktree of origin/main plus scratch worktrees of the plug-in repos at their
+#      upstream. bun install, load every plug-in (bin/plugin-check.ts), build the app with them, run
+#      plugins.test.ts. Any failure: the install is untouched, one notification with the reason.
+#   4. Wait until no /app chat is mid-turn (up to WAIT_S).
+#   5. Fast-forward the checkout and the plug-in repos, bun install, build, restart the service.
+#   6. Live check: the version route serves the new build and every plug-in that loaded before still
+#      loads. Failure: reset everything to the previous commits, rebuild, restart, notify.
+#
+# Env: CT_SERVICE (claude-terminal.service), CT_SIDECAR (http://127.0.0.1:7682), CT_OWNER (Remote-User,
+#      default: config.json owner), CT_CONFIG (config.json in the checkout), WAIT_S (10800),
+#      CT_NOTIFY (a command run as: $CT_NOTIFY "title" "body"; default claude-notify when present).
+set -uo pipefail
+REPO="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+CFG="${CT_CONFIG:-$REPO/config.json}"
+SERVICE="${CT_SERVICE:-claude-terminal.service}"
+SIDECAR="${CT_SIDECAR:-http://127.0.0.1:7682}"
+WAIT_S="${WAIT_S:-10800}"
+WORK="${CT_UPDATE_WORK:-${XDG_STATE_HOME:-$HOME/.local/state}/ct-update}"
+OWNER="${CT_OWNER:-$(jq -r '.owner // empty' "$CFG" 2>/dev/null)}"
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin"
+mkdir -p "$WORK"
+cd "$REPO" || exit 1
+
+log() { echo "[ct-update] $*"; }
+notify() {
+  log "notify: $1 | $2"
+  if [ -n "${CT_NOTIFY:-}" ]; then $CT_NOTIFY "$1" "$2" >/dev/null 2>&1 || true
+  elif command -v claude-notify >/dev/null; then claude-notify "$1" "$2" >/dev/null 2>&1 || true; fi
+}
+fail() { notify "claude-terminal update failed" "$1"; exit 1; }
+[ -n "$OWNER" ] || fail "no owner: set CT_OWNER or config.json owner"
+[ -f "$CFG" ] || fail "no config at $CFG"
+
+# #region plug-in repos: every pluginDirs entry that sits in a git repo with an upstream
+declare -A PREPO=()      # repo top-level -> previous HEAD
+plugin_repos() {
+  jq -r '.pluginDirs // [] | .[]' "$CFG" | while read -r d; do
+    [ -d "$d" ] || continue
+    top=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null) || continue
+    git -C "$top" rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1 || continue
+    echo "$top"
+  done | sort -u
+}
+mapfile -t PREPOS < <(plugin_repos)
+# #endregion
+
+# #region 1-2: clean checkout, anything new?
+dirty=$(git status --porcelain --untracked-files=no -- . ':!public/app')
+[ -z "$dirty" ] || fail "local edits in $REPO: $(echo "$dirty" | head -3 | tr '\n' ' ')"
+git fetch -q origin main || fail "git fetch origin main failed"
+git merge-base --is-ancestor HEAD origin/main || fail "$REPO has commits that are not on origin/main; move them into a plug-in"
+new_core=0; [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || new_core=1
+new_plug=0
+for r in "${PREPOS[@]}"; do
+  [ -z "$(git -C "$r" status --porcelain --untracked-files=no)" ] || fail "local edits in plug-in repo $r"
+  git -C "$r" fetch -q || fail "git fetch failed in $r"
+  git -C "$r" merge-base --is-ancestor HEAD '@{u}' || fail "plug-in repo $r has commits not on its upstream"
+  [ "$(git -C "$r" rev-parse HEAD)" = "$(git -C "$r" rev-parse '@{u}')" ] || new_plug=1
+  PREPO[$r]=$(git -C "$r" rev-parse HEAD)
+done
+[ "$new_core" = 1 ] || [ "$new_plug" = 1 ] || { log "up to date"; exit 0; }
+PREV=$(git rev-parse HEAD)
+log "core $(git rev-parse --short HEAD) -> $(git rev-parse --short origin/main), plug-in repos changed: $new_plug"
+# #endregion
+
+# #region 3: staged check, the install untouched
+STAGE="$WORK/stage"
+cleanup_stage() {
+  git worktree remove --force "$STAGE/core" >/dev/null 2>&1
+  for r in "${PREPOS[@]}"; do git -C "$r" worktree remove --force "$STAGE/plug/$(basename "$r")" >/dev/null 2>&1; done
+  rm -rf "$STAGE"; git worktree prune; for r in "${PREPOS[@]}"; do git -C "$r" worktree prune; done
+}
+cleanup_stage; mkdir -p "$STAGE/plug" "$STAGE/state"
+trap cleanup_stage EXIT
+git worktree add -q --detach "$STAGE/core" origin/main || fail "staging worktree failed"
+stagecfg=$(jq '.' "$CFG")
+for r in "${PREPOS[@]}"; do
+  sp="$STAGE/plug/$(basename "$r")"
+  git -C "$r" worktree add -q --detach "$sp" '@{u}' || fail "staging worktree failed for $r"
+  stagecfg=$(echo "$stagecfg" | jq --arg a "$r" --arg b "$sp" '.pluginDirs = [.pluginDirs[] | if startswith($a) then $b + ltrimstr($a) else . end]')
+done
+echo "$stagecfg" > "$STAGE/config.json"
+( cd "$STAGE/core" && bun install --frozen-lockfile >/dev/null 2>&1 ) || fail "bun install failed on origin/main"
+pc=$(cd "$STAGE/core" && timeout 120 bun run bin/plugin-check.ts "$STAGE/core" "$STAGE/config.json" "$STAGE/state" 2>&1) \
+  || fail "a plug-in does not load on the new version: $(echo "$pc" | grep -m1 '^failed')"
+log "staged plug-ins:"; echo "$pc"
+( cd "$STAGE/core" && CT_CONFIG="$STAGE/config.json" timeout 300 bun run app/build.ts >/dev/null 2>"$STAGE/build.err" ) \
+  || fail "app build failed with the plug-ins: $(tail -3 "$STAGE/build.err" | tr '\n' ' ')"
+( cd "$STAGE/core" && timeout 300 bun test plugins.test.ts >"$STAGE/test.out" 2>&1 ) \
+  || fail "plugins.test.ts failed on origin/main: $(grep -m1 '(fail)' "$STAGE/test.out")"
+# #endregion
+
+# #region 4: wait for idle chats
+app_busy() {
+  curl -s -m 5 "$SIDECAR/app/api/statuses" -H "Remote-User: $OWNER" | python3 -c '
+import json, sys
+d = json.load(sys.stdin).get("statuses", {})
+sys.exit(0 if any(v.get("app") or (v.get("busy") and not v.get("terminal")) for v in d.values()) else 1)'
+}
+waited=0
+while app_busy; do
+  [ "$waited" -ge "$WAIT_S" ] && fail "chats stayed busy for $WAIT_S s; nothing changed, next run retries"
+  sleep 60; waited=$((waited + 60))
+done
+# #endregion
+
+# #region 5-6: apply, restart, live check, roll back on failure
+loaded_before=$(curl -s -m 10 "$SIDECAR/app/api/plugins" -H "Remote-User: $OWNER" | jq -r '.plugins[]? | select(.status=="loaded") | .id' | sort)
+restart_and_wait() {
+  sudo -n systemctl restart "$SERVICE" || return 1
+  for _ in $(seq 1 90); do
+    curl -sf -m 3 "$SIDECAR/app/api/version" -H "Remote-User: $OWNER" >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  return 1
+}
+apply() { # $1 = core commit; plug-in repos go to their upstream, or to PREPO on rollback
+  git checkout -q -- public/app 2>/dev/null; git clean -fdq public/app
+  if [ "$2" = forward ]; then git merge -q --ff-only "$1" || return 1
+  else git reset -q --hard "$1" || return 1; fi
+  for r in "${PREPOS[@]}"; do
+    if [ "$2" = forward ]; then git -C "$r" merge -q --ff-only '@{u}' || return 1
+    else git -C "$r" reset -q --hard "${PREPO[$r]}" || return 1; fi
+  done
+  bun install --frozen-lockfile >/dev/null 2>&1 || return 1
+  bun run app/build.ts >/dev/null 2>&1 || return 1
+}
+live_ok() {
+  local v want
+  want=$(cat public/app/version.txt 2>/dev/null)
+  v=$(curl -s -m 5 "$SIDECAR/app/api/version" -H "Remote-User: $OWNER")
+  [ -n "$want" ] && [ "$v" = "$want" ] || { log "live: version $v, built $want"; return 1; }
+  now=$(curl -s -m 10 "$SIDECAR/app/api/plugins" -H "Remote-User: $OWNER" | jq -r '.plugins[]? | select(.status=="loaded") | .id' | sort)
+  missing=$(comm -23 <(echo "$loaded_before") <(echo "$now") | grep -v '^$' || true)
+  [ -z "$missing" ] || { log "live: plug-ins no longer loaded: $missing"; return 1; }
+}
+NEW=$(git rev-parse origin/main)
+if apply "$NEW" forward && restart_and_wait && sleep 3 && live_ok; then
+  notify "claude-terminal updated" "$(git rev-parse --short "$PREV") -> $(git rev-parse --short HEAD); plug-ins: $(echo "$pc" | awk '$1=="loaded"{print $2}' | tr '\n' ' ')"
+  log "done"
+  exit 0
+fi
+log "update failed live, rolling back to $(git rev-parse --short "$PREV")"
+apply "$PREV" back && restart_and_wait && live_ok \
+  && fail "new version failed the live check; rolled back to $(git rev-parse --short "$PREV")" \
+  || fail "new version failed the live check and the rollback did not come back healthy; look at journalctl -u $SERVICE"
+# #endregion
