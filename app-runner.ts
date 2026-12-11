@@ -22,6 +22,7 @@ import { loginExpiresSoon, renewLogin } from "./login-renew.ts";
 import { fetchSharedUsage, readSharedToken, usageSource } from "./shared-usage-token.ts";
 import { mergeStatus, spawnQueryOpts, type LiveStatus } from "./app-sessions.ts";
 import { sameProcess } from "./session-lock.ts";
+import { pluginMcpServers, pluginPrompt, widgetSpec, type WidgetResult } from "./plugins.ts";
 
 // Turn logging, paired with the "[turn] accept" lines app-server writes. An accept with no matching
 // done/error/closed is a turn the runner swallowed; a done with the user still seeing nothing points at
@@ -88,6 +89,8 @@ export type AppEvent =
   | { t: "compacting"; active: boolean } // compaction started/stopped (drives the progress banner, incl. auto-compaction)
   | { t: "ask"; askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean } // Claude asks with tappable options (optionally multi-select / free-text)
   | { t: "ask_done"; askId: string; answer: string } // an ask was answered (or cancelled)
+  | { t: "widget"; widgetId: string; plugin: string; widget: string; props: Record<string, unknown>; title?: string } // a plug-in widget card waits for the person (show_widget or a plug-in tool)
+  | { t: "widget_done"; widgetId: string; result: WidgetResult } // the widget was submitted or cancelled
   | { t: "user"; text: string; cid?: string; midTurn?: boolean; uuid?: string; held?: boolean; ranOn?: { model: string; plan: PlanId } } // an echoed user turn; cid = the sender's client id, so it can match its own echo exactly; midTurn = sent while a turn was running (folded into it, not a turn of its own)
   // Real token accounting for the turn (from the SDK result message): output = tokens Claude
   // actually generated this turn (thinking + text + tool-call args); in/cacheRead = context read.
@@ -406,6 +409,16 @@ const APP_UI_SYSTEM_APPEND = [
 const TITLE_TAG = /<title>[\s\S]*?<\/title>\s*/i; // the conversation-title tag the first reply opens with
 // #endregion
 
+// A show_widget tool result read back from a transcript: the JSON the tool returned, or the text itself
+// when it is not JSON (an error line).
+export function widgetResultOf(text: string): WidgetResult {
+  try {
+    const o: unknown = JSON.parse(text);
+    if (o && typeof o === "object" && ("data" in o || "cancelled" in o)) return o as WidgetResult;
+  } catch { /* not JSON */ }
+  return { data: text };
+}
+
 // "3 minutes", "2 hours 10 minutes", "4 days". Coarse on purpose: the point is to stop the model
 // inventing a figure, not to give it a stopwatch.
 function humanGap(ms: number): string {
@@ -437,6 +450,8 @@ export interface ConvOpts {
 }
 
 // Metadata for a still-open ask_user prompt, so a reconnecting client can re-render it.
+// A still-open plug-in widget, so a reconnecting client can show it again.
+export type PendingWidget = { widgetId: string; plugin: string; widget: string; props: Record<string, unknown>; title?: string };
 export type PendingAsk = { askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean };
 
 // What Claude Code injects as the user turn when it resumes a session whose last turn was cut off.
@@ -515,7 +530,7 @@ const HUNG_QUERY_MS = 60_000;
 // The same module runs on the host (as filip) and inside every guest container (a copy synced by
 // guest-claude/update-guests.sh), where the servers are read-only mounts under /opt and each guest's
 // state lives in /config. Resolve per environment so a guest sync never points at host paths.
-const IN_GUEST = existsSync("/opt/google-mcp/src/index.ts");
+export const IN_GUEST = existsSync("/opt/google-mcp/src/index.ts");
 const CT_PROJECTS = "/media/nas/filip/ncdata/filip/files/Projects";
 const BUILTIN_MCP: Record<string, McpServerConfig> = {
   google: {
@@ -632,6 +647,9 @@ export class Conversation {
   private pendingAsks = new Map<string, (answer: string) => void>(); // ask_user awaiting a tap
   private pendingAskMeta = new Map<string, PendingAsk>(); // question/options for each open ask, so a reconnect can re-render it
   private askCounter = 0;
+  private pendingWidgets = new Map<string, { meta: PendingWidget; resolve: (r: WidgetResult) => void }>(); // plug-in widgets awaiting a submit
+  private widgetCounter = 0;
+  private pluginServers: Record<string, McpServerConfig> = {}; // per-conversation plug-in MCP servers, kept for setMcpServers like askServer
   private askToolUseIds = new Set<string>(); // tool_use ids of ask_user calls — their raw tool card/result are suppressed (the ask card replaces them)
   lastUsage?: TurnUsage; // most recent turn's real token usage (from the SDK result message)
   private cumModel = { out: 0, in: 0, cr: 0, cc: 0 }; // running modelUsage totals, to delta per run
@@ -745,6 +763,7 @@ export class Conversation {
   // Open asks awaiting an answer — lets a reconnecting client re-render them with the correct
   // (server-assigned) askId so its answer actually unblocks the tool.
   listPendingAsks(): PendingAsk[] { return [...this.pendingAskMeta.values()]; }
+  listPendingWidgets(): PendingWidget[] { return [...this.pendingWidgets.values()].map((w) => w.meta); }
 
   // Half-written blocks of the running turn, as the events a finished transcript would hold.
   openBlocks(): AppEvent[] {
@@ -795,7 +814,7 @@ export class Conversation {
   // spend a push (and a radio wake) every cycle just for being busy.
   get activitySeq(): number { return this.seqCounter; }
   // Live status for the conversation-list indicators: generating vs waiting on a tappable question.
-  statusInfo(): { busy: boolean; waiting: boolean } { return { busy: this.busy && !this.closed, waiting: this.pendingAsks.size > 0 }; }
+  statusInfo(): { busy: boolean; waiting: boolean } { return { busy: this.busy && !this.closed, waiting: this.pendingAsks.size > 0 || this.pendingWidgets.size > 0 }; }
 
   // The model is given today's DATE in its system prompt but no clock and no history of when turns
   // happened, so it fills the gap by inventing one: "in the hour since we started talking" after
@@ -1038,7 +1057,7 @@ export class Conversation {
   // Returns which servers were added/removed and any connection errors (or null if not running).
   async applyMcpServers(stored: Record<string, McpServerConfig>) {
     if (!this.q?.setMcpServers) return null;
-    const payload = { ...BUILTIN_MCP, ...stored, ...(this.askServer ? { "app-ui": this.askServer } : {}) };
+    const payload = { ...BUILTIN_MCP, ...this.pluginServers, ...stored, ...(this.askServer ? { "app-ui": this.askServer } : {}) };
     try { return await this.q.setMcpServers(payload); }
     catch (e: any) { this.emit({ t: "error", message: "setMcpServers: " + (e?.message || e) }); return null; }
   }
@@ -1107,6 +1126,29 @@ export class Conversation {
     return true;
   }
 
+  // Show a plug-in widget card and wait for the person. Used by show_widget and by plug-in tools
+  // (ctx.showWidget). Same life cycle as an ask: a reconnect re-renders it, close cancels it.
+  requestWidget(plugin: string, widget: string, props: Record<string, unknown>, title?: string): Promise<WidgetResult> {
+    if (this.closed) return Promise.resolve({ cancelled: true });
+    const widgetId = `${this.id}-widget-${this.widgetCounter++}`;
+    const meta: PendingWidget = { widgetId, plugin, widget, props, ...(title ? { title } : {}) };
+    return new Promise<WidgetResult>((resolve) => {
+      this.pendingWidgets.set(widgetId, { meta, resolve });
+      this.emit({ t: "widget", ...meta });
+      if (!this.hasSubscribers()) { try { this.notifier?.({ sessionId: this.id, question: title || `${plugin}: ${widget}` }); } catch (e) { console.error("[widget] notify failed", e); } }
+    });
+  }
+
+  // The widget sent its data (or was cancelled). False when no such widget is open.
+  answerWidget(widgetId: string, result: WidgetResult): boolean {
+    const w = this.pendingWidgets.get(widgetId);
+    if (!w) return false;
+    this.pendingWidgets.delete(widgetId);
+    this.emit({ t: "widget_done", widgetId, result });
+    w.resolve(result);
+    return true;
+  }
+
   // In-process MCP server exposing an `ask_user` tool so Claude can ask with tappable options.
   // The handler emits an `ask` event to the client and blocks until answerAsk() resolves it.
   private makeAskServer() {
@@ -1138,6 +1180,21 @@ export class Conversation {
             return { content: [{ type: "text" as const, text: answer }] };
           },
         ),
+        tool(
+          "show_widget",
+          "Show a plug-in's widget card in the chat (for example a signature pad) and wait until the person submits it. Returns the submitted data as JSON, or {\"cancelled\":true}. The plug-ins and widgets available are listed in the system prompt.",
+          {
+            plugin: z.string().describe("Plug-in id"),
+            widget: z.string().describe("Widget name in that plug-in"),
+            props: z.record(z.string(), z.unknown()).optional().describe("Input for the widget, as its description lists"),
+            title: z.string().optional().describe("Short card title"),
+          },
+          async (args: { plugin: string; widget: string; props?: Record<string, unknown>; title?: string }) => {
+            if (!widgetSpec(args.plugin, args.widget)) return { content: [{ type: "text" as const, text: `No widget ${args.plugin}/${args.widget} in this app.` }], isError: true };
+            const r = await this.requestWidget(args.plugin, args.widget, args.props || {}, args.title);
+            return { content: [{ type: "text" as const, text: JSON.stringify(r) }] };
+          },
+        ),
       ],
     });
   }
@@ -1165,6 +1222,8 @@ export class Conversation {
     for (const [, resolve] of this.pendingAsks) resolve("(the user did not answer)"); // unblock any pending ask
     this.pendingAsks.clear();
     this.pendingAskMeta.clear();
+    for (const [, w] of this.pendingWidgets) w.resolve({ cancelled: true }); // unblock any open widget
+    this.pendingWidgets.clear();
     try { this.q?.close(); } catch {}
     this.emit({ t: "closed" });
   }
@@ -1213,6 +1272,7 @@ export class Conversation {
     const forkOpts = this.forkNext ? { ...(this.forkAt ? { resumeSessionAt: this.forkAt } : {}), forkSession: true } : {};
     this.forkNext = false; this.forkAt = undefined;
     this.askServer = this.makeAskServer(); // cache so a live setMcpServers can re-include it
+    this.pluginServers = pluginMcpServers({ conversationId: this.id, cwd: this.cwd, requestWidget: (p, w, props, title) => this.requestWidget(p, w, props, title) });
     // Persisted MCP servers (managed from the Settings panel) connect alongside the always-present
     // in-process ask_user server. A missing/empty file just yields {}.
     let stored: Record<string, McpServerConfig> = {};
@@ -1247,8 +1307,8 @@ export class Conversation {
         thinking: { type: "adaptive", display: "summarized" }, // let Claude think; we render it streaming
         autoCompactEnabled: true, // compact automatically before the context window fills (default, set explicit)
         enableFileCheckpointing: true, // back up files before edits so an edit-and-rerun can roll them back (Query.rewindFiles)
-        systemPrompt: { type: "preset", preset: "claude_code", append: APP_UI_SYSTEM_APPEND }, // keep Claude Code's prompt + teach it the chat UI's inline images/artifacts
-        mcpServers: { ...BUILTIN_MCP, ...stored, "app-ui": this.askServer }, // built-ins + ask_user + any managed servers
+        systemPrompt: { type: "preset", preset: "claude_code", append: APP_UI_SYSTEM_APPEND + pluginPrompt() }, // keep Claude Code's prompt + teach it the chat UI's inline images/artifacts
+        mcpServers: { ...BUILTIN_MCP, ...this.pluginServers, ...stored, "app-ui": this.askServer }, // built-ins + plug-ins + ask_user/show_widget + any managed servers
       },
     });
     if (first === undefined && !this.inited) this.setPhase("starting"); // a resume: the subprocess is coming up before any turn is queued
@@ -1494,7 +1554,7 @@ export class Conversation {
         const blocks = (anyM.message?.content as any[]) || [];
         for (const b of blocks) {
           if (b?.type !== "tool_use") continue;
-          if (b.name === "mcp__app-ui__ask_user") { this.askToolUseIds.add(b.id); continue; } // the ask card renders this, not a raw tool card
+          if (b.name === "mcp__app-ui__ask_user" || b.name === "mcp__app-ui__show_widget") { this.askToolUseIds.add(b.id); continue; } // the ask/widget card renders this, not a raw tool card
           this.noteScheduling(b.name, b.input);
           if (!anyM.parent_tool_use_id) { const i = b.input || {}; this.lastToolDesc = `${b.name}: ${String(i.description || i.command || i.prompt || i.file_path || i.url || "").replace(/\s+/g, " ")}`.slice(0, 120); }
           this.emit({ t: "tool_use", id: b.id, name: b.name, input: b.input });
@@ -1814,6 +1874,7 @@ export async function replayTranscript(path: string): Promise<AppEvent[]> {
 async function parseTranscript(path: string, stats: { imageBytes: number } = { imageBytes: 0 }): Promise<AppEvent[]> {
   const out: AppEvent[] = [];
   const askToolIds = new Set<string>(); // tool_use ids of ask_user calls -> render as ask cards, not raw tool cards
+  const widgetToolIds = new Set<string>(); // tool_use ids of show_widget calls -> render as widget cards
   // Per-turn accumulators so the reloaded footer matches the live one: a turn can span several
   // assistant API responses (text -> tool -> text -> ...), each with its own usage. The live path
   // reports the run-total (modelUsage delta); on replay we sum output/thinking across the turn and
@@ -1870,6 +1931,7 @@ async function parseTranscript(path: string, stats: { imageBytes: number } = { i
         if (toolResults.length) {
           for (const b of toolResults) {
             if (askToolIds.has(b.tool_use_id)) out.push({ t: "ask_done", askId: b.tool_use_id, answer: textOfContent(b.content) }); // the answer to an ask_user
+            else if (widgetToolIds.has(b.tool_use_id)) out.push({ t: "widget_done", widgetId: b.tool_use_id, result: widgetResultOf(textOfContent(b.content)) });
             else out.push({ t: "tool_result", id: b.tool_use_id, content: stripImageData(b.content, stats), isError: !!b.is_error });
           }
           continue;
@@ -1913,6 +1975,10 @@ async function parseTranscript(path: string, stats: { imageBytes: number } = { i
           const inp: any = b.input || {};
           askToolIds.add(b.id);
           out.push({ t: "ask", askId: b.id, question: String(inp.question || ""), options: Array.isArray(inp.options) ? inp.options : [], multiSelect: !!inp.multiSelect, allowText: !!inp.allowText });
+        } else if (b?.type === "tool_use" && b.name === "mcp__app-ui__show_widget") {
+          const inp: any = b.input || {};
+          widgetToolIds.add(b.id);
+          out.push({ t: "widget", widgetId: b.id, plugin: String(inp.plugin || ""), widget: String(inp.widget || ""), props: inp.props && typeof inp.props === "object" ? inp.props : {}, ...(inp.title ? { title: String(inp.title) } : {}) });
         } else if (b?.type === "tool_use") out.push({ t: "tool_use", id: b.id, name: b.name, input: b.input });
       }
       // Stamp the turn's token usage from the transcript so historical turns show the same footer as

@@ -22,7 +22,8 @@ import { appRoutes, startSpawned, type AppCtx } from "./app-server.ts";
 import { initSubscriptionResume } from "./subscription-resume.ts";
 import { installRestartWake } from "./restart-wake.ts";
 import { startStatusPush, type StatusPayload } from "./status-push.ts";
-import { liveActivity } from "./app-runner.ts";
+import { liveActivity, IN_GUEST } from "./app-runner.ts";
+import { loadPlugins, pluginOverlayJs } from "./plugins.ts";
 import { initBstats, recordSample, countEvent, buildReport } from "./battery-stats.ts";
 import { importUserFor, applyImport } from "./claudeai-import.ts";
 import { startLink, finishLink, linkStatus, unlink } from "./claudeai-link.ts";
@@ -64,6 +65,9 @@ const VAPID_FILE = join(STATE_DIR, "claude-terminal-vapid.json");
 const SUBS_FILE = join(STATE_DIR, "claude-terminal-push.json");
 try { initBstats(join(STATE_DIR, "claude-terminal-bstats.db")); } catch (e) { console.error("bstats init failed", e); }
 const PWA_DIR = join(import.meta.dir, "pwa");
+// Plug-ins (plugins.ts): <repo>/plugins plus cfg.pluginDirs. A plug-in that fails to load is reported
+// at /app/api/plugins and skipped; it never stops the server.
+try { await loadPlugins(cfg, import.meta.dir, join(STATE_DIR, "claude-terminal-plugins"), IN_GUEST); } catch (e) { console.error("[plugin] loader failed", e); }
 const swPath = join(import.meta.dir, "sw.js");
 const PWA_MIME: Record<string, string> = { ".png": "image/png", ".svg": "image/svg+xml", ".ico": "image/x-icon" };
 // #endregion
@@ -1003,7 +1007,7 @@ const server = Bun.serve({
     }
     if (req.method === "GET" && path === "/overlay.js") {
       // The counters must patch WebSocket before the overlay's own patch captures ttyd's socket.
-      const js = (await Bun.file(bstatsClientPath).text()) + "\n" + (await Bun.file(overlayPath).text());
+      const js = (await Bun.file(bstatsClientPath).text()) + "\n" + (await Bun.file(overlayPath).text()) + pluginOverlayJs();
       return new Response(js, { headers: { "Content-Type": "application/javascript; charset=utf-8", "Cache-Control": "no-cache" } });
     }
 

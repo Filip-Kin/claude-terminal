@@ -1,0 +1,9 @@
+{
+  "id": "echo",
+  "name": "Echo",
+  "version": "1.0.0",
+  "api": 1,
+  "guests": true,
+  "mcp": { "files": { "command": "bun", "args": ["run", "${dir}/mcp.ts"] } },
+  "widgets": { "pad": { "description": "A text box; returns {text}.", "props": { "hint": "placeholder text" } } }
+}

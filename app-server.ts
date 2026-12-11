@@ -21,6 +21,7 @@ applyPlanEnv(); // new Claude children inherit the active plan's token
 setInterval(() => { void refreshLoginPlans().then(() => applyPlanEnv()).catch(() => {}); }, 5 * 60_000);
 import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, onPlanChoice, startedChats, hookBlockedPrompt, onAppSession, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier } from "./app-runner";
 import { sessionHolders, heldMessage } from "./session-lock";
+import { pluginInfos, pluginRoute, WIDGET_DATA_MAX } from "./plugins";
 
 // Curated Kokoro voices (validated against the local TTS sidecar). Default af_heart matches the
 // sidecar's own default. The picker in Settings lets the user switch male/female/accent.
@@ -1101,7 +1102,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       sessionId: id, cwd: meta.cwd, title: meta.aiTitle || meta.title || meta.first,
       events: delta ? events.slice(since) : partial.length ? [...events, ...partial] : events,
       delta, evTotal: events.length, partial: partial.length > 0 || !found, // no transcript: not a transcript cursor either
-      live: !!live, busy: !!live?.busy, pendingAsks: live?.listPendingAsks() || [],
+      live: !!live, busy: !!live?.busy, pendingAsks: live?.listPendingAsks() || [], pendingWidgets: live?.listPendingWidgets() || [],
       epoch: live?.epoch ?? null, seq: live?.seq ?? -1, phase: live?.phase ?? "idle", model: live?.turnModel ?? chosen ?? lastModelEvent(events),
       modelChoice: live?.model ?? chosen ?? null, plan: live?.plan ?? null,
       planChoice: usablePlan(live?.planChoice ?? planChoices[id] ?? readPlan()),
@@ -1269,6 +1270,27 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     if (!conv || !askId) return jsonRes({ error: "id + askId required" }, ctx, req, 400);
     const ok = conv.answerAsk(askId, answer);
     return jsonRes({ ok }, ctx, req);
+  }
+
+  // A plug-in widget card sent its data, or the person cancelled it: { id, widgetId, data? , cancel? }.
+  // The data goes back to Claude as the tool result, so it is capped (files go through /app/api/upload).
+  if (req.method === "POST" && path === "/app/api/widget-answer") {
+    const raw = await req.text();
+    if (raw.length > WIDGET_DATA_MAX + 4096) return jsonRes({ error: "Widget data over 1 MB" }, ctx, req, 413);
+    let b: { id?: unknown; widgetId?: unknown; data?: unknown; cancel?: unknown } = {};
+    try { b = JSON.parse(raw); } catch { return jsonRes({ error: "bad JSON" }, ctx, req, 400); }
+    const conv = b.id ? get(String(b.id)) : undefined;
+    const widgetId = String(b.widgetId || "");
+    if (!conv || !widgetId) return jsonRes({ error: "id + widgetId required" }, ctx, req, 400);
+    const ok = conv.answerWidget(widgetId, b.cancel ? { cancelled: true } : { data: b.data ?? null });
+    return jsonRes({ ok }, ctx, req, ok ? 200 : 409);
+  }
+
+  // Plug-ins: what loaded (Settings and the client registry read this), and each plug-in's routes.
+  if (req.method === "GET" && path === "/app/api/plugins") return jsonRes({ plugins: pluginInfos() }, ctx, req);
+  if (path.startsWith("/app/api/p/")) {
+    const r = await pluginRoute(req, path);
+    if (r) { for (const [k, v] of Object.entries(ctx.cors(req))) r.headers.set(k, v); return r; }
   }
 
   // File upload into a conversation's cwd (so Claude can read it next turn).

@@ -9,3 +9,4 @@ node_modules/
 phone/speaker/.venv/
 __pycache__/
 .tmp-renew-*
+app/plugins.gen.ts

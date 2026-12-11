@@ -28,7 +28,34 @@ mkdirSync(join(ASSETS, "katex", "fonts"), { recursive: true });
 cpSync(join(KATEX, "katex.min.css"), join(ASSETS, "katex", "katex.min.css"));
 cpSync(join(KATEX, "fonts"), join(ASSETS, "katex", "fonts"), { recursive: true });
 
+// #region plug-ins: each plug-in's app.tsx becomes a lazy chunk listed in plugins.gen.ts, and its
+// styles.css is appended to the app stylesheet. Plug-ins come from the same places the server
+// loads them (plugins.ts discoverPlugins: <repo>/plugins + config.json pluginDirs). A plug-in folder
+// has no node_modules, so "react", "react-dom" and "@ct/plugin-api" resolve to this repo's copies.
+import { discoverPlugins, type PluginConfig } from "../plugins";
+const REPO = join(APP, "..");
+let pcfg: PluginConfig = {};
+try { pcfg = JSON.parse(readFileSync(process.env.CT_CONFIG || join(REPO, "config.json"), "utf8")); } catch { /* no config: repo plugins only */ }
+const { found, disabled } = discoverPlugins(pcfg, REPO);
+const appPlugins = found.flatMap((f) => ("m" in f && f.m.app && !disabled.has(f.m.id) ? [{ id: f.m.id, path: join(f.dir, f.m.app) }] : []));
+for (const f of found) if (!("m" in f)) console.error(`[plugin] ${f.id || f.dir}: ${f.error}`);
+writeFileSync(join(APP, "plugins.gen.ts"),
+  "// Written by app/build.ts on every build. Do not edit.\n" +
+  "import type { AppPlugin } from \"./plugin-api\";\n" +
+  "export const PLUGIN_APPS: Record<string, () => Promise<{ default: AppPlugin }>> = {\n" +
+  appPlugins.map((p) => `  ${JSON.stringify(p.id)}: () => import(${JSON.stringify(p.path)}),\n`).join("") + "};\n");
+const pluginCss = found.flatMap((f) => ("m" in f && f.m.styles && !disabled.has(f.m.id) ? [`\n/* plugin ${f.m.id} */\n` + readFileSync(join(f.dir, f.m.styles), "utf8")] : [])).join("");
+const hostResolve = {
+  name: "ct-plugin-deps",
+  setup(b: import("bun").PluginBuilder) {
+    b.onResolve({ filter: /^@ct\/plugin-api$/ }, () => ({ path: join(APP, "plugin-api.ts") }));
+    b.onResolve({ filter: /^react(-dom)?(\/.*)?$/ }, (a) => ({ path: Bun.resolveSync(a.path, APP) }));
+  },
+};
+// #endregion
+
 const res = await Bun.build({
+  plugins: [hostResolve],
   entrypoints: [join(APP, "main.tsx")],
   outdir: ASSETS,
   minify: true,
@@ -49,7 +76,7 @@ const mainFile = basename(jsOut.path); // main-<hash>.js
 const buildId = mainFile.replace(/^main-/, "").replace(/\.js$/, ""); // the content hash
 
 // hash + emit the stylesheet the same way (it isn't part of the JS graph)
-const css = readFileSync(join(APP, "styles.css"));
+const css = Buffer.concat([readFileSync(join(APP, "styles.css")), Buffer.from(pluginCss)]);
 const cssHash = Bun.hash(css).toString(16).slice(0, 10);
 const cssFile = `styles-${cssHash}.css`;
 writeFileSync(join(ASSETS, cssFile), css);
@@ -63,4 +90,4 @@ let html = readFileSync(join(APP, "index.html"), "utf8");
 html = html.replaceAll("%MAIN%", `/app/assets/${mainFile}`).replaceAll("%STYLES%", `/app/assets/${cssFile}`);
 writeFileSync(join(OUT, "index.html"), html);
 
-console.log(`chat app built: ${mainFile} + ${cssFile}  (build=${buildId})`);
+console.log(`chat app built: ${mainFile} + ${cssFile}  (build=${buildId})${appPlugins.length ? `  plug-ins: ${appPlugins.map((p) => p.id).join(", ")}` : ""}`);

@@ -17,6 +17,7 @@ import { extractShopCards, ShopGallery } from "./shopcards";
 import { isTodoTool, latestTodos, TodoChecklist } from "./todos";
 import { ConnectionsModal, useMcpNeedsAuth } from "./connections";
 import { WrappedAnnounce } from "./wrapped-announce";
+import { initPlugins, WidgetCard, PluginToolCard, isPluginTool } from "./pluginhost";
 const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
 
 marked.setOptions({ gfm: true, breaks: true });
@@ -106,6 +107,8 @@ type AppEvent =
   | { t: "compacting"; active: boolean; _seq?: number }
   | { t: "ask"; askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean; _seq?: number }
   | { t: "ask_done"; askId: string; answer: string; _seq?: number }
+  | { t: "widget"; widgetId: string; plugin: string; widget: string; props: Record<string, unknown>; title?: string; _seq?: number }
+  | { t: "widget_done"; widgetId: string; result: { data: unknown } | { cancelled: true }; _seq?: number }
   | { t: "user"; text: string; cid?: string; midTurn?: boolean; uuid?: string; held?: boolean; ranOn?: { model: string; plan: string }; _seq?: number }
   | { t: "convs" }                                                     // the chat list changed (a chat was created): refresh the sidebar
   | { t: "result"; subtype: string; sessionId: string; costUsd: number; usage?: TurnUsage; _seq?: number }
@@ -136,6 +139,7 @@ type Item =
   | { kind: "thinking"; text: string; tokens?: number; started?: number; elapsed?: number; _peak?: number; _base?: number; bid?: string }
   | { kind: "tool"; id: string; name: string; input: unknown; result?: unknown; isError?: boolean; progress?: { tokens?: number; toolUses?: number; durationMs?: number; lastTool?: string }; done?: "completed" | "failed" | "stopped" }
   | { kind: "ask"; askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean; answered?: string }
+  | { kind: "widget"; widgetId: string; plugin: string; widget: string; props: Record<string, unknown>; title?: string; result?: { data: unknown } | { cancelled: true } }
   | { kind: "notice"; noticeKind: "task" | "peer" | "info" | "skill" | "error"; text: string; from?: string; status?: string }
   | { kind: "reauth"; plan: string; name: string } // sign-in card for a plan whose token died
   | { kind: "compact"; savedTokens?: number; durationMs?: number; pctBefore?: number; pctAfter?: number };
@@ -474,6 +478,15 @@ function applyEvent(items: Item[], e: AppEvent): Item[] {
       if (idx < 0) return items;
       const c = items.slice(); c[idx] = { ...(c[idx] as Extract<Item, { kind: "ask" }>), answered: e.answer }; return c;
     }
+    case "widget": {
+      if (items.some((it) => it.kind === "widget" && it.widgetId === e.widgetId)) return items; // de-dupe (transcript + live)
+      return [...items, { kind: "widget", widgetId: e.widgetId, plugin: e.plugin, widget: e.widget, props: e.props || {}, ...(e.title ? { title: e.title } : {}) }];
+    }
+    case "widget_done": {
+      const idx = items.findIndex((it) => it.kind === "widget" && it.widgetId === e.widgetId);
+      if (idx < 0) return items;
+      const c = items.slice(); c[idx] = { ...(c[idx] as Extract<Item, { kind: "widget" }>), result: e.result }; return c;
+    }
     default: return items; // init/busy/status/context/model/hello/hb/compacting/closed/error/tool_start carry no item
   }
 }
@@ -700,6 +713,15 @@ class ConvStore {
       if (!items.some((it) => it.kind === "ask" && it.askId === a.askId)) {
         items = [...items, { kind: "ask", askId: a.askId, question: a.question, options: a.options || [], multiSelect: a.multiSelect, allowText: a.allowText }];
       }
+    }
+    this.items = items; this.touch();
+  }
+  // The same for plug-in widgets: add any open on the server, close any it no longer has.
+  mergeWidgets(pending: { widgetId: string; plugin: string; widget: string; props?: Record<string, unknown>; title?: string }[]) {
+    const ids = new Set(pending.map((w) => w.widgetId));
+    let items = this.items.map((it) => (it.kind === "widget" && !it.result && !ids.has(it.widgetId) ? { ...it, result: { cancelled: true as const } } : it));
+    for (const w of pending) {
+      if (!items.some((it) => it.kind === "widget" && it.widgetId === w.widgetId)) items = [...items, { kind: "widget", widgetId: w.widgetId, plugin: w.plugin, widget: w.widget, props: w.props || {}, ...(w.title ? { title: w.title } : {}) }];
     }
     this.items = items; this.touch();
   }
@@ -1590,6 +1612,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
     return <div className="compact-div">conversation compacted</div>;
   }
   if (it.kind === "ask") return <AskCard it={it} onAnswer={onAnswer} />;
+  if (it.kind === "widget") return <WidgetCard it={it} convId={convId} />;
   if (it.kind === "thinking") return <ThinkingCard it={it} isLast={i === items.length - 1} busy={!!busy} />;
   if (it.kind === "tool") {
     if (isAgentTool(it.name, it.input)) return <div data-agent-id={it.id}><AgentToolCard it={it} /></div>;
@@ -1599,6 +1622,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
     const gal = shopGalleries(it);
     if (gal) return gal;
     if (isSpawnTabTool(it.name, it.input)) return <><ToolCard it={it} /><SpawnTabButton it={it} convId={convId} /></>;
+    if (isPluginTool(it.name)) { let txt: string | undefined; try { txt = it.result === undefined ? undefined : contentToText(it.result) || ""; } catch { txt = undefined; } return <PluginToolCard name={it.name} input={it.input} result={it.result} resultText={txt} isError={it.isError} convId={convId} fallback={<ToolCard it={it} />} />; }
     return <ToolCard it={it} />;
   }
   if (it.kind === "reauth") return <ReauthCard name={it.name} />;
@@ -2149,7 +2173,8 @@ function App() {
   useEffect(() => {
     const s = activeStoreRef.current, id = activeIdRef.current;
     if (!s || !id || id.startsWith("new-")) return;
-    const open = s.items.filter((it) => it.kind === "ask" && it.answered === undefined).map((it) => (it as Extract<Item, { kind: "ask" }>).askId).sort();
+    const openIds = (st: ConvStore) => st.items.flatMap((it) => (it.kind === "ask" && it.answered === undefined ? [it.askId] : it.kind === "widget" && !it.result ? [it.widgetId] : [])).sort();
+    const open = openIds(s);
     const waiting = !!statuses[id]?.waiting;
     const key = `${id}|${waiting ? 1 : 0}|${open.join(",")}`;
     if (key === askSyncKey.current) return;
@@ -2159,7 +2184,8 @@ function App() {
     void api.conversation(id, s.evCount).then((d: any) => {
       if (activeStoreRef.current !== s) return;
       s.mergeAsks(d?.live && Array.isArray(d.pendingAsks) ? d.pendingAsks : []);
-      const after = s.items.filter((it) => it.kind === "ask" && it.answered === undefined).map((it) => (it as Extract<Item, { kind: "ask" }>).askId).sort();
+      s.mergeWidgets(d?.live && Array.isArray(d.pendingWidgets) ? d.pendingWidgets : []);
+      const after = openIds(s);
       askSyncKey.current = `${id}|${waiting ? 1 : 0}|${after.join(",")}`;
     }).catch(() => { /* next poll retries */ });
   }, [statuses]);
@@ -2578,7 +2604,7 @@ function App() {
       // reconcile entirely, which is safe because appending can't discard local state the way a full
       // replace can. `delta:false` (no cursor, or a cursor the server couldn't honour) falls through to
       // the original full-replace path below, so a diverged cache always self-heals.
-      if (d.delta === true && !(d.live && Array.isArray(d.pendingAsks) && d.pendingAsks.length)) {
+      if (d.delta === true && !(d.live && ((Array.isArray(d.pendingAsks) && d.pendingAsks.length) || (Array.isArray(d.pendingWidgets) && d.pendingWidgets.length)))) {
         if ((d.events || []).length) s.applyDelta(d.events as AppEvent[], d.evTotal, { busy: !!d.busy, cwd: d.cwd || defaultCwd });
         else s.setBusy(!!d.busy);
         if (d.live) s.connect(true);
@@ -2590,6 +2616,11 @@ function App() {
       if (d.live && Array.isArray(d.pendingAsks) && d.pendingAsks.length) {
         for (let i = serverItems.length - 1; i >= 0; i--) if (serverItems[i].kind === "ask" && (serverItems[i] as any).answered === undefined) serverItems.splice(i, 1);
         for (const a of d.pendingAsks) serverItems.push({ kind: "ask", askId: a.askId, question: a.question, options: a.options || [], multiSelect: a.multiSelect, allowText: a.allowText });
+      }
+      // Same for open plug-in widgets: the live widget id is the one that unblocks the tool.
+      if (d.live && Array.isArray(d.pendingWidgets) && d.pendingWidgets.length) {
+        for (let i = serverItems.length - 1; i >= 0; i--) { const w = serverItems[i]; if (w.kind === "widget" && !w.result) serverItems.splice(i, 1); }
+        for (const w of d.pendingWidgets) serverItems.push({ kind: "widget", widgetId: w.widgetId, plugin: w.plugin, widget: w.widget, props: w.props || {}, ...(w.title ? { title: w.title } : {}) });
       }
       s.reconcile(serverItems, { busy: !!d.busy, cwd: d.cwd || defaultCwd, evCount: d.evTotal, epoch: d.epoch, seq: d.seq, partial: !!d.partial });
       if (d.live) s.connect(true); // stream follow-up events; connect() is a no-op if already connected
@@ -3635,4 +3666,5 @@ function App() {
   );
 }
 
+initPlugins();
 createRoot(document.getElementById("root")!).render(<App />);
