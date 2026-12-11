@@ -16,11 +16,11 @@
 #   6. Live check: the version route serves the new build and every plug-in that loaded before still
 #      loads. Failure: reset everything to the previous commits, rebuild, restart, notify.
 #
-# Env: CT_SERVICE (claude-terminal.service), CT_SIDECAR (http://127.0.0.1:7682), CT_OWNER (Remote-User,
+# Env: CT_REPO (the checkout; default: the folder above this script), CT_SERVICE (claude-terminal.service), CT_SIDECAR (http://127.0.0.1:7682), CT_OWNER (Remote-User,
 #      default: config.json owner), CT_CONFIG (config.json in the checkout), WAIT_S (10800),
 #      CT_NOTIFY (a command run as: $CT_NOTIFY "title" "body"; default claude-notify when present).
 set -uo pipefail
-REPO="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+REPO="${CT_REPO:-$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)}" # CT_REPO: the checkout (first run on an install older than this script)
 CFG="${CT_CONFIG:-$REPO/config.json}"
 SERVICE="${CT_SERVICE:-claude-terminal.service}"
 SIDECAR="${CT_SIDECAR:-http://127.0.0.1:7682}"
