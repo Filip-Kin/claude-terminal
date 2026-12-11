@@ -39,15 +39,16 @@ try { pcfg = JSON.parse(readFileSync(process.env.CT_CONFIG || join(REPO, "config
 const { found, disabled } = discoverPlugins(pcfg, REPO);
 const appPlugins = found.flatMap((f) => ("m" in f && f.m.app && !disabled.has(f.m.id) ? [{ id: f.m.id, path: join(f.dir, f.m.app) }] : []));
 for (const f of found) if (!("m" in f)) console.error(`[plugin] ${f.id || f.dir}: ${f.error}`);
-writeFileSync(join(APP, "plugins.gen.ts"),
-  "// Written by app/build.ts on every build. Do not edit.\n" +
-  "import type { AppPlugin } from \"./plugin-api\";\n" +
-  "export const PLUGIN_APPS: Record<string, () => Promise<{ default: AppPlugin }>> = {\n" +
-  appPlugins.map((p) => `  ${JSON.stringify(p.id)}: () => import(${JSON.stringify(p.path)}),\n`).join("") + "};\n");
+// The real plug-in list replaces the committed empty app/plugins.gen.ts inside the bundle only, so a
+// build never edits a tracked file (bin/ct-update refuses a checkout with local edits).
+const pluginsGen = "export const PLUGIN_APPS = {\n" +
+  appPlugins.map((p) => `  ${JSON.stringify(p.id)}: () => import(${JSON.stringify(p.path)}),\n`).join("") + "};\n";
 const pluginCss = found.flatMap((f) => ("m" in f && f.m.styles && !disabled.has(f.m.id) ? [`\n/* plugin ${f.m.id} */\n` + readFileSync(join(f.dir, f.m.styles), "utf8")] : [])).join("");
 const hostResolve = {
   name: "ct-plugin-deps",
   setup(b: import("bun").PluginBuilder) {
+    b.onResolve({ filter: /^\.\/plugins\.gen$/ }, () => ({ path: "plugins.gen", namespace: "ct-plugins" }));
+    b.onLoad({ filter: /.*/, namespace: "ct-plugins" }, () => ({ contents: pluginsGen, loader: "ts" }));
     b.onResolve({ filter: /^@ct\/plugin-api$/ }, () => ({ path: join(APP, "plugin-api.ts") }));
     b.onResolve({ filter: /^react(-dom)?(\/.*)?$/ }, (a) => ({ path: Bun.resolveSync(a.path, APP) }));
   },
