@@ -17,7 +17,7 @@
 
 import { join, resolve } from "path";
 import { existsSync, readdirSync, readFileSync, statSync, mkdirSync } from "fs";
-import { createSdkMcpServer, tool, type McpServerConfig } from "@anthropic-ai/claude-agent-sdk";
+import { createSdkMcpServer, tool, type McpServerConfig, type HookCallbackMatcher, type HookEvent, type HookJSONOutput, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 
 export const PLUGIN_API = 1; // bump on a breaking change to PluginCtx or the app plug-in shape
@@ -28,6 +28,7 @@ export const WIDGET_DATA_MAX = 1024 * 1024; // bytes of JSON a widget may send b
 
 // #region types
 export type WidgetSpec = { description: string; props?: Record<string, string> }; // props: name -> one-line description
+export type ThemeSpec = { id: string; label: string; base: "dark" | "light" }; // body.theme-p-<id>; CSS in the plug-in styles.css
 export type StdioMcp = { command: string; args?: string[]; env?: Record<string, string> };
 export type PluginManifest = {
   id: string;
@@ -39,6 +40,8 @@ export type PluginManifest = {
   app?: string; // default "app.tsx" when the file exists
   styles?: string; // default "styles.css" when the file exists
   overlay?: string; // default "overlay.js" when the file exists
+  collector?: string; // default "collector.ts" when the file exists; run by collector.ts every tick
+  themes?: ThemeSpec[];
   mcp?: Record<string, StdioMcp>; // stdio MCP servers; "${dir}" in command/args/env is the plug-in folder
   widgets?: Record<string, WidgetSpec>;
   guests?: boolean; // load in guest containers too
@@ -52,6 +55,40 @@ export type ToolCall = {
 };
 type ToolText = { content: { type: "text"; text: string }[]; isError?: boolean };
 export type ToolHandler = (args: Record<string, unknown>, call: ToolCall) => Promise<ToolText | string> | ToolText | string;
+// Tool hooks. A pre hook may refuse the call or rewrite its input, and may show a widget (call.showWidget)
+// and wait for the person first, which is how an approval gate works. A post hook only observes.
+export type ToolEvent = { tool: string; input: Record<string, unknown>; toolUseId: string; conversationId: string; cwd: string };
+export type PreToolResult = void | { decision?: "allow" | "deny"; reason?: string; input?: Record<string, unknown> };
+export type PreToolHook = (ev: ToolEvent, call: ToolCall) => Promise<PreToolResult> | PreToolResult;
+export type PostToolHook = (ev: ToolEvent & { result: unknown }, call: ToolCall) => Promise<void> | void;
+export type HookOpts = { timeoutSec?: number; failClosed?: boolean }; // failClosed: a throwing pre hook blocks the tool
+export type CollectorCtx = { db: import("bun:sqlite").Database; config: Record<string, unknown>; stateDir: string; log: (...a: unknown[]) => void };
+// A model provider (for example Codex). The core chat drives it exactly like the Agent SDK: query()
+// returns an async iterable of SDK-shaped messages (system/init with session_id, stream_event,
+// assistant, user tool_result, result), so streaming, asks, widgets and status all work unchanged.
+// Its transcript goes to options.transcriptDir/<project>/<sessionId>.jsonl in Claude Code's JSONL
+// format; the chat list, replay, search and delete read it from there. Usage collectors do not read
+// that folder, so its tokens are never billed as Claude's.
+export type ProviderQueryArgs = {
+  prompt: AsyncIterable<SDKUserMessage>;
+  options: {
+    cwd: string; model?: string; resume?: string; sessionId?: string;
+    systemPrompt: string; // the app's chat instructions and plug-in lines (the claude_code preset is Claude's own)
+    mcpServers: Record<string, McpServerConfig>; // stdio/http servers; in-process (type "sdk") ones need the SDK
+    env: Record<string, string | undefined>;
+    transcriptDir: string;
+  };
+};
+export type ProviderQuery = AsyncIterable<unknown> & { close: () => void; interrupt?: () => Promise<void>; setModel?: (model: string) => Promise<void> };
+export type ProviderModel = { id: string; label: string };
+export type ProviderSpec = {
+  id: string; // short name, e.g. "codex"
+  label: string;
+  models: () => Promise<ProviderModel[]> | ProviderModel[];
+  owns: (model: string) => boolean; // true when this provider runs that model id
+  query: (args: ProviderQueryArgs) => ProviderQuery;
+};
+export type LoadedProvider = { plugin: string; spec: ProviderSpec; transcriptDir: string };
 export type RouteHandler = (req: Request, info: { sub: string; url: URL }) => Promise<Response> | Response;
 export interface PluginCtx {
   id: string;
@@ -63,12 +100,17 @@ export interface PluginCtx {
   tool: (name: string, description: string, shape: Record<string, z.ZodTypeAny>, fn: ToolHandler) => void;
   route: (method: string, sub: string, fn: RouteHandler) => void; // served at /app/api/p/<id>/<sub>
   prompt: (...lines: string[]) => void; // added to every chat's system prompt
+  hooks: {
+    preToolUse: (matcher: string, fn: PreToolHook, opts?: HookOpts) => void; // matcher: a tool name regex, as in Claude Code settings
+    postToolUse: (matcher: string, fn: PostToolHook, opts?: HookOpts) => void;
+  };
+  provider: (spec: ProviderSpec) => void;
 }
 export type PluginInfo = {
   id: string; name: string; version: string; dir: string;
   status: "loaded" | "failed" | "disabled";
   error?: string;
-  app: boolean; widgets: string[]; tools: string[];
+  app: boolean; widgets: string[]; tools: string[]; themes: ThemeSpec[];
 };
 type ToolDef = { name: string; description: string; shape: Record<string, z.ZodTypeAny>; fn: ToolHandler };
 type Loaded = {
@@ -76,6 +118,8 @@ type Loaded = {
   tools: ToolDef[];
   routes: Map<string, RouteHandler>; // "<METHOD> <sub>"
   prompt: string[];
+  pre: { matcher: string; fn: PreToolHook; opts: HookOpts }[];
+  post: { matcher: string; fn: PostToolHook; opts: HookOpts }[];
   info: PluginInfo;
 };
 // #endregion
@@ -98,7 +142,15 @@ function readManifest(dir: string): Found {
   const mcp = obj(m.mcp) as Record<string, StdioMcp> | undefined;
   for (const k of Object.keys(widgets || {})) if (!NAME_RE.test(k) || typeof widgets![k]?.description !== "string") return { dir, id, error: `plugin.json: widget ${k} needs a name of letters, digits, _ or - and a description` };
   for (const k of Object.keys(mcp || {})) if (!NAME_RE.test(k) || typeof mcp![k]?.command !== "string") return { dir, id, error: `plugin.json: mcp ${k} needs a name of letters, digits, _ or - and a command` };
-  const pick = (key: "server" | "app" | "styles" | "overlay", file: string) => {
+  const themes: ThemeSpec[] = [];
+  if (m.themes !== undefined) {
+    if (!Array.isArray(m.themes)) return { dir, id, error: "plugin.json: themes must be a list" };
+    for (const t of m.themes as Record<string, unknown>[]) {
+      if (typeof t?.id !== "string" || !ID_RE.test(t.id) || ["dark", "light", "system"].includes(t.id) || typeof t.label !== "string") return { dir, id, error: "plugin.json: a theme needs an id (lowercase, not dark/light/system) and a label" };
+      themes.push({ id: t.id, label: t.label, base: t.base === "light" ? "light" : "dark" });
+    }
+  }
+  const pick = (key: "server" | "app" | "styles" | "overlay" | "collector", file: string) => {
     const v = m[key];
     if (typeof v === "string") return existsSync(join(dir, v)) ? v : undefined;
     return existsSync(join(dir, file)) ? file : undefined;
@@ -106,7 +158,7 @@ function readManifest(dir: string): Found {
   const man: PluginManifest = {
     id, name: m.name, version: String(m.version || "0.0.0"), api: m.api,
     ...(typeof m.description === "string" ? { description: m.description } : {}),
-    server: pick("server", "server.ts"), app: pick("app", "app.tsx"), styles: pick("styles", "styles.css"), overlay: pick("overlay", "overlay.js"),
+    server: pick("server", "server.ts"), app: pick("app", "app.tsx"), styles: pick("styles", "styles.css"), overlay: pick("overlay", "overlay.js"), collector: pick("collector", "collector.ts"), themes,
     mcp, widgets, guests: m.guests === true,
   };
   return { m: man, dir };
@@ -119,12 +171,17 @@ export function discoverPlugins(cfg: PluginConfig, repoDir: string, inGuest = fa
   const disabled = new Set(cfg.pluginsDisabled || []);
   const out: Found[] = [];
   const seen = new Set<string>();
+  const seenThemes = new Map<string, string>();
   const visit = (dir: string, depth: number) => {
     if (existsSync(join(dir, "plugin.json"))) {
       const f = readManifest(dir);
       const id = "m" in f ? f.m.id : f.id;
       if (id && seen.has(id)) { out.push({ dir, id, error: `duplicate id ${id}` }); return; }
       if (id) seen.add(id);
+      if ("m" in f) for (const t of f.m.themes || []) {
+        if (seenThemes.has(t.id)) { out.push({ dir, id, error: `theme ${t.id} already used by ${seenThemes.get(t.id)}` }); return; }
+        seenThemes.set(t.id, f.m.id);
+      }
       if ("m" in f && inGuest && !f.m.guests) return; // owner-only plug-in in a guest container
       out.push(f);
       return;
@@ -145,27 +202,29 @@ export function discoverPlugins(cfg: PluginConfig, repoDir: string, inGuest = fa
 
 // #region registry
 const loaded = new Map<string, Loaded>();
+const providers = new Map<string, LoadedProvider>(); // by provider id
 const infos: PluginInfo[] = [];
 
 function errText(e: unknown): string { return e instanceof Error ? e.message : String(e); }
 function sub$(s: string, dir: string) { return s.replaceAll("${dir}", dir); }
 
 export async function loadPlugins(cfg: PluginConfig, repoDir: string, stateRoot: string, inGuest = false): Promise<PluginInfo[]> {
-  loaded.clear(); infos.length = 0;
+  loaded.clear(); infos.length = 0; providers.clear();
   const { found, disabled } = discoverPlugins(cfg, repoDir, inGuest);
   for (const f of found) {
     if (!("m" in f)) {
       console.error(`[plugin] ${f.id || f.dir}: ${f.error}`);
-      infos.push({ id: f.id || f.dir, name: f.id || f.dir, version: "", dir: f.dir, status: "failed", error: f.error, app: false, widgets: [], tools: [] });
+      infos.push({ id: f.id || f.dir, name: f.id || f.dir, version: "", dir: f.dir, status: "failed", error: f.error, app: false, widgets: [], tools: [], themes: [] });
       continue;
     }
     const { m, dir } = f;
-    const info: PluginInfo = { id: m.id, name: m.name, version: m.version, dir, status: "loaded", app: !!m.app, widgets: Object.keys(m.widgets || {}), tools: [] };
+    const info: PluginInfo = { id: m.id, name: m.name, version: m.version, dir, status: "loaded", app: !!m.app, widgets: Object.keys(m.widgets || {}), tools: [], themes: m.themes || [] };
     if (disabled.has(m.id)) { infos.push({ ...info, status: "disabled" }); continue; }
-    const L: Loaded = { m, dir, tools: [], routes: new Map(), prompt: [], info };
+    const L: Loaded = { m, dir, tools: [], routes: new Map(), prompt: [], pre: [], post: [], info };
     const stateDir = join(stateRoot, m.id);
     try {
       mkdirSync(stateDir, { recursive: true });
+      const pendingProviders: LoadedProvider[] = []; // registered only when the whole init succeeds
       if (m.server) {
         const ctx: PluginCtx = {
           id: m.id, dir, config: cfg.plugins?.[m.id] || {}, stateDir, z,
@@ -177,7 +236,17 @@ export async function loadPlugins(cfg: PluginConfig, repoDir: string, stateRoot:
           },
           route: (method, sub, fn) => { L.routes.set(`${method.toUpperCase()} ${sub.replace(/^\/+/, "")}`, fn); },
           prompt: (...lines) => { L.prompt.push(...lines); },
+          hooks: {
+            preToolUse: (matcher, fn, opts) => { new RegExp(matcher); L.pre.push({ matcher, fn, opts: opts || {} }); },
+            postToolUse: (matcher, fn, opts) => { new RegExp(matcher); L.post.push({ matcher, fn, opts: opts || {} }); },
+          },
+          provider: (spec) => {
+            if (!ID_RE.test(spec.id)) throw new Error(`bad provider id ${spec.id}`);
+            if (providers.has(spec.id)) throw new Error(`provider ${spec.id} already registered`);
+            pendingProviders.push({ plugin: m.id, spec, transcriptDir: join(stateDir, "transcripts") });
+          },
         };
+
         const mod = await import(join(dir, m.server));
         const init = mod.default;
         if (typeof init !== "function") throw new Error(`${m.server} must export a default function (ctx) => void`);
@@ -185,6 +254,7 @@ export async function loadPlugins(cfg: PluginConfig, repoDir: string, stateRoot:
       }
       info.tools = L.tools.map((t) => t.name);
       loaded.set(m.id, L);
+      for (const p of pendingProviders) { mkdirSync(p.transcriptDir, { recursive: true }); providers.set(p.spec.id, p); }
       console.log(`[plugin] ${m.id} ${m.version} loaded (${L.tools.length} tools, ${L.routes.size} routes, ${info.widgets.length} widgets)`);
     } catch (e) {
       info.status = "failed"; info.error = errText(e).slice(0, 300);
@@ -200,18 +270,12 @@ export function widgetSpec(plugin: string, widget: string): WidgetSpec | undefin
 
 // MCP servers for one conversation: an in-process server per plug-in with tools (bound to this
 // conversation, so a tool can show a widget in it) and every manifest stdio server.
-export function pluginMcpServers(bind: { conversationId: string; cwd: string; requestWidget: (plugin: string, widget: string, props: Record<string, unknown>, title?: string) => Promise<WidgetResult> }): Record<string, McpServerConfig> {
+export function pluginMcpServers(bind: Bind): Record<string, McpServerConfig> {
   const out: Record<string, McpServerConfig> = {};
   for (const L of loaded.values()) {
     const id = L.m.id;
     if (L.tools.length) {
-      const call: ToolCall = {
-        conversationId: bind.conversationId, cwd: bind.cwd,
-        showWidget: (widget, props, title) => {
-          if (!L.m.widgets?.[widget]) return Promise.reject(new Error(`unknown widget ${id}/${widget}`));
-          return bind.requestWidget(id, widget, props || {}, title);
-        },
-      };
+      const call = callFor(L, bind);
       out[`plugin-${id}`] = createSdkMcpServer({
         name: `plugin-${id}`,
         tools: L.tools.map((t) => tool(t.name, t.description, t.shape, async (args: Record<string, unknown>) => {
@@ -249,6 +313,98 @@ export function pluginPrompt(): string {
   if (!lines.length) return "";
   return ["", "Plug-ins in this app (mcp__app-ui__show_widget opens a card in the chat and returns what the person submits, as JSON):", ...lines].join("\n");
 }
+
+// SDK hooks for one conversation: every plug-in pre/post tool hook, bound like its tools.
+type Bind = { conversationId: string; cwd: string; requestWidget: (plugin: string, widget: string, props: Record<string, unknown>, title?: string) => Promise<WidgetResult> };
+function callFor(L: Loaded, bind: Bind): ToolCall {
+  return {
+    conversationId: bind.conversationId, cwd: bind.cwd,
+    showWidget: (widget, props, title) => {
+      if (!L.m.widgets?.[widget]) return Promise.reject(new Error(`unknown widget ${L.m.id}/${widget}`));
+      return bind.requestWidget(L.m.id, widget, props || {}, title);
+    },
+  };
+}
+export function pluginHooks(bind: Bind): Partial<Record<HookEvent, HookCallbackMatcher[]>> {
+  const pre: HookCallbackMatcher[] = [], post: HookCallbackMatcher[] = [];
+  for (const L of loaded.values()) {
+    const call = callFor(L, bind);
+    for (const h of L.pre) pre.push({
+      matcher: h.matcher, timeout: h.opts.timeoutSec ?? 600, onFailure: h.opts.failClosed ? "block" : "continue",
+      hooks: [async (input): Promise<HookJSONOutput> => {
+        if (input.hook_event_name !== "PreToolUse") return {};
+        const ev: ToolEvent = { tool: input.tool_name, input: (input.tool_input && typeof input.tool_input === "object" ? input.tool_input : {}) as Record<string, unknown>, toolUseId: input.tool_use_id, conversationId: bind.conversationId, cwd: bind.cwd };
+        let r: PreToolResult;
+        try { r = await h.fn(ev, call); }
+        catch (e) {
+          console.error(`[plugin ${L.m.id}] preToolUse ${h.matcher} failed:`, errText(e));
+          if (h.opts.failClosed) return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: `${L.m.name}: ${errText(e)}` } };
+          return {};
+        }
+        if (!r) return {};
+        return { hookSpecificOutput: { hookEventName: "PreToolUse", ...(r.decision ? { permissionDecision: r.decision } : {}), ...(r.reason ? { permissionDecisionReason: r.reason } : {}), ...(r.input ? { updatedInput: r.input } : {}) } };
+      }],
+    });
+    for (const h of L.post) post.push({
+      matcher: h.matcher, timeout: h.opts.timeoutSec ?? 60,
+      hooks: [async (input): Promise<HookJSONOutput> => {
+        if (input.hook_event_name !== "PostToolUse") return {};
+        const ev = { tool: input.tool_name, input: (input.tool_input && typeof input.tool_input === "object" ? input.tool_input : {}) as Record<string, unknown>, toolUseId: input.tool_use_id, conversationId: bind.conversationId, cwd: bind.cwd, result: input.tool_response };
+        try { await h.fn(ev, call); } catch (e) { console.error(`[plugin ${L.m.id}] postToolUse ${h.matcher} failed:`, errText(e)); }
+        return {};
+      }],
+    });
+  }
+  const out: Partial<Record<HookEvent, HookCallbackMatcher[]>> = {};
+  if (pre.length) out.PreToolUse = pre;
+  if (post.length) out.PostToolUse = post;
+  return out;
+}
+
+// Usage collectors: collector.ts (the timer process, not the server) calls this every tick. Each
+// plug-in's collector.ts default-exports (ctx: CollectorCtx) => void | Promise<void>. One that
+// throws is logged and the others still run.
+export async function runPluginCollectors(cfg: PluginConfig, repoDir: string, stateRoot: string, db: import("bun:sqlite").Database): Promise<void> {
+  const { found, disabled } = discoverPlugins(cfg, repoDir);
+  for (const f of found) {
+    if (!("m" in f) || !f.m.collector || disabled.has(f.m.id)) continue;
+    const id = f.m.id;
+    try {
+      const stateDir = join(stateRoot, id);
+      mkdirSync(stateDir, { recursive: true });
+      const mod = await import(join(f.dir, f.m.collector));
+      if (typeof mod.default !== "function") throw new Error(`${f.m.collector} must export a default function`);
+      await mod.default({ db, config: cfg.plugins?.[id] || {}, stateDir, log: (...a: unknown[]) => console.log(`[plugin ${id}]`, ...a) } satisfies CollectorCtx);
+    } catch (e) { console.error(`[plugin ${id}] collector failed:`, errText(e)); }
+  }
+}
+
+// #region providers
+export function providerForModel(model: string | undefined): LoadedProvider | undefined {
+  if (!model) return undefined;
+  for (const p of providers.values()) { try { if (p.spec.owns(model)) return p; } catch (e) { console.error(`[plugin ${p.plugin}] owns() failed:`, errText(e)); } }
+  return undefined;
+}
+// The provider whose transcript folder holds this session, if any.
+export function providerForSession(id: string): LoadedProvider | undefined {
+  if (!/^[A-Za-z0-9-]{6,}$/.test(id)) return undefined;
+  for (const p of providers.values()) {
+    let dirs: string[] = [];
+    try { dirs = readdirSync(p.transcriptDir); } catch { continue; }
+    if (dirs.some((d) => existsSync(join(p.transcriptDir, d, `${id}.jsonl`)))) return p;
+  }
+  return undefined;
+}
+export function providerTranscriptRoots(): string[] { return [...providers.values()].map((p) => p.transcriptDir); }
+export async function providerModels(): Promise<(ProviderModel & { provider: string })[]> {
+  const out: (ProviderModel & { provider: string })[] = [];
+  for (const p of providers.values()) {
+    try { for (const m of await p.spec.models()) out.push({ ...m, provider: p.spec.id }); }
+    catch (e) { console.error(`[plugin ${p.plugin}] models() failed:`, errText(e)); }
+  }
+  return out;
+}
+// #endregion
 
 // /app/api/p/<id>/<sub> -> the plug-in's route, or null when no plug-in route matches.
 export async function pluginRoute(req: Request, path: string): Promise<Response | null> {

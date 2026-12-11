@@ -922,3 +922,11 @@ body.theme-light .sc-deal-high { background: rgba(192, 57, 43, .12); color: var(
 .plugin-btn { padding: 6px 12px; background: var(--bg-3); border: 1px solid var(--line); border-radius: 8px; color: var(--text); font-size: 13px; cursor: pointer; }
 .plugin-btn:hover { border-color: var(--accent); }
 /* #endregion */
+
+/* #region plug-in panel dock (pluginhost.tsx PanelDock): right side on a wide screen, full screen on a phone */
+.plugin-dock { position: fixed; top: 0; right: 0; bottom: 0; width: min(440px, 100vw); z-index: 60; display: flex; flex-direction: column; background: var(--bg-2); border-left: 1px solid var(--line); box-shadow: -8px 0 24px rgba(0, 0, 0, .25); padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom); }
+.plugin-dock-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px 10px 16px; border-bottom: 1px solid var(--line); font-weight: 500; color: var(--text); }
+.plugin-dock-body { flex: 1; min-height: 0; overflow: auto; padding: 12px 16px; }
+.plugin-ic { display: inline-flex; width: 15px; justify-content: center; font-size: 12px; }
+@media (max-width: 860px) { .plugin-dock { width: 100vw; border-left: 0; } }
+/* #endregion */

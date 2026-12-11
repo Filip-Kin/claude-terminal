@@ -17,7 +17,7 @@ import { extractShopCards, ShopGallery } from "./shopcards";
 import { isTodoTool, latestTodos, TodoChecklist } from "./todos";
 import { ConnectionsModal, useMcpNeedsAuth } from "./connections";
 import { WrappedAnnounce } from "./wrapped-announce";
-import { initPlugins, WidgetCard, PluginToolCard, isPluginTool } from "./pluginhost";
+import { initPlugins, WidgetCard, PluginToolCard, isPluginTool, cachedPluginThemes, usePluginThemes, setHostBridge, PluginPanelButtons, PluginComposerButtons, PluginSettings, PluginFrame, transformPrompt } from "./pluginhost";
 const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
 
 marked.setOptions({ gfm: true, breaks: true });
@@ -39,12 +39,19 @@ const saveFavPending = (m: Record<string, boolean>) => { try { localStorage.setI
 // all light up as unread.
 const LASTREAD_LS = "ct-app-lastread";
 // #region theme (dark / light / system)
-type ThemePref = "dark" | "light" | "system";
+type ThemePref = string; // "dark" | "light" | "system" | a plug-in theme id (plugin.json themes)
 const THEME_LS = "ct-app-theme";
 const themeMql = typeof window !== "undefined" && window.matchMedia ? window.matchMedia("(prefers-color-scheme: light)") : null;
-const resolvedTheme = (p: ThemePref): "dark" | "light" => (p === "system" ? (themeMql?.matches ? "light" : "dark") : p);
-function applyTheme(p: ThemePref) { try { document.body.classList.toggle("theme-light", resolvedTheme(p) === "light"); } catch { /* body not ready */ } }
-const loadThemePref = (): ThemePref => { try { const v = localStorage.getItem(THEME_LS); return v === "light" || v === "dark" ? v : "system"; } catch { return "system"; } }; // default: follow the device
+const resolvedTheme = (p: ThemePref): "dark" | "light" => (p === "system" ? (themeMql?.matches ? "light" : "dark") : p === "light" || p === "dark" ? p : cachedPluginThemes().find((t) => t.id === p)?.base ?? "dark");
+function applyTheme(p: ThemePref) {
+  try {
+    const cl = document.body.classList;
+    cl.toggle("theme-light", resolvedTheme(p) === "light");
+    for (const c of [...cl]) if (c.startsWith("theme-p-")) cl.remove(c); // a plug-in theme is body.theme-p-<id>
+    if (cachedPluginThemes().some((t) => t.id === p)) cl.add(`theme-p-${p}`);
+  } catch { /* body not ready */ }
+}
+const loadThemePref = (): ThemePref => { try { const v = localStorage.getItem(THEME_LS); return v === "light" || v === "dark" || (v && cachedPluginThemes().some((t) => t.id === v)) ? v : "system"; } catch { return "system"; } }; // default: follow the device
 applyTheme(loadThemePref()); // apply before React paints so a returning light-theme user gets no dark flash
 // #endregion
 const loadLastRead = (): Record<string, number> => { try { const o = JSON.parse(localStorage.getItem(LASTREAD_LS) || "{}"); return o && typeof o === "object" ? o : {}; } catch { return {}; } };
@@ -1817,6 +1824,7 @@ function App() {
   const [hasMore, setHasMore] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [theme, setThemeState] = useState<ThemePref>(loadThemePref);
+  const pluginThemes = usePluginThemes();
   const setTheme = useCallback((t: ThemePref) => { setThemeState(t); try { localStorage.setItem(THEME_LS, t); } catch { /* */ } applyTheme(t); }, []);
   useEffect(() => { applyTheme(theme); if (theme !== "system" || !themeMql) return; const on = () => applyTheme("system"); themeMql.addEventListener?.("change", on); return () => themeMql.removeEventListener?.("change", on); }, [theme]);
   const [connOpen, setConnOpen] = useState(false); // Connections: MCP servers, skills, memory, network
@@ -2774,6 +2782,7 @@ function App() {
   // voice bridge identity never churns.
   const submitText = useCallback(async (text: string, opts?: { voice?: boolean }): Promise<string | null> => {
     if (!text.trim()) return null;
+    text = transformPrompt(text); // plug-in prompt rewrites (composer.transformPrompt)
     stickBottom.current = true; setAtBottom(true); // sending re-anchors to the bottom so you see your turn + the reply
     // Ensure there's a store to send into (a brand-new chat gets a temp store, promoted to its real id
     // when the server assigns one). addOptimisticUser renders the turn + flips busy immediately.
@@ -3091,6 +3100,18 @@ function App() {
       catch { if (preview) URL.revokeObjectURL(preview); }
     }
   };
+  // What plug-ins may drive (pluginhost.tsx Host): read through a ref so the bridge is set once.
+  const bridgeRef = useRef({ addFiles, submitText, setInput, items });
+  bridgeRef.current = { addFiles, submitText, setInput, items };
+  useEffect(() => {
+    setHostBridge({
+      conversationId: () => activeIdRef.current,
+      attach: (f) => bridgeRef.current.addFiles([f]),
+      setComposer: (t) => { bridgeRef.current.setInput(t); taRef.current?.focus(); },
+      send: async (t) => { await bridgeRef.current.submitText(t); },
+      todos: () => latestTodos(bridgeRef.current.items),
+    });
+  }, []);
   const onFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []); e.target.value = ""; if (!files.length) return;
     await addFiles(files);
@@ -3254,7 +3275,7 @@ function App() {
     return nodes;
   }, [items, visible, busy, activeId, sendState, reading, answerAsk, onMsgMenu, setArtifact, heldNote, ranNotes, sendHeldNow]);
 
-  return (
+  const ui = (
     <div className={"app" + (drawer ? " drawer-open" : "")} onTouchStart={onAppTouchStart} onTouchMove={onAppTouchMove} onTouchEnd={onAppTouchEnd}>
       {updateAvail && (
         <div className="update-toast" role="status">
@@ -3310,9 +3331,11 @@ function App() {
                   <option value="dark">Dark</option>
                   <option value="light">Light</option>
                   <option value="system">System</option>
+                  {pluginThemes.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
                 </select>
               </label>
               <PlanSettings info={planInfo} setInfo={setPlanInfo} />
+              <PluginSettings convId={activeId} />
               <div className="settings-section">Notifications</div>
               <label className="settings-row">
                 <span className="settings-row-main">
@@ -3442,6 +3465,7 @@ function App() {
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M4 5h16v14H4z" stroke="currentColor" strokeWidth="1.6" /><path d="M8 10l2.5 2L8 14M12.5 14H16" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" /></svg>
             Terminal
           </a>
+          <PluginPanelButtons onOpen={() => setDrawer(false)} />
           <a className="term-link" href="/_phone/">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M6.5 3.5h3l1.5 4-2 1.500a11 11 0 0 0 6 6l1.5-2 4 1.500v3a2 2 0 0 1-2.200 2A16 16 0 0 1 4.500 5.700a2 2 0 0 1 2-2.200z" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" /></svg>
             Phone
@@ -3539,6 +3563,7 @@ function App() {
               <button className={"act-btn" + connDot} onClick={() => setConnOpen(true)} aria-label="Connections" title={connTitle}>
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="M9 7V4a1 1 0 0 1 1-1h1a1 1 0 0 1 1 1v3M15 7V4a1 1 0 0 0-1-1M7 7h10l-.6 9a3 3 0 0 1-3 2.8H10.6a3 3 0 0 1-3-2.8L7 7z" /><path d="M12 18v3" /></svg>
               </button>
+              <PluginComposerButtons convId={activeId} />
               <div className="spacer" />
               {dictation.available && (
                 <button
@@ -3664,6 +3689,7 @@ function App() {
       <LightboxHost />
     </div>
   );
+  return <PluginFrame themeId={theme} convId={activeId} chat={ui} />;
 }
 
 initPlugins();

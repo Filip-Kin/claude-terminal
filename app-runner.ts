@@ -22,7 +22,7 @@ import { loginExpiresSoon, renewLogin } from "./login-renew.ts";
 import { fetchSharedUsage, readSharedToken, usageSource } from "./shared-usage-token.ts";
 import { mergeStatus, spawnQueryOpts, type LiveStatus } from "./app-sessions.ts";
 import { sameProcess } from "./session-lock.ts";
-import { pluginMcpServers, pluginPrompt, widgetSpec, type WidgetResult } from "./plugins.ts";
+import { pluginMcpServers, pluginHooks, pluginPrompt, widgetSpec, providerForModel, providerForSession, type LoadedProvider, type WidgetResult } from "./plugins.ts";
 
 // Turn logging, paired with the "[turn] accept" lines app-server writes. An accept with no matching
 // done/error/closed is a turn the runner swallowed; a done with the user still seeing nothing points at
@@ -649,6 +649,7 @@ export class Conversation {
   private askCounter = 0;
   private pendingWidgets = new Map<string, { meta: PendingWidget; resolve: (r: WidgetResult) => void }>(); // plug-in widgets awaiting a submit
   private widgetCounter = 0;
+  provider?: LoadedProvider; // a plug-in model provider (Codex) runs this chat instead of the Agent SDK
   private pluginServers: Record<string, McpServerConfig> = {}; // per-conversation plug-in MCP servers, kept for setMcpServers like askServer
   private askToolUseIds = new Set<string>(); // tool_use ids of ask_user calls — their raw tool card/result are suppressed (the ask card replaces them)
   lastUsage?: TurnUsage; // most recent turn's real token usage (from the SDK result message)
@@ -698,7 +699,9 @@ export class Conversation {
     this.mcpFile = opts.mcpFile;
     this.skills = opts.skills;
     this.plan = this.planChoice = usablePlan(opts.plan ?? readPlan());
+    this.provider = (opts.resume ? providerForSession(opts.resume) : undefined) ?? providerForModel(opts.model);
   }
+  providerId(): string { return this.provider?.spec.id ?? "claude"; }
 
   // fromNow: subscribe to FUTURE events only (no buffer replay). Used when a client reopens a
   // live conversation and has already rebuilt the current turn from the transcript + pending
@@ -995,6 +998,7 @@ export class Conversation {
     if (!this.pendingModel || !this.q || !this.inited || this.closed || this.busy) return;
     const m = this.pendingModel;
     this.pendingModel = undefined; // taken: a second caller at the same idle boundary must not push it again
+    if (typeof this.q?.setModel !== "function") { this.runModel = m; return; } // a provider without live switching takes it at its next query
     try { await this.q.setModel(m); this.runModel = m; }
     catch (e: any) { this.pendingModel ??= m; tlog("setmodel-defer", { conv: this.id, msg: String(e?.message || e).slice(0, 80) }); }
   }
@@ -1272,7 +1276,9 @@ export class Conversation {
     const forkOpts = this.forkNext ? { ...(this.forkAt ? { resumeSessionAt: this.forkAt } : {}), forkSession: true } : {};
     this.forkNext = false; this.forkAt = undefined;
     this.askServer = this.makeAskServer(); // cache so a live setMcpServers can re-include it
-    this.pluginServers = pluginMcpServers({ conversationId: this.id, cwd: this.cwd, requestWidget: (p, w, props, title) => this.requestWidget(p, w, props, title) });
+    const pluginBind = { conversationId: this.id, cwd: this.cwd, requestWidget: (p: string, w: string, props: Record<string, unknown>, title?: string) => this.requestWidget(p, w, props, title) };
+    this.pluginServers = pluginMcpServers(pluginBind);
+    const hooks = pluginHooks(pluginBind); // plug-in pre/post tool hooks (an approval gate shows a widget and waits)
     // Persisted MCP servers (managed from the Settings panel) connect alongside the always-present
     // in-process ask_user server. A missing/empty file just yields {}.
     let stored: Record<string, McpServerConfig> = {};
@@ -1282,7 +1288,19 @@ export class Conversation {
     this.plan = usablePlan(this.planChoice); this.runModel = this.model; this.tokenUsed = this.plan === "shared" ? undefined : planToken(this.plan) ?? undefined;
     this.spawnAt = Date.now();
     if (first !== undefined && human && !this.resume && !this.inited) this.firstText = first;
-    this.q = query({
+    if (this.provider) {
+      // A plug-in provider: same message loop, its own engine. No Claude preset, plan token or skills.
+      const sys = APP_UI_SYSTEM_APPEND + pluginPrompt();
+      this.q = this.provider.spec.query({
+        prompt: this.inputGen(first, cid, human),
+        options: {
+          cwd: this.cwd, ...(this.model ? { model: this.model } : {}), ...(this.resume ? { resume: this.resume } : {}),
+          ...(!this.resume && !this.inited && UUID_RE.test(this.id) ? { sessionId: this.id } : {}),
+          systemPrompt: sys, mcpServers: { ...BUILTIN_MCP, ...this.pluginServers, ...stored, "app-ui": this.askServer! },
+          env: { ...process.env, ...spawn.env }, transcriptDir: this.provider.transcriptDir,
+        },
+      }) as unknown as Query;
+    } else this.q = query({
       prompt: this.inputGen(first, cid, human),
       options: {
         cwd: this.cwd,
@@ -1308,6 +1326,7 @@ export class Conversation {
         autoCompactEnabled: true, // compact automatically before the context window fills (default, set explicit)
         enableFileCheckpointing: true, // back up files before edits so an edit-and-rerun can roll them back (Query.rewindFiles)
         systemPrompt: { type: "preset", preset: "claude_code", append: APP_UI_SYSTEM_APPEND + pluginPrompt() }, // keep Claude Code's prompt + teach it the chat UI's inline images/artifacts
+        ...(Object.keys(hooks).length ? { hooks } : {}),
         mcpServers: { ...BUILTIN_MCP, ...this.pluginServers, ...stored, "app-ui": this.askServer }, // built-ins + plug-ins + ask_user/show_widget + any managed servers
       },
     });

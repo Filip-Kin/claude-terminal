@@ -1,10 +1,10 @@
 // Plug-in loader and widget round trip (plugins.ts, app-runner show_widget). Fixtures: plugin-fixtures/.
 import { test, expect, beforeAll } from "bun:test";
 import { join } from "path";
-import { mkdtempSync, mkdirSync, writeFileSync } from "fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from "fs";
 import { tmpdir } from "os";
-import { discoverPlugins, loadPlugins, pluginInfos, pluginMcpServers, pluginPrompt, pluginRoute, pluginOverlayJs, widgetSpec } from "./plugins";
-import { Conversation, widgetResultOf } from "./app-runner";
+import { discoverPlugins, loadPlugins, pluginInfos, pluginMcpServers, pluginPrompt, pluginRoute, pluginOverlayJs, widgetSpec, pluginHooks, runPluginCollectors, providerForModel, providerForSession, providerModels, providerTranscriptRoots } from "./plugins";
+import { Conversation, widgetResultOf, replayTranscript } from "./app-runner";
 
 const FIX = join(import.meta.dir, "plugin-fixtures");
 const EMPTY_REPO = mkdtempSync(join(tmpdir(), "ct-plugins-repo-")); // no plugins/ folder
@@ -93,4 +93,57 @@ test("widgetResultOf reads a transcript tool result", () => {
   expect(widgetResultOf('{"data":{"a":1}}')).toEqual({ data: { a: 1 } });
   expect(widgetResultOf('{"cancelled":true}')).toEqual({ cancelled: true });
   expect(widgetResultOf("No widget x/y in this app.")).toEqual({ data: "No widget x/y in this app." });
+});
+
+test("themes are listed and validated", () => {
+  const echo = pluginInfos().find((p) => p.id === "echo")!;
+  expect(echo.themes).toEqual([{ id: "echo-retro", label: "Echo retro", base: "light" }]);
+  const d = mkdtempSync(join(tmpdir(), "ct-plugins-theme-"));
+  mkdirSync(join(d, "t1"));
+  writeFileSync(join(d, "t1", "plugin.json"), JSON.stringify({ id: "t1", name: "T1", version: "1", api: 1, themes: [{ id: "dark", label: "X" }] }));
+  const f = discoverPlugins({ pluginDirs: [d] }, EMPTY_REPO).found[0];
+  expect("error" in f && f.error).toContain("a theme needs an id");
+  mkdirSync(join(d, "t2"));
+  writeFileSync(join(d, "t2", "plugin.json"), JSON.stringify({ id: "t2", name: "T2", version: "1", api: 1, themes: [{ id: "echo-retro", label: "Copy" }] }));
+  writeFileSync(join(d, "t1", "plugin.json"), JSON.stringify({ id: "t1", name: "T1", version: "1", api: 1 }));
+  const all = discoverPlugins({ pluginDirs: [FIX, d] }, EMPTY_REPO).found;
+  expect(all.some((x) => "error" in x && x.error === "theme echo-retro already used by echo")).toBe(true);
+});
+
+test("a pre tool hook refuses a matching call and leaves others alone", async () => {
+  const hooks = pluginHooks({ conversationId: "c", cwd: "/tmp", requestWidget: async () => ({ cancelled: true }) });
+  const m = hooks.PreToolUse!.find((h) => h.matcher === "^Bash$")!;
+  const ev = (command: string) => ({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command }, tool_use_id: "t1", session_id: "s", transcript_path: "", cwd: "/tmp" });
+  const sig = { signal: new AbortController().signal };
+  expect(await m.hooks[0](ev("ls echo-forbidden") as never, "t1", sig)).toEqual({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "echo fixture refuses it" } });
+  expect(await m.hooks[0](ev("ls") as never, "t1", sig)).toEqual({});
+});
+
+test("plug-in collectors run with the db and their own state dir", async () => {
+  const { Database } = await import("bun:sqlite");
+  const db = new Database(":memory:");
+  const st = mkdtempSync(join(tmpdir(), "ct-plugins-coll-"));
+  await runPluginCollectors({ pluginDirs: [FIX] }, EMPTY_REPO, st, db);
+  expect(readFileSync(join(st, "echo", "collected"), "utf8")).toBe("1");
+});
+
+test("a provider model runs through the plug-in's engine and its transcript is found again", async () => {
+  expect(providerForModel("fake-1")?.spec.id).toBe("fake");
+  expect(providerForModel("claude-opus-5-5")).toBeUndefined();
+  expect((await providerModels()).map((m) => m.id)).toEqual(["fake-1"]);
+  const id = crypto.randomUUID();
+  const c = new Conversation(id, { cwd: "/tmp/ct-fake", model: "fake-1" });
+  expect(c.providerId()).toBe("fake");
+  const events: { t: string; text?: string }[] = [];
+  c.subscribe((e) => events.push(e as { t: string; text?: string }));
+  const done = new Promise<void>((res) => c.subscribe((e) => { if ((e as { t: string }).t === "result") res(); }));
+  void c.run("hello", "cid1", true);
+  await done;
+  const text = events.filter((e) => e.t === "text_delta" || e.t === "text").map((e) => e.text).join("");
+  expect(text).toContain("echo: hello");
+  expect(providerForSession(id)?.spec.id).toBe("fake");
+  const tdir = providerTranscriptRoots()[0];
+  const replay = await replayTranscript(join(tdir, "-tmp-ct-fake", `${id}.jsonl`));
+  expect(replay.some((e) => e.t === "text" && String(e.text).startsWith("echo: hello"))).toBe(true);
+  c.close();
 });

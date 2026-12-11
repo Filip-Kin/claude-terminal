@@ -1,0 +1,43 @@
+// Fixture provider for plugins.test.ts: answers "echo: <prompt>" and writes a Claude-format transcript.
+import type { PluginCtx, ProviderQueryArgs } from "../../plugins";
+import { appendFileSync, mkdirSync } from "fs";
+import { join } from "path";
+
+export default function (ctx: PluginCtx) {
+  ctx.provider({
+    id: "fake",
+    label: "Fake",
+    models: () => [{ id: "fake-1", label: "Fake 1" }],
+    owns: (m) => m.startsWith("fake-"),
+    query: (args: ProviderQueryArgs) => {
+      const o = args.options;
+      const sid = o.resume || o.sessionId || crypto.randomUUID();
+      const dir = join(o.transcriptDir, o.cwd.replace(/[^A-Za-z0-9]/g, "-"));
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, `${sid}.jsonl`);
+      const line = (o2: Record<string, unknown>) => appendFileSync(file, JSON.stringify({ ...o2, sessionId: sid, cwd: o.cwd, timestamp: new Date().toISOString(), uuid: crypto.randomUUID(), entrypoint: "sdk-ts" }) + "\n");
+      let closed = false;
+      async function* run() {
+        yield { type: "system", subtype: "init", session_id: sid, cwd: o.cwd, model: o.model || "fake-1", tools: [], mcp_servers: [] };
+        for await (const u of args.prompt) {
+          if (closed) return;
+          const c = u.message.content;
+          const text = typeof c === "string" ? c : c.map((b) => ("text" in b ? b.text : "")).join("");
+          line({ type: "user", message: { role: "user", content: text } });
+          const reply = `echo: ${text}`;
+          const id = `msg_${crypto.randomUUID()}`;
+          yield { type: "stream_event", event: { type: "message_start", message: { id } }, parent_tool_use_id: null };
+          yield { type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }, parent_tool_use_id: null };
+          yield { type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: reply } }, parent_tool_use_id: null };
+          yield { type: "stream_event", event: { type: "content_block_stop", index: 0 }, parent_tool_use_id: null };
+          const msg = { id, role: "assistant", model: o.model || "fake-1", content: [{ type: "text", text: reply }], usage: { input_tokens: 1, output_tokens: 2 } };
+          line({ type: "assistant", message: msg });
+          yield { type: "assistant", message: msg, parent_tool_use_id: null, session_id: sid };
+          yield { type: "result", subtype: "success", session_id: sid, duration_ms: 1, total_cost_usd: 0, usage: { input_tokens: 1, output_tokens: 2 }, modelUsage: {} };
+        }
+      }
+      const it = run();
+      return { [Symbol.asyncIterator]: () => it, close: () => { closed = true; void it.return(undefined); } };
+    },
+  });
+}

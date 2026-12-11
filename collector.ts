@@ -19,6 +19,7 @@ import { sampleExternalPeers } from "./external-collector.ts";
 import { sampleSubscriptionUsage } from "./subscription-collector.ts";
 import { sampleClaudeaiLinks } from "./claudeai-link.ts";
 import { readRation } from "./ration.ts";
+import { runPluginCollectors } from "./plugins.ts";
 
 const CONFIG_PATH = process.argv[2] || join(import.meta.dir, "config.json");
 const cfg = JSON.parse(await Bun.file(CONFIG_PATH).text());
@@ -233,6 +234,14 @@ try {
   await sampleClaudeaiLinks(cfgNow.db, names, readRation()?.tracks.weekly.tokensPerPct ?? null);
 } catch (e) {
   console.error("claude.ai link sample failed:", e);
+}
+
+// Plug-in usage collectors (plugins.ts runPluginCollectors): each one that fails is logged and skipped.
+try {
+  const cfgNow = JSON.parse(await Bun.file(CONFIG_PATH).text());
+  await runPluginCollectors(cfgNow, import.meta.dir, join(cfgNow.stateDir || join(process.env.HOME || "/home/filip", ".claude"), "claude-terminal-plugins"), db);
+} catch (e) {
+  console.error("plug-in collectors failed:", e);
 }
 
 // Subscription-usage sample: record the claude.ai session (5h) + weekly (7d) rate-limit

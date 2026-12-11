@@ -21,7 +21,7 @@ applyPlanEnv(); // new Claude children inherit the active plan's token
 setInterval(() => { void refreshLoginPlans().then(() => applyPlanEnv()).catch(() => {}); }, 5 * 60_000);
 import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, onPlanChoice, startedChats, hookBlockedPrompt, onAppSession, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier } from "./app-runner";
 import { sessionHolders, heldMessage } from "./session-lock";
-import { pluginInfos, pluginRoute, WIDGET_DATA_MAX } from "./plugins";
+import { pluginInfos, pluginRoute, WIDGET_DATA_MAX, providerTranscriptRoots, providerModels, providerForModel, providerForSession } from "./plugins";
 
 // Curated Kokoro voices (validated against the local TTS sidecar). Default af_heart matches the
 // sidecar's own default. The picker in Settings lets the user switch male/female/accent.
@@ -298,11 +298,15 @@ async function lastActivityMs(path: string, size: number, fallbackMtimeMs: numbe
 
 async function listConversations(ctx: AppCtx): Promise<{ path: string; sessionId: string; project: string; mtime: number }[]> {
   const rows: { path: string; sessionId: string; project: string; mtime: number; size: number; statMtime: number }[] = [];
-  let projects: string[] = [];
-  try { projects = readdirSync(ctx.dataDir); } catch { return []; }
-  for (const project of projects) {
+  // Claude Code's projects dir, plus each plug-in provider's transcript dir (same JSONL layout).
+  const pdirs: { project: string; pdir: string }[] = [];
+  for (const root of [ctx.dataDir, ...providerTranscriptRoots()]) {
+    let names: string[] = [];
+    try { names = readdirSync(root); } catch { if (root === ctx.dataDir) return []; continue; }
+    for (const project of names) pdirs.push({ project, pdir: join(root, project) });
+  }
+  for (const { project, pdir } of pdirs) {
     if (project.startsWith("-tmp-")) continue; // scratch/ephemeral cwds
-    const pdir = join(ctx.dataDir, project);
     // Skip whole agent/automation project dirs (billed to a non-owner extraUser). This is the same
     // exclusion the terminal /history drawer already applies, mirrored here for the chat app.
     if (ctx.hideProjectDirs.some((d) => pdir === d || pdir.startsWith(d + "/"))) continue;
@@ -374,11 +378,13 @@ async function readConvMeta(path: string): Promise<ConvMeta> {
 
 function findTranscript(ctx: AppCtx, sessionId: string): { path: string; project: string } | null {
   if (!/^[A-Za-z0-9-]{6,}$/.test(sessionId)) return null;
-  let projects: string[] = [];
-  try { projects = readdirSync(ctx.dataDir); } catch { return null; }
-  for (const project of projects) {
-    const p = join(ctx.dataDir, project, sessionId + ".jsonl");
-    try { statSync(p); return { path: p, project }; } catch {}
+  for (const root of [ctx.dataDir, ...providerTranscriptRoots()]) {
+    let projects: string[] = [];
+    try { projects = readdirSync(root); } catch { continue; }
+    for (const project of projects) {
+      const p = join(root, project, sessionId + ".jsonl");
+      try { statSync(p); return { path: p, project }; } catch {}
+    }
   }
   return null;
 }
@@ -602,6 +608,8 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     // probe's "Default" entry is the account default, which for guests is Sonnet.
     let defaultModel: string | undefined;
     try { const st = JSON.parse(await Bun.file(join(ctx.claudeDir, "settings.json")).text()); if (typeof st?.model === "string" && st.model) defaultModel = st.model; } catch { /* no settings */ }
+    // Plug-in providers (Codex and the like) add their models to the quick picks.
+    for (const pm of await providerModels()) if (!models.some((m) => m.id === pm.id)) models = [...models, { id: pm.id, label: pm.label }];
     return jsonRes({ models, moreModels, defaultModel, defaultCwd: ctx.defaultCwd, voice: !!(ctx.sttUrl && ctx.ttsUrl), voices: ctx.ttsUrl ? TTS_VOICES : [], defaultVoice: "af_heart" }, ctx, req);
   }
 
@@ -1010,7 +1018,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     if (!/^[A-Za-z0-9-]{6,}$/.test(id)) return jsonRes({ error: "bad id" }, ctx, req, 400);
     const t = findTranscript(ctx, id);
     if (!t) return jsonRes({ error: "not found" }, ctx, req, 404);
-    const pdir = join(ctx.dataDir, t.project);
+    const pdir = dirname(t.path); // Claude projects dir or a plug-in provider transcript dir
     if (ctx.hideProjectDirs.some((d) => pdir === d || pdir.startsWith(d + "/"))) return jsonRes({ error: "forbidden" }, ctx, req, 403);
     try { get(id)?.close(); } catch {} // stop a live session first
     try { unlinkSync(t.path); } catch {}
@@ -1132,6 +1140,8 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     if (resume) { const found = findTranscript(ctx, resume); if (found) transcriptCwd = (await convMeta(found.path)).cwd || null; }
     const cwd = startCwd({ resume: !!resume, transcriptCwd, clientCwd: b.cwd, defaultCwd: ctx.defaultCwd });
     const model: string | undefined = typeof b.model === "string" && b.model ? b.model : undefined;
+    // A saved chat keeps its provider: a Claude chat cannot resume on a Codex model or the reverse.
+    if (resume && model && (providerForSession(resume)?.spec.id ?? "claude") !== (providerForModel(model)?.spec.id ?? "claude")) return jsonRes({ error: "Model from another provider: new chat needed", code: "provider" }, ctx, req, 409);
     // if already live under this session id, just send into it
     const existing = resume ? get(resume) : undefined;
     if (existing) { tlog("accept", { route: "start", conv: existing.id, cid: shortCid(b.cid), chars: text.length, mode: "resumed-live" }); existing.setClientTz(b.tz); existing.send(text, typeof b.cid === "string" ? b.cid : undefined, human); dedupRecord(b.cid, existing.id); return jsonRes({ id: existing.id, resumed: true }, ctx, req); }
@@ -1243,6 +1253,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const conv = b.id ? get(String(b.id)) : undefined;
     if (!conv) return jsonRes({ error: "no live conversation" }, ctx, req, 409);
     if (typeof b.model !== "string" || !b.model) return jsonRes({ error: "model required" }, ctx, req, 400);
+    if ((providerForModel(b.model)?.spec.id ?? "claude") !== conv.providerId()) return jsonRes({ error: "Model from another provider: new chat needed", code: "provider" }, ctx, req, 409);
     await conv.setModel(b.model);
     return jsonRes({ ok: true, model: b.model }, ctx, req);
   }

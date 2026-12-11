@@ -12,6 +12,7 @@
 // SECURITY: preview iframes get sandbox="allow-scripts" and NEVER allow-same-origin, so artifact
 // code cannot reach the parent origin, its cookies, or localStorage. The parent-side markdown path
 // is unchanged from main.tsx (marked + the same local-ref rewrite), so it is no less safe than today.
+import { pluginViewerFor, openViewer } from "./pluginhost";
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { marked } from "marked";
 import { extractMath } from "./mathrender";
@@ -204,7 +205,7 @@ function rewriteLocalRefs(html: string, convId: string | null, v?: string | numb
       // so a long-press still offers "download", but no `download`/`target` attribute: on iOS both
       // of those throw you out of the installed PWA into Files or Safari.
       if (isMarkdownHref(href)) return `<a${pre} href="${dl(href)}" data-md="${abs(href).replace(/"/g, "&quot;")}"${post}>`;
-      return `<a${pre} href="${dl(href)}"${post} target="_blank" rel="noreferrer" download>`;
+      return `<a${pre} href="${dl(href)}" data-local="${abs(href).replace(/"/g, "&quot;")}"${post} target="_blank" rel="noreferrer" download>`;
     });
 }
 
@@ -553,6 +554,14 @@ function Markdown({ text, convId, v, baseDir, onOpenArtifact }: { text: string; 
   // screen, full-screen sheet on a phone). Without this the link is a download, which on iOS leaves
   // the PWA. fetch() ignores the route's Content-Disposition, so no server change is needed to read.
   const onClick = useCallback((e: React.MouseEvent) => {
+    // A plug-in viewer for this file type opens it in a panel instead of downloading it.
+    const loc = (e.target as HTMLElement).closest?.("a[data-local]") as HTMLAnchorElement | null;
+    if (loc) {
+      const lp = loc.getAttribute("data-local") || "";
+      const v = pluginViewerFor(lp);
+      if (v) { e.preventDefault(); openViewer(v.plugin, v.id, lp); }
+      return;
+    }
     const a = (e.target as HTMLElement).closest?.("a[data-md]") as HTMLAnchorElement | null;
     if (!a) return;
     e.preventDefault(); // never navigate the PWA itself to the attachment response

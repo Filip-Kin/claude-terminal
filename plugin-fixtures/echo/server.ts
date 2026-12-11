@@ -7,5 +7,6 @@ export default function (ctx: PluginCtx) {
     const r = await call.showWidget("pad", { hint: String(args.hint ?? "") }, "Pad");
     return "cancelled" in r ? "cancelled" : JSON.stringify(r.data);
   });
+  ctx.hooks.preToolUse("^Bash$", (ev) => (String(ev.input.command || "").includes("echo-forbidden") ? { decision: "deny", reason: "echo fixture refuses it" } : undefined));
   ctx.route("GET", "ping", () => Response.json({ pong: ctx.id, config: ctx.config }));
 }

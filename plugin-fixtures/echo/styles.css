@@ -1,1 +1,8 @@
 .echo-card { font-size: 13px; }
+body.theme-p-echo-retro { --bg: #c0c0c0; }
+.echo-shell { display: flex; flex-direction: column; height: 100vh; }
+.echo-shell-bar { display: flex; gap: 8px; align-items: center; padding: 6px 10px; background: #000080; color: #fff; }
+.echo-shell-main { flex: 1; min-height: 0; display: flex; }
+.echo-shell-chat { flex: 1; min-width: 0; position: relative; }
+.echo-shell-chat > .app { height: 100%; }
+.echo-shell-panel { width: 320px; border-left: 2px solid #000080; padding: 8px; overflow: auto; }
