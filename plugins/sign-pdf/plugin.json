@@ -1,0 +1,22 @@
+{
+  "id": "sign-pdf",
+  "name": "Sign PDF",
+  "version": "1.0.0",
+  "api": 1,
+  "guests": false,
+  "widgets": {
+    "signature-pad": {
+      "description": "Page preview with a draggable signature box, a pad to draw in and a date field; submits vector strokes and placement, and the plug-in stamps them into a signed copy. Opened by the sign_pdf tool; prefer that tool.",
+      "props": {
+        "path": "the PDF",
+        "page": "1-based page the box starts on",
+        "pageCount": "number of pages",
+        "pageW": "width of the page in points",
+        "pageH": "height of the page in points",
+        "pages": "[{w,h}] size of every page in points",
+        "sig": "{x,y,w,h} signature box in points, origin top-left",
+        "date": "{text,x,y,size} date stamp (y is the baseline) or null"
+      }
+    }
+  }
+}
