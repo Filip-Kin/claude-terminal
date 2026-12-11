@@ -599,7 +599,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     // The "Other models" dialog ALWAYS carries the full config list, minus anything already a quick-
     // pick, so every model (Fable, Opus 4.8, ...) stays selectable even when a box's probe reports a
     // short menu. A dialog id is passed straight to --model, so a probe-omitted model still works.
-    let models = ctx.models;
+    let models: { id: string; label: string; providerLabel?: string }[] = ctx.models;
     try { const dyn = await getSupportedModels(); if (dyn.length) models = dyn; } catch { /* keep config quick-picks */ }
     const quick = new Set(models.map((m) => m.id.replace(/\[[^\]]*\]$/, "")));
     const moreModels = ctx.moreModels.filter((m) => !quick.has(m.id.replace(/\[[^\]]*\]$/, "")));
@@ -609,7 +609,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     let defaultModel: string | undefined;
     try { const st = JSON.parse(await Bun.file(join(ctx.claudeDir, "settings.json")).text()); if (typeof st?.model === "string" && st.model) defaultModel = st.model; } catch { /* no settings */ }
     // Plug-in providers (Codex and the like) add their models to the quick picks.
-    for (const pm of await providerModels()) if (!models.some((m) => m.id === pm.id)) models = [...models, { id: pm.id, label: pm.label }];
+    for (const pm of await providerModels()) if (!models.some((m) => m.id === pm.id)) models = [...models, { id: pm.id, label: pm.label, providerLabel: pm.providerLabel }];
     return jsonRes({ models, moreModels, defaultModel, defaultCwd: ctx.defaultCwd, voice: !!(ctx.sttUrl && ctx.ttsUrl), voices: ctx.ttsUrl ? TTS_VOICES : [], defaultVoice: "af_heart" }, ctx, req);
   }
 

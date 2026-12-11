@@ -930,3 +930,5 @@ body.theme-light .sc-deal-high { background: rgba(192, 57, 43, .12); color: var(
 .plugin-ic { display: inline-flex; width: 15px; justify-content: center; font-size: 12px; }
 @media (max-width: 860px) { .plugin-dock { width: 100vw; border-left: 0; } }
 /* #endregion */
+/* Plug-in panels add buttons to the sidebar foot: three per row at most, the rest wrap */
+.sb-foot .term-link { min-width: 30%; }

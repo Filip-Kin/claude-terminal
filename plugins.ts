@@ -396,10 +396,10 @@ export function providerForSession(id: string): LoadedProvider | undefined {
   return undefined;
 }
 export function providerTranscriptRoots(): string[] { return [...providers.values()].map((p) => p.transcriptDir); }
-export async function providerModels(): Promise<(ProviderModel & { provider: string })[]> {
-  const out: (ProviderModel & { provider: string })[] = [];
+export async function providerModels(): Promise<(ProviderModel & { provider: string; providerLabel: string })[]> {
+  const out: (ProviderModel & { provider: string; providerLabel: string })[] = [];
   for (const p of providers.values()) {
-    try { for (const m of await p.spec.models()) out.push({ ...m, provider: p.spec.id }); }
+    try { for (const m of await p.spec.models()) out.push({ ...m, provider: p.spec.id, providerLabel: p.spec.label }); }
     catch (e) { console.error(`[plugin ${p.plugin}] models() failed:`, errText(e)); }
   }
   return out;

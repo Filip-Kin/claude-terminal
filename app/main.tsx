@@ -98,7 +98,7 @@ function pressedExtras(target: Element | null): { link?: string; code?: string }
 }
 
 // #region types
-type Model = { id: string; label: string; description?: string };
+type Model = { id: string; label: string; description?: string; providerLabel?: string }; // providerLabel: a plug-in provider (Codex) runs it
 type Conv = { sessionId: string; title: string; cwd: string | null; mtime: number; pending?: boolean; queuedText?: string };
 type AppEvent =
   | { t: "init"; sessionId: string; model: string; plan?: string; cwd: string; _seq?: number }
@@ -1554,7 +1554,7 @@ function UserAttachments({ images, files, convId }: { images: string[]; files: s
   );
 }
 
-function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact, sendStatus, reading, busy, note, onSendNow }: { items: Item[]; i: number; busy?: boolean; note?: string; onSendNow?: () => void; onAnswer: (askId: string, answer: string) => void; convId: string | null; onMenu?: (x: number, y: number, text: string, kind: "user" | "assistant", i: number, extra?: { link?: string; code?: string }) => void; onOpenArtifact?: (a: Artifact) => void; sendStatus?: ConvStore["sendState"]; reading?: "generating" | "playing" }) {
+function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact, sendStatus, reading, busy, note, onSendNow, role }: { items: Item[]; i: number; busy?: boolean; role?: string; note?: string; onSendNow?: () => void; onAnswer: (askId: string, answer: string) => void; convId: string | null; onMenu?: (x: number, y: number, text: string, kind: "user" | "assistant", i: number, extra?: { link?: string; code?: string }) => void; onOpenArtifact?: (a: Artifact) => void; sendStatus?: ConvStore["sendState"]; reading?: "generating" | "playing" }) {
   const it = items[i];
   // Read-aloud feedback for THIS message: a "generating voice…" spinner from the tap until the first
   // audio actually plays (Kokoro TTS can take a moment), then a subtle "playing" state until it ends.
@@ -1672,7 +1672,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
   const tip = usage ? `output ${usage.output}${usage.thinking ? ` (thinking ${usage.thinking})` : ""} · context ${usage.context.toLocaleString()} · total ${usage.total.toLocaleString()} · $${usage.costUsd.toFixed(4)}` : undefined;
   return (
     <div className="msg bubble-assistant" {...menuBind(it.text, "assistant")}>
-      {showRole && <div className="role">Claude</div>}
+      {showRole && <div className="role">{role || "Claude"}</div>}
       <AssistantContent text={it.text} convId={convId} onOpenArtifact={onOpenArtifact} v={i} />
       {raPill}
       {summary && <div className="turn-think" title={tip}>{summary}</div>}
@@ -1687,7 +1687,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
 // identity, so only the tail re-renders.
 const MessageBlock = React.memo(MessageBlockInner, (a, b) => {
   if (a.busy !== b.busy) return false; // a thinking timer's liveness depends on it
-  if (a.i !== b.i || a.convId !== b.convId || a.sendStatus !== b.sendStatus || a.reading !== b.reading || a.note !== b.note) return false;
+  if (a.i !== b.i || a.convId !== b.convId || a.role !== b.role || a.sendStatus !== b.sendStatus || a.reading !== b.reading || a.note !== b.note) return false;
   if (a.onAnswer !== b.onAnswer || a.onMenu !== b.onMenu || a.onOpenArtifact !== b.onOpenArtifact) return false;
   if (a.items === b.items) return true;
   // isLast (ThinkingCard) and turnFinal both read off the end of the list.
@@ -1749,6 +1749,7 @@ function App() {
   const isRealConv = !!activeStore && !activeStore.id.startsWith("new-") && !activeStore.id.startsWith("pending-");
   const rawModel = isRealConv && activeStore!.model ? activeStore!.model : defaultModel;
   const model = canonicalModelId(rawModel, [...models, ...moreModels]);
+  const roleLabel = models.find((m) => m.id === model)?.providerLabel; // the name over replies: "Claude" unless a plug-in provider runs this chat
   // The person's plans and selection (the plan a new chat starts on). A failed poll keeps the last good value.
   const [planInfo, setPlanInfo] = useState<PlanInfo | null>(null);
   // Pending: a prompt is running and the selection differs from what that prompt runs on. With no
@@ -3263,14 +3264,14 @@ function App() {
         }
         const live = busy && j === items.length;
         if (run.length >= 2) {
-          const render = (k: number) => <MessageBlock items={items} i={k} busy={busy} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={setArtifact} />;
+          const render = (k: number) => <MessageBlock items={items} i={k} busy={busy} role={roleLabel} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={setArtifact} />;
           nodes.push(<ToolGroup key={"tg" + i} entries={run} live={live} render={render} />);
           i = j - 1; continue;
         }
       }
       const tr = thinkingRun(items, i, liveThinkIdx);
       if (tr) { nodes.push(<ThinkingCard key={"th" + i} it={tr.merged} isLast={false} busy={busy} />); i = tr.end - 1; continue; }
-      nodes.push(<MessageBlock key={i} items={items} i={i} busy={busy} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={setArtifact} sendStatus={i === lastUserIdx ? sendState : null} reading={reading?.i === i ? reading.phase : undefined} note={cur.kind !== "user" ? undefined : cur.held ? heldNote : cur.ranOn ? ranNoteAt[i] : undefined} onSendNow={sendHeldNow} />);
+      nodes.push(<MessageBlock key={i} items={items} i={i} busy={busy} role={roleLabel} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={setArtifact} sendStatus={i === lastUserIdx ? sendState : null} reading={reading?.i === i ? reading.phase : undefined} note={cur.kind !== "user" ? undefined : cur.held ? heldNote : cur.ranOn ? ranNoteAt[i] : undefined} onSendNow={sendHeldNow} />);
     }
     return nodes;
   }, [items, visible, busy, activeId, sendState, reading, answerAsk, onMsgMenu, setArtifact, heldNote, ranNotes, sendHeldNow]);

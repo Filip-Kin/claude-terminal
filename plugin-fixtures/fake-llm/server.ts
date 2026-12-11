@@ -24,6 +24,7 @@ export default function (ctx: PluginCtx) {
           const c = u.message.content;
           const text = typeof c === "string" ? c : c.map((b) => ("text" in b ? b.text : "")).join("");
           line({ type: "user", message: { role: "user", content: text } });
+          await new Promise((r) => setTimeout(r, Number(ctx.config.delayMs ?? 1500))); // a real model takes a while
           const reply = `echo: ${text}`;
           const id = `msg_${crypto.randomUUID()}`;
           yield { type: "stream_event", event: { type: "message_start", message: { id } }, parent_tool_use_id: null };
