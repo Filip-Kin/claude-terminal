@@ -9,8 +9,8 @@
 #      are lost work waiting to happen). public/app is the build output and is not counted.
 #   2. Fetch origin/main and every plug-in repo's upstream. Nothing new: exit quietly.
 #   3. Stage: a scratch worktree of origin/main plus scratch worktrees of the plug-in repos at their
-#      upstream. bun install, load every plug-in (bin/plugin-check.ts), build the app with them, run
-#      plugins.test.ts. Any failure: the install is untouched, one notification with the reason.
+#      upstream. bun install, load and compile every plug-in, Settings installs included
+#      (bin/plugin-check.ts), build the app, run plugins.test.ts, boot the server on a spare port. Any failure: the install is untouched, one notification with the reason.
 #   4. Wait until no /app chat is mid-turn (up to WAIT_S).
 #   5. Fast-forward the checkout and the plug-in repos, bun install, build, restart the service.
 #   6. Live check: the version route serves the new build and every plug-in that loaded before still
@@ -89,13 +89,18 @@ for r in "${PREPOS[@]}"; do
   git -C "$r" worktree add -q --detach "$sp" '@{u}' || fail "staging worktree failed for $r"
   stagecfg=$(echo "$stagecfg" | jq --arg a "$r" --arg b "$sp" '.pluginDirs = [.pluginDirs[] | if startswith($a) then $b + ltrimstr($a) else . end]')
 done
+# Plug-ins installed from Settings live in the state dir: test them too (read in place, compiled into
+# the scratch state), and keep the ones switched off switched off.
+LIVE_PSTATE="$(jq -r '.stateDir // empty' "$CFG")"; LIVE_PSTATE="${LIVE_PSTATE:-$HOME/.claude}/claude-terminal-plugins"
+[ -d "$LIVE_PSTATE/_installed" ] && stagecfg=$(echo "$stagecfg" | jq --arg d "$LIVE_PSTATE/_installed" '.pluginDirs = ((.pluginDirs // []) + [$d])')
+[ -f "$LIVE_PSTATE/_disabled.json" ] && cp "$LIVE_PSTATE/_disabled.json" "$STAGE/state/_disabled.json"
 echo "$stagecfg" > "$STAGE/config.json"
 ( cd "$STAGE/core" && bun install --frozen-lockfile >/dev/null 2>&1 ) || fail "bun install failed on origin/main"
 pc=$(cd "$STAGE/core" && timeout 120 bun run bin/plugin-check.ts "$STAGE/core" "$STAGE/config.json" "$STAGE/state" 2>&1) \
   || fail "a plug-in does not load on the new version: $(echo "$pc" | grep -m1 '^failed')"
 log "staged plug-ins:"; echo "$pc"
-( cd "$STAGE/core" && CT_CONFIG="$STAGE/config.json" timeout 300 bun run app/build.ts >/dev/null 2>"$STAGE/build.err" ) \
-  || fail "app build failed with the plug-ins: $(tail -3 "$STAGE/build.err" | tr '\n' ' ')"
+( cd "$STAGE/core" && timeout 300 bun run app/build.ts >/dev/null 2>"$STAGE/build.err" ) \
+  || fail "app build failed: $(tail -3 "$STAGE/build.err" | tr '\n' ' ')"
 ( cd "$STAGE/core" && timeout 300 bun test plugins.test.ts >"$STAGE/test.out" 2>&1 ) \
   || fail "plugins.test.ts failed on origin/main: $(grep -m1 '(fail)' "$STAGE/test.out")"
 # Boot the staged server on a spare port with scratch state (no push, no usage page) and ask it for

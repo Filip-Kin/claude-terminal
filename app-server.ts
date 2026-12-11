@@ -21,7 +21,7 @@ applyPlanEnv(); // new Claude children inherit the active plan's token
 setInterval(() => { void refreshLoginPlans().then(() => applyPlanEnv()).catch(() => {}); }, 5 * 60_000);
 import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, onPlanChoice, startedChats, hookBlockedPrompt, onAppSession, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier } from "./app-runner";
 import { sessionHolders, heldMessage } from "./session-lock";
-import { pluginInfos, pluginRoute, WIDGET_DATA_MAX, providerTranscriptRoots, providerModels, providerForModel, providerForSession } from "./plugins";
+import { pluginInfos, pluginRoute, pluginAsset, installPlugin, updatePlugin, removePlugin, setPluginEnabled, WIDGET_DATA_MAX, providerTranscriptRoots, providerModels, providerForModel, providerForSession } from "./plugins";
 
 // Curated Kokoro voices (validated against the local TTS sidecar). Default af_heart matches the
 // sidecar's own default. The picker in Settings lets the user switch male/female/accent.
@@ -1299,6 +1299,25 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
 
   // Plug-ins: what loaded (Settings and the client registry read this), and each plug-in's routes.
   if (req.method === "GET" && path === "/app/api/plugins") return jsonRes({ plugins: pluginInfos() }, ctx, req);
+  if (req.method === "GET" && path.startsWith("/app/api/p-asset/")) return pluginAsset(path) ?? new Response("Not Found", { status: 404 });
+  // Install, update, remove, switch on/off (Settings > Plug-ins). Each reloads every plug-in in place.
+  if (req.method === "POST" && /^\/app\/api\/plugins\/(install|update|remove|enable)$/.test(path)) {
+    let b: { url?: unknown; id?: unknown; enabled?: unknown } = {};
+    try { b = await req.json(); } catch { return jsonRes({ error: "bad JSON" }, ctx, req, 400); }
+    const op = path.split("/").pop();
+    try {
+      if (op === "install") { const info = await installPlugin(String(b.url || "").trim()); console.log(`[plugin] installed ${info.id} from ${String(b.url)}`); return jsonRes({ plugin: info, plugins: pluginInfos() }, ctx, req); }
+      if (op === "update") await updatePlugin(String(b.id || ""));
+      if (op === "remove") await removePlugin(String(b.id || ""));
+      if (op === "enable") await setPluginEnabled(String(b.id || ""), b.enabled !== false);
+      console.log(`[plugin] ${op} ${String(b.id)}`);
+      return jsonRes({ plugins: pluginInfos() }, ctx, req);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.error(`[plugin] ${op} failed: ${msg}`);
+      return jsonRes({ error: msg }, ctx, req, 400);
+    }
+  }
   if (path.startsWith("/app/api/p/")) {
     const r = await pluginRoute(req, path);
     if (r) { for (const [k, v] of Object.entries(ctx.cors(req))) r.headers.set(k, v); return r; }

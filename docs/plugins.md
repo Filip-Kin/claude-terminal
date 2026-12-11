@@ -1,7 +1,7 @@
 # Plug-ins
 
 A plug-in changes the chat app (/app) without changing this repo. API version 1. Code: `plugins.ts`
-(server), `app/pluginhost.tsx` and `app/plugin-api.ts` (front end), `app/build.ts` (bundling).
+(server), `app/pluginhost.tsx` and `app/plugin-api.ts` (front end).
 Examples: `plugin-fixtures/echo` (every slot), `plugin-fixtures/fake-llm` (a model provider),
 `plugins/sign-pdf` (a real one).
 
@@ -27,11 +27,19 @@ Examples: `plugin-fixtures/echo` (every slot), `plugin-fixtures/fake-llm` (a mod
 - `<repo>/plugins/` (first-party plug-ins)
 - Every folder in config.json `pluginDirs`. A folder can be one plug-in or a repo with several,
   one level down.
-- `pluginsDisabled: ["id"]` skips a plug-in. `plugins: { "<id>": {...} }` is its config (`ctx.config`).
-- Guest containers load only plug-ins with `"guests": true`.
+- Settings > Plug-ins: a git URL (https://, git@, ssh:// or file://) is cloned into
+  `<stateDir>/claude-terminal-plugins/_installed/<id>`. Update, Remove and the on/off switch work there.
+- `pluginsDisabled: ["id"]` in config, or the Settings switch, turns a plug-in off.
+  `plugins: { "<id>": {...} }` is its config (`ctx.config`).
 
-The server loads plug-ins at start. The front end bundles them at `bun run build:app`. A new or
-changed plug-in needs both: rebuild, then restart.
+Guests install their own plug-ins from Settings. Each guest's plug-ins run in that guest's own server,
+in their container, with their rights, like code they run in their terminal. Of the repo and config
+plug-ins a guest gets only those marked `"guests": true`.
+
+Every install, update, removal or switch reloads all plug-ins in place: no restart and no app
+rebuild. The server compiles each `app.tsx` to one ES module (`/app/api/p-asset/<id>/app-<hash>.js`)
+that uses the page's own React, so a plug-in needs no node_modules for its front end. Running chats keep
+the tools they started with until their next turn start.
 
 ## Folder
 

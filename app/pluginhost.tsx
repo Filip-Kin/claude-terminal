@@ -1,14 +1,20 @@
 // app/pluginhost.tsx
 // Loads the front-end half of each plug-in the server reports as loaded (GET /app/api/plugins),
 // and renders its slots: widget cards (show_widget / ctx.showWidget) and tool cards.
-// PLUGIN_APPS comes from app/plugins.gen.ts, which app/build.ts writes on every build.
+// Each plug-in's app.tsx is compiled by the server (plugins.ts buildAssets) and imported here from its
+// URL, so a plug-in installed from Settings works without rebuilding the app. It shares this page's
+// React through globalThis.__ct (set below).
 import React, { useState, useSyncExternalStore } from "react";
-import { PLUGIN_APPS } from "./plugins.gen";
+import * as jsxRuntime from "react/jsx-runtime";
+import * as ReactDOM from "react-dom";
+import * as ReactDOMClient from "react-dom/client";
 import { downloadUrl } from "./artifacts";
 import type { AppPlugin, Host, ShellPanel, WidgetResult } from "./plugin-api";
 
 // #region registry
-type Info = { id: string; name: string; status: string; app: boolean; themes?: PluginTheme[] };
+(globalThis as unknown as { __ct: unknown }).__ct = { React, jsxRuntime, ReactDOM, ReactDOMClient };
+
+export type Info = { id: string; name: string; version: string; status: string; error?: string; source: "repo" | "config" | "installed"; app: boolean; appUrl?: string; stylesUrl?: string; themes?: PluginTheme[] };
 const names: Record<string, string> = {};
 export type PluginTheme = { id: string; label: string; base: "dark" | "light"; plugin: string };
 let apps: Record<string, AppPlugin> = {};
@@ -18,6 +24,35 @@ let version = 0; // bumps on every change, so one snapshot covers apps, themes a
 const listeners = new Set<() => void>();
 const notify = () => { version++; for (const l of listeners) l(); };
 let started = false;
+let infoList: Info[] = [];
+
+// Stylesheets: one <link> per plug-in. The last list is cached so a plug-in theme's CSS is requested
+// before the first paint (the URLs are content-hashed, so the browser serves them from cache).
+function applyStyles(urls: string[]) {
+  for (const el of [...document.querySelectorAll("link[data-ct-plugin]")]) if (!urls.includes(el.getAttribute("href") || "")) el.remove();
+  for (const u of urls) {
+    if (document.querySelector(`link[data-ct-plugin][href="${u}"]`)) continue;
+    const l = document.createElement("link"); l.rel = "stylesheet"; l.href = u; l.setAttribute("data-ct-plugin", "1"); document.head.appendChild(l);
+  }
+}
+try { applyStyles(JSON.parse(localStorage.getItem("ct-plugin-styles") || "[]")); } catch { /* storage off */ }
+
+async function loadList(list: Info[]) {
+  const next: Record<string, AppPlugin> = {};
+  const th: PluginTheme[] = [];
+  for (const p of list) {
+    if (p.status !== "loaded") continue;
+    names[p.id] = p.name;
+    for (const t of p.themes || []) th.push({ ...t, plugin: p.id });
+    if (!p.appUrl) continue;
+    try { next[p.id] = ((await import(/* @vite-ignore */ p.appUrl)) as { default: AppPlugin }).default; }
+    catch (e) { console.error(`[plugin] ${p.id}: app failed to load`, e); }
+  }
+  const styles = list.filter((p) => p.status === "loaded" && p.stylesUrl).map((p) => p.stylesUrl!);
+  applyStyles(styles);
+  apps = next; themes = th; infoList = list;
+  try { localStorage.setItem("ct-plugin-themes", JSON.stringify(th)); localStorage.setItem("ct-plugin-styles", JSON.stringify(styles)); } catch { /* storage off */ }
+}
 
 export function initPlugins() {
   if (started) return;
@@ -26,21 +61,7 @@ export function initPlugins() {
     try {
       const r = await fetch("/app/api/plugins", { cache: "no-store" });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const d = (await r.json()) as { plugins?: Info[] };
-      const next: Record<string, AppPlugin> = {};
-      const th: PluginTheme[] = [];
-      for (const p of d.plugins || []) {
-        if (p.status !== "loaded") continue;
-        names[p.id] = p.name;
-        for (const t of p.themes || []) th.push({ ...t, plugin: p.id });
-        if (!p.app) continue;
-        const load = PLUGIN_APPS[p.id];
-        if (!load) { console.error(`[plugin] ${p.id}: not in this build (rebuild the app)`); continue; }
-        try { next[p.id] = (await load()).default; }
-        catch (e) { console.error(`[plugin] ${p.id}: app failed to load`, e); }
-      }
-      apps = next; themes = th;
-      try { localStorage.setItem("ct-plugin-themes", JSON.stringify(th)); } catch { /* storage off */ }
+      await loadList(((await r.json()) as { plugins?: Info[] }).plugins || []);
     } catch (e) { console.error("[plugin] list failed", e); }
     ready = true;
     notify();
@@ -256,5 +277,51 @@ export function PluginSettings({ convId }: { convId: string | null }) {
       <Guard label={`${plugin} settings`}><C host={hostFor(convId)} /></Guard>
     </div>
   ); })}</>;
+}
+// #endregion
+
+// #region Settings > Plug-ins: install from a git URL, update, remove, switch on or off
+async function pluginOp(op: string, body: Record<string, unknown>): Promise<void> {
+  const r = await fetch(`/app/api/plugins/${op}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const d = (await r.json().catch(() => ({}))) as { error?: string; plugins?: Info[] };
+  if (!r.ok || d.error) throw new Error(d.error || `HTTP ${r.status}`);
+  await loadList(d.plugins || []);
+  notify();
+}
+
+export function PluginManager() {
+  usePluginState();
+  const [url, setUrl] = useState("");
+  const [busy, setBusy] = useState("");
+  const [err, setErr] = useState("");
+  const run = (key: string, what: string, f: () => Promise<void>) => { setBusy(key); setErr(""); f().catch((e) => { const m = (e instanceof Error ? e.message : String(e)).replace(/^fatal:\s*/, ""); console.error("[plugin] settings", what, m); setErr(`${what} failed: ${m}`); }).finally(() => setBusy("")); };
+  const list = infoList;
+  return (
+    <div className="plugin-manager">
+      <div className="settings-section">Plug-ins</div>
+      {!ready && <div className="settings-row"><span className="settings-row-desc">Loading</span></div>}
+      {ready && !list.length && <div className="settings-row"><span className="settings-row-desc">No plug-ins</span></div>}
+      {list.map((p) => (
+        <div key={p.id} className="settings-row plugin-row">
+          <span className="settings-row-main">
+            <span className="settings-row-title">{p.name} <span className="plugin-ver">{p.version}</span></span>
+            <span className={"settings-row-desc" + (p.status === "failed" ? " settings-row-err" : "")}>{p.status === "failed" ? `Failed: ${p.error || "unknown"}` : p.status === "disabled" ? "Off" : "On"}</span>
+          </span>
+          {p.source === "installed" && <button className="plugin-btn" disabled={!!busy} onClick={() => run(p.id, "Update", () => pluginOp("update", { id: p.id }))}>{busy === p.id ? "Updating" : "Update"}</button>}
+          {p.source === "installed" && <button className="plugin-btn" disabled={!!busy} onClick={() => run(p.id, "Removal", () => pluginOp("remove", { id: p.id }))}>Remove</button>}
+          {p.status !== "failed" && (
+            <button role="switch" aria-checked={p.status === "loaded"} aria-label={`${p.name} on`} className={"toggle" + (p.status === "loaded" ? " on" : "")} disabled={!!busy}
+              onClick={() => run(p.id, "Switch", () => pluginOp("enable", { id: p.id, enabled: p.status !== "loaded" }))}><span className="knob" /></button>
+          )}
+        </div>
+      ))}
+      <form className="settings-row plugin-install" onSubmit={(e) => { e.preventDefault(); if (url.trim()) run("install", "Install", async () => { await pluginOp("install", { url: url.trim() }); setUrl(""); }); }}>
+        <label className="plugin-sr" htmlFor="plugin-url">Git URL</label>
+        <input id="plugin-url" className="plugin-input" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="Git URL" disabled={busy === "install"} />
+        <button className="plugin-btn" type="submit" disabled={!url.trim() || !!busy}>{busy === "install" ? "Installing" : "Install"}</button>
+      </form>
+      {err && <div className="plugin-err" role="alert">{err}</div>}
+    </div>
+  );
 }
 // #endregion

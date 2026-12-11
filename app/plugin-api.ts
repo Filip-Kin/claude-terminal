@@ -1,7 +1,7 @@
 // app/plugin-api.ts
-// The front-end half of a plug-in (its app.tsx) default-exports defineAppPlugin({...}). app/build.ts
-// bundles every plug-in's app.tsx into the chat app as its own lazy chunk; a plug-in imports this
-// file as "@ct/plugin-api" and React as "react" (both resolve to this repo's copies at build time).
+// The front-end half of a plug-in (its app.tsx) default-exports defineAppPlugin({...}). The server
+// compiles it into one ES module per plug-in (plugins.ts buildAssets); "react", "react-dom" and
+// "@ct/plugin-api" resolve to the page's own copies, so a plug-in needs no node_modules.
 //
 // Slots in api 1:
 //   widgets   a card shown by show_widget or a plug-in tool (ctx.showWidget); submit() returns data

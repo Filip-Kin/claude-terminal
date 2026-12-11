@@ -17,7 +17,7 @@ import { extractShopCards, ShopGallery } from "./shopcards";
 import { isTodoTool, latestTodos, TodoChecklist } from "./todos";
 import { ConnectionsModal, useMcpNeedsAuth } from "./connections";
 import { WrappedAnnounce } from "./wrapped-announce";
-import { initPlugins, WidgetCard, PluginToolCard, isPluginTool, cachedPluginThemes, usePluginThemes, setHostBridge, PluginPanelButtons, PluginComposerButtons, PluginSettings, PluginFrame, transformPrompt } from "./pluginhost";
+import { initPlugins, WidgetCard, PluginToolCard, isPluginTool, cachedPluginThemes, usePluginThemes, setHostBridge, PluginPanelButtons, PluginComposerButtons, PluginSettings, PluginManager, PluginFrame, transformPrompt } from "./pluginhost";
 const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
 
 marked.setOptions({ gfm: true, breaks: true });
@@ -3336,6 +3336,7 @@ function App() {
                 </select>
               </label>
               <PlanSettings info={planInfo} setInfo={setPlanInfo} />
+              <PluginManager />
               <PluginSettings convId={activeId} />
               <div className="settings-section">Notifications</div>
               <label className="settings-row">

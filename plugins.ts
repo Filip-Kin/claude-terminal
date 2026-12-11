@@ -1,7 +1,7 @@
 // plugins.ts
 // Plug-ins for the chat app. A plug-in is a folder with a plugin.json manifest and optional
-// server.ts (tools, routes, prompt lines), app.tsx (widgets, tool cards; bundled by app/build.ts),
-// styles.css (appended to the app stylesheet) and overlay.js (appended to the terminal overlay).
+// server.ts (tools, routes, prompt lines), app.tsx (front-end slots; compiled per plug-in by buildAssets below),
+// styles.css (served per plug-in, linked by the page) and overlay.js (appended to the terminal overlay).
 //
 // Where plug-ins come from: <repo>/plugins (first-party) and every folder in config.json
 // `pluginDirs`. A plug-in id in `pluginsDisabled` is skipped. In a guest container only plug-ins
@@ -16,7 +16,7 @@
 // (erased at run time). Front-end types: app/plugin-api.ts.
 
 import { join, resolve } from "path";
-import { existsSync, readdirSync, readFileSync, statSync, mkdirSync } from "fs";
+import { existsSync, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync, renameSync, rmSync } from "fs";
 import { createSdkMcpServer, tool, type McpServerConfig, type HookCallbackMatcher, type HookEvent, type HookJSONOutput, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 
@@ -106,8 +106,10 @@ export interface PluginCtx {
   };
   provider: (spec: ProviderSpec) => void;
 }
+export type PluginSource = "repo" | "config" | "installed"; // <repo>/plugins, config pluginDirs, or installed from Settings
 export type PluginInfo = {
-  id: string; name: string; version: string; dir: string;
+  id: string; name: string; version: string; dir: string; source: PluginSource;
+  appUrl?: string; stylesUrl?: string; // the compiled front end and stylesheet, served by /app/api/p-asset
   status: "loaded" | "failed" | "disabled";
   error?: string;
   app: boolean; widgets: string[]; tools: string[]; themes: ThemeSpec[];
@@ -115,6 +117,7 @@ export type PluginInfo = {
 type ToolDef = { name: string; description: string; shape: Record<string, z.ZodTypeAny>; fn: ToolHandler };
 type Loaded = {
   m: PluginManifest; dir: string;
+  assets: Map<string, string>; // served file name -> path on disk
   tools: ToolDef[];
   routes: Map<string, RouteHandler>; // "<METHOD> <sub>"
   prompt: string[];
@@ -124,7 +127,7 @@ type Loaded = {
 };
 // #endregion
 
-// #region discovery (also used by app/build.ts, so no server state here)
+// #region discovery (also used by collector.ts, so no server state here)
 export type PluginConfig = { pluginDirs?: string[]; pluginsDisabled?: string[]; plugins?: Record<string, Record<string, unknown>> };
 export type Found = { m: PluginManifest; dir: string } | { error: string; dir: string; id?: string };
 
@@ -166,9 +169,15 @@ function readManifest(dir: string): Found {
 
 // Every plug-in folder in the repo's plugins/ and the configured dirs, in that order. A folder is a
 // plug-in when it holds plugin.json; a dir may also hold a repo of several plug-ins one level down.
-export function discoverPlugins(cfg: PluginConfig, repoDir: string, inGuest = false): { found: Found[]; disabled: Set<string> } {
-  const roots = [join(repoDir, "plugins"), ...(cfg.pluginDirs || [])].map((d) => resolve(d));
-  const disabled = new Set(cfg.pluginsDisabled || []);
+export const installedDir = (stateRoot: string) => join(stateRoot, "_installed"); // plug-ins added from Settings (an id cannot start with _)
+const disabledFile = (stateRoot: string) => join(stateRoot, "_disabled.json"); // plug-ins switched off in Settings
+function readDisabled(stateRoot?: string): string[] {
+  if (!stateRoot) return [];
+  try { const a = JSON.parse(readFileSync(disabledFile(stateRoot), "utf8")); return Array.isArray(a) ? a.filter((x) => typeof x === "string") : []; } catch { return []; }
+}
+export function discoverPlugins(cfg: PluginConfig, repoDir: string, inGuest = false, stateRoot?: string): { found: Found[]; disabled: Set<string> } {
+  const roots = [join(repoDir, "plugins"), ...(cfg.pluginDirs || []), ...(stateRoot ? [installedDir(stateRoot)] : [])].map((d) => resolve(d));
+  const disabled = new Set([...(cfg.pluginsDisabled || []), ...readDisabled(stateRoot)]);
   const out: Found[] = [];
   const seen = new Set<string>();
   const seenThemes = new Map<string, string>();
@@ -182,7 +191,7 @@ export function discoverPlugins(cfg: PluginConfig, repoDir: string, inGuest = fa
         if (seenThemes.has(t.id)) { out.push({ dir, id, error: `theme ${t.id} already used by ${seenThemes.get(t.id)}` }); return; }
         seenThemes.set(t.id, f.m.id);
       }
-      if ("m" in f && inGuest && !f.m.guests) return; // owner-only plug-in in a guest container
+      if ("m" in f && inGuest && !f.m.guests && !(stateRoot && dir.startsWith(resolve(installedDir(stateRoot)) + "/"))) return; // owner-only plug-in in a guest container; a guest's own install always loads
       out.push(f);
       return;
     }
@@ -208,19 +217,27 @@ const infos: PluginInfo[] = [];
 function errText(e: unknown): string { return e instanceof Error ? e.message : String(e); }
 function sub$(s: string, dir: string) { return s.replaceAll("${dir}", dir); }
 
+let lastLoad: { cfg: PluginConfig; repoDir: string; stateRoot: string; inGuest: boolean } | null = null;
+let loadGen = 0; // bumps per load, so a reloaded server.ts is imported fresh
+const sourceOf = (dir: string, repoDir: string, stateRoot: string): PluginSource =>
+  dir.startsWith(resolve(installedDir(stateRoot)) + "/") ? "installed" : dir.startsWith(resolve(join(repoDir, "plugins")) + "/") ? "repo" : "config";
+
 export async function loadPlugins(cfg: PluginConfig, repoDir: string, stateRoot: string, inGuest = false): Promise<PluginInfo[]> {
+  lastLoad = { cfg, repoDir, stateRoot, inGuest };
+  loadGen++;
   loaded.clear(); infos.length = 0; providers.clear();
-  const { found, disabled } = discoverPlugins(cfg, repoDir, inGuest);
+  mkdirSync(installedDir(stateRoot), { recursive: true });
+  const { found, disabled } = discoverPlugins(cfg, repoDir, inGuest, stateRoot);
   for (const f of found) {
     if (!("m" in f)) {
       console.error(`[plugin] ${f.id || f.dir}: ${f.error}`);
-      infos.push({ id: f.id || f.dir, name: f.id || f.dir, version: "", dir: f.dir, status: "failed", error: f.error, app: false, widgets: [], tools: [], themes: [] });
+      infos.push({ id: f.id || f.dir, name: f.id || f.dir, version: "", dir: f.dir, source: sourceOf(f.dir, repoDir, stateRoot), status: "failed", error: f.error, app: false, widgets: [], tools: [], themes: [] });
       continue;
     }
     const { m, dir } = f;
-    const info: PluginInfo = { id: m.id, name: m.name, version: m.version, dir, status: "loaded", app: !!m.app, widgets: Object.keys(m.widgets || {}), tools: [], themes: m.themes || [] };
+    const info: PluginInfo = { id: m.id, name: m.name, version: m.version, dir, source: sourceOf(dir, repoDir, stateRoot), status: "loaded", app: !!m.app, widgets: Object.keys(m.widgets || {}), tools: [], themes: m.themes || [] };
     if (disabled.has(m.id)) { infos.push({ ...info, status: "disabled" }); continue; }
-    const L: Loaded = { m, dir, tools: [], routes: new Map(), prompt: [], pre: [], post: [], info };
+    const L: Loaded = { m, dir, assets: new Map(), tools: [], routes: new Map(), prompt: [], pre: [], post: [], info };
     const stateDir = join(stateRoot, m.id);
     try {
       mkdirSync(stateDir, { recursive: true });
@@ -247,12 +264,13 @@ export async function loadPlugins(cfg: PluginConfig, repoDir: string, stateRoot:
           },
         };
 
-        const mod = await import(join(dir, m.server));
+        const mod = await import(`${join(dir, m.server)}?v=${loadGen}`); // ?v: a reload imports the current file, not the cached one
         const init = mod.default;
         if (typeof init !== "function") throw new Error(`${m.server} must export a default function (ctx) => void`);
         await init(ctx);
       }
       info.tools = L.tools.map((t) => t.name);
+      await buildAssets(L, stateDir); // the front end and stylesheet, compiled now so no app rebuild is needed
       loaded.set(m.id, L);
       for (const p of pendingProviders) { mkdirSync(p.transcriptDir, { recursive: true }); providers.set(p.spec.id, p); }
       console.log(`[plugin] ${m.id} ${m.version} loaded (${L.tools.length} tools, ${L.routes.size} routes, ${info.widgets.length} widgets)`);
@@ -266,6 +284,141 @@ export async function loadPlugins(cfg: PluginConfig, repoDir: string, stateRoot:
 }
 
 export function pluginInfos(): PluginInfo[] { return infos.map((i) => ({ ...i })); }
+
+// Load everything again with the same settings (after an install, update, removal or switch).
+// Running chats keep the tools they started with; their next turn start picks up the new set.
+export async function reloadPlugins(): Promise<PluginInfo[]> {
+  if (!lastLoad) throw new Error("plug-ins not loaded yet");
+  return loadPlugins(lastLoad.cfg, lastLoad.repoDir, lastLoad.stateRoot, lastLoad.inGuest);
+}
+// #endregion
+
+// #region front-end assets
+// A plug-in's app.tsx is compiled here, per plug-in, into one ES module. React, react-dom and
+// @ct/plugin-api resolve to the page's own copies (globalThis.__ct, set by app/main.tsx), so every
+// plug-in shares the app's single React and needs no node_modules of its own.
+let shimCache: Record<string, string> | null = null;
+async function shims(): Promise<Record<string, string>> {
+  if (shimCache) return shimCache;
+  const ident = /^[A-Za-z_$][\w$]*$/;
+  const mk = async (spec: string, key: string) => {
+    const mod = (await import(spec)) as Record<string, unknown>;
+    const names = Object.keys(mod).filter((k) => k !== "default" && ident.test(k));
+    return `const M = globalThis.__ct.${key};\nexport default (M.default ?? M);\nexport const { ${names.join(", ")} } = M;\n`;
+  };
+  shimCache = {
+    "react": await mk("react", "React"),
+    "react/jsx-runtime": await mk("react/jsx-runtime", "jsxRuntime"),
+    // The compile may emit development JSX (jsxDEV); the page runs production React, which has jsx only.
+    "react/jsx-dev-runtime": "const M = globalThis.__ct.jsxRuntime;\nexport const Fragment = M.Fragment;\nexport function jsxDEV(type, props, key, isStaticChildren) { return (isStaticChildren ? M.jsxs : M.jsx)(type, props, key); }\n",
+    "react-dom": await mk("react-dom", "ReactDOM"),
+    "react-dom/client": await mk("react-dom/client", "ReactDOMClient"),
+    "@ct/plugin-api": "export function defineAppPlugin(p) { return p; }\n",
+  };
+  return shimCache;
+}
+async function buildAssets(L: Loaded, stateDir: string): Promise<void> {
+  const out = join(stateDir, "_assets");
+  rmSync(out, { recursive: true, force: true });
+  mkdirSync(out, { recursive: true });
+  if (L.m.app) {
+    const sh = await shims();
+    const res = await Bun.build({
+      entrypoints: [join(L.dir, L.m.app)], outdir: out, target: "browser", format: "esm", minify: true, naming: "app-[hash].[ext]",
+      plugins: [{ name: "ct-shims", setup(b) {
+        b.onResolve({ filter: /^(react|react\/jsx-runtime|react\/jsx-dev-runtime|react-dom|react-dom\/client|@ct\/plugin-api)$/ }, (a) => ({ path: a.path, namespace: "ct-shim" }));
+        b.onLoad({ filter: /.*/, namespace: "ct-shim" }, (a) => ({ contents: sh[a.path], loader: "js" }));
+      } }],
+    });
+    if (!res.success) throw new Error(`app.tsx did not compile: ${res.logs.map((l) => String(l.message || l)).join("; ").slice(0, 240)}`);
+    const js = res.outputs.find((o) => o.kind === "entry-point");
+    if (!js) throw new Error("app.tsx produced no module");
+    const name = js.path.split("/").pop()!;
+    L.assets.set(name, js.path);
+    L.info.appUrl = `/app/api/p-asset/${L.m.id}/${name}`;
+  }
+  if (L.m.styles) {
+    const css = readFileSync(join(L.dir, L.m.styles));
+    const name = `styles-${Bun.hash(css).toString(16).slice(0, 10)}.css`;
+    writeFileSync(join(out, name), css);
+    L.assets.set(name, join(out, name));
+    L.info.stylesUrl = `/app/api/p-asset/${L.m.id}/${name}`;
+  }
+}
+// /app/api/p-asset/<id>/<file>: a compiled plug-in asset. Names carry a content hash, so cache forever.
+export function pluginAsset(path: string): Response | null {
+  const m = /^\/app\/api\/p-asset\/([a-z0-9-]+)\/([A-Za-z0-9._-]+)$/.exec(path);
+  if (!m) return null;
+  const file = loaded.get(m[1])?.assets.get(m[2]);
+  if (!file) return new Response("Not Found", { status: 404 });
+  const type = m[2].endsWith(".css") ? "text/css; charset=utf-8" : "text/javascript; charset=utf-8";
+  return new Response(Bun.file(file), { headers: { "Content-Type": type, "Cache-Control": "public, max-age=31536000, immutable" } });
+}
+// #endregion
+
+// #region install from Settings
+// The owner of this sidecar (on Filip's box Filip, in a guest container that guest) installs a
+// plug-in from a git URL into <stateRoot>/_installed/<id>. The code runs with that owner's rights,
+// in that owner's own server, exactly like code they run in their own terminal.
+async function git(args: string[], cwd?: string): Promise<string> {
+  const p = Bun.spawn(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe", env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
+  const timer = setTimeout(() => p.kill(), 120_000);
+  const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+  clearTimeout(timer);
+  if (code !== 0) throw new Error((err || out).trim().split("\n").pop() || `git ${args[0]} failed`);
+  return out.trim();
+}
+function needLoad() { if (!lastLoad) throw new Error("plug-ins not loaded yet"); return lastLoad; }
+export async function installPlugin(url: string): Promise<PluginInfo> {
+  const { stateRoot } = needLoad();
+  if (!/^(https:\/\/|git@[\w.-]+:|ssh:\/\/|file:\/\/)\S+$/.test(url)) throw new Error("Git URL needed (https://, git@, ssh:// or file://)");
+  const root = installedDir(stateRoot);
+  const tmp = join(root, `.tmp-${Date.now().toString(36)}`);
+  try {
+    await git(["clone", "--depth", "1", url, tmp]);
+    const f = readManifest(tmp);
+    if (!("m" in f)) throw new Error(f.error);
+    if (pluginInfos().some((p) => p.id === f.m.id)) throw new Error(`Plug-in ${f.m.id} already installed`);
+    renameSync(tmp, join(root, f.m.id));
+    dropDisabled(stateRoot, f.m.id); // a fresh install starts switched on
+    await reloadPlugins();
+    const info = pluginInfos().find((p) => p.id === f.m.id);
+    if (!info) throw new Error("installed, then not found");
+    return info;
+  } finally { rmSync(tmp, { recursive: true, force: true }); }
+}
+function installedPath(id: string): string {
+  const { stateRoot } = needLoad();
+  if (!ID_RE.test(id)) throw new Error("bad id");
+  const dir = join(installedDir(stateRoot), id);
+  if (!existsSync(join(dir, "plugin.json"))) throw new Error(`${id} was not installed from Settings`);
+  return dir;
+}
+export async function updatePlugin(id: string): Promise<PluginInfo[]> {
+  const dir = installedPath(id);
+  await git(["pull", "--ff-only"], dir);
+  return reloadPlugins();
+}
+export async function removePlugin(id: string): Promise<PluginInfo[]> {
+  rmSync(installedPath(id), { recursive: true, force: true });
+  dropDisabled(needLoad().stateRoot, id); // no off switch left behind for a later install
+  return reloadPlugins();
+}
+function dropDisabled(stateRoot: string, id: string) {
+  const list = readDisabled(stateRoot);
+  if (list.includes(id)) writeFileSync(disabledFile(stateRoot), JSON.stringify(list.filter((x) => x !== id)));
+}
+export async function setPluginEnabled(id: string, enabled: boolean): Promise<PluginInfo[]> {
+  const { stateRoot } = needLoad();
+  if (!ID_RE.test(id)) throw new Error("bad id");
+  const set = new Set(readDisabled(stateRoot));
+  if (enabled) set.delete(id); else set.add(id);
+  writeFileSync(disabledFile(stateRoot), JSON.stringify([...set]));
+  return reloadPlugins();
+}
+// #endregion
+
+// #region per-chat wiring: tools, hooks, prompt, collectors
 export function widgetSpec(plugin: string, widget: string): WidgetSpec | undefined { return loaded.get(plugin)?.m.widgets?.[widget]; }
 
 // MCP servers for one conversation: an in-process server per plug-in with tools (bound to this
@@ -365,7 +518,7 @@ export function pluginHooks(bind: Bind): Partial<Record<HookEvent, HookCallbackM
 // plug-in's collector.ts default-exports (ctx: CollectorCtx) => void | Promise<void>. One that
 // throws is logged and the others still run.
 export async function runPluginCollectors(cfg: PluginConfig, repoDir: string, stateRoot: string, db: import("bun:sqlite").Database): Promise<void> {
-  const { found, disabled } = discoverPlugins(cfg, repoDir);
+  const { found, disabled } = discoverPlugins(cfg, repoDir, false, stateRoot);
   for (const f of found) {
     if (!("m" in f) || !f.m.collector || disabled.has(f.m.id)) continue;
     const id = f.m.id;
@@ -378,6 +531,8 @@ export async function runPluginCollectors(cfg: PluginConfig, repoDir: string, st
     } catch (e) { console.error(`[plugin ${id}] collector failed:`, errText(e)); }
   }
 }
+
+// #endregion
 
 // #region providers
 export function providerForModel(model: string | undefined): LoadedProvider | undefined {
@@ -405,6 +560,8 @@ export async function providerModels(): Promise<(ProviderModel & { provider: str
   return out;
 }
 // #endregion
+
+// #region routes and the terminal overlay
 
 // /app/api/p/<id>/<sub> -> the plug-in's route, or null when no plug-in route matches.
 export async function pluginRoute(req: Request, path: string): Promise<Response | null> {

@@ -3,7 +3,7 @@ import { test, expect, beforeAll } from "bun:test";
 import { join } from "path";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from "fs";
 import { tmpdir } from "os";
-import { discoverPlugins, loadPlugins, pluginInfos, pluginMcpServers, pluginPrompt, pluginRoute, pluginOverlayJs, widgetSpec, pluginHooks, runPluginCollectors, providerForModel, providerForSession, providerModels, providerTranscriptRoots } from "./plugins";
+import { discoverPlugins, loadPlugins, pluginInfos, pluginMcpServers, pluginPrompt, pluginRoute, pluginOverlayJs, widgetSpec, pluginHooks, runPluginCollectors, providerForModel, providerForSession, providerModels, providerTranscriptRoots, pluginAsset, installPlugin, updatePlugin, removePlugin, setPluginEnabled } from "./plugins";
 import { Conversation, widgetResultOf, replayTranscript } from "./app-runner";
 
 const FIX = join(import.meta.dir, "plugin-fixtures");
@@ -146,4 +146,52 @@ test("a provider model runs through the plug-in's engine and its transcript is f
   const replay = await replayTranscript(join(tdir, "-tmp-ct-fake", `${id}.jsonl`));
   expect(replay.some((e) => e.t === "text" && String(e.text).startsWith("echo: hello"))).toBe(true);
   c.close();
+});
+
+test("a plug-in front end is compiled on load and served against the page's React", async () => {
+  const echo = pluginInfos().find((p) => p.id === "echo")!;
+  expect(echo.appUrl).toMatch(/^\/app\/api\/p-asset\/echo\/app-[a-z0-9]+\.js$/);
+  expect(echo.stylesUrl).toMatch(/^\/app\/api\/p-asset\/echo\/styles-[a-f0-9]+\.css$/);
+  const js = await pluginAsset(echo.appUrl!)!.text();
+  expect(js).toContain("globalThis.__ct");
+  expect(js).toContain("__ct.jsxRuntime"); // JSX goes through the page's own runtime
+  expect(js).not.toContain("react.production"); // React itself is not bundled into the plug-in
+  expect(await pluginAsset(echo.stylesUrl!)!.text()).toContain(".echo-card");
+  expect(pluginAsset("/app/api/p-asset/echo/nope.js")!.status).toBe(404);
+});
+
+test("install from git, update, switch off and on, remove: all without a restart", async () => {
+  const G = ["-c", "user.name=t", "-c", "user.email=t@t"];
+  const src = mkdtempSync(join(tmpdir(), "ct-plugins-src-"));
+  const sh = (args: string[]) => { const r = Bun.spawnSync(["git", ...args], { cwd: src }); if (r.exitCode !== 0) throw new Error(r.stderr.toString()); };
+  writeFileSync(join(src, "plugin.json"), JSON.stringify({ id: "gitplug", name: "Git plug", version: "1.0.0", api: 1 }));
+  writeFileSync(join(src, "server.ts"), 'export default function (ctx) { ctx.route("GET", "v", () => new Response("one")); }');
+  sh(["init", "-q", "-b", "main"]); sh(["add", "-A"]); sh([...G, "commit", "-qm", "v1"]);
+  const ask = async () => (await pluginRoute(new Request("http://x/app/api/p/gitplug/v"), "/app/api/p/gitplug/v"))!.text();
+
+  await expect(installPlugin("not a url")).rejects.toThrow("Git URL needed");
+  const info = await installPlugin(`file://${src}`);
+  expect(info).toMatchObject({ id: "gitplug", source: "installed", status: "loaded" });
+  expect(await ask()).toBe("one");
+  await expect(installPlugin(`file://${src}`)).rejects.toThrow("Plug-in gitplug already installed");
+
+  writeFileSync(join(src, "server.ts"), 'export default function (ctx) { ctx.route("GET", "v", () => new Response("two")); }');
+  sh([...G, "commit", "-qam", "v2"]);
+  await updatePlugin("gitplug");
+  expect(await ask()).toBe("two"); // the reload imported the new server.ts, not the cached one
+
+  await setPluginEnabled("gitplug", false);
+  expect(pluginInfos().find((p) => p.id === "gitplug")?.status).toBe("disabled");
+  expect((await pluginRoute(new Request("http://x/app/api/p/gitplug/v"), "/app/api/p/gitplug/v"))!.status).toBe(404);
+  await setPluginEnabled("gitplug", true);
+  expect(await ask()).toBe("two");
+
+  await expect(removePlugin("echo")).rejects.toThrow("echo was not installed from Settings");
+  await setPluginEnabled("gitplug", false);
+  await removePlugin("gitplug");
+  expect(pluginInfos().some((p) => p.id === "gitplug")).toBe(false);
+  // switched off, removed, installed again: it comes back on (2026-12-10: it came back off)
+  expect((await installPlugin(`file://${src}`)).status).toBe("loaded");
+  await removePlugin("gitplug");
+  expect(pluginInfos().find((p) => p.id === "echo")?.status).toBe("loaded");
 });

@@ -932,3 +932,12 @@ body.theme-light .sc-deal-high { background: rgba(192, 57, 43, .12); color: var(
 /* #endregion */
 /* Plug-in panels add buttons to the sidebar foot: three per row at most, the rest wrap */
 .sb-foot .term-link { min-width: 30%; }
+/* #region Settings > Plug-ins */
+.plugin-row { gap: 8px; }
+.plugin-ver { font-weight: 400; color: var(--text-3); font-size: 12px; }
+.plugin-install { gap: 8px; }
+.plugin-input { flex: 1; min-width: 0; padding: 8px 10px; background: var(--bg-3); border: 1px solid var(--line); border-radius: 8px; color: var(--text); font-size: 14px; }
+.plugin-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.plugin-btn:disabled { opacity: .5; cursor: default; }
+.plugin-manager .plugin-err { padding: 0 8px; }
+/* #endregion */
