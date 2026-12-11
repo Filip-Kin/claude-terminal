@@ -45,7 +45,8 @@ export default function (ctx: PluginCtx) {
     if (count === undefined) return Response.json({ error: "not a PDF opened by sign_pdf" }, { status: 403 });
     const n = Number(url.searchParams.get("page") || "1");
     if (!Number.isInteger(n) || n < 1 || n > count) return Response.json({ error: `page out of range 1-${count}` }, { status: 400 });
-    const png = await renderPage(path, n);
+    const dpi = Number(url.searchParams.get("dpi") || "110");
+    const png = await renderPage(path, n, Number.isFinite(dpi) ? dpi : 110);
     return new Response(png, { headers: { "Content-Type": "image/png", "Cache-Control": "private, max-age=300" } });
   });
 }

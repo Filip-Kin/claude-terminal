@@ -154,6 +154,9 @@ test("through the loader: tool shows the widget, stamps, returns one line; route
   const img = await pluginRoute(new Request(`http://x/app/api/p/sign-pdf/page?path=${encodeURIComponent(SRC)}&page=2`), "/app/api/p/sign-pdf/page");
   expect(img!.headers.get("content-type")).toBe("image/png");
   expect(new Uint8Array(await img!.arrayBuffer()).slice(1, 4)).toEqual(new Uint8Array([0x50, 0x4e, 0x47]));
+  const pngW = (b: Uint8Array) => new DataView(b.buffer, b.byteOffset).getUint32(16);
+  const hi = await pluginRoute(new Request(`http://x/app/api/p/sign-pdf/page?path=${encodeURIComponent(SRC)}&page=2&dpi=9999`), "/app/api/p/sign-pdf/page");
+  expect(pngW(new Uint8Array(await hi!.arrayBuffer()))).toBe(Math.round((612 * 220) / 72)); // the resolution is clamped to 220 dpi
   const bad = await pluginRoute(new Request(`http://x/app/api/p/sign-pdf/page?path=${encodeURIComponent(SRC)}&page=9`), "/app/api/p/sign-pdf/page");
   expect(bad!.status).toBe(400);
   const refused = await fn({ path: "/etc/hostname" }, {}); // the loader turns a throw into an error line

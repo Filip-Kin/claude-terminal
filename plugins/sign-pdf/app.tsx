@@ -12,6 +12,8 @@ const TAG = "[plugin sign-pdf]";
 const PAD_W = 700; // pad canvas units; the stroke width below is 0.55 pt at a 140 pt box
 const LINE_W = (0.55 * PAD_W) / 140;
 const MIN_W = 24;
+const MIN_BOX_PX = 160; // the signature box is shown at least this wide, so a finger can place it
+const MAX_ZOOM = 3;
 const clamp = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), Math.max(lo, hi));
 const reason = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const r1 = (v: number) => Math.round(v * 10) / 10;
@@ -46,35 +48,55 @@ function Pad({ props, done, submit, cancel, host }: WidgetProps) {
   const [img, setImg] = useState("");
   const sigId = React.useId();
   const wrap = useRef<HTMLDivElement>(null);
+  const view = useRef<HTMLDivElement>(null);
+  const [fitW, setFitW] = useState(0); // width of the scroll container: the fit-to-width page width
   const cvs = useRef<HTMLCanvasElement>(null);
   const live = useRef<Pt[][]>([]);
   const ratio = useRef(p.sig.h / p.sig.w);
   const padH = Math.round(PAD_W * ratio.current);
   const scale = useCallback(() => size.w / (wrap.current?.getBoundingClientRect().width || size.w), [size.w]);
   const drag = useDrag(scale);
+  // zoom from the box as first placed, so resizing the box never rescales the page under the finger
+  const zoom = fitW ? clamp(MIN_BOX_PX / ((p.sig.w / sizeOf(p.page).w) * fitW), 1, MAX_ZOOM) : 1;
+  const dpi = Math.round(clamp(110 * zoom, 110, 220));
+  useLayoutEffect(() => {
+    const el = view.current; if (!el) return;
+    const measure = () => setFitW(Math.max(0, el.offsetWidth - 2)); // minus the 1 px borders
+    measure();
+    const ro = new ResizeObserver(measure); ro.observe(el);
+    return () => ro.disconnect();
+  }, [done]);
 
   // page image, fetched through the host so a failure shows its real reason
   useEffect(() => {
     if (done) return;
     let url = "";
     let dead = false;
-    setImg("");
     void (async () => {
       try {
-        const r = await host.api(`/app/api/p/sign-pdf/page?path=${encodeURIComponent(p.path)}&page=${page}`);
+        const r = await host.api(`/app/api/p/sign-pdf/page?path=${encodeURIComponent(p.path)}&page=${page}&dpi=${dpi}`);
         if (!r.ok) { let m = `HTTP ${r.status}`; try { const d = await r.json(); if (d?.error) m = String(d.error); } catch { /* not json */ } throw new Error(m); }
         url = URL.createObjectURL(await r.blob());
         if (!dead) setImg(url);
       } catch (e) { console.error(`${TAG} page preview failed`, e); if (!dead) setStatus(`Page preview failed: ${reason(e)}`); }
     })();
     return () => { dead = true; if (url) URL.revokeObjectURL(url); };
-  }, [p.path, page, done, host]);
+  }, [p.path, page, dpi, done, host]);
 
   // keep the box and date inside the page when the page changes
   useEffect(() => {
     setSig((b) => { const w = Math.min(b.w, size.w), h = w * ratio.current; return { x: clamp(b.x, 0, size.w - w), y: clamp(b.y, 0, size.h - h), w, h }; });
     setDate((d) => (d ? { ...d, x: clamp(d.x, 0, size.w - 10), y: clamp(d.y, d.size, size.h) } : d));
   }, [size.w, size.h]);
+
+  // centre the signature box in the scroll container on mount, on a page change and when the zoom is known
+  const sigRef = useRef(sig); sigRef.current = sig;
+  useLayoutEffect(() => {
+    const v = view.current, w = wrap.current; if (!v || !w || !fitW) return;
+    const k = w.offsetWidth / size.w, b = sigRef.current;
+    v.scrollLeft = (b.x + b.w / 2) * k - v.clientWidth / 2;
+    v.scrollTop = (b.y + b.h / 2) * k - v.clientHeight / 2;
+  }, [page, fitW, zoom, size.w]);
 
   // redraw the pad canvas
   const draw = useCallback(() => {
@@ -146,7 +168,8 @@ function Pad({ props, done, submit, cancel, host }: WidgetProps) {
           </select>
         </label>
       )}
-      <div className="sp-page" ref={wrap} style={{ aspectRatio: `${size.w} / ${size.h}` }}>
+      <div className="sp-view" ref={view}>
+      <div className="sp-page" ref={wrap} style={{ aspectRatio: `${size.w} / ${size.h}`, width: fitW ? `${fitW * zoom}px` : "100%" }}>
         {img && <img src={img} alt={`Page ${page}`} draggable={false} />}
         <div
           className="sp-sig" role="group" aria-label="Signature box" tabIndex={0}
@@ -169,6 +192,7 @@ function Pad({ props, done, submit, cancel, host }: WidgetProps) {
             onPointerDown={drag(moveDate(date))} onKeyDown={(e) => keyMove(e, moveDate(date))}
           >{date.text}</span>
         )}
+      </div>
       </div>
       <div className="sp-field">
         <span id={sigId}>Signature</span>

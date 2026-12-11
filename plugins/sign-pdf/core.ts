@@ -50,11 +50,11 @@ export async function readPages(path: string): Promise<PageInfo[]> {
   return pages;
 }
 
-// One page as PNG at 110 dpi.
-export async function renderPage(path: string, page: number): Promise<Uint8Array> {
+// One page as PNG, 110 dpi by default, 220 at most.
+export async function renderPage(path: string, page: number, dpi = 110): Promise<Uint8Array> {
   const dir = mkdtempSync(join(tmpdir(), "sign-pdf-"));
   try {
-    await run(["pdftoppm", "-png", "-r", "110", "-f", String(page), "-l", String(page), "-singlefile", path, join(dir, "p")]);
+    await run(["pdftoppm", "-png", "-r", String(Math.min(220, Math.max(110, Math.round(dpi) || 110))), "-f", String(page), "-l", String(page), "-singlefile", path, join(dir, "p")]);
     const f = readdirSync(dir).find((n) => n.endsWith(".png"));
     if (!f) throw new Error("pdftoppm wrote no image");
     return new Uint8Array(readFileSync(join(dir, f)));
