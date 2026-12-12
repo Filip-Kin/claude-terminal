@@ -17,6 +17,7 @@ import { extractShopCards, ShopGallery } from "./shopcards";
 import { isTodoTool, latestTodos, TodoChecklist } from "./todos";
 import { ConnectionsModal, useMcpNeedsAuth } from "./connections";
 import { WrappedAnnounce } from "./wrapped-announce";
+import { pickRationTrack, type RationTrack, type RationTracks } from "./ration-pick";
 import { initPlugins, WidgetCard, PluginToolCard, isPluginTool, cachedPluginThemes, usePluginThemes, setHostBridge, PluginPanelButtons, PluginComposerButtons, PluginSettings, PluginManager, PluginFrame, transformPrompt } from "./pluginhost";
 const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
 
@@ -1223,8 +1224,7 @@ function PlanSettings({ info, setInfo }: { info: PlanInfo | null; setInfo: (p: P
 // #endregion
 
 // #region ration bar (weekly-limit ration, state from /app/api/ration)
-type RationTrack = { active: boolean; spent: boolean; used: number; allowance: number; remaining: number; nextAtLabel: string | null };
-type RationState = { tracks?: { weekly: RationTrack | null; fable: RationTrack | null } };
+type RationState = { tracks?: RationTracks };
 
 /** One ration progress bar: filled part is used / allowance; a connected plan shows its name with no fill. */
 function RationTrackBar({ track, name, own }: { track: RationTrack; name: string; own: string | null }) {
@@ -1266,7 +1266,7 @@ function PlanLimitsBar({ name, plan }: { name: string; plan: string }) {
   );
 }
 
-/** The weekly bar, plus the Fable bar while a Fable model is selected and the Fable ration is the tighter one. */
+/** One bar: the tighter of weekly and (while a Fable model is selected) Fable, only when under RATION_SHOW_BELOW. */
 function RationBar({ fableSelected, own }: { fableSelected: boolean; own: string | null }) {
   const [s, setS] = useState<RationState | null>(null);
   useEffect(() => {
@@ -1276,14 +1276,11 @@ function RationBar({ fableSelected, own }: { fableSelected: boolean; own: string
     const t = setInterval(pull, 30000);
     return () => clearInterval(t);
   }, []);
-  const weekly = s?.tracks?.weekly?.active ? s.tracks.weekly : null;
-  const fable = s?.tracks?.fable?.active ? s.tracks.fable : null;
-  const showFable = own === null && fableSelected && !!fable && (!weekly || weekly.remaining > fable.remaining);
-  if (!weekly && !showFable) return null;
+  const pick = pickRationTrack(s?.tracks, fableSelected);
+  if (!pick) return null;
   return (
     <div className="ration-bars">
-      {weekly && <RationTrackBar track={weekly} name="Ration" own={own} />}
-      {showFable && <RationTrackBar track={fable!} name="Fable ration" own={null} />}
+      <RationTrackBar track={pick.track} name={pick.name === "fable" ? "Fable ration" : "Ration"} own={own} />
     </div>
   );
 }

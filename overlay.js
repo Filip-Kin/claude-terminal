@@ -570,7 +570,9 @@
       if (!r.ok) return;
       const s = await r.json();
       const w = s.tracks && s.tracks.weekly;
-      if (!w || !w.active) { rationEl.style.display = "none"; return; }
+      // Same rule as pickRationTrack in app/ration-pick.ts, weekly track only: this overlay does not
+      // know which model the tab's conversation uses, so the Fable track is never a candidate here.
+      if (!w || !w.active || !(w.spent || w.remaining < 10)) { rationEl.style.display = "none"; return; }
       const frac = w.allowance ? Math.min(1, Math.max(0, w.used / w.allowance)) : 0;
       rationEl.replaceChildren();
       const fill = document.createElement("div");
