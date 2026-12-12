@@ -64,6 +64,8 @@ self.addEventListener("message", (event) => {
 // Serve the chat-app shell + hashed assets from cache so /app loads offline. We ONLY act on
 // same-origin GETs under /app (never the shell's /app/api/* calls, the terminal, or WS
 // upgrades — those fall through to the network exactly as before).
+const IS_FIREFOX = /Firefox\//.test(self.navigator.userAgent || "");
+
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET") return;
@@ -76,6 +78,14 @@ self.addEventListener("fetch", (event) => {
   // what makes a cold PWA launch at the root instant and offline-proof. /terminal is deliberately
   // NOT handled here: its assets, /token and its WebSocket must always go straight to the network.
   if (p === "/terminal" || p.startsWith("/terminal/")) return;
+  if (req.mode === "navigate" && IS_FIREFOX && self.navigator.onLine !== false && (p === "/app" || p === "/app/" || p === "/" || p === "/index.html")) {
+    // Firefox Local Network Access: a document answered by a service worker respondWith never goes
+    // through nsHttpChannel, so the tab keeps the IP address space of the PREVIOUS page
+    // (nsHttpChannel::UpdateCurrentIpAddressSpace). After any public site, /app on the LAN then counts as
+    // Public and every request to 192.168.1.2 fails NS_ERROR_LOCAL_NETWORK_ACCESS_DENIED. Online, let the
+    // navigation hit the network; the page's ct-precache message keeps the offline shell current.
+    return;
+  }
   if (p === "/app" || p === "/app/" || p === "/") {
     // shell: STALE-WHILE-REVALIDATE. Serve the cached shell instantly (so it opens the same on 5G, on
     // one bar, or fully offline — never "loads and loads"), and refresh the cache in the background.
