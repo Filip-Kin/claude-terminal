@@ -17,6 +17,7 @@ import webpush from "web-push";
 import { buildCostReport } from "./cost.ts";
 import { Connections } from "./connections.ts";
 import { readRation } from "./ration.ts";
+import { currentModel } from "./tab-model.ts";
 import { makeModelWeight } from "./model-weights.ts";
 import { appRoutes, startSpawned, type AppCtx } from "./app-server.ts";
 import { initSubscriptionResume } from "./subscription-resume.ts";
@@ -629,6 +630,13 @@ async function titleForSession(name: string): Promise<string | null> {
   } catch {}
   return null;
 }
+/** The model the tab's conversation uses now (see tab-model.ts); null when unknown. Never throws. */
+async function modelForSession(name: string): Promise<string | null> {
+  try {
+    const meta = await Bun.file(join(REG_DIR, `${name}.json`)).json() as { session_id?: string; transcript_path?: string };
+    return currentModel(meta.session_id, meta.transcript_path, join(HOME, ".claude", "claude-app-models.json"));
+  } catch { return null; }
+}
 async function stateForSession(name: string): Promise<string> {
   try {
     const s = (await Bun.file(join(REG_DIR, `${name}.state`)).text()).trim();
@@ -1147,7 +1155,7 @@ const server = Bun.serve({
       const withTitles = await Promise.all(rows.map(async (r) => {
         const ai = await titleForSession(r.id);
         const title = ai || (/^\d+$/.test(r.id) ? "New Tab" : r.id);
-        return { id: r.id, title, state: await stateForSession(r.id), created: r.created, attached: r.attached };
+        return { id: r.id, title, state: await stateForSession(r.id), model: await modelForSession(r.id), created: r.created, attached: r.attached };
       }));
       withTitles.sort((a, b) => a.created - b.created);
       withTitles.sort((a, b) => (a.id === "1" ? -1 : b.id === "1" ? 1 : 0));

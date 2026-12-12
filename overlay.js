@@ -564,26 +564,36 @@
   rationEl.className = "ctab-ration";
   rationEl.style.display = "none";
   bar.insertBefore(rationEl, bar.firstChild);
+  // The rule is pickRationTrack in app/ration-pick.ts (repeated here: plain browser JS). The current
+  // tab's model comes from the /sessions rows (`model`), so renderRation also runs on every sessions paint.
+  let rationState = null;
+  function renderRation() {
+    const tracks = rationState && rationState.tracks;
+    const w = tracks && tracks.weekly && tracks.weekly.active ? tracks.weekly : null;
+    const cur = lastSessions.find((x) => x.id === curId());
+    const fableSelected = !!(cur && typeof cur.model === "string" && /fable/i.test(cur.model));
+    const f = fableSelected && tracks && tracks.fable && tracks.fable.active ? tracks.fable : null;
+    let t = w, name = "Ration";
+    if (f && (!w || f.remaining < w.remaining)) { t = f; name = "Fable ration"; }
+    if (!t || !(t.spent || t.remaining < 10)) { rationEl.style.display = "none"; return; }
+    const frac = t.allowance ? Math.min(1, Math.max(0, t.used / t.allowance)) : 0;
+    rationEl.replaceChildren();
+    const fill = document.createElement("div");
+    fill.className = "fill";
+    fill.style.width = (t.spent ? 100 : frac * 100) + "%";
+    const lbl = document.createElement("span");
+    lbl.className = "lbl";
+    lbl.textContent = (t.spent ? name + " spent" : name + " " + t.remaining.toFixed(2) + "% left") + (t.nextAtLabel ? " \u00b7 next at " + t.nextAtLabel : "");
+    rationEl.append(fill, lbl);
+    rationEl.className = "ctab-ration" + (t.spent ? " spent" : "");
+    rationEl.style.display = "";
+  }
   async function refreshRation() {
     try {
       const r = await api("ration");
       if (!r.ok) return;
-      const s = await r.json();
-      const w = s.tracks && s.tracks.weekly;
-      // Same rule as pickRationTrack in app/ration-pick.ts, weekly track only: this overlay does not
-      // know which model the tab's conversation uses, so the Fable track is never a candidate here.
-      if (!w || !w.active || !(w.spent || w.remaining < 10)) { rationEl.style.display = "none"; return; }
-      const frac = w.allowance ? Math.min(1, Math.max(0, w.used / w.allowance)) : 0;
-      rationEl.replaceChildren();
-      const fill = document.createElement("div");
-      fill.className = "fill";
-      fill.style.width = (w.spent ? 100 : frac * 100) + "%";
-      const lbl = document.createElement("span");
-      lbl.className = "lbl";
-      lbl.textContent = (w.spent ? "Ration spent" : "Ration " + w.remaining.toFixed(2) + "% left") + (w.nextAtLabel ? " \u00b7 next at " + w.nextAtLabel : "");
-      rationEl.append(fill, lbl);
-      rationEl.className = "ctab-ration" + (w.spent ? " spent" : "");
-      rationEl.style.display = "";
+      rationState = await r.json();
+      renderRation();
     } catch (e) { /* ignore */ }
   }
   refreshRation();
@@ -821,6 +831,7 @@
     }
     mountBar();
     lastSessions = sessions;
+    renderRation(); // the current tab's model may have changed
     // On mobile the CSS hides every non-active chip (only the current tab shows,
     // the rest live in the drawer). If the current ?arg session isn't in this list
     // — a just-spawned tab not yet in the poll, or a stale cache seed — nothing
