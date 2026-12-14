@@ -9,6 +9,7 @@ Type=oneshot
 User=filip
 UMask=0002
 WorkingDirectory=/media/nas/filip/ncdata/filip/files/Projects/claude-terminal
+EnvironmentFile=-/home/filip/guest-claude/token.env
 ExecStart=/media/nas/filip/ncdata/filip/files/Projects/claude-terminal/bin/ct-auto-update
 # waits up to 3 h for busy chats, then up to 3 h for busy guests
 TimeoutStartSec=7h
