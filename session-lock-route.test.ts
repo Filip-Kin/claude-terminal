@@ -1,16 +1,19 @@
 // The 2026-11-21 fault at the route: the chat page posts start {resume} for a session that a live
 // process outside this server runs. The server must answer 409 and start nothing.
-import { test, expect } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync } from "fs";
-import { tmpdir } from "os";
+import { test, expect, afterAll } from "bun:test";
+import { mkdirSync, writeFileSync } from "fs";
+
 import { join } from "path";
 import { procInfo } from "./session-lock";
+import { tmpTracker } from "./tmpdirs";
+const tmp = tmpTracker();
+afterAll(tmp.clean);
 
 const SID = "a336eb2d-64fc-4340-be3d-b445c724de35";
 
 test("start {resume} of a session a live terminal process runs: 409, no conversation, no process", async () => {
   // HOME is set before the server modules load, so they read this registry and nothing of the user's.
-  const home = mkdtempSync(join(tmpdir(), "ct-lockroute-"));
+  const home = tmp.dir("ct-lockroute-");
   mkdirSync(join(home, ".claude", "sessions"), { recursive: true });
   mkdirSync(join(home, ".claude", "projects", "-repo"), { recursive: true });
   writeFileSync(join(home, ".claude", "projects", "-repo", SID + ".jsonl"), "");

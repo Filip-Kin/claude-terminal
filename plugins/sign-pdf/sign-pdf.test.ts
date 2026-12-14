@@ -1,13 +1,16 @@
 // Sign PDF: placement search, stamping, path guard and the tool/route round trip through the plug-in loader.
-import { test, expect, beforeAll } from "bun:test";
-import { mkdtempSync, writeFileSync, readFileSync, existsSync } from "fs";
-import { tmpdir } from "os";
+import { test, expect, beforeAll, afterAll } from "bun:test";
+import { writeFileSync, readFileSync, existsSync } from "fs";
+
 import { join } from "path";
 import { PDFDocument, PDFArray, PDFRawStream, StandardFonts, decodePDFRawStream } from "pdf-lib";
 import { findPlacement, parseBbox, parseSubmit, readPages, renderPage, resolvePdf, stampPdf, toUser, type PageInfo, type Submit } from "./core";
 import { loadPlugins, pluginMcpServers, pluginRoute } from "../../plugins";
+import { tmpTracker } from "../../tmpdirs";
+const tmp = tmpTracker();
+afterAll(tmp.clean);
 
-const DIR = mkdtempSync(join(tmpdir(), "sign-pdf-test-"));
+const DIR = tmp.dir("sign-pdf-test-");
 const SRC = join(DIR, "agreement.pdf");
 const REPO = join(import.meta.dir, "..", "..");
 let srcBytes: Uint8Array;
@@ -134,7 +137,7 @@ test("bad submissions and bad paths are refused", () => {
 });
 
 test("through the loader: tool shows the widget, stamps, returns one line; route serves only opened PDFs", async () => {
-  await loadPlugins({}, REPO, mkdtempSync(join(tmpdir(), "sign-pdf-state-")));
+  await loadPlugins({}, REPO, tmp.dir("sign-pdf-state-"));
   const shown: { widget: string; props: Record<string, unknown> }[] = [];
   const servers = pluginMcpServers({
     conversationId: "c", cwd: DIR,

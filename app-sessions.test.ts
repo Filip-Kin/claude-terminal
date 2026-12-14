@@ -1,13 +1,16 @@
 // The /app chat list hides SDK runs not started by /app. A user with no app-sessions file (every
 // guest on 2026-11-19) saw zero chats.
-import { test, expect } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from "fs";
-import { tmpdir } from "os";
+import { test, expect, afterAll } from "bun:test";
+import { mkdirSync, writeFileSync, readFileSync } from "fs";
+
 import { join } from "path";
 import { readOrSeedAppSessions, startCwd, mergeStatus, spawnName, spawnQueryOpts } from "./app-sessions";
+import { tmpTracker } from "./tmpdirs";
+const tmp = tmpTracker();
+afterAll(tmp.clean);
 
 function setup() {
-  const root = mkdtempSync(join(tmpdir(), "ct-appsess-"));
+  const root = tmp.dir("ct-appsess-");
   const dataDir = join(root, "projects");
   mkdirSync(join(dataDir, "-workspace"), { recursive: true });
   mkdirSync(join(dataDir, "-other"), { recursive: true });

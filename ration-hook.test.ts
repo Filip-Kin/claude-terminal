@@ -1,11 +1,14 @@
-import { test, expect } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { test, expect, afterAll } from "bun:test";
+import { mkdirSync, writeFileSync } from "node:fs";
+
 import { join } from "node:path";
+import { tmpTracker } from "./tmpdirs";
+const tmp = tmpTracker();
+afterAll(tmp.clean);
 
 // #region fixtures
 const HOOK = join(import.meta.dir, "bin", "ct-ration-hook");
-const dir = mkdtempSync(join(tmpdir(), "ration-hook-"));
+const dir = tmp.dir("ration-hook-");
 const rationFile = join(dir, "ration.json");
 writeFileSync(rationFile, JSON.stringify({
   computedAt: new Date().toISOString(),
@@ -63,7 +66,7 @@ test("no model signal: fails open", () => {
 });
 
 test("a chat on a connected plan is never blocked; a Shared chat is, whatever the selection says", () => {
-  const home = mkdtempSync(join(tmpdir(), "ration-hook-home-"));
+  const home = tmp.dir("ration-hook-home-");
   mkdirSync(join(home, "plans", "abcd1234"), { recursive: true });
   writeFileSync(join(home, "plans", "abcd1234", ".credentials.json"), "{}");
   const sel = join(home, "plan");

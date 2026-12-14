@@ -1,8 +1,11 @@
-import { expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { expect, test, afterAll } from "bun:test";
+import { writeFileSync } from "node:fs";
+
 import { join } from "node:path";
 import { fetchSharedUsage, mapUsageReply, readSharedToken, usageSource, type UsageReply } from "./shared-usage-token.ts";
+import { tmpTracker } from "./tmpdirs";
+const tmp = tmpTracker();
+afterAll(tmp.clean);
 
 // Real reply of 2026-12-08, trimmed to the fields used.
 const SAMPLE: UsageReply = {
@@ -32,7 +35,7 @@ test("mapper tolerates an empty reply", () => {
 });
 
 test("token file absent -> control query", () => {
-  const dir = mkdtempSync(join(tmpdir(), "ct-sut-"));
+  const dir = tmp.dir("ct-sut-");
   expect(usageSource(readSharedToken(join(dir, "none.json")))).toBe("control");
   writeFileSync(join(dir, "empty.json"), JSON.stringify({ access_token: "" }));
   expect(usageSource(readSharedToken(join(dir, "empty.json")))).toBe("control");

@@ -1,17 +1,20 @@
 // 2026-11-21: session a336eb2d ran in a terminal tab (pid 644535, entrypoint cli). A message typed in
 // the chat page made the server resume the same id in an SDK child (pid 1791890). Two processes then
 // ran one session and the second restarted the first one's subagents.
-import { test, expect } from "bun:test";
-import { mkdtempSync, writeFileSync } from "fs";
-import { tmpdir } from "os";
+import { test, expect, afterAll } from "bun:test";
+import { writeFileSync } from "fs";
+
 import { join } from "path";
 import { sessionHolders, heldMessage, procInfo, sameProcess, type ProcInfo } from "./session-lock";
+import { tmpTracker } from "./tmpdirs";
+const tmp = tmpTracker();
+afterAll(tmp.clean);
 
 const SID = "a336eb2d-64fc-4340-be3d-b445c724de35";
 const SERVER = 1411667;
 
 function registry(entries: Record<string, unknown>[]): string {
-  const dir = mkdtempSync(join(tmpdir(), "ct-sesslock-"));
+  const dir = tmp.dir("ct-sesslock-");
   for (const e of entries) writeFileSync(join(dir, `${e.pid}.json`), JSON.stringify(e));
   return dir;
 }

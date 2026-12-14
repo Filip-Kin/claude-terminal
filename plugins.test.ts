@@ -1,14 +1,17 @@
 // Plug-in loader and widget round trip (plugins.ts, app-runner show_widget). Fixtures: plugin-fixtures/.
-import { test, expect, beforeAll } from "bun:test";
+import { test, expect, beforeAll, afterAll } from "bun:test";
 import { join } from "path";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from "fs";
-import { tmpdir } from "os";
+import { mkdirSync, writeFileSync, readFileSync } from "fs";
+
 import { discoverPlugins, loadPlugins, pluginInfos, pluginMcpServers, pluginPrompt, pluginRoute, pluginOverlayJs, widgetSpec, pluginHooks, runPluginCollectors, providerForModel, providerForSession, providerModels, providerTranscriptRoots, pluginAsset, installPlugin, updatePlugin, removePlugin, setPluginEnabled } from "./plugins";
 import { Conversation, widgetResultOf, replayTranscript } from "./app-runner";
+import { tmpTracker } from "./tmpdirs";
+const tmp = tmpTracker();
+afterAll(tmp.clean);
 
 const FIX = join(import.meta.dir, "plugin-fixtures");
-const EMPTY_REPO = mkdtempSync(join(tmpdir(), "ct-plugins-repo-")); // no plugins/ folder
-const STATE = mkdtempSync(join(tmpdir(), "ct-plugins-state-"));
+const EMPTY_REPO = tmp.dir("ct-plugins-repo-"); // no plugins/ folder
+const STATE = tmp.dir("ct-plugins-state-");
 
 beforeAll(async () => {
   await loadPlugins({ pluginDirs: [FIX], plugins: { echo: { greeting: "hi" } } }, EMPTY_REPO, STATE);
@@ -35,7 +38,7 @@ test("guests load only plug-ins marked guests:true; pluginsDisabled skips by id"
 });
 
 test("a duplicate id is refused", () => {
-  const dup = mkdtempSync(join(tmpdir(), "ct-plugins-dup-"));
+  const dup = tmp.dir("ct-plugins-dup-");
   mkdirSync(join(dup, "echo2"));
   writeFileSync(join(dup, "echo2", "plugin.json"), JSON.stringify({ id: "echo", name: "Echo 2", version: "1", api: 1 }));
   const found = discoverPlugins({ pluginDirs: [FIX, dup] }, EMPTY_REPO).found;
@@ -98,7 +101,7 @@ test("widgetResultOf reads a transcript tool result", () => {
 test("themes are listed and validated", () => {
   const echo = pluginInfos().find((p) => p.id === "echo")!;
   expect(echo.themes).toEqual([{ id: "echo-retro", label: "Echo retro", base: "light" }]);
-  const d = mkdtempSync(join(tmpdir(), "ct-plugins-theme-"));
+  const d = tmp.dir("ct-plugins-theme-");
   mkdirSync(join(d, "t1"));
   writeFileSync(join(d, "t1", "plugin.json"), JSON.stringify({ id: "t1", name: "T1", version: "1", api: 1, themes: [{ id: "dark", label: "X" }] }));
   const f = discoverPlugins({ pluginDirs: [d] }, EMPTY_REPO).found[0];
@@ -122,7 +125,7 @@ test("a pre tool hook refuses a matching call and leaves others alone", async ()
 test("plug-in collectors run with the db and their own state dir", async () => {
   const { Database } = await import("bun:sqlite");
   const db = new Database(":memory:");
-  const st = mkdtempSync(join(tmpdir(), "ct-plugins-coll-"));
+  const st = tmp.dir("ct-plugins-coll-");
   await runPluginCollectors({ pluginDirs: [FIX] }, EMPTY_REPO, st, db);
   expect(readFileSync(join(st, "echo", "collected"), "utf8")).toBe("1");
 });
@@ -162,7 +165,7 @@ test("a plug-in front end is compiled on load and served against the page's Reac
 
 test("install from git, update, switch off and on, remove: all without a restart", async () => {
   const G = ["-c", "user.name=t", "-c", "user.email=t@t"];
-  const src = mkdtempSync(join(tmpdir(), "ct-plugins-src-"));
+  const src = tmp.dir("ct-plugins-src-");
   const sh = (args: string[]) => { const r = Bun.spawnSync(["git", ...args], { cwd: src }); if (r.exitCode !== 0) throw new Error(r.stderr.toString()); };
   writeFileSync(join(src, "plugin.json"), JSON.stringify({ id: "gitplug", name: "Git plug", version: "1.0.0", api: 1 }));
   writeFileSync(join(src, "server.ts"), 'export default function (ctx) { ctx.route("GET", "v", () => new Response("one")); }');

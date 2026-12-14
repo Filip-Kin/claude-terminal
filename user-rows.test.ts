@@ -3,18 +3,21 @@
 // matched known machine texts instead of requiring proof of a person. These tests replay one row of
 // every automated kind seen in the wild, plus kinds that do not exist yet, and a sweep of the real
 // transcripts on this box.
-import { test, expect } from "bun:test";
-import { mkdtempSync, writeFileSync, readdirSync, statSync, readFileSync } from "fs";
-import { tmpdir, homedir } from "os";
+import { test, expect, afterAll } from "bun:test";
+import { writeFileSync, readdirSync, statSync, readFileSync } from "fs";
+import { homedir } from "os";
 import { join } from "path";
 import { replayTranscript } from "./app-runner";
+import { tmpTracker } from "./tmpdirs";
+const tmp = tmpTracker();
+afterAll(tmp.clean);
 
 type Row = Record<string, unknown>;
 let n = 0;
 const user = (content: string, extra: Row = {}): Row => ({ type: "user", uuid: `u${++n}`, timestamp: new Date(1_700_000_000_000 + n * 1000).toISOString(), message: { role: "user", content }, ...extra });
 
 async function bubbles(rows: Row[]): Promise<string[]> {
-  const dir = mkdtempSync(join(tmpdir(), "ct-userrows-"));
+  const dir = tmp.dir("ct-userrows-");
   const p = join(dir, "t.jsonl");
   writeFileSync(p, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
   const ev = await replayTranscript(p);

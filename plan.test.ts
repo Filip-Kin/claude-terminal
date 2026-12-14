@@ -1,15 +1,18 @@
-import { test, expect } from "bun:test";
+import { test, expect, afterAll } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync, readFileSync, statSync } from "node:fs";
+
 import { join } from "node:path";
 import { accountRouter, planRouter } from "./transcripts.ts";
 import { loadSamples, sharedModelOutput } from "./ration.ts";
 import { chatPlanEnv, planOfRecord, recordSessionPlan, sessionOfFile, usablePlan, codeRefused, defaultName, ownPlanOfEnviron, setHostUser, mirrorDirOf, setPlan, readPlan, readPlans, addPlan, renamePlan, removePlan, checkName, planAt, planEnv, planTokenStale, refreshExpiringPlans, loginDir, extractUrl, extractToken, readMirror } from "./plan.ts";
+import { tmpTracker } from "./tmpdirs";
+const tmp = tmpTracker();
+afterAll(tmp.clean);
 
 const T0 = Date.parse("2026-11-26T12:00:00Z");
 function planDir(user: string, periods: { since: number; plan: string }[]) {
-  const d = mkdtempSync(join(tmpdir(), "plan-"));
+  const d = tmp.dir("plan-");
   mkdirSync(join(d, user));
   writeFileSync(join(d, user, "plan.json"), JSON.stringify({ plan: periods.at(-1)?.plan, periods }));
   return d;
@@ -34,7 +37,7 @@ test("own-plan output is excluded from the ration sample weights", () => {
 });
 
 const TOK = "sk-ant-oat01-test";
-const newHome = () => mkdtempSync(join(tmpdir(), "home-"));
+const newHome = () => tmp.dir("home-");
 const mustAdd = (name: string, home: string, mirror: string | null) => { const r = addPlan(name, TOK, home, mirror); if ("error" in r) throw new Error(r.error); return r.id; };
 
 test("ownPlanPid: CT_PLAN other than empty or shared, or a guest container whose mirror says a plan", () => {
@@ -71,7 +74,7 @@ test("host plan: no host user means no mirror; the mirror path is HOST_PLAN_DIR/
 });
 
 test("host mirror is written directly into a missing directory", () => {
-  const home = newHome(), mirror = join(mkdtempSync(join(tmpdir(), "mirror-")), "filip");
+  const home = newHome(), mirror = join(tmp.dir("mirror-"), "filip");
   const id = mustAdd("Work", home, mirror);
   expect(setPlan(id, home, mirror, 7)).toBeNull();
   const m = readMirror(mirror);
@@ -93,7 +96,7 @@ test("sign-in output: link from the OSC 8 target, token from stripped text", () 
 });
 
 test("storage: plans.json, a mode 600 token per id, selection falls back to shared without a token", () => {
-  const home = newHome(), mirror = mkdtempSync(join(tmpdir(), "mirror-"));
+  const home = newHome(), mirror = tmp.dir("mirror-");
   expect(setPlan("abcd1234", home, mirror)).toBe("No token");
   const id = mustAdd("  Work  ", home, mirror);
   expect(id).toMatch(/^[a-z0-9]{8}$/);
@@ -113,7 +116,7 @@ test("storage: plans.json, a mode 600 token per id, selection falls back to shar
 });
 
 test("mirror keeps periods across switches and carries the plan names", () => {
-  const home = newHome(), mirror = mkdtempSync(join(tmpdir(), "mirror-"));
+  const home = newHome(), mirror = tmp.dir("mirror-");
   const a = mustAdd("Work", home, mirror), b = mustAdd("Side", home, mirror);
   expect(setPlan(a, home, mirror, 5)).toBeNull();
   expect(setPlan(a, home, mirror, 6)).toBeNull(); // same plan: no new period
@@ -125,7 +128,7 @@ test("mirror keeps periods across switches and carries the plan names", () => {
 });
 
 test("name rules: trimmed, 1 to 40 characters, unique ignoring case, not Shared", () => {
-  const home = newHome(), mirror = mkdtempSync(join(tmpdir(), "mirror-"));
+  const home = newHome(), mirror = tmp.dir("mirror-");
   const id = mustAdd("Work", home, mirror);
   expect(checkName("   ", home)).toEqual({ error: "Name required" });
   expect(checkName(undefined, home)).toEqual({ error: "Name required" });
@@ -138,7 +141,7 @@ test("name rules: trimmed, 1 to 40 characters, unique ignoring case, not Shared"
 });
 
 test("rename updates the list and the mirror; disconnect of the selected plan goes back to shared first", () => {
-  const home = newHome(), mirror = mkdtempSync(join(tmpdir(), "mirror-"));
+  const home = newHome(), mirror = tmp.dir("mirror-");
   const a = mustAdd("Work", home, mirror), b = mustAdd("Side", home, mirror);
   expect(renamePlan(a, "Side", home, mirror)).toBe("Name taken");
   expect(renamePlan("zzzzzzzz", "X", home, mirror)).toBe("No such plan");
@@ -155,7 +158,7 @@ test("rename updates the list and the mirror; disconnect of the selected plan go
 });
 
 test("plan ids are never reused, including ids only the mirror history still holds", () => {
-  const home = newHome(), mirror = mkdtempSync(join(tmpdir(), "mirror-"));
+  const home = newHome(), mirror = tmp.dir("mirror-");
   const ids = new Set<string>();
   for (let i = 0; i < 30; i++) { const id = mustAdd("p" + i, home, mirror); expect(ids.has(id)).toBe(false); ids.add(id); }
 });
@@ -167,7 +170,7 @@ test("sign-in screen parsing: a half-printed token does not match, a refused cod
   expect(codeRefused("Finishing sign-in")).toBe(false);
 });
 test("default plan names take the first free number", () => {
-  const home = mkdtempSync(join(tmpdir(), "plan-default-"));
+  const home = tmp.dir("plan-default-");
   expect(defaultName(home)).toBe("Plan");
   writeFileSync(join(home, "plans.json"), JSON.stringify({ plans: [{ id: "aaaaaaaa", name: "plan" }, { id: "bbbbbbbb", name: "Plan 2" }] }));
   expect(defaultName(home)).toBe("Plan 3");
@@ -192,7 +195,7 @@ test("usage cache: two plan ids keep two separate snapshots", async () => {
 
 test("sign-in with a stubbed CLI: login dir gets credentials, plan is a login plan, token comes from them", async () => {
   if (signinMode() !== "flow") return;
-  const home = newHome(), mirror = mkdtempSync(join(tmpdir(), "mirror-")), stub = join(newHome(), "stub.sh");
+  const home = newHome(), mirror = tmp.dir("mirror-"), stub = join(newHome(), "stub.sh");
   writeFileSync(stub, `#!/bin/bash
 echo "Visit https://claude.ai/oauth/authorize?code=true&x=1 to sign in"
 read -r c
@@ -214,7 +217,7 @@ echo '{"claudeAiOauth":{"accessToken":"sk-ant-oat01-LOGINTOKEN","refreshToken":"
 
 test("sign-in whose CLI writes nothing leaves no plan and no dir", async () => {
   if (signinMode() !== "flow") return;
-  const home = newHome(), mirror = mkdtempSync(join(tmpdir(), "mirror-")), stub = join(newHome(), "stub.sh");
+  const home = newHome(), mirror = tmp.dir("mirror-"), stub = join(newHome(), "stub.sh");
   writeFileSync(stub, `#!/bin/bash\necho "https://claude.ai/oauth/authorize?x=1"\nread -r c\necho "OAuth error: bad code"\nsleep 5\n`, { mode: 0o755 });
   await startSignin([stub], home, home, mirror);
   const r = await finishSignin("abcdefgh12345678", home, mirror);
@@ -268,7 +271,7 @@ test("a chat's usage is counted on the plan its process started on, not the pers
 });
 
 test("a selection change keeps the per-chat notes", () => {
-  const home = mkdtempSync(join(tmpdir(), "plan-home-")), mirror = mkdtempSync(join(tmpdir(), "plan-mirror-"));
+  const home = tmp.dir("plan-home-"), mirror = tmp.dir("plan-mirror-");
   recordSessionPlan(SID_A, "shared", 5, mirror);
   expect(setPlan("shared", home, mirror, 9)).toBeNull();
   expect(readMirror(mirror).sessions[SID_A]).toEqual([{ since: 5, plan: "shared" }]);
@@ -278,7 +281,7 @@ test("sessionOfFile, usablePlan, chatPlanEnv, and CT_PLAN deciding over the gues
   expect(sessionOfFile(`/home/x/.claude/projects/-home-x/${SID_A}.jsonl`)).toBe(SID_A);
   expect(sessionOfFile(`/p/${SID_B}/subagents/agent-ab12.jsonl`)).toBe(SID_B);
   expect(sessionOfFile("/f")).toBeNull();
-  const home = mkdtempSync(join(tmpdir(), "plan-home-"));
+  const home = tmp.dir("plan-home-");
   expect(usablePlan("nosuchid", home)).toBe("shared");
   expect(usablePlan(undefined, home)).toBe("shared");
   expect(chatPlanEnv("shared", home).CT_PLAN).toBe("shared");
@@ -308,7 +311,7 @@ test("storedAccount reads org and email from the login dir", () => {
 });
 
 test("remove then reconnect of the same account gets the old id and name; usage keeps one name", async () => {
-  const home = newHome(), mirror = mkdtempSync(join(tmpdir(), "mirror-"));
+  const home = newHome(), mirror = tmp.dir("mirror-");
   freshLogin(home, "aaaaaaaa", "t1", "org1");
   const a = await mustPlace("aaaaaaaa", storedAccount(loginDir(home, "aaaaaaaa")), home, mirror);
   expect(renamePlan(a, "Work", home, mirror, 1)).toBeNull();
@@ -326,7 +329,7 @@ test("remove then reconnect of the same account gets the old id and name; usage 
 });
 
 test("signing in again to a connected account renews its credentials and adds no plan", async () => {
-  const home = newHome(), mirror = mkdtempSync(join(tmpdir(), "mirror-"));
+  const home = newHome(), mirror = tmp.dir("mirror-");
   freshLogin(home, "aaaaaaaa", "old", "org1");
   const a = await mustPlace("aaaaaaaa", "org1|a@b.c", home, mirror);
   freshLogin(home, "dddddddd", "new", "org1");
@@ -339,7 +342,7 @@ test("signing in again to a connected account renews its credentials and adds no
 });
 
 test("another account is a new plan; an unknown account never matches", async () => {
-  const home = newHome(), mirror = mkdtempSync(join(tmpdir(), "mirror-"));
+  const home = newHome(), mirror = tmp.dir("mirror-");
   freshLogin(home, "aaaaaaaa", "t1", "org1");
   await mustPlace("aaaaaaaa", "org1|a@b.c", home, mirror);
   freshLogin(home, "eeeeeeee", "t2", "org2");
@@ -350,7 +353,7 @@ test("another account is a new plan; an unknown account never matches", async ()
 });
 
 test("a reconnect whose old name is taken gets a default name", async () => {
-  const home = newHome(), mirror = mkdtempSync(join(tmpdir(), "mirror-"));
+  const home = newHome(), mirror = tmp.dir("mirror-");
   freshLogin(home, "aaaaaaaa", "t1", "org1");
   const a = await mustPlace("aaaaaaaa", "org1|a@b.c", home, mirror);
   expect(removePlan(a, home, mirror, 3)).toBeNull();
@@ -363,7 +366,7 @@ test("a reconnect whose old name is taken gets a default name", async () => {
 
 test("sign-in with a stubbed CLI: remove and sign in again to the same account keeps the id", async () => {
   if (signinMode() !== "flow") return;
-  const home = newHome(), mirror = mkdtempSync(join(tmpdir(), "mirror-")), stub = join(newHome(), "stub.sh");
+  const home = newHome(), mirror = tmp.dir("mirror-"), stub = join(newHome(), "stub.sh");
   writeFileSync(stub, `#!/bin/bash
 echo "Visit https://claude.ai/oauth/authorize?code=true&x=1 to sign in"
 read -r c

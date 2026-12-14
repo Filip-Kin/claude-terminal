@@ -1,14 +1,17 @@
-import { expect, test } from "bun:test";
+import { expect, test, afterAll } from "bun:test";
 import {
   addActivity, axesOf, categorize, cleanPrompt, costOf, GAP_CAP_MS, longestStreak, makeTz, mergeIntervals, isSubstantive, optionsFor, personality, splitLocal, totalMs,
 } from "./wrapped-stats.ts";
 import { buildWrapped } from "./wrapped-build.ts";
 import { newPartial, recordPrompt, scanFile, limitKind, resetText } from "./wrapped-worker.ts";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { wrappedApi, wrappedFiles, wrappedSeason } from "./wrapped.ts";
 import { makeRootResolver, turnMs, turnProjects } from "./wrapped-projects.ts";
-import { tmpdir } from "node:os";
+
 import { join } from "node:path";
+import { tmpTracker } from "./tmpdirs";
+const tmp = tmpTracker();
+afterAll(tmp.clean);
 
 const NY = makeTz("America/New_York");
 const MIN = 60_000;
@@ -214,7 +217,7 @@ test("limit kinds and reset times parse", () => {
 });
 
 test("limit hits: repeats inside 5 minutes collapse, mid-task is told from a first-response hit, other errors are ignored", () => {
-  const dir = mkdtempSync(join(tmpdir(), "cw-limit-"));
+  const dir = tmp.dir("cw-limit-");
   const f = join(dir, "s.jsonl");
   const t0 = Date.UTC(2026, 5, 10, 16, 0);
   const lines = [
@@ -285,7 +288,7 @@ const aRow = (ms: number, extra: Record<string, unknown> = {}, cwd = "/home/x") 
 });
 const LONG = "please look at the export module and make it stream the rows instead of buffering them all";
 function scanFixture(name: string, rows: Record<string, unknown>[], hide: string[] = [], spawned: string[] = []) {
-  const dir = mkdtempSync(join(tmpdir(), "cw-auto-"));
+  const dir = tmp.dir("cw-auto-");
   const f = join(dir, name + ".jsonl");
   writeFileSync(f, jl(rows));
   try { return scanFile(f, 2026, "America/New_York", hide, new Set(spawned)); } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -407,7 +410,7 @@ test("wrappedSeason: Dec 1 to Jan 31 local time, January belongs to the previous
   expect(wrappedSeason(Date.UTC(2027, 1, 1, 3, 0), NYZ)).toEqual({ year: 2026, inSeason: true }); // Feb 1 03:00 UTC = Jan 31 22:00 EST
 });
 test("seen state: the prompt endpoint reads it, the seen endpoint writes it, per year", () => {
-  const dir = mkdtempSync(join(tmpdir(), "cw-seen-"));
+  const dir = tmp.dir("cw-seen-");
   const cfgPath = join(dir, "config.json");
   writeFileSync(cfgPath, JSON.stringify({ owner: "u", dataDir: join(dir, "projects"), wrappedDir: dir, timezone: NYZ }));
   const dec = Date.UTC(2026, 11, 5, 15, 0);

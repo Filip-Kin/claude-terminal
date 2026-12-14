@@ -1,10 +1,13 @@
-import { test, expect } from "bun:test";
-import { mkdtempSync, rmSync } from "fs";
+import { test, expect, afterAll } from "bun:test";
+import { rmSync } from "fs";
 import { join } from "path";
-import { tmpdir } from "os";
+
 import { Database } from "bun:sqlite";
 import { estimate } from "./claudeai-estimate.ts";
 import { importUserFor, applyImport } from "./claudeai-import.ts";
+import { tmpTracker } from "./tmpdirs";
+const tmp = tmpTracker();
+afterAll(tmp.clean);
 
 const tokens = { abc123: { user: "brian", name: "Brian" } };
 const now = new Date("2026-12-06T12:00:00Z");
@@ -27,7 +30,7 @@ test("estimate counts assistant text, thinking and tool input per UTC hour", () 
 });
 
 test("import replaces the user's rows and rejects bad payloads", () => {
-  const dir = mkdtempSync(join(tmpdir(), "ct-import-"));
+  const dir = tmp.dir("ct-import-");
   const dbPath = join(dir, "u.db");
   try {
     const who = { user: "brian", name: "Brian" };

@@ -1,10 +1,13 @@
 // Per-plan hourly rows: each record is judged at its turn start and stored under the plan id that
 // produced it (collector.ts hourly_plan), and a session keeps its start plan across a mid-turn switch.
-import { expect, test } from "bun:test";
+import { expect, test, afterAll } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
+
 import { join } from "node:path";
+import { tmpTracker } from "./tmpdirs";
+const tmp = tmpTracker();
+afterAll(tmp.clean);
 
 const T0 = Date.UTC(2026, 10, 27, 10, 0, 0); // 10:00 UTC
 const iso = (min: number) => new Date(T0 + min * 60_000).toISOString();
@@ -14,7 +17,7 @@ const reply = (min: number, out: number) => JSON.stringify({ type: "assistant", 
 
 // periods: [minute offset from T0, plan]
 function run(periods: [number, string][], lines: string[]) {
-  const root = mkdtempSync(join(tmpdir(), "tp-"));
+  const root = tmp.dir("tp-");
   const planDir = join(root, "plan"), dataDir = join(root, "projects", "p");
   mkdirSync(join(planDir, "owner"), { recursive: true }); mkdirSync(dataDir, { recursive: true });
   writeFileSync(join(planDir, "owner", "plan.json"), JSON.stringify({ plan: "shared", plans: [{ id: "aaaaaaaa", name: "A" }, { id: "bbbbbbbb", name: "B" }], periods: periods.map(([m, plan]) => ({ since: T0 + m * 60_000, plan })) }));
@@ -49,7 +52,7 @@ test("a turn started before a switch stays on its start plan", () => {
 
 test("a guest process started before a switch to a connected plan is still on the shared limit", async () => {
   const { ownPlanOfEnviron } = await import("./plan.ts");
-  const dir = mkdtempSync(join(tmpdir(), "pd-"));
+  const dir = tmp.dir("pd-");
   mkdirSync(join(dir, "michel"));
   writeFileSync(join(dir, "michel", "plan.json"), JSON.stringify({ plan: "aaaaaaaa", periods: [{ since: 1000, plan: "aaaaaaaa" }] }));
   expect(ownPlanOfEnviron(["GUEST_USER=michel"], dir, 500)).toBe(false);
@@ -57,7 +60,7 @@ test("a guest process started before a switch to a connected plan is still on th
 });
 
 test("backfill rebuilds hourly_plan from transcripts up to the cursor, once", () => {
-  const root = mkdtempSync(join(tmpdir(), "bf-"));
+  const root = tmp.dir("bf-");
   const planDir = join(root, "plan"), dataDir = join(root, "projects", "p");
   mkdirSync(join(planDir, "owner"), { recursive: true }); mkdirSync(dataDir, { recursive: true });
   writeFileSync(join(planDir, "owner", "plan.json"), JSON.stringify({ plan: "shared", plans: [], periods: [{ since: T0 + 30 * 60_000, plan: "aaaaaaaa" }] }));

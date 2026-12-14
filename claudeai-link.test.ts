@@ -1,10 +1,13 @@
-import { test, expect } from "bun:test";
-import { mkdtempSync, rmSync, statSync } from "fs";
+import { test, expect, afterAll } from "bun:test";
+import { rmSync, statSync } from "fs";
 import { join } from "path";
-import { tmpdir } from "os";
-import { Database } from "bun:sqlite";
 
-const dir = mkdtempSync(join(tmpdir(), "ct-link-"));
+import { Database } from "bun:sqlite";
+import { tmpTracker } from "./tmpdirs";
+const tmp = tmpTracker();
+afterAll(tmp.clean);
+
+const dir = tmp.dir("ct-link-");
 process.env.CT_CLAUDEAI_LINKS_DB = join(dir, "links.db");
 const { tokensForRise, startLink, finishLink, sampleClaudeaiLinks, openLinks } = await import("./claudeai-link.ts");
 const { applyImport } = await import("./claudeai-import.ts");

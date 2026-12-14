@@ -1,12 +1,15 @@
-import { test, expect } from "bun:test";
-import { mkdtempSync, writeFileSync, chmodSync, readFileSync } from "node:fs";
+import { test, expect, afterAll } from "bun:test";
+import { writeFileSync, chmodSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { loginExpiresAt, loginExpiresSoon, renewLogin } from "./login-renew.ts";
+import { tmpTracker } from "./tmpdirs";
+const tmp = tmpTracker();
+afterAll(tmp.clean);
 
 // Tests log to a scratch file, never the production renew log.
-process.env.CT_RENEW_LOG = join(mkdtempSync(join(import.meta.dir, ".tmp-log-")), "renew.log");
+process.env.CT_RENEW_LOG = join(tmp.dir(".tmp-log-", import.meta.dir), "renew.log");
 const mk = (expiresAt: number | null) => {
-  const dir = mkdtempSync(join(import.meta.dir, ".tmp-renew-"));
+  const dir = tmp.dir(".tmp-renew-", import.meta.dir);
   if (expiresAt !== null) writeFileSync(join(dir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { expiresAt } }));
   return dir;
 };
@@ -33,8 +36,8 @@ test("renewLogin reports success only when the CLI moved the expiry forward", as
 
 // #region renewal log and late write
 test("a refresh written just after the CLI exits still counts, and the attempt is logged without tokens", async () => {
-  process.env.CT_RENEW_LOG = join(mkdtempSync(join(import.meta.dir, ".tmp-log-")), "renew.log");
-  const dir = mkdtempSync(join(import.meta.dir, ".tmp-renew-"));
+  process.env.CT_RENEW_LOG = join(tmp.dir(".tmp-log-", import.meta.dir), "renew.log");
+  const dir = tmp.dir(".tmp-renew-", import.meta.dir);
   writeFileSync(join(dir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "old", expiresAt: Date.now() - 1000 } }));
   const stub = join(dir, "late.sh");
   // the file is written by a detached child 1 s after the CLI has exited (the 18:02:05 / 18:02:06 shape)
@@ -47,8 +50,8 @@ test("a refresh written just after the CLI exits still counts, and the attempt i
 });
 
 test("a failed renewal logs the CLI's exit code and output", async () => {
-  process.env.CT_RENEW_LOG = join(mkdtempSync(join(import.meta.dir, ".tmp-log-")), "renew.log");
-  const dir = mkdtempSync(join(import.meta.dir, ".tmp-renew-"));
+  process.env.CT_RENEW_LOG = join(tmp.dir(".tmp-log-", import.meta.dir), "renew.log");
+  const dir = tmp.dir(".tmp-renew-", import.meta.dir);
   writeFileSync(join(dir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "old", expiresAt: Date.now() + 40 * 60_000 } }));
   const stub = join(dir, "bad.sh");
   writeFileSync(stub, `#!/bin/sh\necho "invalid_grant: refresh token not found" >&2\nexit 1\n`);

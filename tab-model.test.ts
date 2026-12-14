@@ -1,10 +1,13 @@
-import { test, expect } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { test, expect, afterAll } from "bun:test";
+import { writeFileSync } from "node:fs";
+
 import { join } from "node:path";
 import { currentModel } from "./tab-model.ts";
+import { tmpTracker } from "./tmpdirs";
+const tmp = tmpTracker();
+afterAll(tmp.clean);
 
-const dir = mkdtempSync(join(tmpdir(), "tab-model-"));
+const dir = tmp.dir("tab-model-");
 const none = join(dir, "no-models.json");
 const asst = (model: string) => JSON.stringify({ type: "assistant", message: { model, content: [] } });
 const setModel = (m: string) => JSON.stringify({ type: "user", message: { content: `<local-command-stdout>Set model to \`${m}\`</local-command-stdout>` } });
