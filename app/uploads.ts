@@ -232,7 +232,7 @@ export class UploadStore {
     const h = this.helds.get(heldId);
     if (!h || h.owner !== "worker" || h.status !== "waiting") return;
     const percent = total > 0 ? Math.min(100, Math.max(0, Math.floor((uploaded / total) * 100))) : 0;
-    for (const id of h.ids) { const u = this.uploads.get(id); if (u?.status === "uploading") this.uploads.set(id, { ...u, percent, loaded: uploaded, total }); }
+    for (const id of h.ids) { const u = this.uploads.get(id); if (u?.status === "uploading") this.uploads.set(id, { ...u, percent: Math.max(u.percent, percent), loaded: uploaded, total }); } // never backwards: the page XHR may have shown more before the hand-over
     this.emit();
   }
 

@@ -153,11 +153,11 @@ function rigH(opts: { available?: boolean; handFails?: boolean } = {}) {
   return { jobs, discards, attaches, handover, progress: () => progress, failAttach: () => { attachFails = true; } };
 }
 function rigW(opts: { available?: boolean; handFails?: boolean } = {}) {
-  const calls: { file: File; ok: (p: string) => void; err: (m: string) => void; aborted: boolean }[] = [];
-  const transport: Transport = (file) => {
+  const calls: { file: File; progress: (l: number, t: number) => void; ok: (p: string) => void; err: (m: string) => void; aborted: boolean }[] = [];
+  const transport: Transport = (file, _k, progress) => {
     let ok!: (p: string) => void; let err!: (m: string) => void;
     const promise = new Promise<string>((res, rej) => { ok = res; err = (m) => rej(new Error(m)); });
-    const c = { file, ok, err, aborted: false }; calls.push(c);
+    const c = { file, progress, ok, err, aborted: false }; calls.push(c);
     return { promise, abort: () => { c.aborted = true; } };
   };
   const h = rigH(opts);
@@ -192,6 +192,18 @@ test("progress from the worker is one percent for every unfinished file", async 
   progress()!(50, 200);
   expect(store.get(a)?.percent).toBe(25);
   expect(store.get(b)?.percent).toBe(100);
+});
+
+test("worker progress never moves the bar backwards after the hand-over", async () => {
+  const { store, calls, progress } = rigW();
+  const a = store.start(file("a", 1000), "c");
+  calls[0].progress(500, 1000); // the page XHR had shown 50%
+  expect(store.get(a)?.percent).toBe(50);
+  store.hold("c", "t", [a], START); await tick();
+  progress()!(380, 1000); // the registration reports less
+  expect(store.get(a)?.percent).toBe(50);
+  progress()!(800, 1000);
+  expect(store.get(a)?.percent).toBe(80);
 });
 
 test("worker sent removes the message and its files, never fires the page path", async () => {
