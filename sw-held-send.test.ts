@@ -52,7 +52,7 @@ async function run(event: string, reg: any, rows: any[], start: (body: any) => R
   };
   const starts: any[] = [];
   const fetch = async (url: string, init: any) => { const body = JSON.parse(init.body); starts.push({ url, body }); return start(body); };
-  new Function('self', 'indexedDB', 'fetch', 'caches', await Bun.file(swFile).text())(self, indexedDB, fetch, {});
+  new Function('self', 'indexedDB', 'fetch', 'caches', (await Bun.file(swFile).text()).replaceAll('%UPLOAD_LIMIT%', '1 GB'))(self, indexedDB, fetch, {});
   let done: Promise<unknown> = Promise.resolve();
   listeners[event]({ registration: reg, waitUntil: (p: Promise<unknown>) => { done = p; } });
   const outcome = await done.then(() => 'resolved', (e) => 'rejected: ' + e);
@@ -134,4 +134,12 @@ test('an event of an old registration is ignored after a retry replaced it', asy
   const r = await run('backgroundfetchsuccess', success([upload('u1', ok('/x'))]), [row({ regId: 'h1:1' })]);
   expect(r.starts).toEqual([]);
   expect(r.held).toHaveLength(1);
+});
+
+test('a 413 from the upload maps to the file-over-limit reason, with or without a body', async () => {
+  const r = await run('backgroundfetchsuccess', success([upload('u1', new Response('', { status: 413 }))]), [row()]);
+  expect(r.starts).toEqual([]);
+  expect(r.held[0]).toMatchObject({ status: 'failed', reason: 'file over 1 GB' });
+  const f = await run('backgroundfetchfail', { id: 'h1', failureReason: 'bad-status', matchAll: async () => [upload('u1', new Response('{"error":"x"}', { status: 413 }))] }, [row()]);
+  expect(f.held[0]).toMatchObject({ status: 'failed', reason: 'file over 1 GB' });
 });

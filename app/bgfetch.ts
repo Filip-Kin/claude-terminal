@@ -2,7 +2,7 @@
 // uploads.ts; this file only talks to the browser. Browsers without Background Fetch (iOS, Firefox)
 // report available() false and the page keeps owning the held message.
 import * as offline from "./offline";
-import type { Handover, HeldJob } from "./uploads";
+import { uploadUrl, type Handover, type HeldJob } from "./uploads";
 
 // #region browser types (not in lib.dom)
 interface BgFetchRegistration extends EventTarget { id: string; uploaded: number; uploadTotal: number; abort(): Promise<boolean> }
@@ -50,8 +50,7 @@ export const bgHandover: Handover = {
       const todo = job.files.filter((f) => f.path === undefined);
       const reqs = todo.map((f) => {
         if (!f.file) throw new Error("file missing");
-        const fd = new FormData(); fd.append("file", f.file); if (job.start.resume) fd.append("id", job.start.resume);
-        return new Request("/app/api/upload?u=" + encodeURIComponent(f.id), { method: "POST", body: fd });
+        return new Request(uploadUrl(f.name, job.start.resume ?? null, f.id), { method: "POST", body: f.file, headers: { "content-type": "application/octet-stream" } });
       });
       const br = await reg.backgroundFetch.fetch(job.regId, reqs, { title: todo.length === 1 ? todo[0].name : `${todo.length} files` });
       follow(br, onProgress);

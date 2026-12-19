@@ -199,6 +199,13 @@ async function heldRowFor(db, regId) {
   return (all || []).find((r) => r.regId === regId);
 }
 
+// Chrome gives the worker no body on a bad status, so 413 is mapped from the status itself.
+// %UPLOAD_LIMIT% is stamped by server.ts from app/limits.ts.
+function uploadReason(status, body) {
+  if (status === 413) return "file over %UPLOAD_LIMIT%";
+  return typeof body.error === "string" && body.error ? body.error : `HTTP ${status}`;
+}
+
 async function heldFailed(db, row, reason) {
   await idbReq({ db, name: HELD_STORE }, "readwrite", (s) => s.put({ ...row, status: "failed", reason }));
   await tellClients({ type: "held-failed", id: row.heldId, convKey: row.convKey, reason });
@@ -221,7 +228,7 @@ async function onHeldSuccess(reg) {
         let body = {};
         try { body = await res.json(); } catch { /* not JSON */ }
         if (res.ok && typeof body.path === "string") paths.set(id, body.path);
-        else bad = bad || (typeof body.error === "string" && body.error ? body.error : `HTTP ${res.status}`);
+        else bad = bad || uploadReason(res.status, body);
       } catch { bad = bad || "no connection"; }
     }
     const list = row.files.map((f) => (f.path !== undefined ? f.path : paths.get(f.id)));
@@ -266,7 +273,7 @@ async function onHeldFail(reg, aborted) {
         try {
           for (const rec of await reg.matchAll()) {
             const res = await rec.responseReady;
-            if (res && !res.ok) { let b = {}; try { b = await res.json(); } catch { /* */ } reason = typeof b.error === "string" && b.error ? b.error : `HTTP ${res.status}`; break; }
+            if (res && !res.ok) { let b = {}; try { b = await res.json(); } catch { /* */ } reason = uploadReason(res.status, b); break; }
           }
         } catch { /* keep the generic reason */ }
       }

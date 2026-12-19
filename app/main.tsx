@@ -43,12 +43,12 @@ function UploadChip({ u, onRemove, onRetry }: { u: Upload; onRemove?: () => void
       {u.isImage && u.preview ? <img className="chip-thumb" src={u.preview} alt={u.name} /> : <span className="chip-clip" aria-hidden="true">📎</span>}
       <span className="chip-name">{u.name}</span>
       {u.status === "uploading" && <span className="chip-pct">{u.percent}%</span>}
-      {u.status === "failed" && onRetry && <svg className="chip-retry-ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7" /><path d="M21 4v5h-5" /></svg>}
+      {u.status === "failed" && onRetry && u.retryable !== false && <svg className="chip-retry-ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7" /><path d="M21 4v5h-5" /></svg>}
     </>
   );
   return (
     <span className={"chip" + (u.isImage && u.preview ? " chip-img" : "") + (u.status === "uploading" ? " chip-up" : "") + (u.status === "failed" ? " chip-fail" : "")}>
-      {u.status === "failed" && onRetry
+      {u.status === "failed" && onRetry && u.retryable !== false
         ? <button className="chip-main chip-retry" onClick={onRetry} aria-label="Retry upload">{body}</button>
         : <span className="chip-main">{body}</span>}
       {onRemove && <button className="chip-x" onClick={onRemove} aria-label={u.status === "uploading" ? "Cancel upload" : "Remove"}>×</button>}

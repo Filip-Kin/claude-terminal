@@ -21,6 +21,8 @@ applyPlanEnv(); // new Claude children inherit the active plan's token
 setInterval(() => { void refreshLoginPlans().then(() => applyPlanEnv()).catch(() => {}); }, 5 * 60_000);
 import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, onPlanChoice, startedChats, hookBlockedPrompt, onAppSession, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier } from "./app-runner";
 import { sessionHolders, heldMessage } from "./session-lock";
+import { MAX_UPLOAD_BYTES, FILE_TOO_LARGE } from "./app/limits";
+import { streamToFile, safeUploadName, UploadTooLarge } from "./upload-stream";
 import { pluginInfos, pluginRoute, pluginAsset, installPlugin, updatePlugin, removePlugin, setPluginEnabled, WIDGET_DATA_MAX, providerTranscriptRoots, providerModels, providerForModel, providerForSession } from "./plugins";
 
 // Curated Kokoro voices (validated against the local TTS sidecar). Default af_heart matches the
@@ -1323,20 +1325,27 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     if (r) { for (const [k, v] of Object.entries(ctx.cors(req))) r.headers.set(k, v); return r; }
   }
 
-  // File upload into a conversation's cwd (so Claude can read it next turn).
+  // File upload into a conversation's cwd (so Claude can read it next turn). The file is the raw
+  // request body, streamed to disk (upload-stream.ts): ?name=<file>&id=<conversation>&u=<upload id>.
+  // A multipart form would be buffered whole, so it is refused.
   if (req.method === "POST" && path === "/app/api/upload") {
-    const ct = req.headers.get("content-type") || "";
-    if (!ct.startsWith("multipart/form-data")) return jsonRes({ error: "expected multipart/form-data" }, ctx, req, 400);
-    const form = await req.formData();
-    const file = form.get("file");
-    const id = String(form.get("id") || "");
+    if ((req.headers.get("content-type") || "").startsWith("multipart/")) return jsonRes({ error: "raw body expected" }, ctx, req, 400);
+    const len = req.headers.get("content-length");
+    if (len !== null && Number(len) > MAX_UPLOAD_BYTES) return jsonRes({ error: FILE_TOO_LARGE }, ctx, req, 413);
+    const q = new URL(req.url).searchParams;
+    const name = q.get("name") || "";
+    if (!name) return jsonRes({ error: "no file name" }, ctx, req, 400);
+    const id = q.get("id") || "";
     const conv = id ? get(id) : undefined;
-    const cwd = conv?.cwd || ctx.defaultCwd;
-    if (!(file instanceof File)) return jsonRes({ error: "no file" }, ctx, req, 400);
-    const safe = file.name.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "upload";
-    const destDir = join(cwd, "uploads");
-    try { await Bun.write(join(destDir, safe), file); } catch (e: any) { return jsonRes({ error: String(e?.message || e) }, ctx, req, 500); }
-    return jsonRes({ ok: true, path: join(destDir, safe) }, ctx, req);
+    const destDir = join(conv?.cwd || ctx.defaultCwd, "uploads");
+    const dest = join(destDir, safeUploadName(name));
+    try { await streamToFile(req.body, dest, MAX_UPLOAD_BYTES); }
+    catch (e) {
+      if (e instanceof UploadTooLarge) return jsonRes({ error: FILE_TOO_LARGE }, ctx, req, 413);
+      console.error("[upload]", dest, e instanceof Error ? e.message : e);
+      return jsonRes({ error: e instanceof Error ? e.message : String(e) }, ctx, req, 500);
+    }
+    return jsonRes({ ok: true, path: dest }, ctx, req);
   }
 
   // Download a file from within a conversation's cwd (guard traversal).

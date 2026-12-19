@@ -1,6 +1,8 @@
 // Composer upload state. Lives outside React so a chip, its progress and a held message survive
 // re-renders and conversation switches. Pure logic: the network transport is injected.
 
+import { MAX_UPLOAD_BYTES, FILE_TOO_LARGE } from "./limits";
+
 // #region types
 export type UploadStatus = "uploading" | "done" | "failed";
 
@@ -16,6 +18,7 @@ export interface Upload {
   percent: number;
   path?: string;
   reason?: string; // why it failed, without the "Upload failed:" prefix
+  retryable?: boolean; // false: a retry cannot help (file over the limit)
 }
 
 export interface StartBody { resume?: string; model?: string; plan?: string; cwd?: string; tz?: string }
@@ -109,6 +112,13 @@ export class UploadStore {
   // The chip exists from this call on, before the first byte is sent.
   start(file: File, convKey: string | null, preview?: string): string {
     const id = this.newId();
+    if (file.size > MAX_UPLOAD_BYTES) {
+      // Never sent: the chip is failed at once and a retry would fail the same way.
+      console.error("[upload]", file.name, FILE_TOO_LARGE);
+      this.uploads.set(id, { id, name: file.name, size: file.size, isImage: file.type.startsWith("image/"), preview, status: "failed", loaded: 0, total: file.size, percent: 0, reason: FILE_TOO_LARGE, retryable: false });
+      this.emit();
+      return id;
+    }
     this.uploads.set(id, { id, name: file.name, size: file.size, isImage: file.type.startsWith("image/"), preview, status: "uploading", loaded: 0, total: file.size, percent: 0 });
     this.files.set(id, { file, convKey });
     this.run(id);
@@ -117,7 +127,7 @@ export class UploadStore {
 
   private run(id: string) {
     const f = this.files.get(id); const u = this.uploads.get(id);
-    if (!f || !u) return;
+    if (!f || !u || u.retryable === false) return;
     this.uploads.set(id, { ...u, status: "uploading", loaded: 0, percent: 0, reason: undefined });
     let call: TransportCall;
     try {
@@ -161,7 +171,7 @@ export class UploadStore {
 
   retry(id: string) {
     const u = this.uploads.get(id);
-    if (!u || u.status !== "failed" || !this.files.has(id)) return;
+    if (!u || u.status !== "failed" || u.retryable === false || !this.files.has(id)) return;
     this.run(id);
   }
 
@@ -344,8 +354,9 @@ export const blocksReload = (draft: string, store: UploadStore) => !!draft.trim(
 export const xhrTransport: Transport = (file, convKey, onProgress) => {
   const xhr = new XMLHttpRequest();
   const promise = new Promise<string>((resolve, reject) => {
-    const fd = new FormData(); fd.append("file", file); if (convKey) fd.append("id", convKey);
-    xhr.open("POST", "/app/api/upload");
+    // The file is the raw request body, so the server streams it to disk without buffering it.
+    xhr.open("POST", uploadUrl(file.name, convKey));
+    xhr.setRequestHeader("content-type", "application/octet-stream");
     xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded, e.total); };
     xhr.onerror = () => reject(new Error("no connection"));
     xhr.ontimeout = () => reject(new Error("timed out"));
@@ -354,10 +365,19 @@ export const xhrTransport: Transport = (file, convKey, onProgress) => {
       let body: { path?: unknown; error?: unknown } = {};
       try { body = JSON.parse(xhr.responseText); } catch { /* not JSON */ }
       if (xhr.status >= 200 && xhr.status < 300 && typeof body.path === "string") { resolve(body.path); return; }
+      if (xhr.status === 413) { reject(new Error(FILE_TOO_LARGE)); return; }
       reject(new Error(typeof body.error === "string" && body.error ? body.error : `HTTP ${xhr.status}`));
     };
-    xhr.send(fd);
+    xhr.send(file);
   });
   return { promise, abort: () => xhr.abort() };
 };
+
+// POST /app/api/upload?name=<file>&id=<conversation>&u=<upload id>: the raw-body form (app-server.ts).
+export function uploadUrl(name: string, convKey: string | null, uploadId?: string): string {
+  const q = new URLSearchParams({ name });
+  if (convKey) q.set("id", convKey);
+  if (uploadId) q.set("u", uploadId);
+  return "/app/api/upload?" + q.toString();
+}
 // #endregion

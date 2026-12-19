@@ -20,6 +20,8 @@ import { readRation } from "./ration.ts";
 import { currentModel } from "./tab-model.ts";
 import { makeModelWeight } from "./model-weights.ts";
 import { appRoutes, startSpawned, type AppCtx } from "./app-server.ts";
+import { MAX_UPLOAD_BYTES, MAX_UPLOAD_LABEL } from "./app/limits.ts";
+import { bodyGuard } from "./upload-stream.ts";
 import { initSubscriptionResume } from "./subscription-resume.ts";
 import { installRestartWake } from "./restart-wake.ts";
 import { startStatusPush, type StatusPayload } from "./status-push.ts";
@@ -884,9 +886,14 @@ const server = Bun.serve({
   // drop, waited out `retry: 3000`, reconnected, and repeated forever. That reads as "I keep going
   // offline" on a perfectly good wired LAN (1058 stream opens in one hour). Well above the ping.
   idleTimeout: 120,
+  // Raised for the upload route only (1 GB + 1 MiB so a file of exactly the limit passes). That route
+  // streams to disk; bodyGuard keeps every other route at Bun's old 128 MiB default.
+  maxRequestBodySize: MAX_UPLOAD_BYTES + 1024 * 1024,
   async fetch(req) {
     const url = new URL(req.url);
     const path = url.pathname;
+    const tooBig = bodyGuard(path, req.headers);
+    if (tooBig) return Response.json({ error: tooBig.error }, { status: tooBig.status });
     // Battery diagnostics: the service worker tags its background delta pulls with src=sw.
     if (url.searchParams.get("src") === "sw") countEvent("sw:delta");
 
@@ -1045,7 +1052,7 @@ const server = Bun.serve({
       let sw = await Bun.file(swPath).text();
       let build = "dev";
       try { build = (await Bun.file(join(PUBLIC_DIR, "app", "version.txt")).text()).trim() || "dev"; } catch { /* no built app */ }
-      sw = sw.replaceAll("%BUILD%", build);
+      sw = sw.replaceAll("%BUILD%", build).replaceAll("%UPLOAD_LIMIT%", MAX_UPLOAD_LABEL);
       return new Response(sw, { headers: { "Content-Type": "application/javascript; charset=utf-8", "Service-Worker-Allowed": "/", "Cache-Control": "no-cache" } });
     }
     if (req.method === "GET" && path.startsWith("/pwa/")) {

@@ -101,7 +101,8 @@ export default defineAppPlugin({ widgets: { "signature-pad": Pad }, cards: { sig
 ```
 
 - `submit(data)` sends JSON (1 MB at most) back as the tool result. Upload files with
-  `/app/api/upload` and send the path.
+  `host.attach(file)`, or POST the raw file body to `/app/api/upload?name=<file name>&id=<chat id>`
+  (up to 1 GB, streamed to disk; a multipart form is refused), and send the path.
 - `done` is set after submit or cancel, and on a reloaded chat: render read-only then.
 - A card replaces the plain tool card for one of the plug-in's own tools.
 - A render error shows one line in the card; the chat keeps working.

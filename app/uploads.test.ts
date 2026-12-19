@@ -312,3 +312,25 @@ test("the new-build reload waits for page-owned work, not for the worker", async
   expect(blocksReload("", p.store)).toBe(true);         // page-owned held message
 });
 // #endregion
+
+// #region upload limit
+import { MAX_UPLOAD_BYTES } from "./limits";
+test("a file over 1 GB never starts: the chip is failed at once and a retry does nothing", async () => {
+  const { store, calls } = rig();
+  const huge = { name: "huge.iso", size: MAX_UPLOAD_BYTES + 1, type: "application/octet-stream" } as File;
+  const id = store.start(huge, null);
+  expect(calls).toHaveLength(0);
+  expect(store.get(id)).toMatchObject({ status: "failed", reason: "file over 1 GB", retryable: false });
+  expect(failLine(store.get(id)!.reason!)).toBe("Upload failed: file over 1 GB");
+  store.retry(id);
+  expect(calls).toHaveLength(0);
+  expect(store.get(id)?.status).toBe("failed");
+});
+
+test("a file of exactly 1 GB starts", () => {
+  const { store, calls } = rig();
+  const edge = { name: "edge.bin", size: MAX_UPLOAD_BYTES, type: "" } as File;
+  expect(store.get(store.start(edge, null))?.status).toBe("uploading");
+  expect(calls).toHaveLength(1);
+});
+// #endregion
