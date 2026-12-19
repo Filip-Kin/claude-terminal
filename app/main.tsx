@@ -37,13 +37,21 @@ const uploads = new UploadStore({
 function useUploads() { return useSyncExternalStore(uploads.subscribe, uploads.getSnapshot); }
 
 // One file chip: name, state, percent and a thin bar while it uploads.
-function UploadChip({ u, onRemove }: { u: Upload; onRemove?: () => void }) {
-  return (
-    <span className={"chip" + (u.isImage ? " chip-img" : "") + (u.status === "uploading" ? " chip-up" : "") + (u.status === "failed" ? " chip-fail" : "")}>
-      {u.isImage && u.preview ? <img className="chip-thumb" src={u.preview} alt={u.name} /> : "📎 "}
+function UploadChip({ u, onRemove, onRetry }: { u: Upload; onRemove?: () => void; onRetry?: () => void }) {
+  const body = (
+    <>
+      {u.isImage && u.preview ? <img className="chip-thumb" src={u.preview} alt={u.name} /> : <span className="chip-clip" aria-hidden="true">📎</span>}
       <span className="chip-name">{u.name}</span>
       {u.status === "uploading" && <span className="chip-pct">{u.percent}%</span>}
-      {onRemove && <button onClick={onRemove} aria-label={u.status === "uploading" ? "Cancel upload" : "Remove"}>×</button>}
+      {u.status === "failed" && onRetry && <svg className="chip-retry-ic" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7" /><path d="M21 4v5h-5" /></svg>}
+    </>
+  );
+  return (
+    <span className={"chip" + (u.isImage && u.preview ? " chip-img" : "") + (u.status === "uploading" ? " chip-up" : "") + (u.status === "failed" ? " chip-fail" : "")}>
+      {u.status === "failed" && onRetry
+        ? <button className="chip-main chip-retry" onClick={onRetry} aria-label="Retry upload">{body}</button>
+        : <span className="chip-main">{body}</span>}
+      {onRemove && <button className="chip-x" onClick={onRemove} aria-label={u.status === "uploading" ? "Cancel upload" : "Remove"}>×</button>}
       {u.status === "uploading" && <span className="chip-bar" role="progressbar" aria-valuenow={u.percent} aria-valuemin={0} aria-valuemax={100}><i style={{ width: u.percent + "%" }} /></span>}
     </span>
   );
@@ -59,7 +67,7 @@ function HeldSends({ convKey }: { convKey: string | null }) {
       {held.map((h) => (
         <div className="msg" key={h.id}>
           <div className="bubble-user queued">
-            <div className="attach-row held-chips">{h.ids.map((id) => { const u = snap.uploads.get(id); return u ? <UploadChip key={id} u={u} /> : null; })}</div>
+            <div className="attach-row held-chips">{h.ids.map((id) => { const u = snap.uploads.get(id); return u ? <UploadChip key={id} u={u} onRetry={() => uploads.retryHeld(h.id)} /> : null; })}</div>
             {h.raw && <div className="bubble-user-text">{h.raw}</div>}
           </div>
           {h.status === "failed" ? (
@@ -3671,7 +3679,7 @@ function App() {
               <div className="attach-row">
                 {chips.map((u) => (
                   <div className="chip-col" key={u.id}>
-                    <UploadChip u={u} onRemove={() => { uploads.remove(u.id); setAttachments((x) => x.filter((id) => id !== u.id)); }} />
+                    <UploadChip u={u} onRetry={() => uploads.retry(u.id)} onRemove={() => { uploads.remove(u.id); setAttachments((x) => x.filter((id) => id !== u.id)); }} />
                     {u.status === "failed" && <div className="chip-err" role="alert">{failLine(u.reason || "unknown")}</div>}
                   </div>
                 ))}
