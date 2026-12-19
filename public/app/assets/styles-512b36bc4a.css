@@ -394,7 +394,7 @@ body.theme-light .md pre { background: #f3eee7; }
 }
 .composer:focus-within { border-color: #55493f; }
 .composer.drag-over { border-color: var(--accent, #7C3AED); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent, #7C3AED) 22%, transparent); }
-.attach-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.attach-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px; }
 /* Edit-and-rerun banner above the composer: signals the next send rewinds instead of appending. */
 .edit-banner {
   display: flex; align-items: center; gap: 10px; margin-bottom: 8px; padding: 8px 12px;
@@ -405,9 +405,15 @@ body.theme-light .md pre { background: #f3eee7; }
 .edit-banner span { flex: 1 1 auto; }
 .edit-banner button { flex: 0 0 auto; background: transparent; border: none; color: var(--text-2); font-size: 18px; line-height: 1; cursor: pointer; padding: 0 2px; }
 .edit-banner button:hover { color: var(--text); }
-.chip { display: inline-flex; align-items: center; gap: 6px; background: var(--bg-3); border: 1px solid var(--line); border-radius: 8px; padding: 3px 8px; font-size: 12px; color: var(--text-2); }
-.chip button { background: none; border: none; color: var(--text-3); padding: 0; line-height: 1; font-size: 14px; }
-.chip-name { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* One chip height for file, image, uploading, done and failed chips. */
+.chip { --chip-h: 32px; display: inline-flex; align-items: center; gap: 6px; box-sizing: border-box; height: var(--chip-h); flex: 0 0 auto; background: var(--bg-3); border: 1px solid var(--line); border-radius: 8px; padding: 0 8px; font-size: 12px; line-height: 1; color: var(--text-2); }
+.chip .chip-x { background: none; border: none; color: var(--text-3); padding: 0 0 0 2px; line-height: 1; font-size: 14px; cursor: pointer; align-self: stretch; }
+.chip .chip-main { display: inline-flex; align-items: center; gap: 6px; min-width: 0; height: 100%; background: none; border: none; padding: 0; font: inherit; color: inherit; }
+.chip .chip-retry { cursor: pointer; }
+.chip .chip-retry:hover .chip-retry-ic, .chip .chip-retry:focus-visible .chip-retry-ic { color: var(--text); }
+.chip-retry-ic { flex: 0 0 auto; color: var(--error, #EF4444); }
+.chip-clip { flex: 0 0 auto; }
+.chip-name { min-width: 0; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* Upload state: a thin bar along the chip's bottom edge and a percent; a failed chip carries the error colour. */
 .chip { position: relative; overflow: hidden; }
 .chip-pct { font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; min-width: 3ch; text-align: right; }
@@ -422,8 +428,8 @@ body.theme-light .md pre { background: #f3eee7; }
 .user-note.held-fail button { background: none; border: none; padding: 6px 2px; color: var(--text-2); font: inherit; text-decoration: underline; cursor: pointer; }
 .user-note.held-fail button:hover { color: var(--text); }
 @media (max-width: 480px) { .chip-name { max-width: 120px; } }
-.chip-img { padding: 3px 8px 3px 3px; }
-.chip-thumb { width: 28px; height: 28px; object-fit: cover; border-radius: 5px; flex: 0 0 auto; }
+.chip-img { padding: 0 8px 0 3px; }
+.chip-thumb { width: 24px; height: 24px; object-fit: cover; border-radius: 5px; flex: 0 0 auto; }
 .msg-img { max-width: min(260px, 70%); max-height: 260px; border-radius: 10px; margin: 4px 0; display: block; border: 1px solid var(--line); }
 .msg-file { font-size: 13px; color: var(--text-2); margin: 2px 0; }
 .bubble-user-text { margin-top: 4px; white-space: pre-wrap; }
