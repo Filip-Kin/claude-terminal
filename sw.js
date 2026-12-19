@@ -145,18 +145,36 @@ async function drainSendQueue() {
   try { db = await idbOpenApp(); } catch { return; }
   // Always release the connection: a handle held open here BLOCKS the page's schema upgrade, which
   // would strand the app on the old DB version.
+  // Background Sync can retry only when waitUntil rejects. Let fetch failures and
+  // storage errors propagate, leaving the unsent tail for the next replay.
   try { await drainWith(db); } finally { try { db.close(); } catch { /* */ } }
 }
 async function drainWith(db) {
   if (!db.objectStoreNames.contains("queue")) return;
-  const all = await new Promise((res) => { const t = db.transaction("queue", "readonly"); const rq = t.objectStore("queue").getAll(); rq.onsuccess = () => res(rq.result || []); rq.onerror = () => res([]); });
+  const read = (key) => new Promise((resolve, reject) => {
+    const store = db.transaction("queue", "readonly").objectStore("queue");
+    const rq = key === undefined ? store.getAll() : store.get(key);
+    rq.onsuccess = () => resolve(rq.result);
+    rq.onerror = () => reject(rq.error);
+  });
+  const all = await read();
   all.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
   for (const it of all) {
-    try {
-      const r = await fetch("/app/api/start", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...it.body, human: true }) }); // queued only from the composer: a person typed it
-      if (r.status !== 409 && !r.ok) break; // reachable but rejected — stop; leave queued. 409 = another process runs the session: drop it, never send it later
-      await new Promise((res) => { const t = db.transaction("queue", "readwrite"); t.objectStore("queue").delete(it.qid); t.oncomplete = () => res(); t.onerror = () => res(); });
-    } catch { break; } // still offline
+    // The page can drain the same queue while we wait for the preceding POST.
+    // Skip rows it already removed. Concurrent requests still rely on the client id.
+    if (!(await read(it.qid))) continue;
+    const r = await fetch("/app/api/start", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...it.body, human: true }),
+    });
+    // 409 means another process runs this session. Keep the existing discard policy.
+    if (r.status !== 409 && !r.ok) throw new Error(`Queued send failed (HTTP ${r.status})`);
+    await new Promise((resolve, reject) => {
+      const t = db.transaction("queue", "readwrite");
+      t.oncomplete = () => resolve();
+      t.onabort = () => reject(t.error);
+      t.objectStore("queue").delete(it.qid);
+    });
   }
 }
 // #endregion
