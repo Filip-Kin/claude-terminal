@@ -12,6 +12,7 @@
 // SECURITY: preview iframes get sandbox="allow-scripts" and NEVER allow-same-origin, so artifact
 // code cannot reach the parent origin, its cookies, or localStorage. The parent-side markdown path
 // is unchanged from main.tsx (marked + the same local-ref rewrite), so it is no less safe than today.
+import { fileDestination } from "./file-destination";
 import { pluginViewerFor, openViewer } from "./pluginhost";
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { marked } from "marked";
@@ -194,8 +195,12 @@ export function isMarkdownHref(href: string): boolean {
 // baseDir is set when rendering a .md file in the viewer: a relative ref inside a note means "next
 // to the note", not "in the chat's cwd".
 function rewriteLocalRefs(html: string, convId: string | null, v?: string | number, baseDir?: string | null): string {
-  const abs = (p: string) => (baseDir && !/^[~/]/.test(p) ? baseDir.replace(/\/+$/, "") + "/" + p : p);
-  const dl = (p: string) => downloadUrl(convId, abs(p), v);
+  const attr = (s: string) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+  const local = (ref: string) => fileDestination(ref.replace(/&amp;/g, "&"), baseDir);
+  const dl = (ref: string) => {
+    const { path, fragment } = local(ref);
+    return attr(downloadUrl(convId, path, v) + fragment);
+  };
   return html
     .replace(/<img([^>]*?)\ssrc="([^"]+)"([^>]*)>/g, (m, pre, src, post) =>
       /^(https?:|data:|blob:|\/app\/api\/)/i.test(src) ? `<img${pre} src="${src}"${post} loading="lazy">` : `<img${pre} src="${dl(src)}"${post} loading="lazy">`)
@@ -204,8 +209,9 @@ function rewriteLocalRefs(html: string, convId: string | null, v?: string | numb
       // A .md link opens in the in-app viewer (see Markdown's click handler). It keeps a real href
       // so a long-press still offers "download", but no `download`/`target` attribute: on iOS both
       // of those throw you out of the installed PWA into Files or Safari.
-      if (isMarkdownHref(href)) return `<a${pre} href="${dl(href)}" data-md="${abs(href).replace(/"/g, "&quot;")}"${post}>`;
-      return `<a${pre} href="${dl(href)}" data-local="${abs(href).replace(/"/g, "&quot;")}"${post} target="_blank" rel="noreferrer" download>`;
+      const { path } = local(href);
+      if (isMarkdownHref(path)) return `<a${pre} href="${dl(href)}" data-md="${attr(path)}"${post}>`;
+      return `<a${pre} href="${dl(href)}" data-local="${attr(path)}"${post} target="_blank" rel="noreferrer" download>`;
     });
 }
 
@@ -227,10 +233,18 @@ function fmtBytes(n?: number): string | null {
 }
 
 // A file card: a thumbnail (images) or type icon, the name and type, and a Download button. The
-// body previews: images open in the full-screen viewer (onPreview), anything else opens in a new tab
+// body previews: images open in the full-screen viewer (onPreview), a plug-in can handle a local path, and other files open in a new tab
 // (the download route serves PDFs, text and images inline). href is the download URL (downloadUrl()).
 const IMG_EXT = /^(png|jpe?g|gif|webp|svg|avif|bmp)$/;
-export function FileCard({ href, name, size, onPreview }: { href: string; name: string; size?: number; onPreview?: (src: string) => void }) {
+function openFileViewer(e: React.MouseEvent, path: string) {
+  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+  const viewer = pluginViewerFor(path);
+  if (!viewer) return;
+  e.preventDefault();
+  openViewer(viewer.plugin, viewer.id, path);
+}
+
+export function FileCard({ href, name, size, onPreview, path }: { href: string; path?: string; name: string; size?: number; onPreview?: (src: string) => void }) {
   const ext = extOf(name);
   const isImg = IMG_EXT.test(ext);
   const icon = EXT_ICON[ext] || "📎";
@@ -239,7 +253,7 @@ export function FileCard({ href, name, size, onPreview }: { href: string; name: 
     <div className="ct-file-card">
       <a
         className="ct-file-open" href={href} target="_blank" rel="noreferrer" title={name}
-        onClick={isImg && onPreview ? (e) => { e.preventDefault(); e.stopPropagation(); onPreview(href); } : undefined}
+        onClick={isImg && onPreview ? (e) => { e.preventDefault(); e.stopPropagation(); onPreview(href); } : path ? (e) => openFileViewer(e, path) : undefined}
       >
         {isImg ? <img className="ct-file-thumb" src={href} alt="" loading="lazy" /> : <span className="ct-file-ic" aria-hidden>{icon}</span>}
         <span className="ct-file-meta">
@@ -257,13 +271,13 @@ export function FileCard({ href, name, size, onPreview }: { href: string; name: 
 
 // Local files a reply links to ([name](path), not ![image](path) embeds and not web links), deduped
 // in order. Each gets a FileCard under the message; the inline link stays in the prose.
-const MD_LINK = /(^|[^!])\[([^\]\n]+)\]\(<?([^)\s>]+)>?(?:\s+"[^"]*")?\)/g;
+const MD_LINK = /(^|[^!])\[([^\]\n]+)\]\((?:<([^>\n]+)>|([^)\s>]+))(?:\s+"[^"]*")?\)/g;
 function localFileLinks(md: string): string[] {
   const out: string[] = [];
   for (const m of md.matchAll(MD_LINK)) {
-    const href = m[3];
+    const href = m[3] || m[4];
     if (/^(https?:|mailto:|tel:|#|data:|blob:|\/app\/api\/|\/\/)/i.test(href)) continue;
-    if (!/\.[A-Za-z0-9]{1,6}$/.test(href)) continue; // a file has an extension; skips bare dirs and anchors
+    if (!/\.[A-Za-z0-9]{1,6}$/.test(fileDestination(href).path)) continue; // a file has an extension; skips bare dirs and anchors
     if (!out.includes(href)) out.push(href);
   }
   return out;
@@ -558,8 +572,7 @@ function Markdown({ text, convId, v, baseDir, onOpenArtifact }: { text: string; 
     const loc = (e.target as HTMLElement).closest?.("a[data-local]") as HTMLAnchorElement | null;
     if (loc) {
       const lp = loc.getAttribute("data-local") || "";
-      const v = pluginViewerFor(lp);
-      if (v) { e.preventDefault(); openViewer(v.plugin, v.id, lp); }
+      openFileViewer(e, lp);
       return;
     }
     const a = (e.target as HTMLElement).closest?.("a[data-md]") as HTMLAnchorElement | null;
@@ -609,7 +622,10 @@ export function AssistantContent({ text, convId, onOpenArtifact, v }: { text: st
       })}
       {files.length > 0 && (
         <div className="ct-file-row">
-          {files.map((f) => <FileCard key={f} href={downloadUrl(cid, f, v)} name={f.split("/").pop() || f} onPreview={openLightbox} />)}
+          {files.map((f) => {
+            const { path, fragment } = fileDestination(f);
+            return <FileCard key={f} path={path} href={downloadUrl(cid, path, v) + fragment} name={path.split("/").pop() || path} onPreview={openLightbox} />;
+          })}
         </div>
       )}
     </div>
