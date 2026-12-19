@@ -59,6 +59,7 @@ self.addEventListener("message", (event) => {
   const d = event.data || {};
   if (d.type === "ct-precache") event.waitUntil(precacheApp().catch(() => {}));
   if (d.type === "ct-read") event.waitUntil(clearReadNotifications(d.ids).catch(() => {}));
+  if (d.type === "ct-held-ping" && event.ports && event.ports[0]) event.ports[0].postMessage("pong"); // the page asks whether this worker can finish held sends
 });
 
 // Serve the chat-app shell + hashed assets from cache so /app loads offline. We ONLY act on
@@ -177,6 +178,106 @@ async function drainWith(db) {
     });
   }
 }
+// #endregion
+
+// #region held sends (Background Fetch)
+// A message sent while its files were still uploading is handed here by the page. The page wrote a
+// row to `held_sends` and registered one Background Fetch for the files; from then on this worker
+// owns the send, so it completes with the app closed. The row is the single owner marker: a row the
+// page discarded is gone, and nothing is sent for it. Records are readable only inside waitUntil.
+const HELD_STORE = "held_sends";
+
+async function tellClients(msg) {
+  try {
+    const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    for (const c of all) { try { c.postMessage(msg); } catch { /* window went away */ } }
+  } catch { /* no clients API */ }
+}
+
+async function heldRowFor(db, regId) {
+  const all = await idbReq({ db, name: HELD_STORE }, "readonly", (s) => s.getAll());
+  return (all || []).find((r) => r.regId === regId);
+}
+
+async function heldFailed(db, row, reason) {
+  await idbReq({ db, name: HELD_STORE }, "readwrite", (s) => s.put({ ...row, status: "failed", reason }));
+  await tellClients({ type: "held-failed", id: row.heldId, convKey: row.convKey, reason });
+}
+
+async function onHeldSuccess(reg) {
+  let db;
+  try { db = await idbOpenApp(); } catch { return; }
+  try {
+    if (!db.objectStoreNames.contains(HELD_STORE)) return;
+    const row = await heldRowFor(db, reg.id);
+    if (!row) return; // the page discarded it: nothing to send
+    const paths = new Map();
+    let bad = null;
+    for (const rec of await reg.matchAll()) {
+      let id = null;
+      try { id = new URL(rec.request.url).searchParams.get("u"); } catch { /* no id */ }
+      try {
+        const res = await rec.responseReady;
+        let body = {};
+        try { body = await res.json(); } catch { /* not JSON */ }
+        if (res.ok && typeof body.path === "string") paths.set(id, body.path);
+        else bad = bad || (typeof body.error === "string" && body.error ? body.error : `HTTP ${res.status}`);
+      } catch { bad = bad || "no connection"; }
+    }
+    const list = row.files.map((f) => (f.path !== undefined ? f.path : paths.get(f.id)));
+    if (bad || list.some((p) => p === undefined)) { await heldFailed(db, row, bad || "failed"); return; }
+    if (!(await heldRowFor(db, reg.id))) return; // discarded while the records were read
+    const text = "Attached files:\n" + list.join("\n") + (row.raw ? "\n\n" + row.raw : "");
+    const body = { ...row.start, text, cid: row.heldId }; // cid = held id: the server dedupes a second send
+    let r = null;
+    try { r = await fetch("/app/api/start", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...body, human: true }) }); } catch { r = null; }
+    const del = () => idbReq({ db, name: HELD_STORE }, "readwrite", (s) => s.delete(row.heldId));
+    if (r && r.ok) {
+      let j = {};
+      try { j = await r.json(); } catch { /* no body */ }
+      await del();
+      await tellClients({ type: "held-sent", id: row.heldId, convKey: row.convKey, convId: j.id || row.start.resume || null, text });
+      return;
+    }
+    if (r && r.status === 409) { await del(); await tellClients({ type: "held-dropped", id: row.heldId, convKey: row.convKey }); return; } // another process runs the session: same policy as the queue
+    // Network failure or a rejected send: the files are on the server, so the send queue retries the message.
+    await idbReq({ db, name: "queue" }, "readwrite", (s) => s.add({ body, createdAt: Date.now() }));
+    await del();
+    try { await self.registration.sync.register("ct-send-queue"); } catch { /* the page drains it on open */ }
+    await tellClients({ type: "held-queued", id: row.heldId, convKey: row.convKey, text });
+  } finally { try { db.close(); } catch { /* */ } }
+}
+
+async function onHeldFail(reg, aborted) {
+  let db;
+  try { db = await idbOpenApp(); } catch { return; }
+  try {
+    if (!db.objectStoreNames.contains(HELD_STORE)) return;
+    const row = await heldRowFor(db, reg.id);
+    if (!row) return;
+    let reason = aborted ? "cancelled" : "failed";
+    const why = reg.failureReason;
+    if (!aborted) {
+      if (why === "fetch-error") reason = "no connection";
+      else if (why === "quota-exceeded") reason = "storage full";
+      else if (why === "download-total-exceeded") reason = "too large";
+      else if (why === "bad-status") {
+        reason = "bad response";
+        try {
+          for (const rec of await reg.matchAll()) {
+            const res = await rec.responseReady;
+            if (res && !res.ok) { let b = {}; try { b = await res.json(); } catch { /* */ } reason = typeof b.error === "string" && b.error ? b.error : `HTTP ${res.status}`; break; }
+          }
+        } catch { /* keep the generic reason */ }
+      }
+    }
+    await heldFailed(db, row, reason);
+  } finally { try { db.close(); } catch { /* */ } }
+}
+
+self.addEventListener("backgroundfetchsuccess", (event) => { event.waitUntil(onHeldSuccess(event.registration)); });
+self.addEventListener("backgroundfetchfail", (event) => { event.waitUntil(onHeldFail(event.registration, false)); });
+self.addEventListener("backgroundfetchabort", (event) => { event.waitUntil(onHeldFail(event.registration, true)); });
 // #endregion
 
 // #region status push -> offline cache warming

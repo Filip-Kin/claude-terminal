@@ -17,11 +17,66 @@ import { extractShopCards, ShopGallery } from "./shopcards";
 import { isTodoTool, latestTodos, TodoChecklist } from "./todos";
 import { ConnectionsModal, useMcpNeedsAuth } from "./connections";
 import { WrappedAnnounce } from "./wrapped-announce";
+import { UploadStore, xhrTransport, failLine, blocksReload, type Upload, type HeldSend } from "./uploads";
+import { bgHandover } from "./bgfetch";
 import { pickRationTrack, type RationTrack, type RationTracks } from "./ration-pick";
 import { initPlugins, WidgetCard, PluginToolCard, isPluginTool, cachedPluginThemes, usePluginThemes, setHostBridge, PluginPanelButtons, PluginComposerButtons, PluginSettings, PluginManager, PluginFrame, transformPrompt } from "./pluginhost";
 const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
 
 marked.setOptions({ gfm: true, breaks: true });
+
+// #region uploads
+// Composer chips and held messages live here, outside React: a re-render or a conversation switch
+// must not touch an upload in flight. The App sets `fireHeld` to its send path.
+let fireHeld: ((h: HeldSend, paths: string[]) => void) | null = null;
+const uploads = new UploadStore({
+  transport: xhrTransport,
+  handover: bgHandover,
+  onFire: (h, paths) => { if (fireHeld) fireHeld(h, paths); else console.error("[upload] held message has no sender", h.id); },
+});
+function useUploads() { return useSyncExternalStore(uploads.subscribe, uploads.getSnapshot); }
+
+// One file chip: name, state, percent and a thin bar while it uploads.
+function UploadChip({ u, onRemove }: { u: Upload; onRemove?: () => void }) {
+  return (
+    <span className={"chip" + (u.isImage ? " chip-img" : "") + (u.status === "uploading" ? " chip-up" : "") + (u.status === "failed" ? " chip-fail" : "")}>
+      {u.isImage && u.preview ? <img className="chip-thumb" src={u.preview} alt={u.name} /> : "📎 "}
+      <span className="chip-name">{u.name}</span>
+      {u.status === "uploading" && <span className="chip-pct">{u.percent}%</span>}
+      {onRemove && <button onClick={onRemove} aria-label={u.status === "uploading" ? "Cancel upload" : "Remove"}>×</button>}
+      {u.status === "uploading" && <span className="chip-bar" role="progressbar" aria-valuenow={u.percent} aria-valuemin={0} aria-valuemax={100}><i style={{ width: u.percent + "%" }} /></span>}
+    </span>
+  );
+}
+
+// A message sent while its files were still uploading: a pending bubble in its own chat.
+function HeldSends({ convKey }: { convKey: string | null }) {
+  const snap = useUploads();
+  const held = [...snap.helds.values()].filter((h) => h.convKey === convKey);
+  if (!held.length) return null;
+  return (
+    <>
+      {held.map((h) => (
+        <div className="msg" key={h.id}>
+          <div className="bubble-user queued">
+            <div className="attach-row held-chips">{h.ids.map((id) => { const u = snap.uploads.get(id); return u ? <UploadChip key={id} u={u} /> : null; })}</div>
+            {h.raw && <div className="bubble-user-text">{h.raw}</div>}
+          </div>
+          {h.status === "failed" ? (
+            <div className="user-note held-fail" role="alert">
+              <span>{failLine(h.reason || "unknown")}</span>
+              <button onClick={() => uploads.retryHeld(h.id)}>Retry</button>
+              <button onClick={() => fireDiscard(h.id)}>Discard</button>
+            </div>
+          ) : <div className="send-ticks-row"><SendTicks state="queued" /></div>}
+        </div>
+      ))}
+    </>
+  );
+}
+let discardHandler: ((id: string) => void) | null = null;
+const fireDiscard = (id: string) => discardHandler?.(id);
+// #endregion
 
 // Coarse pointer + no hover ≈ phone/tablet. Drives the Enter-to-send vs Enter-newline behaviour.
 const IS_TOUCH = typeof window !== "undefined" && !!window.matchMedia && window.matchMedia("(pointer: coarse)").matches;
@@ -286,10 +341,6 @@ const api = {
   setModel: (b: { id: string; model: string }) =>
     fetch("/app/api/model", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) }).then(J),
   interrupt: (id: string) => fetch("/app/api/interrupt", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id }) }),
-  upload: (id: string | null, file: File) => {
-    const fd = new FormData(); fd.append("file", file); if (id) fd.append("id", id);
-    return fetch("/app/api/upload", { method: "POST", body: fd }).then(J);
-  },
   reads: () => withTimeout(fetch("/app/api/reads").then(J)),
   pushReads: (reads: Record<string, number>) =>
     fetch("/app/api/reads", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ reads }) }).then(J),
@@ -1759,7 +1810,14 @@ function App() {
   const ownPlanLabel = activePlan === "shared" ? null : planInfo?.plans.find((p) => p.id === activePlan)?.label ?? "Plan";
   const [input, setInput] = useState<string>(() => { try { return loadDraft(new URLSearchParams(location.search).get("c")); } catch { return ""; } });
   const editChipsRef = useRef(false); // the composer chips came from an edited turn (cleared on chat switch)
-  const [attachments, setAttachments] = useState<{ name: string; path: string; isImage?: boolean; preview?: string }[]>([]);
+  const [attachments, setAttachments] = useState<string[]>([]); // upload ids (see uploads.ts)
+  const attachmentsRef = useRef<string[]>([]);
+  attachmentsRef.current = attachments;
+  const uploadSnap = useUploads();
+  const chips = attachments.map((id) => uploadSnap.uploads.get(id)).filter((u): u is Upload => !!u);
+  const failedChips = chips.some((u) => u.status === "failed");
+  const uploadingChips = chips.some((u) => u.status === "uploading");
+  const heldHere = [...uploadSnap.helds.values()].filter((h) => h.convKey === (activeStore?.id ?? null)).length;
   const [drawer, setDrawer] = useState(false);
   const [wrappedOpen, setWrappedOpen] = useState<boolean>(() => new URLSearchParams(location.search).get("wrapped") === "1");
   // Wrapped: the season's year comes from the server (wrappedSeason in wrapped.ts), as does whether it was already opened or dismissed.
@@ -2311,7 +2369,8 @@ function App() {
         if (baseline === null) { baseline = v; return; }
         if (v !== baseline) {
           console.info("[update] build", baseline, "->", v);
-          if (!(taRef.current?.value || "").trim()) { void hardRefresh(); return; }
+          // An unsent draft, a running upload or a held message delays the reload (uploads.ts blocksReload).
+          if (!blocksReload(taRef.current?.value || "", uploads)) { void hardRefresh(); return; }
           // Cache the NEW build's shell + assets now, so the reload after the draft is sent is offline-safe.
           try { navigator.serviceWorker?.ready.then((reg) => (reg.active || navigator.serviceWorker.controller)?.postMessage({ type: "ct-precache" })).catch(() => {}); } catch { /* */ }
           setUpdateAvail(true);
@@ -2404,7 +2463,7 @@ function App() {
     // Follow new content ONLY while the user is parked at the bottom. The moment they scroll up to
     // read, stickBottom goes false (see onThreadScroll) and we stop yanking them back down.
     if (stickBottom.current) el.scrollTop = el.scrollHeight;
-  }, [items, busy, compacting, visible]);
+  }, [items, busy, compacting, visible, heldHere]);
 
   // Track whether the user is at the bottom. Programmatic scroll-to-bottom lands here too and
   // (correctly) re-sticks; scrolling up to read un-sticks and shows the jump-to-latest button.
@@ -2563,7 +2622,7 @@ function App() {
     // it here is what turned an edit into a plain new message on 2026-10-26.
     if (!resync) {
       setEditing(null); setEditError(null);
-      if (editChipsRef.current) { editChipsRef.current = false; setAttachments([]); }
+      if (editChipsRef.current) { editChipsRef.current = false; clearChips(); }
     }
     const switching = activeIdRef.current !== id; // a real switch (not a same-conv reconnect/reload)
     const s = manager.ensure(id);
@@ -2671,7 +2730,7 @@ function App() {
 
   loadConvRef.current = loadConv;
   useEffect(() => { setOpenConversation((id) => { void loadConv(id); }); return () => setOpenConversation(null); }, [loadConv]);
-  const newChat = () => { setActiveStore(null); activeStoreRef.current = null; activeIdRef.current = null; setAttachments([]); setEditing(null); setEditError(null); setInput(loadDraft(null)); cwdRef.current = defaultCwd; history.replaceState(null, "", "/app"); setDrawer(false); taRef.current?.focus(); };
+  const newChat = () => { setActiveStore(null); activeStoreRef.current = null; activeIdRef.current = null; clearChips(); setEditing(null); setEditError(null); setInput(loadDraft(null)); cwdRef.current = defaultCwd; history.replaceState(null, "", "/app"); setDrawer(false); taRef.current?.focus(); };
   newChatRef.current = newChat;
   // View a queued (offline) new chat immediately — show its message + a note, without waiting for it
   // to drain into a real conversation. A pending- store never caches or connects.
@@ -2778,15 +2837,17 @@ function App() {
   // Core send used by both the composer and voice mode. Renders the user turn optimistically,
   // starts/resumes the conversation, and returns its session id. Stable (reads refs) so the
   // voice bridge identity never churns.
-  const submitText = useCallback(async (text: string, opts?: { voice?: boolean }): Promise<string | null> => {
+  const submitText = useCallback(async (text: string, opts?: { voice?: boolean; store?: ConvStore }): Promise<string | null> => {
     if (!text.trim()) return null;
     text = transformPrompt(text); // plug-in prompt rewrites (composer.transformPrompt)
-    stickBottom.current = true; setAtBottom(true); // sending re-anchors to the bottom so you see your turn + the reply
+    // A held message names its own store: it sends into the chat it came from, not the one open now.
+    const target = opts?.store;
+    if (!target || target === activeStoreRef.current) { stickBottom.current = true; setAtBottom(true); } // sending re-anchors to the bottom so you see your turn + the reply
     // Ensure there's a store to send into (a brand-new chat gets a temp store, promoted to its real id
     // when the server assigns one). addOptimisticUser renders the turn + flips busy immediately.
-    let s = activeStoreRef.current;
-    const isNewChat = !s || s.id.startsWith("pending-");
-    if (isNewChat) { s = manager.ensure("new-" + Date.now().toString(36) + Math.floor(performance.now())); setActiveStore(s); activeStoreRef.current = s; }
+    let s = target ?? activeStoreRef.current;
+    const isNewChat = target ? target.id.startsWith("new-") : (!s || s.id.startsWith("pending-"));
+    if (isNewChat && !target) { s = manager.ensure("new-" + Date.now().toString(36) + Math.floor(performance.now())); setActiveStore(s); activeStoreRef.current = s; }
     // During compaction, hold the message ENTIRELY (no optimistic render yet). flushCompact renders +
     // sends it once the compact card is in place, so it lands BELOW the compaction divider, not above.
     if (s!.compacting && !s!.id.startsWith("new-")) { compactQueue.current.push({ store: s!, text }); return s!.id; }
@@ -2826,14 +2887,20 @@ function App() {
 
   const doSend = async () => {
     const raw = input.trim();
-    if (!raw && !attachments.length) return; // busy is allowed: the turn queues (processed after the current one)
+    // A failed chip blocks Send until it is removed: a message never goes out without its file.
+    const live = attachments.map((id) => uploads.get(id)).filter((u): u is Upload => !!u);
+    if (live.some((u) => u.status === "failed")) return;
+    if (!raw && !live.length) return; // busy is allowed: the turn queues (processed after the current one)
+    const stillUploading = live.some((u) => u.status === "uploading");
+    if (editing && stillUploading) return; // an edit rewinds the chat: it waits for its files
     let text = raw;
-    if (attachments.length) text = "Attached files:\n" + attachments.map((a) => a.path).join("\n") + (raw ? "\n\n" + raw : "");
+    if (live.length) text = "Attached files:\n" + live.map((u) => u.path).join("\n") + (raw ? "\n\n" + raw : "");
     // Clear THIS conversation's saved draft now, keyed by the id we're sending FROM (null = new chat).
     // Doing it here (not only via the input-change effect) avoids a race where a new chat gets its real
     // id before the effect runs, leaving the "__new__" draft set so the next new chat reloads it.
     saveDraft(activeIdRef.current, "");
     const sentAttachments = attachments;
+    const sentLive = live.map((u) => u.id);
     setInput(""); setAttachments([]);
     if (taRef.current) taRef.current.style.height = "auto";
     // The composer being emptied is authoritative. Without this, dictation's next poll returns the
@@ -2849,7 +2916,8 @@ function App() {
       const err = await doEdit(ed, text);
       // Failed edits stay edits: restore the composer and the banner so it can be retried or cancelled.
       // Falling through to submitText() here is what used to append the edit as a duplicate turn.
-      if (err) { setEditing(ed); setEditError(err); setInput(raw); setAttachments(sentAttachments); requestAnimationFrame(() => taRef.current?.focus()); }
+      if (!err) uploads.removeAll(sentLive);
+      if (err) { setEditing(ed); setEditError(err); setInput(raw); setAttachments(sentAttachments.filter((id) => !!uploads.get(id))); requestAnimationFrame(() => taRef.current?.focus()); }
       return;
     }
     // An unanswered ask_user card blocks the whole turn: the SDK is parked inside the tool call, so
@@ -2860,13 +2928,24 @@ function App() {
     // typing when a question popped up is the mid-turn message they meant, not an answer. That goes
     // out as a normal (queued) message and the card stays open for them to answer.
     const askStore = activeStoreRef.current;
-    const openAsk = attachments.length ? undefined : (askStore?.items.find((it) => it.kind === "ask" && it.answered === undefined) as Extract<Item, { kind: "ask" }> | undefined);
+    const openAsk = live.length ? undefined : (askStore?.items.find((it) => it.kind === "ask" && it.answered === undefined) as Extract<Item, { kind: "ask" }> | undefined);
     const typedForAsk = !!openAsk && draftStartRef.current >= (askSeenRef.current[openAsk.askId] ?? 0);
     if (askStore && openAsk && typedForAsk) {
       askStore.answerAsk(openAsk.askId, raw);
       void deliverAsk(askStore, openAsk.askId, raw);
       return;
     }
+    // Files still uploading: the message waits in its chat and sends itself when they finish.
+    if (stillUploading) {
+      let s = activeStoreRef.current;
+      if (!s || s.id.startsWith("pending-")) { s = manager.ensure("new-" + Date.now().toString(36) + Math.floor(performance.now())); setActiveStore(s); activeStoreRef.current = s; }
+      stickBottom.current = true; setAtBottom(true);
+      const fresh = s.id.startsWith("new-");
+      uploads.hold(s.id, raw, sentLive, { resume: fresh ? undefined : s.id, model: (fresh ? modelRef.current : s.model) || undefined, plan: s.plan || undefined, cwd: cwdRef.current || undefined, tz: clientTz() });
+      return;
+    }
+    // Everything is uploaded: the chips hold their finished files only until the text is built.
+    uploads.removeAll(sentLive);
     await submitText(text);
   };
 
@@ -2925,12 +3004,13 @@ function App() {
     if (it?.kind === "user" && it.text) {
       const p = parseUserText(it.text);
       const cid = activeIdRef.current;
-      setAttachments([...p.images, ...p.files].map((path) => ({ name: path.split("/").pop() || path, path, isImage: IMG_RE.test(path), preview: IMG_RE.test(path) ? downloadUrl(cid, path) : undefined })));
+      uploads.removeAll(attachmentsRef.current);
+      setAttachments([...p.images, ...p.files].map((path) => uploads.addDone({ name: path.split("/").pop() || path, path, isImage: IMG_RE.test(path), preview: IMG_RE.test(path) ? downloadUrl(cid, path) : undefined })));
     }
     startEditText(i, t);
   };
   const startEditText = (i: number, t: string) => { const uuid = (activeStoreRef.current?.items[i] as { uuid?: string } | undefined)?.uuid; setMsgMenu(null); if (!uuid) { window.alert("Edit failed: message has no id"); return; } setEditing({ uuid, orig: t }); setEditError(null); setInput(t); requestAnimationFrame(() => { const ta = taRef.current; if (ta) { ta.focus(); ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 220) + "px"; ta.setSelectionRange(t.length, t.length); } }); };
-  const cancelEdit = () => { setEditing(null); setEditError(null); setInput(""); setAttachments([]); if (taRef.current) taRef.current.style.height = "auto"; };
+  const cancelEdit = () => { setEditing(null); setEditError(null); setInput(""); clearChips(); if (taRef.current) taRef.current.style.height = "auto"; };
   // Rewind-and-rerun: drop the edited turn + everything after (optimistically), then ask the server to
   // roll files back to that turn's checkpoint, fork the transcript, and re-run the edited text. The
   // forked session's new id + reply stream back in on the existing socket. Returns null on success or
@@ -3046,6 +3126,45 @@ function App() {
     return () => navigator.serviceWorker.removeEventListener("message", onMsg);
   }, [loadConv]);
 
+  // #region held sends owned by the service worker (uploads.ts, bgfetch.ts, sw.js)
+  // The worker uploads the files and sends the message, with this page open or not. While the page is
+  // open it only mirrors that: progress, then the sent turn, or the failure with Retry and Discard.
+  useEffect(() => {
+    if (!("serviceWorker" in navigator)) return;
+    const onMsg = (ev: MessageEvent) => {
+      const d = ev.data as { type?: string; id?: string; convId?: string | null; text?: string; reason?: string } | null;
+      if (!d || typeof d.type !== "string" || !d.type.startsWith("held-") || !d.id) return;
+      if (d.type === "held-failed") { uploads.workerFailed(d.id, d.reason || "failed"); return; }
+      const h = uploads.workerSent(d.id);
+      if (d.type === "held-dropped") { console.error("[upload] held message dropped", d.id); if (h) setInput((cur) => (cur.trim() ? cur : h.raw)); return; }
+      if (!h || !d.text) { refreshConvs(); return; }
+      const s = manager.ensure(h.convKey);
+      s.addOptimisticUser(d.text, h.id); // the server echo carries the same cid
+      if (d.type === "held-queued") { s.setBusy(false); s.setSendState("queued"); void offline.queueCount().then(setQueued); void drainQueueUI(); return; }
+      if (d.convId && s.id !== d.convId) {
+        const old = s.id;
+        manager.rebind(s, d.convId);
+        if (activeStoreRef.current === s) { activeIdRef.current = d.convId; history.replaceState(null, "", `/app?c=${d.convId}`); }
+        else if (activeIdRef.current === old) activeIdRef.current = d.convId;
+      }
+      refreshConvs();
+      if (!s.connected) s.connect(false);
+      if (s.sendState === "sending") s.setSendState("delivered");
+    };
+    navigator.serviceWorker.addEventListener("message", onMsg);
+    return () => navigator.serviceWorker.removeEventListener("message", onMsg);
+  }, [refreshConvs, drainQueueUI]);
+  // A page opened after the app was closed: show the messages the worker still holds.
+  useEffect(() => {
+    void offline.getHeldRows().then((rows) => {
+      if (!rows.length) return;
+      uploads.restore(rows);
+      const fresh = rows.find((r) => r.convKey.startsWith("new-"));
+      if (fresh && !activeStoreRef.current && !new URLSearchParams(location.search).get("c")) { const s = manager.ensure(fresh.convKey); setActiveStore(s); activeStoreRef.current = s; }
+    });
+  }, []);
+  // #endregion
+
   // The first unanswered ask — surfaced on top of voice mode (a tappable card can't be used
   // hands-free, but at least it's visible and answerable instead of hidden behind the overlay).
   const pendingAsk = useMemo(() => items.find((it) => it.kind === "ask" && it.answered === undefined) as Extract<Item, { kind: "ask" }> | undefined, [items]);
@@ -3090,17 +3209,28 @@ function App() {
     setTimeout(refreshConvs, 300);
   };
 
+  // The chip appears at once and every file uploads in parallel (see uploads.ts).
   const addFiles = async (files: File[]) => {
-    for (const f of files) {
-      const isImage = f.type.startsWith("image/");
-      const preview = isImage ? URL.createObjectURL(f) : undefined; // local thumbnail, no server round-trip
-      try { const r = await api.upload(activeId, f); if (r?.path) setAttachments((a) => [...a, { name: f.name, path: r.path, isImage, preview }]); }
-      catch { if (preview) URL.revokeObjectURL(preview); }
-    }
+    const ids = files.map((f) => uploads.start(f, activeIdRef.current, f.type.startsWith("image/") ? URL.createObjectURL(f) : undefined));
+    setAttachments((a) => [...a, ...ids]);
   };
+  // Drop every chip in the composer (aborting uploads still running).
+  const clearChips = () => { uploads.removeAll(attachmentsRef.current); setAttachments([]); };
   // What plug-ins may drive (pluginhost.tsx Host): read through a ref so the bridge is set once.
   const bridgeRef = useRef({ addFiles, submitText, setInput, items });
   bridgeRef.current = { addFiles, submitText, setInput, items };
+  // A held message fires into the conversation it was sent from, whichever one is open now.
+  useEffect(() => {
+    fireHeld = (h, paths) => {
+      const text = "Attached files:\n" + paths.join("\n") + (h.raw ? "\n\n" + h.raw : "");
+      void bridgeRef.current.submitText(text, { store: manager.ensure(h.convKey) });
+    };
+    discardHandler = (id) => {
+      const raw = uploads.discardHeld(id);
+      if (raw) setInput((cur) => (cur.trim() ? cur : raw));
+    };
+    return () => { fireHeld = null; discardHandler = null; };
+  }, []);
   useEffect(() => {
     setHostBridge({
       conversationId: () => activeIdRef.current,
@@ -3506,7 +3636,7 @@ function App() {
           </div>
         )}
         <div className="scroll" ref={scrollRef} onScroll={onThreadScroll}>
-          {items.length === 0 ? (
+          {items.length === 0 && !heldHere ? (
             <div className="empty">
               <h2>What can I help with?</h2>
               <div>Ask anything. This drives Claude Code in {cwdRef.current || "your project"}.</div>
@@ -3514,6 +3644,7 @@ function App() {
           ) : (
             <div className="thread">
               {threadNodes}
+              <HeldSends convKey={activeId} />
               {compacting && <CompactionBanner start={activeStore?.compactStart ?? 0} />}
               {!compacting && phase !== "idle" && phase !== "thinking" && phase !== "writing" && <PhaseLine phase={phase} since={phaseSince} detail={phaseDetail} />}
               {busy && phase === "idle" && !compacting && items[items.length - 1]?.kind === "user" && (<div className="msg bubble-assistant"><div className="typing"><span></span><span></span><span></span></div></div>)}
@@ -3536,14 +3667,13 @@ function App() {
             </div>
           )}
           <div className={"composer" + (dragOver ? " drag-over" : "")} onDrop={onDrop} onDragOver={onDragOver} onDragLeave={() => setDragOver(false)}>
-            {attachments.length > 0 && (
+            {chips.length > 0 && (
               <div className="attach-row">
-                {attachments.map((a, i) => (
-                  <span key={i} className={"chip" + (a.isImage ? " chip-img" : "")}>
-                    {a.isImage && a.preview ? <img className="chip-thumb" src={a.preview} alt={a.name} /> : "📎 "}
-                    <span className="chip-name">{a.name}</span>
-                    <button onClick={() => { const rem = attachments[i]; if (rem?.preview) URL.revokeObjectURL(rem.preview); setAttachments((x) => x.filter((_, j) => j !== i)); }}>×</button>
-                  </span>
+                {chips.map((u) => (
+                  <div className="chip-col" key={u.id}>
+                    <UploadChip u={u} onRemove={() => { uploads.remove(u.id); setAttachments((x) => x.filter((id) => id !== u.id)); }} />
+                    {u.status === "failed" && <div className="chip-err" role="alert">{failLine(u.reason || "unknown")}</div>}
+                  </div>
                 ))}
               </div>
             )}
@@ -3586,7 +3716,7 @@ function App() {
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>
                 </button>
               )}
-              <button className="send-btn" onClick={doSend} disabled={!input.trim() && !attachments.length} title={busy ? "Queue this message (sent after the current turn)" : "Send"}>
+              <button className="send-btn" onClick={doSend} disabled={(!input.trim() && !chips.length) || failedChips || (!!editing && uploadingChips)} title={busy ? "Queue this message (sent after the current turn)" : "Send"}>
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M12 20V5M6 11l6-6 6 6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
               </button>
             </div>

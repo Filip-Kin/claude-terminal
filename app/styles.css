@@ -408,6 +408,20 @@ body.theme-light .md pre { background: #f3eee7; }
 .chip { display: inline-flex; align-items: center; gap: 6px; background: var(--bg-3); border: 1px solid var(--line); border-radius: 8px; padding: 3px 8px; font-size: 12px; color: var(--text-2); }
 .chip button { background: none; border: none; color: var(--text-3); padding: 0; line-height: 1; font-size: 14px; }
 .chip-name { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Upload state: a thin bar along the chip's bottom edge and a percent; a failed chip carries the error colour. */
+.chip { position: relative; overflow: hidden; }
+.chip-pct { font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; min-width: 3ch; text-align: right; }
+.chip-bar { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: var(--line); }
+.chip-bar i { display: block; height: 100%; background: var(--accent); transition: width .15s linear; }
+.chip.chip-fail { border-color: var(--error, #EF4444); }
+.chip-col { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; max-width: 100%; min-width: 0; }
+.chip-err { font-size: 12px; line-height: 1.35; color: var(--error, #EF4444); overflow-wrap: anywhere; }
+.chip-col .chip { max-width: 100%; }
+.held-chips { margin-bottom: 4px; }
+.user-note.held-fail { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 4px 12px; color: var(--error, #EF4444); text-align: right; }
+.user-note.held-fail button { background: none; border: none; padding: 6px 2px; color: var(--text-2); font: inherit; text-decoration: underline; cursor: pointer; }
+.user-note.held-fail button:hover { color: var(--text); }
+@media (max-width: 480px) { .chip-name { max-width: 120px; } }
 .chip-img { padding: 3px 8px 3px 3px; }
 .chip-thumb { width: 28px; height: 28px; object-fit: cover; border-radius: 5px; flex: 0 0 auto; }
 .msg-img { max-width: min(260px, 70%); max-height: 260px; border-radius: 10px; margin: 4px 0; display: block; border: 1px solid var(--line); }

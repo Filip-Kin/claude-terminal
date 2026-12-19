@@ -12,8 +12,10 @@
 // The store names + DB name are mirrored in sw.js (a classic worker can't import this),
 // so keep them in sync if you rename anything here.
 
+import type { HeldRow } from "./uploads";
+
 export const DB_NAME = "ct-app";
-export const DB_VERSION = 3;
+export const DB_VERSION = 4;
 export const CONV_STORE = "conversations"; // legacy whole-blob cache { id, payload, size, at } — read fallback only
 export const ITEM_STORE = "conv_items"; // one record PER MESSAGE: { cid, idx, item, size, at } — tail-only writes
 export const CONVMETA_STORE = "conv_meta"; // per-conversation metadata: { cid, count, busy, cwd, live, at }
@@ -21,6 +23,7 @@ export const QUEUE_STORE = "queue"; // { qid (auto), body, createdAt }
 export const PENDING_STORE = "conv_pending"; // { cid, events, at } — transcript events the service worker
 // fetched while the app was closed. The SW cannot run applyEvent (the reducer lives in the bundle), so it
 // parks RAW events here and the app folds them into items on next open. Keeps one copy of the reducer.
+export const HELD_STORE = "held_sends"; // { heldId, ... } a message whose files the service worker uploads and then sends (see uploads.ts HeldRow)
 export const META_STORE = "meta"; // small kv: { k, v }
 export const SYNC_TAG = "ct-send-queue"; // Background Sync tag (also referenced in sw.js)
 export const CACHE_LIMIT = 50 * 1024 * 1024; // 50 MB
@@ -55,6 +58,9 @@ function openDB(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(PENDING_STORE)) {
         db.createObjectStore(PENDING_STORE, { keyPath: "cid" });
+      }
+      if (!db.objectStoreNames.contains(HELD_STORE)) {
+        db.createObjectStore(HELD_STORE, { keyPath: "heldId" });
       }
     };
     req.onblocked = () => reject(req.error || new Error("idb upgrade blocked")); // don't hang the caller; it falls back to network
@@ -312,6 +318,14 @@ export async function requestBackgroundSync(): Promise<boolean> {
   } catch { /* fall through */ }
   return false;
 }
+// #endregion
+
+// #region held sends (message + files handed to the service worker)
+export async function putHeldRow(row: HeldRow): Promise<void> { await tx(HELD_STORE, "readwrite", (s) => s.put(row)); }
+export async function getHeldRows(): Promise<HeldRow[]> {
+  try { return (await tx<HeldRow[]>(HELD_STORE, "readonly", (s) => s.getAll())) || []; } catch { return []; }
+}
+export async function deleteHeldRow(heldId: string): Promise<void> { await tx(HELD_STORE, "readwrite", (s) => s.delete(heldId)); }
 // #endregion
 
 export const isOnline = () => (typeof navigator !== "undefined" ? navigator.onLine : true);
