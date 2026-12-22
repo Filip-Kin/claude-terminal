@@ -16,7 +16,8 @@
 #   3. update-guests.sh: rebuild the image when the SDK changed or the image is a week old, `claude
 #      update` every guest, recreate only idle guests (busy ones go to ct-guest-sync.service, which
 #      recreates each as soon as it is idle).
-#   4. One push notification when something changed or failed; silence on a no-op night.
+#   4. Push notification only on a failure or when the owner is needed; success and retry-tomorrow
+#      outcomes go to the log.
 #
 # The terminal CLI (~/.local/bin/claude) self-updates (native installer) and is not touched here.
 set -uo pipefail
@@ -87,7 +88,7 @@ if [ "$cur" != "$new" ] && [ "$(printf '%s\n%s\n' "$cur" "$new" | sort -V | tail
   [ "$(git rev-list --count HEAD..origin/main)" = 0 ] || fail "local main is behind origin/main, SDK $new not deployed"
   deadline=$(( $(date +%s) + WAIT_S ))
   while app_busy; do
-    [ "$(date +%s)" -ge "$deadline" ] && { notify "claude-terminal update waiting" "SDK $new tested OK, /app busy all night, retry tomorrow"; exit 0; }
+    [ "$(date +%s)" -ge "$deadline" ] && { log "waiting: SDK $new tested OK, /app busy all night, retry tomorrow"; exit 0; }
     sleep 120
   done
   jq --arg v "$new" ".dependencies[\"$PKG\"]=\$v" package.json > package.json.tmp && mv package.json.tmp package.json
@@ -122,5 +123,4 @@ pending=$(echo "$gout" | sed -n 's/^PENDING \([0-9]*\).*/\1/p')
 [ "$updated" -gt 0 ] && summary="${summary:+$summary; }guest CLI updated x$updated"
 # busy guests: hand off to ct-guest-sync, which recreates each one as soon as it is idle
 [ -n "$pending" ] && { sudo -n systemctl start --no-block ct-guest-sync.service || true; summary="${summary:+$summary; }$pending guest(s) busy, update once idle"; }
-[ -n "$summary" ] && notify "claude-terminal updated" "$summary"
 log "done: ${summary:-nothing to do}"
