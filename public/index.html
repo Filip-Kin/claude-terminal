@@ -140,6 +140,7 @@
     <h2>Session limit</h2>
     <p id="subNote">The rolling 5-hour session limit and the 7-day weekly limit, shared across everyone on this box.</p>
     <div class="util" id="subUtil"></div>
+    <div class="billfoot" id="subNotes" style="display:none"></div>
     <div class="billfoot" id="subFoot"></div>
   </div>
 
@@ -537,6 +538,34 @@ function renderSubscription(d){
     foot.textContent = n===1 ? "1 person active on this box right now." : n+" people sharing this limit right now.";
   } else { foot.style.display="none"; }
 }
+// #endregion
+
+// #region usage notes (text from usage-notes.json)
+// Plain-JS copy of usageNotesLine in app/usage-notes.ts (the /app chat). Change both together.
+const NOTE_DAY = new Intl.DateTimeFormat("en-US", {timeZone:"America/Detroit", month:"short", day:"numeric"});
+const NOTE_TIME = new Intl.DateTimeFormat("en-US", {timeZone:"America/Detroit", hour:"2-digit", minute:"2-digit", hourCycle:"h23"});
+function usageNotesLine(notes, nowMs){
+  const parts = notes
+    .filter(n => Date.parse(n.until) > nowMs)
+    .map(n => n.label+" until "+(n.show ?? NOTE_DAY.format(Date.parse(n.until))+" "+NOTE_TIME.format(Date.parse(n.until))));
+  return parts.length ? parts.join(" · ") : null;
+}
+async function loadUsageNotes(){
+  try {
+    const r = await fetch("usage-notes.json", {cache:"no-store"});
+    if(!r.ok) throw new Error("HTTP "+r.status);
+    const notes = await r.json();
+    const el = document.getElementById("subNotes");
+    const render = () => {
+      const line = usageNotesLine(notes, Date.now());
+      el.textContent = line || "";
+      el.style.display = line ? "" : "none";
+    };
+    render();
+    setInterval(render, 60000);
+  } catch(e) { console.warn("usage-notes", e); }
+}
+loadUsageNotes();
 // #endregion
 
 async function load(first){

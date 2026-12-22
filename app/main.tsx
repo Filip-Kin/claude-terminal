@@ -20,6 +20,8 @@ import { WrappedAnnounce } from "./wrapped-announce";
 import { UploadStore, xhrTransport, failLine, blocksReload, type Upload, type HeldSend } from "./uploads";
 import { bgHandover } from "./bgfetch";
 import { pickRationTrack, type RationTrack, type RationTracks } from "./ration-pick";
+import { usageNotesLine } from "./usage-notes";
+import usageNotes from "../public/usage-notes.json";
 import { initPlugins, WidgetCard, PluginToolCard, isPluginTool, cachedPluginThemes, usePluginThemes, setHostBridge, PluginPanelButtons, PluginComposerButtons, PluginSettings, PluginManager, PluginFrame, transformPrompt } from "./pluginhost";
 const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
 
@@ -1340,6 +1342,22 @@ function RationBar({ fableSelected, own }: { fableSelected: boolean; own: string
   return (
     <div className="ration-bars">
       <RationTrackBar track={pick.track} name={pick.name === "fable" ? "Fable ration" : "Ration"} own={own} />
+    </div>
+  );
+}
+// #endregion
+
+// #region usage notes bar (shared plan only, text from public/usage-notes.json)
+function UsageNotesBar() {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => { const t = setInterval(() => setNow(Date.now()), 60000); return () => clearInterval(t); }, []);
+  const line = usageNotesLine(usageNotes, now);
+  if (!line) return null;
+  return (
+    <div className="ration-bars">
+      <div className="ration-bar own" role="status" aria-label="Usage notes">
+        <span className="ration-label">{line}</span>
+      </div>
     </div>
   );
 }
@@ -3632,7 +3650,7 @@ function App() {
       </aside>
 
       <main className="main">
-        {ownPlanLabel !== null ? <PlanLimitsBar name={ownPlanLabel} plan={activePlan} /> : <RationBar fableSelected={fableSelected} own={null} />}
+        {ownPlanLabel !== null ? <PlanLimitsBar name={ownPlanLabel} plan={activePlan} /> : <><UsageNotesBar /><RationBar fableSelected={fableSelected} own={null} /></>}
         <div className="topbar">
           <button className="icon-btn" onClick={() => setDrawer((d) => !d)} aria-label="Menu">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" strokeWidth="2" strokeLinecap="round" /></svg>
