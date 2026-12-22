@@ -762,6 +762,12 @@ const APP_MODELS: { id: string; label: string }[] = cfg.appModels || [
 // selectable even when a box's CLI probe reports a shorter menu (a guest missing Fable / Opus 4.8).
 // The id is passed straight to --model, so a model the probe omitted still works.
 const APP_MORE_MODELS: { id: string; label: string }[] = cfg.appMoreModels || [
+  { id: "claude-fable-5-2", label: "Fable 5.2" },
+  { id: "claude-opus-5-6", label: "Opus 5.6" },
+  { id: "claude-opus-5-5", label: "Opus 5.5" },
+  { id: "claude-sonnet-5-6", label: "Sonnet 5.6" },
+  { id: "claude-sonnet-5-5", label: "Sonnet 5.5" },
+  { id: "claude-haiku-5-5", label: "Haiku 5.5" },
   { id: "claude-fable-5-1", label: "Fable 5.1" },
   { id: "claude-fable-5", label: "Fable 5" },
   { id: "claude-opus-5", label: "Opus 5" },

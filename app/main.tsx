@@ -1877,6 +1877,27 @@ function App() {
   }, [wrapPrompt, wrapShow]);
   const [menuOpen, setMenuOpen] = useState(false);
   const [planMenuOpen, setPlanMenuOpen] = useState(false);
+  // A press outside the model/plan picker, or Escape, closes whichever menu is open (no mouse on a phone).
+  useEffect(() => {
+    if (!menuOpen && !planMenuOpen) return;
+    const onDown = (e: PointerEvent) => {
+      const t = e.target;
+      if (t instanceof Element && t.closest(".model-picker")) return;
+      setMenuOpen(false);
+      setPlanMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      setMenuOpen(false);
+      setPlanMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [menuOpen, planMenuOpen]);
   useEffect(() => {
     const pull = () => api.plan().then((d) => { if (d?.plans) setPlanInfo(d); }).catch(() => {});
     pull();

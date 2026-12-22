@@ -2,8 +2,8 @@ import { test, expect } from "bun:test";
 import { hookBlockNotice, hookBlockedPrompt } from "./app-runner.ts";
 
 test("a hook-blocked prompt becomes a one-line error", () => {
-  const content = "UserPromptSubmit operation blocked by hook:\nFable ration spent · next at 03:00. Switch to Opus 5.5\n\nOriginal prompt: Hello?";
-  expect(hookBlockNotice({ subtype: "informational", content })).toBe("Not sent: Fable ration spent · next at 03:00. Switch to Opus 5.5");
+  const content = "UserPromptSubmit operation blocked by hook:\nFable ration spent · next at 03:00. Switch to Opus 5.6\n\nOriginal prompt: Hello?";
+  expect(hookBlockNotice({ subtype: "informational", content })).toBe("Not sent: Fable ration spent · next at 03:00. Switch to Opus 5.6");
 });
 
 test("other system records are not errors", () => {

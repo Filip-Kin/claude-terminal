@@ -43,5 +43,5 @@ if [ -z "$model" ]; then
   [ -r "$tp" ] || exit 0
   model=$(tail -n 200 "$tp" | jq -r 'if .type=="assistant" then (.message.model // empty | select(. != "<synthetic>")) elif .type=="user" then ((.message.content | strings | select(startswith("<local-command-stdout>Set model to"))) // empty) else empty end' 2>/dev/null | tail -n 1)
 fi
-case "$model" in *[Ff]able*) jq -n --arg r "Fable ration spent${flabel:+ · next at $flabel}. Switch to Opus 5.5" '{decision:"block",reason:$r}';; esac
+case "$model" in *[Ff]able*) jq -n --arg r "Fable ration spent${flabel:+ · next at $flabel}. Switch to Opus 5.6" '{decision:"block",reason:$r}';; esac
 exit 0

@@ -115,6 +115,11 @@ test("categorize picks the strongest bucket", () => {
   expect(categorize("fix the bug, there is an error and a crash")).toBe("Fixing bugs");
   expect(categorize("")).toBe("Everything else");
 });
+test("costOf prices the 5.6 models like their 5.5 siblings", () => {
+  const u = { input: 1e6, output: 1e6, cacheRead: 1e6, cacheWrite: 1e6 };
+  expect(costOf("claude-opus-5-6", u)).toBeCloseTo(costOf("claude-opus-5-5", u)!, 6);
+  expect(costOf("claude-sonnet-5-6", u)).toBeCloseTo(costOf("claude-sonnet-5-5", u)!, 6);
+});
 test("costOf uses the per-model table and returns null for an unknown model", () => {
   expect(costOf("claude-opus-5-5", { input: 1e6, output: 1e6, cacheRead: 1e6, cacheWrite: 1e6 })).toBeCloseTo(4 + 20 + 0.2 + 5, 6);
   expect(costOf("claude-haiku-4-5-20251001", { input: 1e6, output: 0, cacheRead: 0, cacheWrite: 0 })).toBeCloseTo(1, 6);

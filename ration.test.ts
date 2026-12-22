@@ -121,3 +121,11 @@ test("end to end: tokens since the last step on top, _work excluded, Fable count
   expect(fable).toMatchObject({ active: true, spent: false, util: 20, used: 20, tokensPerPct: null });
 });
 // #endregion
+
+test("model weights: 5.6 models weigh like their 5.5 siblings", async () => {
+  const { makeModelWeight } = await import("./model-weights");
+  const { modelWeight } = makeModelWeight();
+  expect(modelWeight("claude-opus-5-6")).toBe(modelWeight("claude-opus-5-5"));
+  expect(modelWeight("claude-sonnet-5-6")).toBe(modelWeight("claude-sonnet-5-5"));
+  expect(modelWeight("claude-opus-5-6")).toBe(1.6);
+});
