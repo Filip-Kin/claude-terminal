@@ -699,6 +699,7 @@ body.theme-light .sc-deal-high { background: rgba(192, 57, 43, .12); color: var(
 .ration-bar > .ration-label { position: relative; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
 .ration-bar.spent > .ration-fill { background: var(--danger); opacity: .35; border-right: 0; }
 .ration-bar.own > .ration-fill { display: none; }
+.ration-bar.notes > .ration-label { white-space: normal; text-wrap: balance; }
 
 /* Pending select box: the choice applies from the next message. */
 .model-btn.pending { background: var(--pending-bg); border-color: var(--pending); color: var(--pending-text); }
