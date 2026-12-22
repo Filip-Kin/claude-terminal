@@ -9,7 +9,8 @@ import { tmpTracker } from "./tmpdirs";
 const tmp = tmpTracker();
 afterAll(tmp.clean);
 
-const T0 = Date.UTC(2026, 10, 27, 10, 0, 0); // 10:00 UTC
+// Two days back on an hour boundary: the collector backfill only reads the last 9 days, so a fixed date goes stale.
+const T0 = Math.floor((Date.now() - 2 * 86400e3) / 3600e3) * 3600e3;
 const iso = (min: number) => new Date(T0 + min * 60_000).toISOString();
 const prompt = (min: number) => JSON.stringify({ type: "user", timestamp: iso(min), message: { role: "user", content: "go" } });
 const toolRes = (min: number) => JSON.stringify({ type: "user", timestamp: iso(min), message: { role: "user", content: [{ type: "tool_result", content: "x" }] } });

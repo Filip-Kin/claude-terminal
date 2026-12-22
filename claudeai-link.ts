@@ -19,7 +19,8 @@ import { existsSync, chmodSync } from "fs";
 import type { Database as Db } from "bun:sqlite";
 import { IMPORT_PEER, rebuildExternal, ensureClaudeaiTables } from "./claudeai-import.ts";
 
-export const LINKS_DB = process.env.CT_CLAUDEAI_LINKS_DB || "/var/lib/claude-terminal/claudeai-links.db"; // env: tests only
+// Resolved per call, not at import: the env override (tests only) must win even when another file imported this module first.
+export const linksDbPath = (): string => process.env.CT_CLAUDEAI_LINKS_DB || "/var/lib/claude-terminal/claudeai-links.db";
 export const CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"; // Claude Code CLI client
 export const AUTHORIZE_URL = "https://claude.com/cai/oauth/authorize";
 export const TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
@@ -39,7 +40,7 @@ type LinkRow = { user: string; plan: string; access_token: string; refresh_token
   window: string | null; util: number | null; read_at: number | null; error: string | null };
 
 // #region links db
-export function openLinks(create: boolean, path = LINKS_DB): Db | null {
+export function openLinks(create: boolean, path = linksDbPath()): Db | null {
   if (!create && !existsSync(path)) return null;
   const fresh = !existsSync(path);
   const db = new Database(path, { create });
