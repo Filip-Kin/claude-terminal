@@ -1355,7 +1355,7 @@ function UsageNotesBar() {
   if (!line) return null;
   return (
     <div className="ration-bars">
-      <div className="ration-bar own" role="status" aria-label="Usage notes">
+      <div className="ration-bar own notes" role="status" aria-label="Usage notes">
         <span className="ration-label">{line}</span>
       </div>
     </div>
