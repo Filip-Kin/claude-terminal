@@ -21,6 +21,7 @@ applyPlanEnv(); // new Claude children inherit the active plan's token
 setInterval(() => { void refreshLoginPlans().then(() => applyPlanEnv()).catch(() => {}); }, 5 * 60_000);
 import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, onPlanChoice, startedChats, hookBlockedPrompt, onAppSession, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier } from "./app-runner";
 import { sessionHolders, heldMessage } from "./session-lock";
+import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { MAX_UPLOAD_BYTES, FILE_TOO_LARGE } from "./app/limits";
 import { streamToFile, safeUploadName, UploadTooLarge } from "./upload-stream";
 import { pluginInfos, pluginRoute, pluginAsset, installPlugin, updatePlugin, removePlugin, setPluginEnabled, WIDGET_DATA_MAX, providerTranscriptRoots, providerModels, providerForModel, providerForSession } from "./plugins";
@@ -336,46 +337,50 @@ async function listConversations(ctx: AppCtx): Promise<{ path: string; sessionId
 // call read and JSON-parsed the whole file (see the replay cache note in app-runner.ts for what
 // that churn did to the process). One small object per file, so no bound is needed.
 type ConvMeta = { title: string | null; cwd: string | null; first?: string | null; aiTitle?: string | null; entry?: string | null };
-const metaCache = new Map<string, { size: number; mtimeMs: number; meta: ConvMeta }>();
-async function convMeta(path: string): Promise<ConvMeta> {
-  let size = -1, mtimeMs = -1;
-  try { const st = statSync(path); size = st.size; mtimeMs = st.mtimeMs; } catch {}
-  const hit = metaCache.get(path);
-  if (hit && hit.size === size && hit.mtimeMs === mtimeMs) return { ...hit.meta };
-  const meta = await readConvMeta(path);
-  if (size >= 0) metaCache.set(path, { size, mtimeMs, meta });
-  return { ...meta };
+// Every field but `title` is set once, by the first line that has it, so what was read stays true and only appended lines are looked at
+// (transcript-lines.ts). A line is parsed only while a field it can set is open.
+interface MetaState { st: ReadState; size: number; mtimeMs: number; meta: Required<ConvMeta>; busy: Promise<unknown> }
+const metaCache = new Map<string, MetaState>();
+const noMeta = (): Required<ConvMeta> => ({ title: null, cwd: null, first: null, aiTitle: null, entry: null });
+export async function convMeta(path: string): Promise<ConvMeta> {
+  let k = metaCache.get(path);
+  if (!k) metaCache.set(path, k = { st: newState(), size: -1, mtimeMs: -1, meta: noMeta(), busy: Promise.resolve() });
+  const me = k;
+  const run = me.busy.catch(() => {}).then(async () => { // one reader per file
+    let size = -1, mtimeMs = -1;
+    try { const st = statSync(path); size = st.size; mtimeMs = st.mtimeMs; } catch { metaCache.delete(path); return noMeta(); }
+    if (me.size === size && me.mtimeMs === mtimeMs) return { ...me.meta };
+    let tail = "";
+    try { tail = await readAppended(path, me.st, (l) => metaLine(me.meta, l), () => { me.meta = noMeta(); }); } catch { metaCache.delete(path); return { ...me.meta }; }
+    me.size = size; me.mtimeMs = mtimeMs;
+    if (!tail) return { ...me.meta };
+    const m = { ...me.meta }; metaLine(m, tail); // not finished yet: read again next time
+    return m;
+  });
+  me.busy = run;
+  return run;
 }
-async function readConvMeta(path: string): Promise<ConvMeta> {
-  let title: string | null = null;
-  let cwd: string | null = null;
-  let first: string | null = null;      // stripped first user text, for the fallback title + AI-title seed
-  let aiTitle: string | null = null; // the <title> the first assistant reply emits
-  let entry: string | null = null;   // entrypoint of the first user row: "cli" tab, "sdk-ts"/"sdk-cli" program
-  let text: string;
-  try { text = await Bun.file(path).text(); } catch { return { title, cwd, first, aiTitle, entry }; }
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
-    let o: any; try { o = JSON.parse(line); } catch { continue; }
-    if (!cwd && o.cwd) cwd = o.cwd;
-    if (!entry && o.type === "user" && o.entrypoint) entry = String(o.entrypoint);
-    if (o.type === "summary" && o.summary) { title = String(o.summary).slice(0, 100); }
-    if (!first && o.type === "user" && o.message) {
-      const c = o.message.content;
-      let txt = typeof c === "string" ? c : Array.isArray(c) ? c.map((b: any) => (b?.type === "text" ? b.text : "")).join("") : "";
-      txt = txt.replace(HIDDEN_TAG, "").trim(); // drop the appended <turn-context>/<voice-mode> block
-      if (txt && !txt.startsWith("<")) first = txt.replace(/\s+/g, " ").slice(0, 400);
-    }
-    // A first message a hook blocked has no user row: its text is in the block record.
-    if (!first && o.type === "system") { const txt = hookBlockedPrompt(o); if (txt) first = txt.replace(/\s+/g, " ").slice(0, 400); }
-    if (!aiTitle && o.type === "assistant" && o.message) {
-      const c = o.message.content;
-      const txt = Array.isArray(c) ? c.map((b: any) => (b?.type === "text" ? b.text : "")).join("") : (typeof c === "string" ? c : "");
-      const m = txt.match(/<title>([\s\S]*?)<\/title>/i); // the hidden title the first reply opens with
-      if (m && m[1].trim()) aiTitle = m[1].replace(/\s+/g, " ").trim().slice(0, 80);
-    }
+export function metaLine(m: Required<ConvMeta>, line: string): void {
+  const open = !m.cwd || !m.first || !m.entry;
+  if (!open && !line.includes('"summary"') && (m.aiTitle || !/<title>/i.test(line))) return;
+  let o: any; try { o = JSON.parse(line); } catch { return; }
+  if (!m.cwd && o.cwd) m.cwd = o.cwd;
+  if (!m.entry && o.type === "user" && o.entrypoint) m.entry = String(o.entrypoint);
+  if (o.type === "summary" && o.summary) { m.title = String(o.summary).slice(0, 100); }
+  if (!m.first && o.type === "user" && o.message) {
+    const c = o.message.content;
+    let txt = typeof c === "string" ? c : Array.isArray(c) ? c.map((b: any) => (b?.type === "text" ? b.text : "")).join("") : "";
+    txt = txt.replace(HIDDEN_TAG, "").trim(); // drop the appended <turn-context>/<voice-mode> block
+    if (txt && !txt.startsWith("<")) m.first = txt.replace(/\s+/g, " ").slice(0, 400);
   }
-  return { title, cwd, first, aiTitle, entry };
+  // A first message a hook blocked has no user row: its text is in the block record.
+  if (!m.first && o.type === "system") { const txt = hookBlockedPrompt(o); if (txt) m.first = txt.replace(/\s+/g, " ").slice(0, 400); }
+  if (!m.aiTitle && o.type === "assistant" && o.message) {
+    const c = o.message.content;
+    const txt = Array.isArray(c) ? c.map((b: any) => (b?.type === "text" ? b.text : "")).join("") : (typeof c === "string" ? c : "");
+    const t = txt.match(/<title>([\s\S]*?)<\/title>/i); // the hidden title the first reply opens with
+    if (t && t[1].trim()) m.aiTitle = t[1].replace(/\s+/g, " ").trim().slice(0, 80);
+  }
 }
 
 function findTranscript(ctx: AppCtx, sessionId: string): { path: string; project: string } | null {
@@ -1041,22 +1046,20 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const rows = (await listConversations(ctx)).slice(0, 200); // recent-first
     const results: { sessionId: string; title: string; cwd: string | null; mtime: number; snippet: string; count: number }[] = [];
     for (const r of rows) {
-      let text: string;
-      try { text = await Bun.file(r.path).text(); } catch { continue; }
-      if (!text.toLowerCase().includes(q)) continue; // cheap reject before per-line parse
       let count = 0, snippet = "";
-      for (const line of text.split("\n")) {
-        if (!line.trim()) continue;
-        let o: any; try { o = JSON.parse(line); } catch { continue; }
-        if (o.type !== "user" && o.type !== "assistant") continue;
+      const look = (line: string) => {
+        if (!line.toLowerCase().includes(q)) return; // cheap reject before the parse
+        let o: any; try { o = JSON.parse(line); } catch { return; }
+        if (o.type !== "user" && o.type !== "assistant") return;
         const c = o.message?.content;
         const msg = typeof c === "string" ? c : Array.isArray(c) ? c.map((b: any) => (b?.type === "text" ? b.text : "")).join(" ") : "";
-        if (!msg) continue;
+        if (!msg) return;
         const idx = msg.toLowerCase().indexOf(q);
-        if (idx < 0) continue;
+        if (idx < 0) return;
         count++;
         if (!snippet) { const s = Math.max(0, idx - 40); snippet = (s > 0 ? "…" : "") + msg.slice(s, idx + q.length + 70).replace(/\s+/g, " ").trim() + "…"; }
-      }
+      };
+      try { const tail = await readAppended(r.path, newState(), look, () => {}); if (tail) look(tail); } catch { continue; }
       if (!count) continue; // matched only in system/metadata lines
       const meta = await convMeta(r.path);
       if (ctx.historyHide.some((h) => (meta.cwd || "").startsWith(h))) continue;

@@ -16,6 +16,7 @@ import { armResume, cancelResume } from "./subscription-resume.ts";
 import { mcpServersForQuery } from "./app-mcp.ts";
 import { classifyUserRow, HIDDEN_STRIP, noticeText, RESUME_PROMPT_RE, skillLoadName, textOfContent, type RowState } from "./user-rows.ts";
 import { sessionHolders, heldMessage } from "./session-lock.ts";
+import { transcriptLines } from "./transcript-lines.ts";
 import { chatPlanEnv, recordSessionPlan, refreshExpiringPlans, isLoginPlan, loginDir, planName, planToken, planTokenStale, planTokenExpiry, readPlan, readPlans, setPlan, usablePlan, type PlanId } from "./plan.ts";
 import { makeUsageCache } from "./usage-cache.ts";
 import { loginExpiresSoon, renewLogin } from "./login-renew.ts";
@@ -1843,13 +1844,12 @@ function replayCacheRemember(path: string, size: number, mtimeMs: number, events
 
 // Image blocks keep their type and media_type, lose the base64 payload. Nested arrays (a tool result
 // holding text + image blocks) are walked one level, which is the only shape the CLI writes.
-function stripImageData(content: any, stats?: { imageBytes: number }): any {
+function stripImageData(content: any): any {
   if (!Array.isArray(content)) return content;
   let changed = false;
   const out = content.map((b: any) => {
     if (b?.type === "image" && b.source && typeof b.source.data === "string") {
       changed = true;
-      if (stats) stats.imageBytes += b.source.data.length;
       return { type: "image", source: { type: b.source.type, media_type: b.source.media_type } };
     }
     return b;
@@ -1878,9 +1878,9 @@ export async function replayTranscript(path: string): Promise<AppEvent[]> {
   let p = replayInflight.get(key);
   if (!p) {
     p = (async () => {
-      const stats = { imageBytes: 0 };
+      const stats = { chars: 0 };
       const events = await parseTranscript(path, stats);
-      return { events, kept: Math.max(0, size - stats.imageBytes) };
+      return { events, kept: stats.chars };
     })().finally(() => replayInflight.delete(key));
     replayInflight.set(key, p);
   }
@@ -1890,7 +1890,7 @@ export async function replayTranscript(path: string): Promise<AppEvent[]> {
   return out.slice();
 }
 
-async function parseTranscript(path: string, stats: { imageBytes: number } = { imageBytes: 0 }): Promise<AppEvent[]> {
+async function parseTranscript(path: string, stats: { chars: number } = { chars: 0 }): Promise<AppEvent[]> {
   const out: AppEvent[] = [];
   const askToolIds = new Set<string>(); // tool_use ids of ask_user calls -> render as ask cards, not raw tool cards
   const widgetToolIds = new Set<string>(); // tool_use ids of show_widget calls -> render as widget cards
@@ -1902,8 +1902,8 @@ async function parseTranscript(path: string, stats: { imageBytes: number } = { i
   let turnOut = 0, turnThink = 0, turnStartTs = 0, apiErrors = 0;
   const rowState: RowState = { stamped: false }; // set once a human-stamped row is seen (user-rows.ts)
   let lastModel = ""; // the model of the last real assistant message: what the selector should show for a cold conversation
-  let text: string;
-  try { text = await Bun.file(path).text(); } catch { return out; }
+  let lines: string[];
+  try { const r = await transcriptLines(path); lines = r.lines; stats.chars = r.chars; } catch { return out; }
   // The CLI does not append in time order. A batch of retried api_error records is written AFTER the
   // assistant message reporting the eventual failure, so file order replayed "API Error: 529
   // Overloaded" ABOVE the retries that led to it. Pull only those rows out and merge them back by
@@ -1912,8 +1912,7 @@ async function parseTranscript(path: string, stats: { imageBytes: number } = { i
   // 14 hours, so sorting would relocate whole turns to the top of the thread. Nothing else moves.
   const rows: any[] = [];
   const retries: { o: any; ts: number }[] = [];
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
+  for (const line of lines) {
     let o: any;
     try { o = JSON.parse(line); } catch { continue; }
     if (o.type === "system" && o.subtype === "api_error") {
@@ -1951,7 +1950,7 @@ async function parseTranscript(path: string, stats: { imageBytes: number } = { i
           for (const b of toolResults) {
             if (askToolIds.has(b.tool_use_id)) out.push({ t: "ask_done", askId: b.tool_use_id, answer: textOfContent(b.content) }); // the answer to an ask_user
             else if (widgetToolIds.has(b.tool_use_id)) out.push({ t: "widget_done", widgetId: b.tool_use_id, result: widgetResultOf(textOfContent(b.content)) });
-            else out.push({ t: "tool_result", id: b.tool_use_id, content: stripImageData(b.content, stats), isError: !!b.is_error });
+            else out.push({ t: "tool_result", id: b.tool_use_id, content: stripImageData(b.content), isError: !!b.is_error });
           }
           continue;
         }
@@ -2209,11 +2208,11 @@ export function getSubscriptionUsage(): SubscriptionUsage | null {
 // which every message carries on client and server). rewindTo = that entry; forkAt = the last main-
 // chain entry before it (null for the first message).
 export async function resolveEditPoints(path: string, uuid: string): Promise<{ rewindToUuid: string; forkAtUuid: string | null; promptText: string } | null> {
-  let text: string;
-  try { text = await Bun.file(path).text(); } catch { return null; }
+  let lines: string[];
+  try { lines = (await transcriptLines(path)).lines; } catch { return null; }
   const entries: { uuid: string; isSidechain: boolean }[] = [];
   let hit = -1, prompt = "";
-  for (const line of text.split("\n")) {
+  for (const line of lines) {
     if (!line.trim()) continue;
     let o: any;
     try { o = JSON.parse(line); } catch { continue; }
