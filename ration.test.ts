@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { Database } from "bun:sqlite";
-import { blockBudget, computeState, computeTrack, estimatedUtil, floorToGrid, lastTickMs, latestReading, measureTokensPerPct, plannedPct, type Sample } from "./ration.ts";
+import { blockBudget, computeState, computeTrack, estimatedUtil, floorToGrid, lastTickMs, latestReading, measureTokensPerPct, planEndMs, plannedPct, type Sample } from "./ration.ts";
 
 const RESET = "2026-11-30T07:00:00Z";
 const T = (iso: string) => Date.parse(iso);
@@ -59,6 +59,41 @@ test("the last block never spends a track under 110%", () => {
 });
 test("no reading: inactive, nothing spent", () => {
   expect(computeTrack(null, 0, 1000, NOW)).toMatchObject({ active: false, spent: false, util: 0, tokensPerPct: 1000 });
+});
+// #endregion
+
+// #region plan end override
+// Window start 11-23T07:00Z. END is 120 h in, so NOW (78 h) is planned 65%, against 50% by default.
+const END = "2026-11-28T07:00:00Z";
+
+test("override inside the window: 100 at the override, line scaled", () => {
+  expect(planEndMs(RESET, END)).toBe(T(END));
+  expect(plannedPct(RESET, T(END), END)).toBe(100);
+  expect(plannedPct(RESET, T("2026-11-25T19:00:00Z"), END)).toBe(50);
+  expect(plannedPct(RESET, NOW, END)).toBe(65);
+  expect(blockBudget(RESET, T("2026-11-28T06:00:00Z"), END).budget).toBe(100); // capped at the override
+});
+test("override outside the window or unreadable is ignored", () => {
+  const def = T("2026-11-29T19:00:00Z");
+  for (const bad of ["2026-11-21T07:00:00Z", "2026-11-23T07:00:00Z", "2026-11-29T20:00:00Z", "2026-12-05T07:00:00Z", "soon", "", null, undefined]) {
+    expect(planEndMs(RESET, bad)).toBe(def);
+    expect(plannedPct(RESET, NOW, bad)).toBe(50);
+  }
+});
+test("override lifts the limit: 70 is spent without it, not spent with it", () => {
+  expect(computeTrack(r(70), 0, null, NOW).spent).toBe(true);
+  expect(computeTrack(r(70), 0, null, NOW, END)).toMatchObject({ spent: false, allowance: 75.83, planned: 65, ahead: 5 });
+});
+test("next time follows the override", () => {
+  expect(computeTrack(r(77), 0, null, NOW).nextAt).toBe("2026-11-27T14:00:00.000Z");
+  expect(computeTrack(r(77), 0, null, NOW, END)).toMatchObject({ spent: true, nextAt: "2026-11-26T14:00:00.000Z" });
+});
+test("computeState: the override moves the weekly track only", () => {
+  const d = db();
+  addSample(d, NOW, 70, {}, fableScoped(70));
+  const { weekly, fable } = computeState(d, {}, NOW, { weeklyPlanEnd: END }).tracks;
+  expect(weekly).toMatchObject({ spent: false, planned: 65 });
+  expect(fable).toMatchObject({ spent: true, planned: 50 });
 });
 // #endregion
 
