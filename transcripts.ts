@@ -6,7 +6,7 @@
 // (stonkbot and sleeper both sit inside filip's ~/.claude/projects). Their transcripts must be
 // counted as those users, not as the owner, so the owner's walk excludes them.
 import { readdirSync, statSync, readFileSync, readSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 export interface CollectorConfig {
   owner: string;
@@ -88,9 +88,17 @@ export function walkJsonl(dir: string, out: string[] = []): string[] {
   return out;
 }
 
+// Usage of automated runs that write no transcript (`claude -p --no-session-persistence`): each service
+// appends one transcript-shaped line per call to <claude dir>/usage-events/<user>/<service>.jsonl.
+// The folder is outside dataDir on purpose: the chat list never sees it, and boxRouter bills the user's
+// own row, because these runs use the shared subscription token and not the box login.
+export function usageEventsDir(cfg: CollectorConfig, user: string): string {
+  return join(dirname(cfg.dataDir), "usage-events", user);
+}
+
 // Every transcript belonging to `user`: each of their project dirs walked in turn, sorted within
 // the dir, with any other tracked user's nested dir removed. Identical to the enumeration
-// collector.ts did inline before this was extracted, including the resulting file count.
+// collector.ts did inline before this was extracted, plus the user's usage-events files.
 export function userTranscripts(cfg: CollectorConfig, user: string): string[] {
   const others = trackedUsers(cfg).filter((u) => u !== user);
   const files: string[] = [];
@@ -114,6 +122,7 @@ export function userTranscripts(cfg: CollectorConfig, user: string): string[] {
 
     for (const f of walkJsonl(proj).filter((f) => !underNested(f)).sort()) files.push(f);
   }
+  files.push(...walkJsonl(usageEventsDir(cfg, user)).sort()); // a missing dir gives no files
   return files;
 }
 
