@@ -728,6 +728,12 @@ export class Conversation {
     return () => { this.subs.delete(fn); this.lastWatchedAt = Date.now(); };
   }
 
+  // True when events after `sinceSeq` have already left the log, so subscribeSince cannot give them all.
+  lostSince(sinceSeq: number): boolean {
+    const first = (this.log[0] as { _seq?: number } | undefined)?._seq;
+    return typeof first === "number" && first > sinceSeq + 1;
+  }
+
   // Register a subscriber and, if this conversation now has more than SUBS_CAP, evict the OLDEST.
   // A single client keeps one stream per conversation, so a two-figure count is always leaked
   // reconnections a proxy never told us had closed; dropping the oldest reclaims them without

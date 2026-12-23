@@ -338,8 +338,9 @@ const api = {
   // Cursor only, no events. Used to make a live-streamed conversation warmable again without paying
   // for the whole transcript.
   convMeta: (id: string) => withTimeout(fetch(`/app/api/conversation/${encodeURIComponent(id)}?meta=1`).then(J)),
-  conversation: (id: string, since?: number) =>
-    withTimeout(fetch(`/app/api/conversation/${encodeURIComponent(id)}${since && since > 0 ? `?since=${since}` : ""}`).then(J)),
+  // `store`: the answer goes into the cache with its cursor, so without the half-written reply.
+  conversation: (id: string, since?: string, store?: boolean) =>
+    withTimeout(fetch(`/app/api/conversation/${encodeURIComponent(id)}?${new URLSearchParams({ ...(since ? { since } : {}), ...(store ? { src: "sw" } : {}) })}`).then(J)),
   start: (b: { text: string; resume?: string; model?: string; cwd?: string; cid?: string; voice?: boolean }) =>
     fetch("/app/api/start", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...b, human: true, tz: clientTz() }) }).then(J),
   send: (b: { id: string; text: string; cid?: string }) =>
@@ -609,8 +610,9 @@ class ConvStore {
   compacting = false;
   compactStart = 0;
   hydrated = false;     // items loaded from cache or network at least once
-  evCount = 0;          // transcript events these items were reduced from, ie the delta cursor
-  // Live SSE events grow `items` but are NOT transcript events, so they do not advance evCount. Once
+  cur = "";             // the server's cursor for the transcript events these items were reduced from
+  replaceNext = false;  // the live tail we hold has a hole: the next reconcile takes the server's view whole
+  // Live SSE events grow `items` but are NOT transcript events, so they do not advance cur. Once
   // that has happened the cursor no longer describes what we hold, and asking for events after it would
   // re-deliver everything the stream already rendered (duplicate bubbles). evDirty marks the cursor
   // untrustworthy; it is cleared only by a full reconcile or a clean delta fold.
@@ -667,8 +669,10 @@ class ConvStore {
     if (e.t === "hb") return; // lastHb already stamped in onmessage
     if (e.t === "convs") { this.mgr.hooks?.onList(); return; }
     if (e.t === "hello") {
-      if (e.resync) {
-        // Our cursor belongs to a log this runner never had (it restarted). Drop it and reload.
+      if (e.resync || (this.epoch && e.epoch !== this.epoch)) {
+        // Our cursor belongs to a log this runner never had (it restarted; the browser's own retry says
+        // so only by the new epoch) or the log no longer reaches back to it. Drop it and reload.
+        this.replaceNext = true; this.evDirty = true;
         this.epoch = e.epoch; this.seq = -1;
         this.mgr.hooks?.onResync(this);
         return;
@@ -794,6 +798,14 @@ class ConvStore {
     }
     this.items = items; this.touch();
   }
+  // After a tail was folded in: the transcript's own copy of an open question or widget cannot unblock
+  // the turn, so the server's open ones take its place. The items then differ from the transcript.
+  openPending(asks: Parameters<ConvStore["mergeAsks"]>[0], widgets: Parameters<ConvStore["mergeWidgets"]>[0]) {
+    const ids = new Set([...asks.map((a) => a.askId), ...widgets.map((w) => w.widgetId)]);
+    this.items = this.items.filter((it) => !(it.kind === "ask" && it.answered === undefined && !ids.has(it.askId)) && !(it.kind === "widget" && !it.result && !ids.has(it.widgetId)));
+    this.mergeAsks(asks); this.mergeWidgets(widgets);
+    this.evDirty = true;
+  }
   unanswerAsk(askId: string) { this.items = this.items.map((it) => (it.kind === "ask" && it.askId === askId ? { ...it, answered: undefined } : it)); this.touch(); }
   setBusy(b: boolean) { if (this.busy === b) return; this.busy = b; this.signal(); }
   beginCompact() { this.compacting = true; this.compactStart = Date.now(); this.signal(); }
@@ -818,21 +830,21 @@ class ConvStore {
     if (d.live && d.model) this.runModel = d.model;
     if (m && m !== this.model) { this.model = m; this.signal(); }
   }
-  hydrate(items: Item[], meta: { busy?: boolean; cwd?: string | null; evCount?: number }) {
+  hydrate(items: Item[], meta: { busy?: boolean; cwd?: string | null; cur?: string }) {
     // A thinking timer that was live when the cache was written is stale now, whatever the clock
     // says: one read "Thinking 382m" the evening after a restart. Freeze every one on the way in.
     items = freezeOpen(items, true);
     this.items = items; this.cachedItems = items; this.hydrated = true;
     if (meta.busy != null) this.busy = meta.busy;
     if (meta.cwd != null) this.cwd = meta.cwd;
-    if (meta.evCount != null) { this.evCount = meta.evCount; this.evDirty = meta.evCount <= 0; }
+    if (meta.cur != null) { this.cur = meta.cur; this.evDirty = !meta.cur; }
     this.signal();
   }
   // Fold a tail of raw transcript events onto what we already have. Used for the `?since=` catch-up and
   // for the events the service worker parked while the app was closed. Appending, never replacing, so
   // it needs none of reconcile's localAhead protection — but it must still swallow the echo of a turn
   // we rendered optimistically, or the bubble would appear twice.
-  applyDelta(events: AppEvent[], evTotal: number, meta?: { busy?: boolean; cwd?: string | null }) {
+  applyDelta(events: AppEvent[], cur: string, meta?: { busy?: boolean; cwd?: string | null; partial?: boolean; epoch?: string | null; seq?: number }) {
     const cut = Date.now() - ECHO_TTL;
     this.pendingEcho = this.pendingEcho.filter((p) => p.at > cut);
     let items = this.items;
@@ -847,20 +859,27 @@ class ConvStore {
       items = applyEvent(items, e);
     }
     this.items = items;
-    this.evCount = evTotal;
-    this.evDirty = false; // items and cursor were advanced together, so it is trustworthy again
+    this.cur = cur;
+    this.evDirty = !cur || !!meta?.partial; // items and cursor were advanced together, so it is trustworthy again
+    this.adoptPosition(meta);
     this.hydrated = true;
     if (meta?.cwd !== undefined) this.cwd = meta.cwd;
     if (meta?.busy != null) this.busy = this.pendingEcho.length > 0 ? true : meta.busy;
     this.touch();
   }
+  // An answer holds everything the live log had up to `seq`: the stream resumes from there, not before.
+  private adoptPosition(m?: { epoch?: string | null; seq?: number }) {
+    if (!m?.epoch || typeof m.seq !== "number" || m.seq < 0) return;
+    if (this.epoch !== m.epoch) { this.epoch = m.epoch; this.seq = m.seq; }
+    else if (m.seq > this.seq) this.seq = m.seq;
+  }
   // Server transcript is truth for committed history. We keep our own tail when it's AHEAD of the
   // server (live tokens, or a just-sent turn not yet in the transcript) so nothing flickers away.
-  reconcile(items: Item[], meta: { busy: boolean; cwd: string | null; evCount?: number; epoch?: string | null; seq?: number; partial?: boolean }) {
+  reconcile(items: Item[], meta: { busy: boolean; cwd: string | null; cur?: string; epoch?: string | null; seq?: number; partial?: boolean }) {
     this.cwd = meta.cwd; this.hydrated = true;
     // `partial`: the snapshot also holds the running turn's half-written blocks, which are not
     // transcript events, so the cursor cannot serve a later delta fetch.
-    if (meta.evCount != null) { this.evCount = meta.evCount; this.evDirty = !!meta.partial; }
+    if (meta.cur != null) { this.cur = meta.cur; this.evDirty = !meta.cur || !!meta.partial; }
     // Expire orphaned optimistic echoes BEFORE computing localAhead below. The server emits the user
     // echo within a second of accepting a turn, so one this old is never arriving (dead turn, backend
     // restart). Left in place it pins localAhead true forever, and the client then discards the server
@@ -869,7 +888,8 @@ class ConvStore {
     // which kept the Stop button up and blocked markRead. Not conditional on meta.busy: an orphan from
     // an earlier turn would otherwise keep discarding the transcript while a later turn runs.
     { const cut = Date.now() - ECHO_TTL; this.pendingEcho = this.pendingEcho.filter((p) => p.at > cut); }
-    const localAhead = this.pendingEcho.length > 0 || (this.busy && this.items.length >= items.length);
+    const localAhead = !this.replaceNext && (this.pendingEcho.length > 0 || (this.busy && this.items.length >= items.length));
+    this.replaceNext = false;
     if (!localAhead) {
       // Carry over any turn of ours the transcript hasn't got yet (see trailingUnsent) instead of
       // replacing it away. Empty in the normal case, so this is the same wholesale replace it was.
@@ -880,10 +900,7 @@ class ConvStore {
       // read. Resuming the stream from our older cursor replayed those events on top of it: a reply
       // and its tool calls appeared twice after switching back to a running chat, and the doubled
       // rows shifted every block below them.
-      if (meta.epoch && typeof meta.seq === "number" && meta.seq >= 0) {
-        if (this.epoch !== meta.epoch) { this.epoch = meta.epoch; this.seq = meta.seq; }
-        else if (meta.seq > this.seq) this.seq = meta.seq;
-      }
+      this.adoptPosition(meta);
     }
     // Trust the server's busy on a fresh reconcile so a stale cached busy clears (otherwise a finished
     // turn keeps the Stop button up). Stay busy only while we hold an unacknowledged optimistic send.
@@ -924,10 +941,10 @@ class ConvStore {
     const prev = this.cachedItems, n = Math.min(prev.length, its.length);
     let i = 0; while (i < n && its[i] === prev[i]) i++;
     this.cachedItems = its;
-    // 0 means "no trustworthy cursor": the next reader (this app, the prewarm, or the service worker)
+    // "" means "no trustworthy cursor": the next reader (this app, the prewarm, or the service worker)
     // does one full fetch and re-establishes it, rather than folding a delta onto items that already
     // contain it.
-    void offline.saveConvItems(this.id, its, i, { busy: this.busy, cwd: this.cwd, live: this.busy, evCount: this.evDirty ? 0 : this.evCount });
+    void offline.saveConvItems(this.id, its, i, { busy: this.busy, cwd: this.cwd, live: this.busy, cur: this.evDirty ? "" : this.cur });
   }
 
   teardown() { this.disconnect(); this.flushCache(); this.subs.clear(); }
@@ -2040,16 +2057,16 @@ function App() {
           // what actually happened. Now a cached conversation is topped up by delta, which is cheap
           // enough to do for all of them on every pass.
           const cached = await offline.getConv(c.sessionId).catch(() => null);
-          const d = await api.conversation(c.sessionId, cached?.evCount || 0);
+          const d = await api.conversation(c.sessionId, cached?.cur, true);
           const events: AppEvent[] = d.events || [];
           if (d.delta === true && cached) {
             if (!events.length) continue; // already current
             const merged = events.reduce((acc: Item[], e: AppEvent) => applyEvent(acc, e), cached.items as Item[]);
             // applyEvent can grow the LAST existing bubble (a text_delta), so rewrite from there.
-            await offline.saveConvItems(c.sessionId, merged, Math.max(0, cached.items.length - 1), { busy: !!d.busy, cwd: d.cwd, live: !!d.live, evCount: d.evTotal });
+            await offline.saveConvItems(c.sessionId, merged, Math.max(0, cached.items.length - 1), { busy: !!d.busy, cwd: d.cwd, live: !!d.live, cur: d.partial ? "" : d.cur });
           } else {
             const built = events.reduce((acc: Item[], e: AppEvent) => applyEvent(acc, e), [] as Item[]);
-            await offline.saveConvItems(c.sessionId, built, 0, { busy: !!d.busy, cwd: d.cwd, live: !!d.live, evCount: d.evTotal });
+            await offline.saveConvItems(c.sessionId, built, 0, { busy: !!d.busy, cwd: d.cwd, live: !!d.live, cur: d.partial ? "" : d.cur });
           }
         } catch { /* skip this one */ }
         await new Promise((r) => setTimeout(r, 500)); // gentle on a weak link
@@ -2292,7 +2309,7 @@ function App() {
     if (!waiting && !open.length) { askSyncKey.current = key; return; } // nothing open anywhere: agreed
     if (Date.now() - askSyncAt.current < 8000) return;
     askSyncAt.current = Date.now();
-    void api.conversation(id, s.evCount).then((d: any) => {
+    void api.conversation(id, s.cur, true).then((d: any) => {
       if (activeStoreRef.current !== s) return;
       s.mergeAsks(d?.live && Array.isArray(d.pendingAsks) ? d.pendingAsks : []);
       s.mergeWidgets(d?.live && Array.isArray(d.pendingWidgets) ? d.pendingWidgets : []);
@@ -2335,12 +2352,12 @@ function App() {
     if (!s || !s.evDirty || !s.hydrated || s.id.startsWith("pending-") || s.id.startsWith("new-")) return;
     let cancelled = false;
     const t = setTimeout(() => {
-      void api.convMeta(s.id).then((d: { evTotal?: number; busy?: boolean }) => {
+      void api.convMeta(s.id).then((d: { cur?: string; busy?: boolean }) => {
         // Bail on anything that changed under us: a new turn started, the user switched away, or the
         // store picked up more live events while the request was in flight.
         if (cancelled || activeStoreRef.current !== s || s.busy || d.busy) return;
-        if (!(Number(d.evTotal) > 0)) return;
-        s.evCount = Number(d.evTotal);
+        if (!d.cur) return;
+        s.cur = d.cur;
         s.evDirty = false;
         s.flushCache(); // persist the recovered cursor so the SW can use it while we are closed
       }).catch(() => { /* offline: stays dirty and self-heals with a full fetch on next open */ });
@@ -2689,7 +2706,7 @@ function App() {
     // Instant paint: if the store isn't already hydrated in memory, fill it from the offline cache.
     if (!s.hydrated && !s.items.length) {
       const cached = await offline.getConv(id).catch(() => null);
-      if (cached && activeStoreRef.current === s) s.hydrate(cached.items, { busy: cached.busy, cwd: cached.cwd, evCount: cached.evCount });
+      if (cached && activeStoreRef.current === s) s.hydrate(cached.items, { busy: cached.busy, cwd: cached.cwd, cur: cached.cur });
     }
     // Fold anything the service worker pulled in while the app was closed. This is the payoff of the
     // background cache: the turns that landed while you were away are already on disk, so they paint
@@ -2697,7 +2714,7 @@ function App() {
     if (activeStoreRef.current === s) {
       const parked = await offline.takePendingEvents(id).catch(() => null);
       if (parked && activeStoreRef.current === s) {
-        s.applyDelta(parked.events as AppEvent[], parked.evCount);
+        s.applyDelta(parked.events as AppEvent[], parked.cur);
         s.flushCache();                          // persist the folded result before dropping the parked copy
         void offline.clearPendingEvents(id);
       }
@@ -2708,17 +2725,20 @@ function App() {
       // Every user bubble must carry its transcript id (edit and delete act on it). Bubbles from the
       // offline cache or a live stream have none, so a store holding any of those loads in full.
       const missingIds = s.items.some((x) => x.kind === "user" && !x.midTurn && !(x as { uuid?: string }).uuid);
-      const useDelta = s.evCount > 0 && !s.evDirty && !missingIds;
-      const d = await api.conversation(id, useDelta ? s.evCount : 0);
+      const useDelta = !!s.cur && !s.evDirty && !missingIds;
+      const asked = s.cur;
+      let d = await api.conversation(id, useDelta ? s.cur : undefined);
+      // Live events or another answer reached this store while the tail was on its way: folding it now would show them twice.
+      if (d.delta === true && (s.evDirty || s.cur !== asked)) d = await api.conversation(id);
       if (activeStoreRef.current !== s) return; // user switched away while we fetched
       s.adoptModel(d);
       // Delta path: the server only sent what we were missing, so fold it instead of rebuilding. Skips
       // reconcile entirely, which is safe because appending can't discard local state the way a full
       // replace can. `delta:false` (no cursor, or a cursor the server couldn't honour) falls through to
       // the original full-replace path below, so a diverged cache always self-heals.
-      if (d.delta === true && !(d.live && ((Array.isArray(d.pendingAsks) && d.pendingAsks.length) || (Array.isArray(d.pendingWidgets) && d.pendingWidgets.length)))) {
-        if ((d.events || []).length) s.applyDelta(d.events as AppEvent[], d.evTotal, { busy: !!d.busy, cwd: d.cwd || defaultCwd });
-        else s.setBusy(!!d.busy);
+      if (d.delta === true) {
+        s.applyDelta((d.events || []) as AppEvent[], d.cur, { busy: !!d.busy, cwd: d.cwd || defaultCwd, partial: !!d.partial, epoch: d.epoch, seq: d.seq });
+        if (d.live && (d.pendingAsks?.length || d.pendingWidgets?.length)) s.openPending(d.pendingAsks || [], d.pendingWidgets || []);
         if (d.live) s.connect(true);
         return;
       }
@@ -2734,7 +2754,7 @@ function App() {
         for (let i = serverItems.length - 1; i >= 0; i--) { const w = serverItems[i]; if (w.kind === "widget" && !w.result) serverItems.splice(i, 1); }
         for (const w of d.pendingWidgets) serverItems.push({ kind: "widget", widgetId: w.widgetId, plugin: w.plugin, widget: w.widget, props: w.props || {}, ...(w.title ? { title: w.title } : {}) });
       }
-      s.reconcile(serverItems, { busy: !!d.busy, cwd: d.cwd || defaultCwd, evCount: d.evTotal, epoch: d.epoch, seq: d.seq, partial: !!d.partial });
+      s.reconcile(serverItems, { busy: !!d.busy, cwd: d.cwd || defaultCwd, cur: d.cur, epoch: d.epoch, seq: d.seq, partial: !!d.partial });
       if (d.live) s.connect(true); // stream follow-up events; connect() is a no-op if already connected
     } catch {
       if (!s.items.length && activeStoreRef.current === s) s.showItems([{ kind: "assistant", text: "_This conversation isn't cached for offline viewing._" }]);
@@ -3143,7 +3163,7 @@ function App() {
         // The server has no open ask under that id. Either it is already answered (nothing to do) or
         // our id is stale, in which case answer the one the runner is really blocked on.
         try {
-          const d = await api.conversation(s.id, s.evCount);
+          const d = await api.conversation(s.id, s.cur, true);
           const open = (d.pendingAsks || [])[0];
           if (!open) return;
           if (open.askId !== id) { id = open.askId; continue; }

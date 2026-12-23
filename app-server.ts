@@ -19,6 +19,7 @@ import { addPlan, applyPlanEnv, cancelSignin, defaultName, finishSignin, isLogin
 applyPlanEnv(); // new Claude children inherit the active plan's token
 // A login plan's token is refreshed by the CLI during its usage query; poll every 5 min, then re-read the token for new children.
 setInterval(() => { void refreshLoginPlans().then(() => applyPlanEnv()).catch(() => {}); }, 5 * 60_000);
+import { cursorOf, eventsAfter } from "./chat-cursor";
 import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, onPlanChoice, startedChats, hookBlockedPrompt, onAppSession, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier } from "./app-runner";
 import { sessionHolders, heldMessage } from "./session-lock";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
@@ -452,13 +453,17 @@ function sseStream(conv: ReturnType<typeof getOrCreate>, ctx: AppCtx, req: Reque
   const sinceRaw = parseInt(url.searchParams.get("since") || "", 10);
   const epochParam = url.searchParams.get("epoch") || "";
   const sameEpoch = epochParam === conv.epoch;
-  const resync = !!epochParam && !sameEpoch;
   // Client socket id: a reconnect carrying the same one replaces its own stale subscriber (see addSub).
   const clRaw = url.searchParams.get("cl") || "";
   const clientKey = /^[A-Za-z0-9_-]{1,64}$/.test(clRaw) ? clRaw : undefined;
-  const resumeFrom = Number.isInteger(lastIdRaw) && lastIdRaw >= 0 ? lastIdRaw
+  const wanted = Number.isInteger(lastIdRaw) && lastIdRaw >= 0 ? lastIdRaw
     : sameEpoch && Number.isInteger(sinceRaw) && sinceRaw >= -1 ? sinceRaw
     : null;
+  // The log keeps its last 5000 events, tokens included. A client further behind than that would get
+  // a tail with a hole in it (2026-12-23), so it reloads like one from another epoch.
+  const gap = wanted != null && conv.lostSince(wanted);
+  const resync = (!!epochParam && !sameEpoch) || gap;
+  const resumeFrom = gap ? null : wanted;
   const stream = new ReadableStream({
     start(controller) {
       const enc2 = new TextEncoder();
@@ -472,7 +477,7 @@ function sseStream(conv: ReturnType<typeof getOrCreate>, ctx: AppCtx, req: Reque
       // time, and whether its cursor was stale. Not logged, no _seq.
       write({ t: "hello", epoch: conv.epoch, seq: conv.seq, resync });
       write(conv.statusEvent()); // current phase straight away, not whenever it next changes
-      tlog("stream-open", { conv: conv.id, cl: clientKey ?? "-", ip: req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || req.headers.get("x-real-ip") || "-", tail: fromNow ? 1 : 0, resume: resumeFrom ?? undefined, epoch: epochParam ? (sameEpoch ? "same" : "stale") : undefined, busy: conv.busy ? 1 : 0 });
+      tlog("stream-open", { conv: conv.id, cl: clientKey ?? "-", ip: req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || req.headers.get("x-real-ip") || "-", tail: fromNow ? 1 : 0, resume: resumeFrom ?? undefined, epoch: epochParam ? (sameEpoch ? "same" : "stale") : undefined, gap: gap ? 1 : undefined, busy: conv.busy ? 1 : 0 });
       // Tear this stream down. Both the abort and the lifetime paths close the controller themselves,
       // so cancel() never runs and would not log the close; log it here or the open/close counter goes
       // blind, which is the metric this whole problem was found with. `evicted` is the runner dropping
@@ -1086,35 +1091,34 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       while (i >= 0 && events[i].t !== "model") i--;
       if (i >= 0) events[i] = { t: "model", model: chosen } as AppEvent; else events.push({ t: "model", model: chosen } as AppEvent);
     }
-    // Delta fetch: `?since=N` returns only the events after the caller's cursor. The transcript is
-    // append-only, so events[0..N] are stable and folding the tail onto the caller's already-reduced
-    // items gives the same result as reducing the whole thing (it is a plain fold). Reopening a long
-    // chat then costs a few KB instead of the whole transcript, which is what makes it survive a weak
-    // link. Out-of-range or absent cursor falls back to a full send with delta:false, so a client that
-    // has diverged (or a legacy cache with no cursor) always self-heals.
+    // Delta fetch: `?since=<cursor>` returns only the events after the caller's cursor (chat-cursor.ts).
+    // Folding that tail onto the caller's already-reduced items gives the same result as reducing the
+    // whole thing. Reopening a long chat then costs a few KB instead of the whole transcript, which is
+    // what makes it survive a weak link. A cursor that does not match the start of this list (none, an
+    // old format, history cut or changed) gets a full send with delta:false.
     // `?meta=1` answers with the cursor and nothing else. A conversation the app streamed live has an
     // untrustworthy cursor (live events are not transcript events), and re-establishing it by pulling
     // the whole transcript would cost hundreds of KB on exactly the link we are trying to protect.
     // This costs about 20 bytes instead.
     if (new URL(req.url).searchParams.get("meta") === "1") {
-      return jsonRes({ sessionId: id, cwd: meta.cwd, title: meta.aiTitle || meta.title || meta.first, evTotal: events.length, live: !!live, busy: !!live?.busy, epoch: live?.epoch ?? null, seq: live?.seq ?? -1 }, ctx, req);
+      return jsonRes({ sessionId: id, cwd: meta.cwd, title: meta.aiTitle || meta.title || meta.first, cur: found ? cursorOf(events) : "", live: !!live, busy: !!live?.busy, epoch: live?.epoch ?? null, seq: live?.seq ?? -1 }, ctx, req);
     }
-    const sinceRaw = new URL(req.url).searchParams.get("since");
-    const since = sinceRaw == null ? -1 : parseInt(sinceRaw, 10);
-    const delta = Number.isInteger(since) && since >= 0 && since <= events.length;
-    // A full snapshot of a running turn also carries its half-written blocks (read after the
+    const params = new URL(req.url).searchParams;
+    const tail = found ? eventsAfter(events, params.get("since")) : null;
+    const delta = tail !== null;
+    // An answer to a page about a running turn also carries its half-written blocks (read after the
     // transcript, in the same tick as `seq`), so the client's items and stream cursor agree. A block
-    // the transcript already holds word for word is skipped. Not added to a delta: those must stay
-    // pure transcript events. `partial` tells the client its cursor is not a transcript cursor.
+    // the transcript already holds word for word is skipped. `partial` tells the client its cursor is
+    // not a transcript cursor. The service worker and the prewarm store a cursor, so they ask without it.
     let partial: AppEvent[] = [];
-    if (!delta && live?.busy) {
+    if (live?.busy && params.get("src") !== "sw") {
       const done = new Set(events.filter((e) => e.t === "text" || e.t === "thinking").slice(-20).map((e) => (e as { text: string }).text));
       partial = [...live.openBlocks().filter((e) => !done.has((e as { text: string }).text)), ...live.heldEvents()];
     }
     return jsonRes({
       sessionId: id, cwd: meta.cwd, title: meta.aiTitle || meta.title || meta.first,
-      events: delta ? events.slice(since) : partial.length ? [...events, ...partial] : events,
-      delta, evTotal: events.length, partial: partial.length > 0 || !found, // no transcript: not a transcript cursor either
+      events: [...(tail ?? events), ...partial],
+      delta, cur: found ? cursorOf(events) : "", partial: partial.length > 0 || !found, // no transcript: not a transcript cursor either
       live: !!live, busy: !!live?.busy, pendingAsks: live?.listPendingAsks() || [], pendingWidgets: live?.listPendingWidgets() || [],
       epoch: live?.epoch ?? null, seq: live?.seq ?? -1, phase: live?.phase ?? "idle", model: live?.turnModel ?? chosen ?? lastModelEvent(events),
       modelChoice: live?.model ?? chosen ?? null, plan: live?.plan ?? null,

@@ -313,24 +313,24 @@ async function warmConv(db, id) {
   const meta = await idbReq({ db, name: "conv_meta" }, "readonly", (s) => s.get(id));
   if (!meta) return false;
   const pending = await idbReq({ db, name: "conv_pending" }, "readonly", (s) => s.get(id));
-  const have = Array.isArray(pending?.events) ? pending.events : [];
+  const have = pending?.cur && Array.isArray(pending.events) ? pending.events : []; // rows without cur are from before 2026-12-23 and may lack an event
   if (have.length >= PENDING_CAP) return false;
-  const cursor = pending && pending.evCount > 0 ? pending.evCount : (Number(meta.evCount) || 0);
-  // evCount 0 means the page could not vouch for the cursor (it had streamed live events onto these
+  const cursor = (pending && pending.cur) || meta.cur || "";
+  // No cursor means the page could not vouch for the cursor (it had streamed live events onto these
   // items). Folding a delta from an untrusted cursor would double every message the stream already
   // rendered, so leave it alone: the app does one full fetch on open and re-establishes it.
-  if (!(cursor > 0)) return false;
+  if (!cursor) return false;
   let data;
   try {
-    const r = await fetch(`/app/api/conversation/${encodeURIComponent(id)}?since=${cursor}&src=sw`, { credentials: "same-origin" });
+    const r = await fetch(`/app/api/conversation/${encodeURIComponent(id)}?since=${encodeURIComponent(cursor)}&src=sw`, { credentials: "same-origin" });
     if (!r.ok) return false;
     data = await r.json();
   } catch { return false; } // offline or the session expired: cache just stays where it is
   // delta:false means the cursor was out of range and the server sent the whole transcript. We cannot
   // fold that here, so leave it: the app does a full fetch on open and self-heals.
-  if (!data || data.delta !== true || !Array.isArray(data.events) || !data.events.length) return false;
-  const events = have.concat(data.events).slice(0, PENDING_CAP);
-  await idbReq({ db, name: "conv_pending" }, "readwrite", (s) => s.put({ cid: id, events, evCount: data.evTotal, at: Date.now() }));
+  if (!data || data.delta !== true || !Array.isArray(data.events) || !data.events.length || !data.cur) return false;
+  const events = have.concat(data.events); // never cut: cur covers all of them
+  await idbReq({ db, name: "conv_pending" }, "readwrite", (s) => s.put({ cid: id, events, cur: data.cur, at: Date.now() }));
   return true;
 }
 

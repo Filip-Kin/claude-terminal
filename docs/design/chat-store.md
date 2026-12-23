@@ -1,6 +1,6 @@
 # Chat store: how the app keeps, syncs and shows chats
 
-Status: design only, 2026-12-23. Written against `fa2d7de`. Nothing here is built or deployed.
+Status: design, 2026-12-23, written against `fa2d7de`. Step 0 of section 7 is built (`chat-cursor.ts`); the store is not.
 Times in complaint quotes are UTC, as stored in the chat files. All other times are local.
 
 ## 1. Summary
@@ -9,7 +9,7 @@ Times in complaint quotes are UTC, as stored in the chat files. All other times 
 | --- | --- |
 | Why were whole files read? | The app never had a store. Every list, open, catch-up and search rebuilt its answer from the `.jsonl`. This was so from the first version (`06e4c5d`, 2026-08-26 18:43), before the device cache (`45d075f`, 23:02) and before any sync fault. |
 | Did the sync failures cause it? | Not the whole-file read itself. They made it run far more often: catch-up on a 15 s push, on every return to the app and after every turn. Each one read the whole file to answer "what is new". |
-| Is catch-up correct today? | No. The cursor is off by one since `3575b97` (2026-09-01). A device that catches up after a turn loses the next user message: 293 of 299 cases on real chats. |
+| Was catch-up correct? | No, until step 0. The cursor was off by one since `3575b97` (2026-09-01). A device that caught up after a turn lost the next user message: 293 of 299 cases on real chats. |
 | Recommendation | A SQLite store fed from the `.jsonl` files. It holds finished rows with permanent ids. One rising number marks every change. A count and a checksum let the device prove that it has everything. |
 | Cost | About 0.7 GB on disk for all 10,551 chats, search index included. First build: about 95 s with 4 low-priority readers. |
 
@@ -92,7 +92,9 @@ Nearly all sync code exists to guess which history a bubble came from.
 Both caches held only while a file did not change. A working chat changes all the time. **The origin was the
 missing store. The sync repairs multiplied its cost.**
 
-### 3.3 Faults that are in the code now
+### 3.3 Faults found in `fa2d7de`
+
+A to E are repaired by step 0. F and G are open until steps 3 and 4.
 
 Reproduced with the real server and client code on copies, `faults.ts` and `cursor*.ts` in the lab folder.
 
@@ -309,7 +311,7 @@ goes to the front. With a new parser version the rows are compared by id, so dev
 
 | Step | Change | Check before the next step | Undo |
 | --- | --- | --- | --- |
-| 0 | Repair faults A, B and D in the present code. Old device cursors get one full load. | Tests 1, 2 and 4 below | revert |
+| 0 (built 2026-12-23) | Repair faults A to E in the present code: the cursor is a count plus a fingerprint, a hole in the live log forces a reload, a tail answer moves the stream cursor. Old device cursors get one full load. | 2,190 catch-ups on real chats, 0 wrong; browser walk-through in the guest image | revert |
 | 1 | Feeder writes `chats.db`. Nobody reads it. A checker compares it with `replayTranscript` for each changed chat. | 7 days, 0 differences | switch off, delete the file |
 | 2 | List and search read the store. | Same list as from the files | switch |
 | 3 | `send` table. | Restart test with a queued message | switch back to the 2-minute memory |
@@ -381,4 +383,3 @@ Lab folder: `/media/nas/filip/chat-store-lab` (scripts and logs). The trial data
 
 1. How much a phone keeps for offline reading. Proposal: favourites and the last 30 days (226 app chats, about 116 MB). Today: at most 150 chats.
 2. A message written for a chat that a terminal is running. Proposal: keep it as "Not sent" with a Send button. Other option: send it by itself when the terminal closes. Today it is dropped.
-3. Step 0 now, before the rest. It needs one backend restart.

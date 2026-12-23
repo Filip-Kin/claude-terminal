@@ -115,10 +115,10 @@ export async function getCachedConversation(id: string): Promise<unknown | null>
 }
 
 // #region per-message conversation cache (tail-only writes)
-// evCount = how many RAW transcript events these items were reduced from. It is the delta cursor: the
+// cur = the server's cursor for the RAW transcript events these items were reduced from ("" = none): the
 // next fetch asks for events after it. Distinct from `count` (number of reduced items), because
 // applyEvent folds many events into one item (every text_delta grows the same bubble).
-export interface ConvMeta { busy?: boolean; cwd?: string | null; live?: boolean; evCount?: number }
+export interface ConvMeta { busy?: boolean; cwd?: string | null; live?: boolean; cur?: string }
 
 // Write ONLY the messages from `fromIdx` onward (the tail that changed while streaming), refresh the
 // per-conversation metadata, and drop any records past the new length (a shrink). Nothing else is
@@ -134,7 +134,7 @@ export async function saveConvItems(cid: string, items: any[], fromIdx: number, 
       const is = t.objectStore(ITEM_STORE);
       for (let i = start; i < items.length; i++) is.put({ cid, idx: i, item: items[i], size: sizeOf(items[i]), at: now });
       is.delete(IDBKeyRange.bound([cid, items.length], [cid, []])); // prune leftovers if the list shrank
-      t.objectStore(CONVMETA_STORE).put({ cid, count: items.length, busy: !!meta.busy, cwd: meta.cwd ?? null, live: !!meta.live, evCount: meta.evCount ?? 0, at: now });
+      t.objectStore(CONVMETA_STORE).put({ cid, count: items.length, busy: !!meta.busy, cwd: meta.cwd ?? null, live: !!meta.live, cur: meta.cur ?? "", at: now });
       t.oncomplete = () => resolve();
       t.onerror = () => reject(t.error);
       t.onabort = () => reject(t.error);
@@ -145,7 +145,7 @@ export async function saveConvItems(cid: string, items: any[], fromIdx: number, 
 
 // Reconstruct a conversation from its message records (ordered by idx). Falls back to the legacy
 // whole-blob cache for anything stored before the per-message store existed.
-export async function getConv(cid: string): Promise<{ items: any[]; busy: boolean; cwd: string | null; live: boolean; evCount: number } | null> {
+export async function getConv(cid: string): Promise<{ items: any[]; busy: boolean; cwd: string | null; live: boolean; cur: string } | null> {
   try {
     const db = await openDB();
     const res = await new Promise<{ items: any[]; meta: any } | null>((resolve) => {
@@ -162,22 +162,22 @@ export async function getConv(cid: string): Promise<{ items: any[]; busy: boolea
     });
     if (res) {
       tx(CONVMETA_STORE, "readwrite", (s) => s.put({ ...res.meta, at: Date.now() })).catch(() => {}); // bump LRU
-      return { items: res.items, busy: !!res.meta.busy, cwd: res.meta.cwd ?? null, live: !!res.meta.live, evCount: Number(res.meta.evCount) || 0 };
+      return { items: res.items, busy: !!res.meta.busy, cwd: res.meta.cwd ?? null, live: !!res.meta.live, cur: String(res.meta.cur || "") };
     }
     const legacy: any = await getCachedConversation(cid);
-    // Legacy blob has no cursor, so evCount 0 forces one full refetch, then it is delta from there on.
-    if (legacy && Array.isArray(legacy.items)) return { items: legacy.items, busy: !!legacy.busy, cwd: legacy.cwd ?? null, live: !!legacy.live, evCount: 0 };
+    // Legacy blob has no cursor, so an empty one forces one full refetch, then it is delta from there on.
+    if (legacy && Array.isArray(legacy.items)) return { items: legacy.items, busy: !!legacy.busy, cwd: legacy.cwd ?? null, live: !!legacy.live, cur: "" };
     return null;
   } catch { return null; }
 }
 
 // Events the service worker parked while the app was closed. Returned in arrival order; the caller
 // folds them onto the cached items and then clears them.
-export async function takePendingEvents(cid: string): Promise<{ events: any[]; evCount: number } | null> {
+export async function takePendingEvents(cid: string): Promise<{ events: any[]; cur: string } | null> {
   try {
     const rec = await tx<any>(PENDING_STORE, "readonly", (s) => s.get(cid));
-    if (!rec || !Array.isArray(rec.events) || !rec.events.length) return null;
-    return { events: rec.events, evCount: Number(rec.evCount) || 0 };
+    if (!rec || !Array.isArray(rec.events) || !rec.events.length || !rec.cur) return null; // no cur: parked before 2026-12-23, may lack its first event
+    return { events: rec.events, cur: String(rec.cur) };
   } catch { return null; }
 }
 export async function clearPendingEvents(cid: string): Promise<void> {
