@@ -8,8 +8,21 @@
 // Usage: bun run bypass-check.ts <scratch-dir>
 // Exit 0 + "BYPASS_OK <cli-version>" when Bash ran, the marker file exists and nothing was denied.
 import { query } from "@anthropic-ai/claude-agent-sdk";
-import { existsSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
+
+// persistSession: false writes no transcript, so the run's tokens go to usage-events (usageEventsDir in
+// transcripts.ts). Inline, not imported: ct-auto-update runs a copy of this file from a scratch dir.
+const USAGE_DIR = `${process.env.HOME ?? "/home/filip"}/.claude/usage-events/filip`;
+function recordUsage(result: any): void {
+  try {
+    const u = result.usage ?? {};
+    const model = Object.keys(result.modelUsage ?? {})[0] ?? "claude-haiku";
+    const usage = Object.fromEntries(["input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].map((k) => [k, u[k] ?? 0]));
+    mkdirSync(USAGE_DIR, { recursive: true });
+    appendFileSync(`${USAGE_DIR}/ct-bypass-check.jsonl`, JSON.stringify({ timestamp: new Date().toISOString(), type: "assistant", message: { model, usage } }) + "\n");
+  } catch (e) { console.error("[usage-event]", e instanceof Error ? e.message : e); }
+}
 
 const dir = process.argv[2];
 if (!dir) { console.error("usage: bypass-check.ts <scratch-dir>"); process.exit(2); }
@@ -24,7 +37,7 @@ const q = query({
 const timer = setTimeout(() => { console.error("BYPASS_FAIL timeout"); process.exit(1); }, 120_000);
 for await (const m of q as any) {
   if (m.type === "system" && m.subtype === "init") { version = m.claude_code_version; mode = m.permissionMode; }
-  if (m.type === "result") { subtype = m.subtype; denials = m.permission_denials?.length ?? 0; }
+  if (m.type === "result") { subtype = m.subtype; denials = m.permission_denials?.length ?? 0; recordUsage(m); }
 }
 clearTimeout(timer);
 const ok = mode === "bypassPermissions" && subtype === "success" && denials === 0 && existsSync(marker);
