@@ -4,6 +4,8 @@
 import "../bstats-client.js"; // first: patches EventSource/WebSocket/setInterval for battery diagnostics
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
+import { flushSync } from "react-dom";
+import { fromBottom, useTrail } from "./trail";
 import { marked } from "marked";
 import { extractMath } from "./mathrender";
 import { VoiceMode, type VoiceBridge, readAloud, stopReadAloud } from "./voice";
@@ -143,10 +145,24 @@ function longPressBind(open: (x: number, y: number, target: Element | null) => v
     onContextMenu: (e: React.MouseEvent) => { if (isImageTarget(e.target)) return; e.preventDefault(); open(e.clientX, e.clientY, e.target as Element); },
     // 600ms hold, cancelled by any real movement (a scroll or a normal tap never opens the menu). On
     // an image the hold is left to the browser so its native "save image" sheet can open.
-    onTouchStart: (e: React.TouchEvent) => { if (isImageTarget(e.target)) return; const t = e.touches[0]; sx = t?.clientX || 0; sy = t?.clientY || 0; st = e.target as Element; fired = false; clear(); timer = setTimeout(() => { timer = null; fired = true; firedAt = Date.now(); open(sx, sy, st); }, 600); },
-    onTouchMove: (e: React.TouchEvent) => { const t = e.touches[0]; if (t && (Math.abs(t.clientX - sx) > 8 || Math.abs(t.clientY - sy) > 8)) clear(); },
-    onTouchEnd: (e: React.TouchEvent) => { clear(); if (fired) e.preventDefault(); },
-    onTouchCancel: clear,
+    // Release and movement are heard on the pressed node itself: a reply streaming in replaces that node
+    // (its events then never reach React) and re-renders these handlers (a new timer), and either way the
+    // hold was never cancelled, so a scroll or a tap on streaming text opened the menu.
+    onTouchStart: (e: React.TouchEvent) => {
+      if (isImageTarget(e.target)) return;
+      const t = e.touches[0]; sx = t?.clientX || 0; sy = t?.clientY || 0; st = e.target as Element; fired = false; clear();
+      timer = setTimeout(() => { timer = null; fired = true; firedAt = Date.now(); open(sx, sy, st); }, 600);
+      const node = e.target;
+      const move = (ev: Event) => { const m = (ev as TouchEvent).touches[0]; if (m && (Math.abs(m.clientX - sx) > 8 || Math.abs(m.clientY - sy) > 8)) clear(); };
+      const end = (ev: Event) => {
+        clear(); if (fired && ev.type === "touchend" && ev.cancelable) ev.preventDefault();
+        node.removeEventListener("touchmove", move); node.removeEventListener("touchend", end); node.removeEventListener("touchcancel", end); node.removeEventListener("pointercancel", clear);
+      };
+      node.addEventListener("touchmove", move, { passive: true });
+      node.addEventListener("touchend", end);
+      node.addEventListener("touchcancel", end);
+      node.addEventListener("pointercancel", clear); // the browser took the finger over to scroll
+    },
     // Swallow the click the browser fires after a long-press so the row doesn't ALSO navigate/open.
     onClickCapture: (e: React.MouseEvent) => { if (fired || Date.now() - firedAt < 700) { e.preventDefault(); e.stopPropagation(); fired = false; } },
   };
@@ -1515,6 +1531,7 @@ function ThinkingCard({ it, isLast, busy }: { it: Extract<Item, { kind: "thinkin
   // Live: capped at 4 lines and scrolling. Done: a collapsed "Thought for Xs" row that opens.
   const [open, setOpen] = useState(false);
   const bodyRef = useRef<HTMLDivElement>(null);
+  const trail = useTrail();
   // Summarized thinking does not stream: a block sits empty, then all its text lands in one burst
   // just before the block ends. Showing that text at once meant a four-line box that appeared and
   // collapsed into the "Thought for Xs" row a moment later, before almost every tool call, so the
@@ -1530,7 +1547,7 @@ function ThinkingCard({ it, isLast, busy }: { it: Extract<Item, { kind: "thinkin
   useLayoutEffect(() => {
     const el = bodyRef.current;
     if (!el) return;
-    if (live) el.scrollTop = el.scrollHeight; // streaming: keep the newest line in view
+    if (live) trail.pin(el, 0); // streaming: keep the newest line in view
   }, [it.text, open, live]);
   useEffect(() => {
     if (!live) return; // only the live block ticks
@@ -1560,7 +1577,7 @@ function ThinkingCard({ it, isLast, busy }: { it: Extract<Item, { kind: "thinkin
       <span className="think-dots"><span></span><span></span><span></span></span>
       <span className="think-label">Thinking</span>
       {meta && <span className="think-tok">{meta}</span>}
-      {it.text && showLiveText && <div ref={bodyRef} className="think-text think-body">{it.text}</div>}
+      {it.text && showLiveText && <div ref={bodyRef} className="think-text think-body" onScroll={(e) => trail.scrolled(e.currentTarget)} {...trail.handlers}>{it.text}</div>}
     </div>
   );
 }
@@ -2021,12 +2038,20 @@ function App() {
   const taRef = useRef<HTMLTextAreaElement | null>(null);
   const cwdRef = useRef<string>("");
   const forceBottom = useRef(false); // scroll to the end after opening a conversation
-  const stickBottom = useRef(true); // follow new content only while the user is parked at the bottom
+  const trail = useTrail(); // follows new content until the user scrolls up
   const [atBottom, setAtBottom] = useState(true); // drives the "jump to latest" button while streaming
+  const syncJump = useCallback((el: HTMLElement) => setAtBottom(trail.following || fromBottom(el) <= 8), [trail]);
   // Rendered-history window. A long conversation holds thousands of blocks; mounting them all is what
   // made opening and typing slow. Render the tail, then grow the window as the user scrolls up —
   // straight from the items already in memory, so it is instant (no fetch) while staying cheap.
   const [visible, setVisible] = useState(VIS_STEP);
+  // While the user is scrolled up, blocks appended to the thread widen the window instead of sliding it, so
+  // what they are reading (or the very top) is not unmounted.
+  const [seen, setSeen] = useState<{ id: string | null; len: number }>({ id: null, len: 0 });
+  if (seen.id !== activeId || seen.len !== items.length) {
+    if (seen.id === activeId && !trail.following && items.length > seen.len) setVisible((v) => v + items.length - seen.len);
+    setSeen({ id: activeId, len: items.length });
+  }
   const growAnchor = useRef<{ height: number; top: number } | null>(null); // scroll anchor across a grow
   const highlightRef = useRef<string>(""); // when set, scroll to + flash the first message containing it
   const activeIdRef = useRef<string | null>(null); // latest activeId for stable callbacks (voice)
@@ -2152,7 +2177,7 @@ function App() {
   const doCompact = useCallback(async () => {
     const s = activeStoreRef.current;
     if (!s || s.compacting) return;
-    stickBottom.current = true; forceBottom.current = true; // pin to the bottom so the banner (then the card) is in view
+    trail.resume(); forceBottom.current = true; // pin to the bottom so the banner (then the card) is in view
     s.beginCompact(); // optimistic banner; the backend "compacting"/"compact" events keep it honest
     try { await api.compact(s.id); } catch { /* */ }
     // Safety net: if the compact events never arrive (e.g. dropped stream), clear the banner anyway.
@@ -2505,7 +2530,7 @@ function App() {
   };
   const onAppTouchEnd = () => { swipe.current = null; };
 
-  // autoscroll: jump to the end when a conversation is opened, else follow only if near bottom.
+  // autoscroll: jump to the end when a conversation is opened, else follow while the trail is on.
   // useLayoutEffect (pre-paint) so a cache->network reconcile re-pins to the bottom BEFORE the browser
   // paints — otherwise the reconcile paints near the top and this yanks it down a second time (the
   // visible "scrolls from the top again" jump when opening a cached conversation).
@@ -2519,23 +2544,21 @@ function App() {
       // (keeping the pending highlight) rather than silently falling through to the bottom.
       if (!found && visible < items.length) { setVisible(items.length); return; }
       highlightRef.current = "";
-      if (found) { (found as HTMLElement).scrollIntoView({ block: "center" }); found.classList.add("hl-flash"); const f = found; setTimeout(() => f.classList.remove("hl-flash"), 2200); }
-      else el.scrollTop = el.scrollHeight;
+      if (found) { trail.stop(); (found as HTMLElement).scrollIntoView({ block: "center" }); found.classList.add("hl-flash"); const f = found; setTimeout(() => f.classList.remove("hl-flash"), 2200); }
+      else { trail.resume(); trail.pin(el, items.length); }
       return;
     }
-    if (forceBottom.current) { forceBottom.current = false; stickBottom.current = true; setAtBottom(true); el.scrollTop = el.scrollHeight; requestAnimationFrame(() => { el.scrollTop = el.scrollHeight; }); return; }
-    // Follow new content ONLY while the user is parked at the bottom. The moment they scroll up to
-    // read, stickBottom goes false (see onThreadScroll) and we stop yanking them back down.
-    if (stickBottom.current) el.scrollTop = el.scrollHeight;
+    if (forceBottom.current) { forceBottom.current = false; trail.resume(); setAtBottom(true); trail.pin(el, items.length); requestAnimationFrame(() => trail.pin(el, items.length)); return; }
+    // The first upward input turns the trail off (app/trail.ts) and this stops moving the view.
+    trail.pin(el, items.length);
+    syncJump(el);
   }, [items, busy, compacting, visible, heldHere]);
 
-  // Track whether the user is at the bottom. Programmatic scroll-to-bottom lands here too and
-  // (correctly) re-sticks; scrolling up to read un-sticks and shows the jump-to-latest button.
+  // Every scroll: update the trail and the jump-to-latest button.
   const onThreadScroll = useCallback(() => {
     const el = scrollRef.current; if (!el) return;
-    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-    stickBottom.current = near;
-    setAtBottom((v) => (v === near ? v : near));
+    trail.scrolled(el);
+    syncJump(el);
     // Approaching the top of the mounted window: pull in the previous chunk. The data is already
     // here, so this only mounts more blocks. Record the scroll geometry first — the new blocks are
     // prepended, and without re-anchoring below the viewport would jump backwards.
@@ -2552,6 +2575,7 @@ function App() {
   const jumpToAgent = useCallback((id: string) => {
     const find = () => scrollRef.current?.querySelector(`[data-agent-id="${id}"]`) as HTMLElement | null;
     const go = (el: HTMLElement) => {
+      trail.stop();
       el.scrollIntoView({ block: "center", behavior: "smooth" });
       el.classList.add("hl-flash");
       setTimeout(() => el.classList.remove("hl-flash"), 2200);
@@ -2564,8 +2588,51 @@ function App() {
 
   const jumpToLatest = useCallback(() => {
     const el = scrollRef.current; if (!el) return;
-    stickBottom.current = true; setAtBottom(true); el.scrollTop = el.scrollHeight;
+    trail.resume(); setAtBottom(true); trail.pin(el, activeStoreRef.current?.items.length ?? 0);
   }, []);
+
+  // Home: mount the whole history, then go to its real top.
+  const jumpToTop = useCallback(() => {
+    const el = scrollRef.current; if (!el) return;
+    trail.up(el);
+    growAnchor.current = null;
+    flushSync(() => setVisible((v) => Math.max(v, activeStoreRef.current?.items.length ?? 0)));
+    el.scrollTop = 0;
+  }, []);
+
+  // Page Up / Page Down / Home / End move the thread whatever has focus. Home and End stay caret keys in a
+  // composer with text (Ctrl+Home / Ctrl+End jump there) and in every other field; a dialog keeps them all.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const el = scrollRef.current;
+      if (!el || e.defaultPrevented || e.altKey || e.metaKey) return;
+      const paging = e.key === "PageUp" || e.key === "PageDown";
+      const ends = e.key === "Home" || e.key === "End";
+      const stepping = e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === " ";
+      if (!paging && !ends && !stepping) return;
+      if (Array.from(document.querySelectorAll('[role="dialog"], .modal-scrim')).some((n) => n.getClientRects().length)) return;
+      const t = e.target instanceof HTMLElement ? e.target : null;
+      const field = t?.closest("input, textarea, select, [contenteditable]:not([contenteditable=false])");
+      if (stepping) { // the browser does these scrolls itself; only the direction matters here
+        if (field || (t !== document.body && !(t && el.contains(t)))) return;
+        if (e.key === "ArrowUp" || (e.key === " " && e.shiftKey)) trail.up(el); else trail.down(el);
+        return;
+      }
+      if (e.shiftKey || (paging && e.ctrlKey)) return; // selection, and the browser's tab switching
+      if (ends && field && (field !== taRef.current || (!e.ctrlKey && taRef.current?.value))) return;
+      e.preventDefault();
+      if (e.key === "Home") jumpToTop();
+      else if (e.key === "End") jumpToLatest();
+      else {
+        const dir = e.key === "PageUp" ? -1 : 1;
+        if (dir < 0) trail.up(el);
+        el.scrollBy({ top: dir * el.clientHeight * 0.9 });
+        if (dir > 0) trail.down(el);
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [jumpToTop, jumpToLatest]);
 
   // Keep the reading position fixed across a window grow: the blocks mounted above added height, so
   // shift scrollTop by exactly that much. Runs before paint, so the user never sees the jump.
@@ -2909,7 +2976,7 @@ function App() {
     text = transformPrompt(text); // plug-in prompt rewrites (composer.transformPrompt)
     // A held message names its own store: it sends into the chat it came from, not the one open now.
     const target = opts?.store;
-    if (!target || target === activeStoreRef.current) { stickBottom.current = true; setAtBottom(true); } // sending re-anchors to the bottom so you see your turn + the reply
+    if (!target || target === activeStoreRef.current) { trail.resume(); setAtBottom(true); } // sending re-anchors to the bottom so you see your turn + the reply
     // Ensure there's a store to send into (a brand-new chat gets a temp store, promoted to its real id
     // when the server assigns one). addOptimisticUser renders the turn + flips busy immediately.
     let s = target ?? activeStoreRef.current;
@@ -3006,7 +3073,7 @@ function App() {
     if (stillUploading) {
       let s = activeStoreRef.current;
       if (!s || s.id.startsWith("pending-")) { s = manager.ensure("new-" + Date.now().toString(36) + Math.floor(performance.now())); setActiveStore(s); activeStoreRef.current = s; }
-      stickBottom.current = true; setAtBottom(true);
+      trail.resume(); setAtBottom(true);
       const fresh = s.id.startsWith("new-");
       uploads.hold(s.id, raw, sentLive, { resume: fresh ? undefined : s.id, model: (fresh ? modelRef.current : s.model) || undefined, plan: s.plan || undefined, cwd: cwdRef.current || undefined, tz: clientTz() });
       return;
@@ -3091,7 +3158,7 @@ function App() {
     const target = ed.uuid; // the message's own id, same on client and server
     const at = s.items.findIndex((x) => (x as { uuid?: string }).uuid === target);
     if (at < 0) return "That message is no longer in this conversation.";
-    stickBottom.current = true; setAtBottom(true);
+    trail.resume(); setAtBottom(true);
     const snapshot = s.items;
     s.truncateFrom(at);               // drop the edited bubble + everything after
     const cid = newId();              // the edited message's id, used by the server and Claude Code as-is
@@ -3702,7 +3769,7 @@ function App() {
                 : `Sending ${queued} queued message${queued > 1 ? "s" : ""}…`}
           </div>
         )}
-        <div className="scroll" ref={scrollRef} onScroll={onThreadScroll}>
+        <div className="scroll" ref={scrollRef} onScroll={onThreadScroll} {...trail.handlers}>
           {items.length === 0 && !heldHere ? (
             <div className="empty">
               <h2>What can I help with?</h2>
