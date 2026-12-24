@@ -25,11 +25,14 @@ function createTrail() {
   let top = 0;       // scrollTop and scrollHeight as last seen, to tell which way the pane moved
   let height = 0;
   let count = -1;
+  // Where the bottom was at the last downward input. Text keeps arriving while the scroll is under way
+  // (WebKit and touch momentum animate it, clamped to that bottom), so arriving there is arriving at the bottom.
+  let goal = Infinity;
   let touching = false; // a finger is down: the view is the reader's
 
-  const stop = () => { stick = false; held = true; };
+  const stop = () => { stick = false; held = true; goal = Infinity; };
   const up = (el: HTMLElement) => { if (el.scrollHeight - el.clientHeight > 1) stop(); };
-  const down = (el: HTMLElement) => { held = false; if (fromBottom(el) <= 2) stick = true; };
+  const down = (el: HTMLElement) => { held = false; goal = el.scrollHeight - el.clientHeight; if (fromBottom(el) <= 2) stick = true; };
   const pinNow = (el: HTMLElement) => { el.scrollTop = el.scrollHeight; top = el.scrollTop; height = el.scrollHeight; };
 
   return {
@@ -50,8 +53,8 @@ function createTrail() {
     scrolled(el: HTMLElement) {
       const now = el.scrollTop, gap = fromBottom(el);
       // Content that shrinks makes the browser clamp scrollTop: that move ends at the bottom (gap 0).
-      if (now < top - 0.5 && gap > 1) stick = false;
-      else if (now > top + 0.5 && gap <= NEAR && !held) stick = true;
+      if (now < top - 0.5 && gap > 1) { stick = false; goal = Infinity; }
+      else if (now > top + 0.5 && (gap <= NEAR || now >= goal - NEAR) && !held) stick = true;
       top = now; height = el.scrollHeight;
     },
     handlers: {
@@ -66,7 +69,7 @@ function createTrail() {
       onTouchStart(e: TouchEvent<HTMLElement>) {
         const t = e.touches[0], node = e.target, pane = e.currentTarget;
         if (!t || touching) return;
-        touching = true; held = false; // a new gesture: its own movement decides
+        touching = true; held = false; goal = Infinity; // a new gesture: its own movement decides
         const from = { x: t.clientX, y: t.clientY };
         const read = (at: { clientX: number; clientY: number } | undefined) => {
           if (!at) return;
