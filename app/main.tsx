@@ -24,6 +24,7 @@ import { bgHandover } from "./bgfetch";
 import { pickRationTrack, type RationTrack, type RationTracks } from "./ration-pick";
 import { usageNotesLine } from "./usage-notes";
 import usageNotes from "../public/usage-notes.json";
+import { promoteStatusThoughts } from "./status-thought";
 import { initPlugins, WidgetCard, PluginToolCard, isPluginTool, cachedPluginThemes, usePluginThemes, setHostBridge, PluginPanelButtons, PluginComposerButtons, PluginSettings, PluginManager, PluginFrame, transformPrompt } from "./pluginhost";
 const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
 
@@ -224,7 +225,7 @@ type Subscription = { available: boolean; subscription: string | null; fiveHour:
 
 type Item =
   | { kind: "user"; text: string; midTurn?: boolean; uuid?: string; held?: boolean; ranOn?: { model: string; plan: string } } // held: waiting for the running answer to end, then runs on the new model or plan pick
-  | { kind: "assistant"; text: string; usage?: TurnUsage; bid?: string }
+  | { kind: "assistant"; text: string; usage?: TurnUsage; bid?: string; thought?: Extract<Item, { kind: "thinking" }> } // thought: view only, see showStatusThoughts
   | { kind: "thinking"; text: string; tokens?: number; started?: number; elapsed?: number; _peak?: number; _base?: number; bid?: string }
   | { kind: "tool"; id: string; name: string; input: unknown; result?: unknown; isError?: boolean; progress?: { tokens?: number; toolUses?: number; durationMs?: number; lastTool?: string }; done?: "completed" | "failed" | "stopped" }
   | { kind: "ask"; askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean; answered?: string }
@@ -1433,6 +1434,12 @@ function CompactionBanner({ start }: { start: number }) {
 }
 
 const DEFAULT_CTX = 200_000; // fallback window for the estimated context gauge
+// What the thread renders: a status thought (status-thought.ts) reads as a message from Claude. The
+// block it came from rides along so its thinking time and tokens still count in the turn footer.
+function showStatusThoughts(items: Item[]): Item[] {
+  return promoteStatusThoughts(items, (it) => (it.kind === "thinking" ? { kind: "assistant", text: it.text, bid: it.bid, thought: it } : it));
+}
+
 // Rough context-token estimate from the loaded transcript (~chars/4), for conversations that aren't
 // live in memory so getContextUsage() has no real number yet.
 function estimateContextTokens(items: Item[]): number {
@@ -1462,8 +1469,9 @@ function turnThinkingTotals(items: Item[], i: number): { ms: number; tokens: num
   for (let k = i - 1; k >= 0; k--) { if (items[k].kind === "user" || items[k].kind === "compact") { start = k + 1; break; } }
   let ms = 0, tokens = 0, any = false;
   for (let k = start; k <= i; k++) {
-    const it = items[k];
-    if (it.kind !== "thinking") continue;
+    const x = items[k];
+    const it = x.kind === "thinking" ? x : x.kind === "assistant" ? x.thought : undefined;
+    if (!it) continue;
     any = true;
     if (it.elapsed != null) ms += it.elapsed; else if (it.started) ms += Math.max(0, Date.now() - it.started);
     if (it.tokens) tokens += it.tokens;
@@ -1764,7 +1772,8 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
   // Turn-final assistant block? Show a Claude-Code-style footer: thinking time + the turn's REAL
   // token usage (output = what Claude generated this turn, from the SDK result message).
   const next = items[i + 1];
-  const turnFinal = !next || next.kind === "user" || next.kind === "compact";
+  // A status thought that is still the last item of a running turn has its tool call to come.
+  const turnFinal = next ? next.kind === "user" || next.kind === "compact" : !(it.thought && busy);
   const think = turnFinal ? turnThinkingTotals(items, i) : null;
   const usage = it.usage;
   const parts: string[] = [];
@@ -1823,7 +1832,7 @@ const VIS_STEP = 60;
 // MessageBlock the main thread uses. Registered rather than imported because both live in this file;
 // a second copy of applyEvent would drift the moment either changed.
 registerTranscriptRenderer({
-  fold: (events) => (events as AppEvent[]).reduce((a, e) => applyEvent(a, e), [] as Item[]),
+  fold: (events) => showStatusThoughts((events as AppEvent[]).reduce((a, e) => applyEvent(a, e), [] as Item[])),
   Block: ({ items, i, convId }) => <MessageBlock items={items as Item[]} i={i} convId={convId} onAnswer={() => {}} />,
 });
 
@@ -3492,13 +3501,14 @@ function App() {
   // it. Blocks before the window are not mounted at all; scrolling up grows it from memory.
   const sendState = activeStore?.sendState ?? null;
   const threadNodes = useMemo(() => {
+    const view = showStatusThoughts(items); // same length and indices as the store
     const ranNoteAt = ranNotes.split("\n");
     const nodes: React.ReactNode[] = [];
     // Plain tools collapse into an accordion; subagent/workflow (Task) tools stay standalone
     // (rich activity card); TodoWrite is hidden here (the pinned checklist replaces it).
     const isPlainTool = (t: Item) => t.kind === "tool" && !isAgentTool((t as Extract<Item, { kind: "tool" }>).name, (t as Extract<Item, { kind: "tool" }>).input) && !isTodoTool((t as Extract<Item, { kind: "tool" }>).name) && !isSpawnTabTool((t as Extract<Item, { kind: "tool" }>).name, (t as Extract<Item, { kind: "tool" }>).input); // a spawn call stays standalone so its tab button shows
-    let lastUserIdx = -1; for (let k = items.length - 1; k >= 0; k--) if (items[k].kind === "user") { lastUserIdx = k; break; }
-    const liveThinkIdx = busy && items[items.length - 1]?.kind === "thinking" ? items.length - 1 : -1; // the block still streaming
+    let lastUserIdx = -1; for (let k = view.length - 1; k >= 0; k--) if (view[k].kind === "user") { lastUserIdx = k; break; }
+    const liveThinkIdx = busy && view[view.length - 1]?.kind === "thinking" ? view.length - 1 : -1; // the block still streaming
     // What collapses into a "Used N tools" row: tool calls only. Thinking is not a tool and stays its
     // own row (back-to-back thoughts merge, see thinkingRun); so do task lines. The count in the
     // header is the number of rows inside it.
@@ -3506,33 +3516,33 @@ function App() {
     // A task's "started" line once a later line reports how it ended: only the outcome is shown.
     const settledTasks = new Set<number>();
     { const done = new Set<string>();
-      for (let k = items.length - 1; k >= 0; k--) { const t = items[k]; if (t.kind !== "notice" || t.noticeKind !== "task") continue;
+      for (let k = view.length - 1; k >= 0; k--) { const t = view[k]; if (t.kind !== "notice" || t.noticeKind !== "task") continue;
         const key = taskLabel(t.text); if (t.status && t.status !== "started") done.add(key); else if (done.has(key)) settledTasks.add(k); } }
-    // Only the tail is mounted. Blocks still read their neighbours out of the FULL items array, so
+    // Only the tail is mounted. Blocks still read their neighbours out of the FULL array, so
     // the role label and turn-final footer stay correct at the window edge.
-    const start = Math.max(0, items.length - visible);
-    for (let i = start; i < items.length; i++) {
-      const cur = items[i];
+    const start = Math.max(0, view.length - visible);
+    for (let i = start; i < view.length; i++) {
+      const cur = view[i];
       if (cur.kind === "tool" && isTodoTool((cur as Extract<Item, { kind: "tool" }>).name)) continue; // pinned checklist replaces the inline card
       if (cur.kind === "notice" && cur.noticeKind === "task" && settledTasks.has(i)) continue; // superseded by its finished line
       if (isWork(cur)) {
         // A run of back-to-back tool calls (a TodoWrite in the middle is hidden, not a break).
         let j = i; const run: { it: Item; i: number }[] = [];
-        while (j < items.length && (isWork(items[j]) || (items[j].kind === "tool" && isTodoTool((items[j] as Extract<Item, { kind: "tool" }>).name)))) {
-          const it = items[j];
+        while (j < view.length && (isWork(view[j]) || (view[j].kind === "tool" && isTodoTool((view[j] as Extract<Item, { kind: "tool" }>).name)))) {
+          const it = view[j];
           if (isWork(it)) run.push({ it, i: j });
           j++;
         }
-        const live = busy && j === items.length;
+        const live = busy && j === view.length;
         if (run.length >= 2) {
-          const render = (k: number) => <MessageBlock items={items} i={k} busy={busy} role={roleLabel} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={setArtifact} />;
+          const render = (k: number) => <MessageBlock items={view} i={k} busy={busy} role={roleLabel} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={setArtifact} />;
           nodes.push(<ToolGroup key={"tg" + i} entries={run} live={live} render={render} />);
           i = j - 1; continue;
         }
       }
-      const tr = thinkingRun(items, i, liveThinkIdx);
+      const tr = thinkingRun(view, i, liveThinkIdx);
       if (tr) { nodes.push(<ThinkingCard key={"th" + i} it={tr.merged} isLast={false} busy={busy} />); i = tr.end - 1; continue; }
-      nodes.push(<MessageBlock key={i} items={items} i={i} busy={busy} role={roleLabel} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={setArtifact} sendStatus={i === lastUserIdx ? sendState : null} reading={reading?.i === i ? reading.phase : undefined} note={cur.kind !== "user" ? undefined : cur.held ? heldNote : cur.ranOn ? ranNoteAt[i] : undefined} onSendNow={sendHeldNow} />);
+      nodes.push(<MessageBlock key={i} items={view} i={i} busy={busy} role={roleLabel} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={setArtifact} sendStatus={i === lastUserIdx ? sendState : null} reading={reading?.i === i ? reading.phase : undefined} note={cur.kind !== "user" ? undefined : cur.held ? heldNote : cur.ranOn ? ranNoteAt[i] : undefined} onSendNow={sendHeldNow} />);
     }
     return nodes;
   }, [items, visible, busy, activeId, sendState, reading, answerAsk, onMsgMenu, setArtifact, heldNote, ranNotes, sendHeldNow]);
