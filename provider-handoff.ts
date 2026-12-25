@@ -6,7 +6,7 @@ import { join } from "path";
 import type { AppEvent } from "./app-runner";
 
 export const HANDOFF_MAX = 400_000; // characters of copied context
-export type Copied = AppEvent & { copied: true };
+export type Copied = AppEvent & { copied: true; by?: string }; // by: who wrote a copied reply ("Claude", a provider's label)
 export type Handoff = { id: string; source: string; model: string; cwd: string; title: string; events: Copied[]; delivered: boolean; createdAt: number };
 
 let dir = "";
@@ -42,17 +42,18 @@ export function copyHandoff(from: string, to: string): void {
 
 // What a new chat shows of the old one: messages, answers and tool cards. Ids are dropped, so there is
 // nothing to edit or delete from.
-export function copiedEvents(events: AppEvent[]): Copied[] {
+export function copiedEvents(events: AppEvent[], by = "Claude"): Copied[] {
   const answered = new Set(events.flatMap((e) => (e.t === "ask_done" ? [e.askId] : [])));
   return events.flatMap((e): Copied[] => {
     if (e.t === "user") return [{ t: "user", text: e.text, copied: true }];
-    if (e.t === "text" || e.t === "tool_use" || e.t === "tool_result" || e.t === "notice" || e.t === "compact" || e.t === "ask_done") return [{ ...e, copied: true }];
+    if (e.t === "text") return [{ ...e, copied: true, by: (e as Partial<Copied>).by ?? by }]; // a copy of a copy keeps its writer
+    if (e.t === "tool_use" || e.t === "tool_result" || e.t === "notice" || e.t === "compact" || e.t === "ask_done") return [{ ...e, copied: true }];
     return e.t === "ask" && answered.has(e.askId) ? [{ ...e, copied: true }] : [];
   });
 }
 
-export function createHandoff(o: { source: string; model: string; cwd: string; title: string; events: AppEvent[] }): Handoff {
-  const h: Handoff = { ...o, id: crypto.randomUUID(), events: copiedEvents(o.events), delivered: false, createdAt: Date.now() };
+export function createHandoff({ by, ...o }: { source: string; model: string; cwd: string; title: string; events: AppEvent[]; by: string }): Handoff {
+  const h: Handoff = { ...o, id: crypto.randomUUID(), events: copiedEvents(o.events, by), delivered: false, createdAt: Date.now() };
   write(h);
   return h;
 }

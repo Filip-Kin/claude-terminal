@@ -28,6 +28,8 @@ if (!process.env.CT_HANDOFF_CHILD) {
     // an open question and ids are not copied
     expect(copiedEvents([{ t: "user", text: "a", uuid: "u1", cid: "c" }, { t: "ask", askId: "q", question: "?", options: [] }, { t: "model", model: "m" }]))
       .toEqual([{ t: "user", text: "a", copied: true }]);
+    const once = copiedEvents([{ t: "text", text: "hi" }], "Gemini");
+    expect(copiedEvents([...once, { t: "text", text: "yo" }], "Claude").map((e) => e.by)).toEqual(["Gemini", "Claude"]);
   });
 
   test("handoff routes (child process with its own HOME)", async () => {

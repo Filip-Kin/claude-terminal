@@ -1376,7 +1376,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const events = [...(earlier?.events ?? []), ...(found ? await replayTranscript(found.path) : [])];
     const meta: ConvMeta = found ? await convMeta(found.path) : { title: null, cwd: earlier!.cwd };
     const title = pickTitle(id, meta, await loadTitles(ctx.titlesFile), await loadAutoTitles(ctx.autoTitlesFile)) ?? earlier?.title ?? "Chat";
-    const h = createHandoff({ source: id, model, cwd: meta.cwd || ctx.defaultCwd, title, events });
+    const h = createHandoff({ source: id, model, cwd: meta.cwd || ctx.defaultCwd, title, events, by: providerById(chatProvider(id))?.spec.label ?? "Claude" });
     const titles = await loadTitles(ctx.titlesFile); titles[h.id] = title; await saveTitles(ctx.titlesFile);
     const choices = await loadModelChoices(modelChoicesFile);
     choices[h.id] = model;

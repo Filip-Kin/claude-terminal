@@ -253,7 +253,7 @@ type Subscription = { available: boolean; subscription: string | null; fiveHour:
 
 type Item =
   | { kind: "user"; text: string; copied?: boolean; midTurn?: boolean; uuid?: string; held?: boolean; ranOn?: { model: string; plan: string } } // held: waiting for the running answer to end, then runs on the new model or plan pick
-  | { kind: "assistant"; text: string; usage?: TurnUsage; bid?: string; thought?: Extract<Item, { kind: "thinking" }> } // thought: view only, see showStatusThoughts
+  | { kind: "assistant"; by?: string; text: string; usage?: TurnUsage; bid?: string; thought?: Extract<Item, { kind: "thinking" }> } // thought: view only, see showStatusThoughts
   | { kind: "thinking"; text: string; tokens?: number; started?: number; elapsed?: number; _peak?: number; _base?: number; bid?: string }
   | { kind: "tool"; id: string; name: string; input: unknown; result?: unknown; isError?: boolean; progress?: { tokens?: number; toolUses?: number; durationMs?: number; lastTool?: string }; done?: "completed" | "failed" | "stopped" }
   | { kind: "ask"; askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean; code?: string; approval?: boolean; answered?: string }
@@ -506,7 +506,9 @@ function applyEvent(items: Item[], e: AppEvent): Item[] {
   const out = foldEvent(items, e);
   // A message carried over from another chat (server: provider-handoff.ts) is marked: read-only.
   const last = out[out.length - 1];
-  if ((e as { copied?: boolean }).copied && out.length > items.length && last.kind === "user") out[out.length - 1] = { ...last, copied: true };
+  const { copied, by } = e as { copied?: boolean; by?: string };
+  if (copied && out.length > items.length && last.kind === "user") out[out.length - 1] = { ...last, copied: true };
+  if (by && out.length > items.length && last.kind === "assistant") out[out.length - 1] = { ...last, by }; // not this chat's provider wrote it
   return out;
 }
 function foldEvent(items: Item[], e: AppEvent): Item[] {
@@ -1898,7 +1900,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
   const tip = usage ? `output ${usage.output}${usage.thinking ? ` (thinking ${usage.thinking})` : ""} · context ${usage.context.toLocaleString()} · total ${usage.total.toLocaleString()} · $${usage.costUsd.toFixed(4)}` : undefined;
   return (
     <div className="msg bubble-assistant" {...menuBind(it.text, "assistant")}>
-      {showRole && <div className="role">{role || "Claude"}</div>}
+      {showRole && <div className="role">{it.by || role || "Claude"}</div>}
       <AssistantContent text={it.text} convId={convId} onOpenArtifact={onOpenArtifact} v={i} />
       {raPill}
       {summary && <div className="turn-think" title={tip}>{summary}</div>}
