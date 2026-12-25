@@ -15,8 +15,8 @@
 // live in any folder without node_modules. Types for authors: `import type { PluginCtx } from "<repo>/plugins"`
 // (erased at run time). Front-end types: app/plugin-api.ts.
 
-import { join, resolve } from "path";
-import { existsSync, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync, renameSync, rmSync } from "fs";
+import { basename, dirname, join, resolve } from "path";
+import { existsSync, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync, renameSync, rmSync, realpathSync } from "fs";
 import { createSdkMcpServer, tool, type McpServerConfig, type HookCallbackMatcher, type HookEvent, type HookJSONOutput, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 
@@ -67,8 +67,7 @@ export type CollectorCtx = { db: import("bun:sqlite").Database; config: Record<s
 // returns an async iterable of SDK-shaped messages (system/init with session_id, stream_event,
 // assistant, user tool_result, result), so streaming, asks, widgets and status all work unchanged.
 // Its transcript goes to options.transcriptDir/<project>/<sessionId>.jsonl in Claude Code's JSONL
-// format; the chat list, replay, search and delete read it from there. Usage collectors do not read
-// that folder, so its tokens are never billed as Claude's.
+// format; the chat list, replay, search and delete read it from there, and so do the usage collectors.
 export type ProviderQueryArgs = {
   prompt: AsyncIterable<SDKUserMessage>;
   options: {
@@ -86,8 +85,9 @@ export type ProviderQueryArgs = {
   };
 };
 // name and input as Claude Code names them ("Bash", "Write", "mcp__server__tool"); kind is the ACP
-// tool kind: read, search, fetch, think, execute, edit, delete, move or other.
-export type GateCall = { id: string; name: string; input: Record<string, unknown>; kind: string };
+// tool kind: read, search, fetch, think, execute, edit, delete, move or other. readRoots: folders of
+// the provider's own files for this chat (tool output, tool schemas), read with no card like the chat's.
+export type GateCall = { id: string; name: string; input: Record<string, unknown>; kind: string; readRoots?: string[] };
 export type ProviderQuery = AsyncIterable<unknown> & { close: () => void; interrupt?: () => Promise<void>; setModel?: (model: string) => Promise<void> };
 export type ProviderModel = { id: string; label: string };
 // Plans. The core owns the plan records, their names, the selection and each chat's choice; the
@@ -577,11 +577,26 @@ export async function runPluginCollectors(cfg: PluginConfig, repoDir: string, st
 
 // #region tool gate
 // What the app asks of a provider's tool call: plug-in hooks first, then a card for anything that can
-// change something. Claude chats get the same hooks from the SDK itself.
+// change something or reads outside the chat's folder. Claude chats get the same hooks from the SDK itself.
 const NO_APPROVAL_KINDS = new Set(["read", "search", "fetch", "think"]);
 const OWN_TOOLS = new Set(["mcp__app-ui__ask_user", "mcp__app-ui__show_widget"]);
-export const needsApproval = (call: GateCall): boolean =>
-  call.name.startsWith("mcp__") ? !OWN_TOOLS.has(call.name) : !NO_APPROVAL_KINDS.has(call.kind);
+// Symlinks followed, for a file that does not exist too.
+function realOf(path: string): string {
+  try { return realpathSync(path); } catch { return dirname(path) === path ? path : join(realOf(dirname(path)), basename(path)); }
+}
+// Whether a read or a file search reaches outside the chat's folder. Anything that is not a plain
+// path (a URL, "~", "..", which a symlink can turn into another folder) counts as outside, and so does
+// a Read that names no file.
+function readsOutside(call: GateCall, cwd: string): boolean {
+  if (call.kind !== "read" && call.kind !== "search") return false;
+  const path = call.input.file_path ?? call.input.path;
+  if (typeof path !== "string" || !path) return path !== undefined || call.name === "Read";
+  if (path.startsWith("~") || path.includes("://") || path.split("/").includes("..")) return true;
+  const real = realOf(resolve(cwd, path));
+  return ![cwd, ...(call.readRoots ?? [])].some((root) => { const r = realOf(resolve(root)); return real === r || real.startsWith(r.endsWith("/") ? r : r + "/"); });
+}
+export const needsApproval = (call: GateCall, cwd: string): boolean =>
+  call.name.startsWith("mcp__") ? !OWN_TOOLS.has(call.name) : !NO_APPROVAL_KINDS.has(call.kind) || readsOutside(call, cwd);
 
 // Claude Code's matcher rule: plain names (with |) match exactly, anything else is a regex.
 const matches = (matcher: string | undefined, name: string): boolean =>

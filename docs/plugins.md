@@ -167,7 +167,9 @@ the ACP tool kind.
 
 The core runs the plug-in `preToolUse` hooks first (a deny, a throwing `failClosed` hook or an input
 rewrite refuses), then allows `read`, `search`, `fetch`, `think` and the app's ask_user and
-show_widget. Everything else, every other MCP tool included, waits on an Allow / Deny card; an
+show_widget. A `read` or `search` whose `file_path` or `path` leads outside the chat's folder (and
+`readRoots`, the provider's own files for the chat) asks too, as does a `Read` that names no file.
+Everything else, every other MCP tool included, waits on an Allow / Deny card; an
 interrupt, a closed chat or 10 minutes without an answer (`CT_APPROVAL_TIMEOUT_MS`) is Deny.
 
 ### Plans

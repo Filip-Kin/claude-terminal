@@ -311,7 +311,9 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     if (closed || cancelled || str(u.name) === "ask_question") return false; // ask_user is the app's question tool
     await chain; // the tool card is on screen before its approval card
     const mapped = chatTool(str(u.name) || str(u.title) || "tool", obj(u.rawInput ?? u.args), serverNames);
-    const r = await o.approve({ id, ...mapped, kind: toolKind(u) });
+    // agy's own files: MCP tool schemas, its bundled skills, and this chat's saved tool output.
+    const own = join(geminiDir, "antigravity-cli");
+    const r = await o.approve({ id, ...mapped, kind: toolKind(u), readRoots: [join(own, "mcp"), join(own, "builtin"), join(own, "brain", gid)] });
     if (!r.allow) { if (r.reason) deps.log(`${mapped.name} refused: ${r.reason}`); return false; }
     if (closed || cancelled) return false;
     allowed.add(id);

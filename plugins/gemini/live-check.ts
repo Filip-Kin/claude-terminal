@@ -44,7 +44,7 @@ async function turn(text: string, resume: boolean, tools = false, refuse = false
       systemPrompt: "You are replying inside a chat UI. Keep answers short.", mcpServers: bridge.servers as never, env: { ...process.env },
       transcriptDir: join(dir, "transcripts"),
       approve: async (call) => {
-        const card = needsApproval(call), allow = !card || !refuse;
+        const card = needsApproval(call, dir), allow = !card || !refuse;
         console.log("[gate]", JSON.stringify({ name: call.name, kind: call.kind, input: call.input, card, allow }));
         return { allow };
       },

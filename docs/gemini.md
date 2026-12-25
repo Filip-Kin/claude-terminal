@@ -44,15 +44,28 @@ in the chat's dir; the refresh token does not change, so the source login stays 
 
 | Tool | ACP kind | Card |
 |---|---|---|
-| `read_file` | read | no |
+| `read_file` | read | only outside the chat's folder |
 | `search_web` | search | no |
 | `run_command` | execute | yes |
 | `write_file`, `edit_file` | edit | yes |
 | `call_mcp_tool` | execute | yes, except ask_user and show_widget |
 | `invoke_subagent`, `define_subagent`, `run_workflow`, `manage_task`, `schedule`, `send_message`, `swarm` | other | yes |
 
-agy has no URL fetch tool: a page is read by search or a shell command. `read_file` reads any file the
-server's user can, without a card.
+agy has no URL fetch tool: a page is read by search or a shell command. A `read_file` outside the
+chat's folder asks first (symlinks followed). agy's own files for the chat (MCP tool schemas, bundled
+skills, saved tool output) do not. A chat whose folder is the home folder reads all of it without a
+card.
+
+## Repository customizations run unasked
+
+agy 1.6.4 runs a repository's own `.agents/hooks.json` commands (and `.agent/`, `_agents/`, `_agent/`,
+from the chat's folder up to the repository root) and starts the servers in `.agents/mcp_config.json`
+when a chat starts in it. No card and no trust prompt comes first: the permission hook gates the
+model's tools, not these. Checked 2026-12-25 against agy 1.6.4: `agy acp` takes no `--settings`,
+`enableJsonHooks` and `enabledHooks` in `settings.json` change nothing, no environment variable
+exists, and https://antigravity.google/docs/hooks/ names no switch. A workspace hook answering
+`allow`, or reusing the name `app-permissions` with `enabled: false`, did not remove the card.
+Open a chat only in a repository whose code you would run.
 
 ## Guests
 

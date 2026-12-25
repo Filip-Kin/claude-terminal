@@ -1,7 +1,7 @@
 // The Gemini provider (plugins/gemini) against a fake agy: no Google account, no network.
 import { test, expect, beforeAll, afterAll } from "bun:test";
 import { join } from "path";
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "fs";
 import type { SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
@@ -284,13 +284,28 @@ test("a tool that runs without asking ends the turn: the permission hook is not 
 });
 
 test("which calls need a card", () => {
-  const need = (name: string, kind: string) => needsApproval({ id: "1", name, kind, input: {} });
+  const need = (name: string, kind: string) => needsApproval({ id: "1", name, kind, input: {} }, "/work");
   for (const k of ["read", "search", "fetch", "think"]) expect(need("x", k)).toBe(false);
   for (const k of ["execute", "edit", "delete", "move", "other", ""]) expect(need("x", k)).toBe(true);
   expect(need("mcp__app-ui__ask_user", "execute")).toBe(false);
   expect(need("mcp__app-ui__show_widget", "execute")).toBe(false);
   expect(need("mcp__plugin-mail__send", "execute")).toBe(true);
   expect(need("mcp__other__list", "read")).toBe(true);
+});
+
+test("a read outside the chat's folder needs a card", () => {
+  const root = tmp.dir("ct-reads-"), cwd = join(root, "work"), own = join(root, "own"), out = join(root, "secret");
+  for (const d of [cwd, join(root, "store"), out]) mkdirSync(d);
+  symlinkSync(join(root, "store"), own); // a chat's gemini dir links the saved conversations
+  writeFileSync(join(cwd, "a.txt"), "a");
+  writeFileSync(join(out, "key"), "k");
+  symlinkSync(out, join(cwd, "link"));
+  const need = (path: string | undefined, kind = "read", name = "Read") => needsApproval({ id: "1", name, kind, input: path === undefined ? {} : { file_path: path }, readRoots: [own] }, cwd);
+  for (const p of [join(cwd, "a.txt"), "a.txt", cwd, join(cwd, "not-yet"), join(own, "step.txt"), join(root, "store", "step.txt")]) expect([p, need(p)]).toEqual([p, false]);
+  for (const p of [join(out, "key"), "/etc/passwd", "~/.ssh/id", `file://${join(out, "key")}`, `${cwd}/link/key`, `${cwd}/link/../a.txt`, `${cwd}x`, "../secret/key", ""]) expect([p, need(p)]).toEqual([p, true]);
+  expect(need(undefined)).toBe(true); // a Read that names no file
+  expect(need(undefined, "read", "list_resources")).toBe(false);
+  expect(need(join(out, "key"), "search", "Grep")).toBe(true);
 });
 
 test("a page never waits on a provider's models: pending first, the list on a later load", async () => {

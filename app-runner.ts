@@ -1102,7 +1102,7 @@ export class Conversation {
       const denial = await preToolDenial(hooks, call, this.cwd);
       if (denial !== null) return { allow: false, reason: denial };
       if (this.closed) return { allow: false };
-      if (!needsApproval(call)) return { allow: true };
+      if (!needsApproval(call, this.cwd)) return { allow: true };
       const askId = `${this.id}-ask-${this.askCounter++}`;
       const meta: PendingAsk = { askId, question: call.name, code: approvalTarget(call), approval: true, options: [{ label: "Allow" }, { label: "Deny" }] };
       let timer: ReturnType<typeof setTimeout> | undefined;
