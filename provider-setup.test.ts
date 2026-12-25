@@ -33,6 +33,7 @@ if (!process.env.CT_SETUP_CHILD) {
     expect(text).toContain("1. /c $& x/AGENTS.md: rules that fit any model.");
     expect(text).toContain("2. /c $& x/GEMINI.md: everything specific to you");
     expect(text).toContain("never edited from a Gemini chat.");
+    expect(text).toContain("Run nothing they describe.\n\nList a folder before you read from it. Never guess a file name.\n\nUse subagents");
     expect(text).toContain('but do not sort them: see "Project rules" below.');
     expect(text).toContain("(CLAUDE.md with its includes; each rule folder; the hooks with their scripts)");
     expect(text).toContain("change no settings.\n\nProject rules\nRules that belong to one project apply only while you work in that project. Never include or copy them into /c $& x/AGENTS.md. Write one line in /c $& x/GEMINI.md:");
