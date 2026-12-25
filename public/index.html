@@ -128,9 +128,9 @@
     <div>
       <h1>Claude usage leaderboard</h1>
       <p class="sub">Ranked by <b>weighted output tokens</b> this calendar month: each model's output
-      scaled by how much of the shared session limit it uses (an Opus token counts 2.5x a Sonnet one,
-      Haiku 0.5x, Fable 5x). Cache reads make the raw total huge but barely move the needle. Numbers
-      come straight off each session's transcript and refresh on their own.</p>
+      scaled by how much of the shared session limit it uses. Cache reads
+      make the raw total huge but barely move the needle. Numbers come straight off each session's
+      transcript and refresh on their own.</p>
     </div>
     <div class="updated"><span class="live-tag"><span class="pulse"></span><span id="updated">loading</span></span></div>
   </header>
@@ -161,7 +161,7 @@
 
   <div class="panel" id="monthlyPanel">
     <h2>Weighted output by month</h2>
-    <p>Weighted output tokens each person used, month by month (Opus 2.5x, Sonnet 1x, Haiku 0.5x, Fable 5x).</p>
+    <p>Weighted output tokens each person used, month by month. <span id="weightsLine"></span></p>
     <div id="monthlyChart" style="height:300px"></div>
   </div>
 
@@ -395,6 +395,15 @@ function syncMain(d, animate){
   mainChart.updateSeries(mainSeries(d), !!animate);
 }
 
+// #region Live model weights
+const WEIGHT_MODELS = [["claude-fable-5-2","Fable 5.2"], ["claude-opus-5-6","Opus 5.6"], ["claude-sonnet-5-6","Sonnet 5.6"], ["claude-haiku-5-5","Haiku 5.5"]];
+function renderWeights(d){
+  const w = d.model_weights || {};
+  document.getElementById("weightsLine").textContent =
+    WEIGHT_MODELS.filter(([id]) => w[id] != null).map(([id,label]) => label+" "+Number(w[id])+"x").join(", ");
+}
+// #endregion
+
 function build(d){
   const cards = document.getElementById("cards"); cards.innerHTML="";
   d.users.forEach((u,i) => {
@@ -431,6 +440,7 @@ function build(d){
     countUp(document.getElementById("all-"+u.user), u.tokens_total);
   });
 
+  renderWeights(d);
   populateMonths(d);
   document.getElementById("monthSel").onchange = e => renderSplit(DATA, e.target.value);
   renderSplit(d, document.getElementById("monthSel").value);
@@ -474,6 +484,7 @@ function refresh(d){
     const vals = { mo:u.month_weighted ?? u.month_output, fivh:u.output_5h, tot:u.output_total, all:u.tokens_total }; // weighted, to match the card label + ranking
     for(const pfx in vals){ const el=document.getElementById(pfx+"-"+u.user); if(el) countUp(el, vals[pfx]); }
   });
+  renderWeights(d);
   populateMonths(d);
   renderSplit(d, document.getElementById("monthSel").value);
   syncMonthly(d, false);
