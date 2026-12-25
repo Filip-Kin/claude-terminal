@@ -1095,7 +1095,7 @@ export class Conversation {
   // between turns.
   async setEffort(effort: EffortLevel | undefined) {
     this.effort = effort;
-    if (!this.id.startsWith("new-")) effortChoiceHook?.(this.id, effort);
+    if (!this.provider && !this.id.startsWith("new-")) effortChoiceHook?.(this.id, effort);
     await this.applyEffort();
   }
   // applyFlagSettings changes the level of the running process, so no restart (which would end its
