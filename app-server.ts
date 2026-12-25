@@ -16,7 +16,7 @@ import { wrappedApi } from "./wrapped";
 import { HIDDEN_STRIP } from "./user-rows";
 import { createHandoff, deleteHandoff, listHandoffs, readHandoff, setHandoffDir } from "./provider-handoff";
 import { readRation, rationLine } from "./ration";
-import { cachedLimits, dropLimits, providerRationRefusal, startProviderRation } from "./provider-ration";
+import { bypassUntil, cachedLimits, canBypass, dropLimits, providerRationRefusal, startBypass, startProviderRation } from "./provider-ration";
 import { addPlan, applyPlanEnv, cancelSignin, defaultName, drawsOnRation, finishProviderSignin, finishSignin, isLoginPlan, pendingProviderSignin, planHome, providerSigninState, planName, plansOf, readPlan, removePlan, renamePlan, setPlan, signinMode, startProviderSignin, startSignin, usablePlan, usableProviderPlan, validateToken } from "./plan";
 
 applyPlanEnv(); // new Claude children inherit the active plan's token
@@ -134,6 +134,8 @@ function noPlan(provider: string, choice: string | undefined): string | null {
 // The ration line for a message on another provider's shared plan, or null.
 const providerRefusal = (provider: string, model: string, choice: string | undefined): string | null =>
   provider !== "claude" && chatPlan(provider, choice) === "shared" ? providerRationRefusal(provider, model) : null;
+// The 429 body of a provider's ration refusal. `bypass`: this server may switch the ration off.
+const rationBody = (provider: string, model: string, error: string) => ({ error, code: "ration", provider, model, bypass: canBypass() });
 // A provider's plans as the client lists them. Shared is listed only when the provider's own login exists.
 function providerPlanBody(p: LoadedProvider) {
   const id = p.spec.id, shared = sharedPlan(p), error = p.spec.plans!.problem?.();
@@ -148,10 +150,12 @@ function providerPlanBody(p: LoadedProvider) {
 function providerUsage(p: LoadedProvider, asked: string | null, model: string) {
   const id = p.spec.id, plan = chatPlan(id, asked || undefined);
   const name = plan === "shared" ? "Shared" : planName(plan) ?? "Plan";
-  if (!p.spec.plans?.limits) return { plan, name, error: "Plan limits unavailable" };
+  const until = plan === "shared" ? bypassUntil(id) : null;
+  const head = { plan, name, ...(until ? { bypassedUntil: until } : {}) };
+  if (!p.spec.plans?.limits) return { ...head, error: "Plan limits unavailable" };
   const { value } = cachedLimits(p, plan, planHome(plan), model);
-  if (value === undefined) return { plan, name, pending: true };
-  return value ? { plan, name, ...value } : { plan, name, error: "Plan limits unavailable" };
+  if (value === undefined) return { ...head, pending: true };
+  return value ? { ...head, ...value } : { ...head, error: "Plan limits unavailable" };
 }
 startProviderRation();
 // #endregion
@@ -712,6 +716,18 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     if (!err) { dropPlanUsage(planRoute[1]); dropLimits(planRoute[1]); }
     return err ? planErr(err) : jsonRes(planBody(), ctx, req);
   }
+  // Owner only: the provider's shared-plan ration off until the next block (provider-ration.ts).
+  if (req.method === "POST" && path === "/app/api/ration/bypass") {
+    let b: { provider?: unknown; model?: unknown } = {}; try { b = (await req.json()) as typeof b; } catch {}
+    if (!canBypass()) return jsonRes({ error: "Bypass: owner only" }, ctx, req, 403);
+    const p = providerById(String(b.provider ?? ""));
+    if (!p) return jsonRes({ error: "Unknown provider" }, ctx, req, 400);
+    let until: string | null;
+    try { until = startBypass(p.spec.id, typeof b.model === "string" && b.model ? b.model : undefined); }
+    catch (e) { console.error("[ration] bypass not saved:", e); return jsonRes({ error: "Bypass not saved" }, ctx, req, 500); }
+    tlog("accept", { route: "ration-bypass", provider: p.spec.id, until: until ?? "not-spent" });
+    return jsonRes({ ok: true, until }, ctx, req);
+  }
   if (path === "/app/api/setup" && req.method === "GET") {
     const asked = new URL(req.url).searchParams.get("provider");
     const list = providerList().filter((p) => !asked || p.spec.id === asked);
@@ -726,7 +742,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const id = p.spec.id, model = await setupModelOf(p);
     if (!model) return jsonRes({ error: `No ${p.spec.label} model` }, ctx, req, 409);
     const refusal = providerRefusal(id, model.id, undefined);
-    if (refusal) return jsonRes({ error: refusal }, ctx, req, 429);
+    if (refusal) return jsonRes(rationBody(id, model.id, refusal), ctx, req, 429);
     const connect = noPlan(id, undefined);
     if (connect) return jsonRes({ error: connect, code: "plan", provider: id }, ctx, req, 409);
     loadAppSessions(ctx); // lists the chat
@@ -1326,8 +1342,9 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     // hook, a provider's CLI has none.
     const other = existing?.providerId() ?? (resume ? providerForSession(resume)?.spec.id : providerForModel(model)?.spec.id);
     if (other) {
-      const refusal = providerRefusal(other, existing?.model ?? model ?? (resume ? modelChoices?.[resume] : undefined) ?? "", existing?.planChoice ?? (typeof b.plan === "string" ? b.plan : resume ? planChoices[resume] : undefined));
-      if (refusal) return jsonRes({ error: refusal }, ctx, req, 429);
+      const asks = existing?.model ?? model ?? (resume ? modelChoices?.[resume] : undefined) ?? "";
+      const refusal = providerRefusal(other, asks, existing?.planChoice ?? (typeof b.plan === "string" ? b.plan : resume ? planChoices[resume] : undefined));
+      if (refusal) return jsonRes(rationBody(other, asks, refusal), ctx, req, 429);
       const connect = noPlan(other, existing?.planChoice ?? (typeof b.plan === "string" ? b.plan : resume ? planChoices[resume] : undefined));
       if (connect) return jsonRes({ error: connect, code: "plan", provider: other }, ctx, req, 409);
     }
@@ -1354,7 +1371,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     // A connected plan never draws on a shared ration. Shared Claude: the weekly track, and the Fable
     // track for a Fable model. Another provider's shared plan: its own weekly window (provider-ration.ts).
     const refusal = providerRefusal(conv.providerId(), conv.model ?? "", conv.planChoice);
-    if (refusal) return jsonRes({ error: refusal }, ctx, req, 429);
+    if (refusal) return jsonRes(rationBody(conv.providerId(), conv.model ?? "", refusal), ctx, req, 429);
     const connect = noPlan(conv.providerId(), conv.planChoice);
     if (connect) return jsonRes({ error: connect, code: "plan", provider: conv.providerId() }, ctx, req, 409);
     const tracks = drawsOnRation(conv.providerId(), conv.planChoice) ? readRation()?.tracks : null;

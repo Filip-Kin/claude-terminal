@@ -248,6 +248,7 @@ type Item =
   | { kind: "widget"; widgetId: string; plugin: string; widget: string; props: Record<string, unknown>; title?: string; result?: { data: unknown } | { cancelled: true } }
   | { kind: "notice"; noticeKind: "task" | "peer" | "info" | "skill" | "error"; text: string; from?: string; status?: string }
   | { kind: "reauth"; plan: string; name: string; provider?: string } // sign-in card for a plan whose token died
+  | { kind: "ration"; text: string; provider: string; model: string; body: SendBody } // a message the ration refused: the owner's Bypass card
   | { kind: "compact"; savedTokens?: number; durationMs?: number; pctBefore?: number; pctAfter?: number };
 // #endregion
 
@@ -281,6 +282,12 @@ function prettyModel(id: string): string {
 
 // #region api
 const J = (r: Response) => r.json();
+// What a send carries, kept with a refused message so a bypass can send it again.
+type SendBody = { text: string; resume?: string; model?: string; effort?: string; plan?: string; cwd?: string; cid?: string; voice?: boolean };
+// A provider's ration refusal; `bypass`: this server lets the person switch it off.
+type Refusal = { error?: unknown; code?: string; provider?: string; model?: string; bypass?: boolean };
+// The App sends a refused message again (the card sits far below it).
+let resendRefused: ((it: Extract<Item, { kind: "ration" }>) => void) | null = null;
 // Reject a request that hasn't resolved within `ms`. A hung POST on a weak link never rejects on its
 // own, so without this a send would sit "sending" forever and never fall back to the offline queue.
 function withTimeout<T>(p: Promise<T>, ms = 12000): Promise<T> {
@@ -390,6 +397,8 @@ const api = {
   setModel: (b: { id: string; model?: string; effort?: string }) =>
     fetch("/app/api/model", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) }).then(J),
   interrupt: (id: string) => fetch("/app/api/interrupt", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id }) }),
+  rationBypass: (b: { provider: string; model?: string }): Promise<{ ok?: boolean; error?: string }> =>
+    withTimeout(fetch("/app/api/ration/bypass", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) }).then(J)),
   reads: () => withTimeout(fetch("/app/api/reads").then(J)),
   pushReads: (reads: Record<string, number>) =>
     fetch("/app/api/reads", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ reads }) }).then(J),
@@ -815,6 +824,14 @@ class ConvStore {
   // must appear under the edited bubble, not above it.
   // The server refused the turn (e.g. the session runs in a terminal tab): show its one line under the bubble.
   sendRefused(message: string) { this.pendingEcho = []; this.busy = false; this.sendState = null; this.items = [...freezeOpen(this.items), { kind: "assistant", text: "\n\n_" + message + "_" }]; this.touch(); }
+  // A refusal the owner can bypass keeps the message's body for the second send.
+  refused(r: Refusal, body: SendBody) {
+    this.sendRefused(String(r.error));
+    if (r.code !== "ration" || !r.bypass || !r.provider) return;
+    this.items = [...this.items.slice(0, -1), { kind: "ration", text: String(r.error), provider: r.provider, model: r.model ?? "", body }]; this.touch();
+  }
+  // The refused message goes out again: its bubble is already there.
+  retrySend(it: Item, text: string, cid?: string) { this.items = this.items.filter((x) => x !== it); this.pendingEcho.push({ cid, text, at: Date.now() }); this.busy = true; this.setSendState("sending"); this.touch(); }
   addOptimisticUser(text: string, cid?: string) { this.pendingEcho.push({ cid, text, at: Date.now() }); this.items = applyEvent(this.items, { t: "user", text, ...(cid ? { uuid: cid } : {}), ...(this.busy ? { midTurn: true } : {}) }); this.busy = true; this.setSendState("sending"); this.touch(); }
   // Edit-and-rerun: drop the edited user bubble + everything after it (the forked turn streams in
   // below), and restore the pre-edit view if the server rejects the edit.
@@ -1242,6 +1259,30 @@ function ReauthCard({ name, provider }: { name: string; provider?: string }) {
 }
 // #endregion
 
+// #region ration card (a provider message the ration refused, on the owner's server)
+function RationCard({ it }: { it: Extract<Item, { kind: "ration" }> }) {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const bypass = async () => {
+    setBusy(true); setErr(null);
+    try {
+      const r = await api.rationBypass({ provider: it.provider, model: it.model });
+      if (r.error) setErr(r.error); else resendRefused?.(it);
+    } catch (e) { console.error("[ration] bypass", e); setErr("Bypass failed"); }
+    setBusy(false);
+  };
+  return (
+    <div className="notice notice-error">
+      <span className="notice-ic">!</span>
+      <span className="notice-text">
+        {it.text} <button className="settings-select" disabled={busy} onClick={() => void bypass()}>Bypass</button>
+        {err ? ` · ${err}` : ""}
+      </span>
+    </div>
+  );
+}
+// #endregion
+
 // #region plan (the person's plans and the connect-your-plan sign-in, state from /app/api/plan)
 type PlanEntry = { id: string; label: string; login?: boolean };
 type ProviderPlanInfo = { id: string; label: string; plans: PlanEntry[]; plan: string; signin?: boolean; error?: string };
@@ -1465,13 +1506,13 @@ function RationTrackBar({ track, name, own }: { track: RationTrack; name: string
   );
 }
 
-type PlanUsage = { name?: string; fiveHour?: { utilization: number | null; resetsAt: string | null } | null; sevenDay?: { utilization: number | null; resetsAt: string | null } | null; error?: string; pending?: boolean };
+type PlanUsage = { bypassedUntil?: string; name?: string; fiveHour?: { utilization: number | null; resetsAt: string | null } | null; sevenDay?: { utilization: number | null; resetsAt: string | null } | null; error?: string; pending?: boolean };
 const hhmm = (iso: string | null | undefined): string | null => {
   const t = iso ? Date.parse(iso) : NaN;
   return isNaN(t) ? null : new Intl.DateTimeFormat("en-GB", { timeZone: "America/Detroit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(t);
 };
 /** A plan's limit windows, polled; a provider plan's also depend on the model. Null plan: nothing to ask. */
-function usePlanUsage(plan: string | null, provider?: string, model?: string): PlanUsage | null {
+function usePlanUsage(plan: string | null, provider?: string, model?: string, asked = 0): PlanUsage | null { // asked: a change asks again at once
   const [u, setU] = useState<PlanUsage | null>(null);
   useEffect(() => {
     setU(null);
@@ -1485,7 +1526,7 @@ function usePlanUsage(plan: string | null, provider?: string, model?: string): P
     });
     void pull();
     return () => { live = false; clearTimeout(timer); };
-  }, [plan, provider, model]);
+  }, [plan, provider, model, asked]);
   return u;
 }
 
@@ -1500,6 +1541,7 @@ function PlanLimitsBar({ name, u }: { name: string; u: PlanUsage | null }) {
       <div className={"ration-bar own" + (u?.error ? " spent" : "")} role="status" aria-label={name}>
         <span className="ration-label">{label}</span>
       </div>
+      {u?.bypassedUntil && <div className="ration-bar own" role="status"><span className="ration-label">Ration bypassed until {hhmm(u.bypassedUntil)}</span></div>}
     </div>
   );
 }
@@ -1928,6 +1970,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
     return <ToolCard it={it} />;
   }
   if (it.kind === "reauth") return <ReauthCard name={it.name} provider={it.provider} />;
+  if (it.kind === "ration") return <RationCard it={it} />;
   if (it.kind === "notice") {
     if (it.noticeKind === "skill") {
       return (
@@ -2071,6 +2114,7 @@ function App() {
   // prompt running the selection is what the next message uses, so nothing is pending.
   const modelPending = busy && isRealConv && !!activeStore!.runModel && canonicalModelId(activeStore!.runModel!, [...models, ...moreModels]) !== model;
   const effortPending = busy && isRealConv && claudeEffort != null && activeStore!.runEffort != null && activeStore!.runEffort !== claudeEffort;
+  const [rationAsked, setRationAsked] = useState(0); // a bypass just started: the plan bar asks again
   // The plans of the selected model's provider.
   const providerPlans = modelProvider ? planInfo?.providers?.find((p) => p.id === modelProvider) : undefined;
   const planList: PlanEntry[] = modelProvider ? providerPlans?.plans ?? [] : planInfo?.plans ?? [];
@@ -2082,8 +2126,9 @@ function App() {
   // A provider chat always shows its plan's limits; a Claude chat only on a connected plan (shared has the ration bars).
   const ownPlanLabel = !modelProvider && activePlan === "shared" ? null : planList.find((p) => p.id === activePlan)?.label ?? (activePlan === "shared" ? "Shared" : "Plan");
   const noPlan = !!modelProvider && !!providerPlans && !providerPlans.plans.length; // nothing connected: no limits to show
-  const planUsage = usePlanUsage(ownPlanLabel === null || noPlan ? null : activePlan, modelProvider, modelProvider ? model : undefined);
+  const planUsage = usePlanUsage(ownPlanLabel === null || noPlan ? null : activePlan, modelProvider, modelProvider ? model : undefined, rationAsked);
   const [modelError, setModelError] = useState<string | null>(null); // the server refused a model pick
+  const [rationRetry, setRationRetry] = useState<{ line: string; provider: string; model: string; run: () => void } | null>(null); // the Bypass button on that line
   const [input, setInput] = useState<string>(() => { try { return loadDraft(new URLSearchParams(location.search).get("c")); } catch { return ""; } });
   const editChipsRef = useRef(false); // the composer chips came from an edited turn (cleared on chat switch)
   const [attachments, setAttachments] = useState<string[]>([]); // upload ids (see uploads.ts)
@@ -2970,7 +3015,7 @@ function App() {
         const cid = newId();
         s.addOptimisticUser(text, cid); // now renders below the compaction divider (card already applied)
         const body = { text, cid, resume: s.id.startsWith("new-") ? undefined : s.id, model: (s.id.startsWith("new-") ? modelRef.current : s.model) || undefined, effort: (s.id.startsWith("new-") ? effortRef.current : s.effort) || undefined, cwd: cwdRef.current || undefined };
-        try { if (s.connected) await api.send({ id: s.id, text, cid }); else { const r = await api.start(body); if (r?.id) { manager.rebind(s, r.id); s.connect(false); } else if (r?.error) s.sendRefused(String(r.error)); } }
+        try { if (s.connected) { const r = await api.send({ id: s.id, text, cid }); if (r?.code === "ration") s.refused(r, body); } else { const r = await api.start(body); if (r?.id) { manager.rebind(s, r.id); s.connect(false); } else if (r?.error) s.refused(r, body); } }
         catch { await offline.enqueueSend(body); void refreshQueue(); }
       }
     })();
@@ -3137,7 +3182,7 @@ function App() {
         const r = await api.start(it.body);
         if (it.qid != null) await offline.removeQueued(it.qid);
         if (r?.id) { lastId = r.id; settleQueued(it.body, r.id); }
-        else if (r?.error) ((it.body.resume ? manager.get(it.body.resume) : null) || manager.findQueuedNewChat(it.body.text))?.sendRefused(String(r.error));
+        else if (r?.error) ((it.body.resume ? manager.get(it.body.resume) : null) || manager.findQueuedNewChat(it.body.text))?.refused(r, it.body);
       } catch { break; } // dropped offline again — leave the rest queued
     }
     await refreshQueue();
@@ -3242,7 +3287,11 @@ function App() {
     try {
       // withTimeout so a hung request on a weak link fails fast into the queue instead of sitting
       // "sending" forever. A redelivery is deduped by cid, so the timeout can't double-send.
-      if (s!.connected && !s!.id.startsWith("new-")) { await withTimeout(api.send({ id: s!.id, text, cid })); if (s!.sendState === "sending") s!.setSendState("delivered"); return s!.id; }
+      if (s!.connected && !s!.id.startsWith("new-")) {
+        const sent = await withTimeout(api.send({ id: s!.id, text, cid }));
+        if (sent?.code === "ration") { s!.refused(sent, body); return null; }
+        if (s!.sendState === "sending") s!.setSendState("delivered"); return s!.id;
+      }
       const r = await withTimeout(api.start(body));
       if (r?.id) {
         // The chat exists from this answer on: its address and its sidebar row do not wait for the process to start.
@@ -3252,7 +3301,7 @@ function App() {
         s!.connect(false); if (s!.sendState === "sending") s!.setSendState("delivered"); return r.id;
       }
       if (r?.code === "plan") openConnect(r.provider);
-      if (r?.error) s!.sendRefused(String(r.error)); else s!.setBusy(false);
+      if (r?.error) s!.refused(r, body); else s!.setBusy(false);
       return null;
     } catch { await queue(); return null; } // network died / timed out mid-send -> queue for reconnect
   }, []);
@@ -3592,13 +3641,13 @@ function App() {
   // The setup dialog; pick: the model that was picked, chosen once the dialog is answered.
   const [setup, setSetup] = useState<{ row: SetupRow; pick?: string; sending?: boolean } | null>(null);
   const closeSetup = useCallback(() => setSetup(null), []);
-  const answerSetup = async (answer: "skip" | "start") => {
-    const x = setup;
+  const answerSetup = async (answer: "skip" | "start", x = setup) => {
     if (!x || x.sending) return;
     setSetup({ ...x, sending: true });
     try {
       const r = await api.setupAnswer({ provider: x.row.id, answer });
       if (r?.code === "plan") { setSetup(null); openConnect(x.row.id); return; }
+      if (r?.code === "ration" && r.bypass) setRationRetry({ line: r.error, provider: r.provider, model: r.model, run: () => void answerSetup(answer, x) });
       if (r?.error) throw new Error(r.error);
       flushSync(() => setSetup(null)); // the dialog leaves the history before the chat takes the address
       await backSettled();
@@ -3697,6 +3746,33 @@ function App() {
   // Drop every chip in the composer (aborting uploads still running).
   const clearChips = () => { uploads.removeAll(attachmentsRef.current); setAttachments([]); };
   // What plug-ins may drive (pluginhost.tsx Host): read through a ref so the bridge is set once.
+  // After a bypass: the refused message again, same body and id, so it is not typed or posted twice.
+  useEffect(() => {
+    resendRefused = (it) => {
+      const s = activeStoreRef.current;
+      if (!s || !s.items.includes(it)) return;
+      const { body } = it;
+      setRationAsked((n) => n + 1);
+      s.retrySend(it, body.text, body.cid);
+      void (async () => {
+        try {
+          const real = !s.id.startsWith("new-") && !s.id.startsWith("pending-");
+          if (s.connected && real) {
+            const r = await withTimeout(api.send({ id: s.id, text: body.text, cid: body.cid }));
+            if (r?.error) s.refused(r, body); else if (s.sendState === "sending") s.setSendState("delivered");
+            return;
+          }
+          const r = await withTimeout(api.start(body));
+          if (!r?.id) { s.refused(r ?? { error: "Not sent" }, body); return; }
+          manager.rebind(s, r.id);
+          if (s === activeStoreRef.current) { activeIdRef.current = r.id; history.replaceState(null, "", `/app?c=${r.id}`); }
+          refreshConvs();
+          s.connect(false); if (s.sendState === "sending") s.setSendState("delivered");
+        } catch (e) { console.error("[ration] resend", e); s.refused({ error: "Not sent" }, body); }
+      })();
+    };
+    return () => { resendRefused = null; };
+  }, [refreshConvs]);
   const bridgeRef = useRef({ addFiles, submitText, setInput, items });
   bridgeRef.current = { addFiles, submitText, setInput, items };
   // A held message fires into the conversation it was sent from, whichever one is open now.
@@ -4174,6 +4250,12 @@ function App() {
           {modelError && (
             <div className="edit-banner error" role="alert">
               <span>{modelError}</span>
+              {rationRetry?.line === modelError && <button className="settings-select" onClick={() => {
+                const retry = rationRetry;
+                setRationRetry(null); setModelError(null);
+                void api.rationBypass({ provider: retry.provider, model: retry.model }).then((r) => { if (r.error) setModelError(r.error); else { setRationAsked((n) => n + 1); retry.run(); } })
+                  .catch((e) => { console.error("[ration] bypass", e); setModelError("Bypass failed"); });
+              }}>Bypass</button>}
               <button onClick={() => setModelError(null)} aria-label="Dismiss">×</button>
             </div>
           )}

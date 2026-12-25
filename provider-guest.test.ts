@@ -35,6 +35,10 @@ if (!process.env.CT_GUEST_CHILD) {
       return { status: res.status, body: (await res.json()) as any };
     };
     expect(sharedPlan(providerById("gemini")!)).toBe(false);
+    // no ration bypass in a guest container, even with a bypass file in reach
+    writeFileSync(join(HOME, "provider-gemini-bypass.json"), JSON.stringify({ until: new Date(Date.now() + 3_600_000).toISOString() }));
+    expect(await call("POST", "/app/api/ration/bypass", { provider: "gemini" })).toEqual({ status: 403, body: { error: "Bypass: owner only" } });
+    expect((await import("./provider-ration")).bypassUntil("gemini")).toBeNull();
     const gemini = async () => (await call("GET", "/app/api/plan")).body.providers.find((p: any) => p.id === "gemini");
     expect(await gemini()).toMatchObject({ plans: [] });
     expect((await gemini()).error).toBeUndefined();

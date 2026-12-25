@@ -158,6 +158,17 @@ export default function (ctx) {
     expect(await call("POST", "/app/api/send", { id: conv.id, text: "over", cid: "r1" })).toMatchObject({ status: 429, body: { error: expect.stringContaining("Ration spent") } });
     // a new chat's first message is refused the same way (a provider CLI has no prompt hook)
     expect(await call("POST", "/app/api/start", { model: "gemini-fake-pro", plan: "shared", text: "over", cid: "r0" })).toMatchObject({ status: 429, body: { error: expect.stringContaining("Ration spent") } });
+    // the owner's bypass lets the refused send and start through, under the same ids, until it ends
+    expect((await call("POST", "/app/api/send", { id: conv.id, text: "over", cid: "r1" })).body).toMatchObject({ code: "ration", provider: "gemini", model: "gemini-fake-pro", bypass: true });
+    const bypass = (await call("POST", "/app/api/ration/bypass", { provider: "gemini", model: "gemini-fake-pro" })).body;
+    expect(Date.parse(bypass.until)).toBeGreaterThan(Date.now());
+    expect((await call("GET", "/app/api/plan/usage?plan=shared&provider=gemini&model=gemini-fake-pro")).body.bypassedUntil).toBe(bypass.until);
+    expect((await call("POST", "/app/api/send", { id: conv.id, text: "over", cid: "r1" })).status).toBe(200);
+    const first = await call("POST", "/app/api/start", { model: "gemini-fake-pro", plan: "shared", text: "over", cid: "r0" });
+    expect(first.status).toBe(200);
+    runner.discard(first.body.id);
+    writeFileSync(join(HOME, "provider-gemini-bypass.json"), JSON.stringify({ until: new Date(Date.now() - 1000).toISOString() }));
+    expect((await call("POST", "/app/api/send", { id: conv.id, text: "over again", cid: "r3" })).status).toBe(429);
     await call("POST", "/app/api/plan", { plan: id, provider: "gemini", id: conv.id });
     expect((await call("POST", "/app/api/send", { id: conv.id, text: "own plan", cid: "r2" })).status).toBe(200);
     rmSync(rationFile);

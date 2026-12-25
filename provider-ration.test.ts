@@ -2,7 +2,7 @@ import { test, expect, afterAll } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
 import { loadPlugins, providerById } from "./plugins";
-import { providerRationRefusal, sampleProviderRation } from "./provider-ration";
+import { bypassUntil, providerRationRefusal, sampleProviderRation, startBypass } from "./provider-ration";
 import { rationLine, computeTrack } from "./ration";
 import { tmpTracker } from "./tmpdirs";
 
@@ -48,6 +48,31 @@ test("a provider's shared plan is rationed on its weekly window, per model group
     expect(line).toStartWith("Ration spent");
     expect(providerRationRefusal("metered", "metered-b", NOW)).toBe(line);
     expect(providerRationRefusal("metered", "metered-b", NOW + 16 * 60_000)).toBeNull(); // old state is off
+
+    // the owner's bypass: off until the next block the spent track names, then on again by itself
+    const next = computeTrack({ util: 95, resetAt: RESET }, 0, null, NOW).nextAt!;
+    expect(startBypass("metered", "metered-a", NOW)).toBeNull(); // that group is not spent
+    expect(bypassUntil("metered", NOW)).toBeNull();
+    expect(startBypass("metered", "metered-b", NOW)).toBe(next);
+    expect(startBypass("metered", undefined, NOW + 60_000)).toBe(next); // a second press does not move it
+    expect(providerRationRefusal("metered", "metered-b", NOW)).toBeNull();
+    const at = Date.parse(next);
+    writeFileSync(join(DIR, "provider-metered.json"), JSON.stringify({ ...state, computedAt: next })); // the sample of that time
+    expect(bypassUntil("metered", at - 1)).toBe(next);
+    expect(bypassUntil("metered", at)).toBeNull(); // a file from an older block counts for nothing
+    writeFileSync(join(DIR, "provider-metered-bypass.json"), JSON.stringify({ until: new Date(NOW - 1000).toISOString() }));
+    writeFileSync(join(DIR, "provider-metered.json"), JSON.stringify(state));
+    expect(providerRationRefusal("metered", "metered-b", NOW)).toBe(line);
+
+    // a guest container: no bypass to start, and a bypass file is not read
+    startBypass("metered", "metered-b", NOW);
+    const guest = process.env.GUEST_USER;
+    process.env.GUEST_USER = "tguest";
+    try {
+      expect(bypassUntil("metered", NOW)).toBeNull();
+      expect(startBypass("metered", "metered-b", NOW)).toBeNull();
+      expect(providerRationRefusal("metered", "metered-b", NOW)).toBe(line);
+    } finally { if (guest === undefined) delete process.env.GUEST_USER; else process.env.GUEST_USER = guest; }
   } finally {
     if (old === undefined) delete process.env.CT_RATION_DIR; else process.env.CT_RATION_DIR = old;
   }
