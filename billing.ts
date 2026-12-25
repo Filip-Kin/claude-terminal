@@ -14,12 +14,11 @@ const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v =
 
 // A schedule is a flat number, or { "YYYY-MM": usd } breakpoints plus an optional "default" for months
 // before the first breakpoint, e.g. { "default": 100, "2026-09": 200 }.
-function schedule(v: unknown, name: string): Schedule {
+function schedule(v: unknown, name: string, unknown: string[]): Schedule {
   if (typeof v === "number") return [{ from: "0000-00", usd: price(v, name) }];
   if (!isObject(v)) throw bad(`${name} is not a price or a month schedule`);
-  const odd = Object.keys(v).find((k) => !isScheduleKey(k));
-  if (odd !== undefined) throw bad(`unknown key "${odd}" in ${name}`);
-  const pts = Object.entries(v).filter(([k]) => k !== "default").map(([k, u]) => ({ from: k, usd: price(u, `${name}.${k}`) }));
+  unknown.push(...Object.keys(v).filter((k) => !isScheduleKey(k)).map((k) => `${name}.${k}`));
+  const pts = Object.entries(v).filter(([k]) => k !== "default" && isScheduleKey(k)).map(([k, u]) => ({ from: k, usd: price(u, `${name}.${k}`) }));
   pts.push({ from: "0000-00", usd: v.default === undefined ? 0 : price(v.default, `${name}.default`) });
   return pts.sort((a, b) => (a.from < b.from ? -1 : 1));
 }
@@ -27,19 +26,20 @@ function schedule(v: unknown, name: string): Schedule {
 /**
  * cfg.subscriptionUsd. Month keys and "default" at the top level are always Claude; other providers'
  * schedules may sit beside them ("gemini": …), or everything may be nested ("claude": …, "gemini": …).
+ * A key that is none of these (a typo) is skipped, so it bills nothing, and is named in `unknown`.
  */
-export function potSchedules(v: unknown): Pots {
+export function potSchedules(v: unknown, unknown: string[] = []): Pots {
   if (v === undefined || v === null) return {};
-  if (!isObject(v)) return { claude: schedule(v, "subscriptionUsd") };
+  if (!isObject(v)) return { claude: schedule(v, "subscriptionUsd", unknown) };
   const months: Record<string, unknown> = {}, pots: Pots = {};
   for (const [k, x] of Object.entries(v)) {
     if (isScheduleKey(k)) months[k] = x;
-    else if (PROVIDER_KEYS.includes(k)) pots[k] = schedule(x, k);
-    else throw bad(`unknown key "${k}"`);
+    else if (PROVIDER_KEYS.includes(k)) pots[k] = schedule(x, k, unknown);
+    else unknown.push(k);
   }
   if (Object.keys(months).length) {
     if (pots.claude) throw bad(`Claude is given both as "claude" and as top-level months`);
-    pots.claude = schedule(months, "claude");
+    pots.claude = schedule(months, "claude", unknown);
   }
   return pots;
 }

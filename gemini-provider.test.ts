@@ -8,6 +8,7 @@ import { z } from "zod";
 
 import { modelRows } from "./plugins/gemini/models";
 import { startupCommands } from "./plugins/gemini/startup";
+import { subagentUsage } from "./plugins/gemini/record";
 import { userInfo } from "os";
 import { loadPlugins, providerForModel, providerModels, providerForSession, needsApproval, type LoadedProvider, type ProviderQueryArgs } from "./plugins";
 import { replayTranscript } from "./app-runner";
@@ -388,3 +389,21 @@ test("a page never waits on a provider's models: pending first, the list on a la
   } finally { spec.models = real; }
 });
 
+
+test("subagents' model calls are counted once each, their own subagents' included", () => {
+  const dir = tmp.dir("ct-subusage-"), brain = join(dir, "antigravity-cli", "brain");
+  const row = (step: number, model: string, input: number, output: number) => JSON.stringify({ step_index: step, type: "PLANNER_RESPONSE", model, input_tokens: input, cache_read_tokens: 3, output_tokens: output });
+  const put = (file: string, body: string) => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, body); };
+  const logs = (id: string) => join(brain, id, ".system_generated", "logs");
+  put(join(brain, "main", ".system_generated", "subagents", "a.json"), "{}");
+  put(join(brain, "a", ".system_generated", "subagents", "b.json"), "{}");
+  put(join(logs("main"), "transcript_full.jsonl"), row(1, "gemini-x-high", 1000, 1000)); // the main model's: in agy's turn counts
+  put(join(logs("a"), "chunks", "transcript_full", "00000000.jsonl"), [row(1, "gemini-x-high", 10, 1), row(3, "gemini-x-high", 10, 1)].join("\n"));
+  put(join(logs("a"), "transcript_full.jsonl"), [row(3, "gemini-x-high", 10, 1), "{half"].join("\n"));
+  put(join(logs("b"), "transcript_full.jsonl"), row(1, "gemini-y-low", 5, 2));
+  const seen: Record<string, number> = {};
+  expect(subagentUsage(dir, "main", seen)).toEqual([{ model: "gemini-x-high", input: 20, output: 2, cacheRead: 6 }, { model: "gemini-y-low", input: 5, output: 2, cacheRead: 3 }]);
+  expect(subagentUsage(dir, "main", seen)).toEqual([]);
+  put(join(logs("a"), "transcript_full.jsonl"), row(5, "gemini-x-high", 7, 7));
+  expect(subagentUsage(dir, "main", seen)).toEqual([{ model: "gemini-x-high", input: 7, output: 7, cacheRead: 3 }]);
+});

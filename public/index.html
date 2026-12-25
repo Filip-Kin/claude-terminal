@@ -145,6 +145,7 @@
     <div class="billfoot" id="subFoot"></div>
   </div>
 
+  <div id="configErr"></div>
   <div class="cards" id="cards"></div>
 
   <div class="panel bill" id="billPanel">
@@ -577,6 +578,9 @@ function subCell(label, win, windowSec, wide){
     + '<div class="ul" style="margin:8px 0 0"><span>'+left+'</span><span>'+untilStr(win&&win.resets_at)+'</span></div>'
     + '</div>';
 }
+function renderConfigErrors(d){
+  document.getElementById("configErr").innerHTML = (d.config_errors || []).map(e => `<div class="err">${esc(e)}</div>`).join("");
+}
 function renderSubscription(d){
   const p = d && d.subscription;
   const panel = document.getElementById("subPanel");
@@ -638,6 +642,7 @@ async function load(first){
     const r = await fetch("api?t="+Date.now(), {cache:"no-store"});
     if(!r.ok) throw new Error("HTTP "+r.status);
     const d = await r.json(); DATA = d;
+    renderConfigErrors(d);
     renderSubscription(d);
     const s = sig(d);
     if(first || s !== lastSig){ lastSig = s; build(d); }

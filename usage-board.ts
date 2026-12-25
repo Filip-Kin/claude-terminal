@@ -12,7 +12,10 @@ export function createUsageBoard({ db, cfg, owner: OWNER }: { db: Database | nul
   const ROLLING_HOURS = 5, GAUGE_MAX = 5_000_000, HOURLY_HOURS = 168, SPARK_HOURS = 48;
   const ACTIVE_MS = 15 * 60 * 1000;
   // One subscription pot per provider (billing.ts), price effective-dated by month.
-  const POTS = potSchedules(cfg.subscriptionUsd);
+  const unknownKeys: string[] = [];
+  const POTS = potSchedules(cfg.subscriptionUsd, unknownKeys);
+  for (const k of unknownKeys) console.error(`[usage] config subscriptionUsd: unknown key "${k}", nothing is billed for it`);
+  const configErrors = unknownKeys.map((k) => `Unknown subscriptionUsd key: ${k}`);
   const subUsdFor = (mk: string) => potUsd(POTS, "claude", mk);
   const { MODEL_WEIGHTS, modelWeight, providerRowWeight } = makeModelWeight(cfg.modelWeights || {});
 
@@ -521,6 +524,7 @@ export function createUsageBoard({ db, cfg, owner: OWNER }: { db: Database | nul
 
     return {
       generated_at: now.toISOString().replace(/\.\d+Z$/, "+00:00"),
+      config_errors: configErrors,
       window_hours: ROLLING_HOURS, gauge_max: GAUGE_MAX, subscription_usd: subUsdFor(monthPrefix),
       month_label: monthLabel(monthPrefix), current_month: monthPrefix,
       model_weights: MODEL_WEIGHTS,

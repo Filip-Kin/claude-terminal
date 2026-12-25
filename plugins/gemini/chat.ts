@@ -6,7 +6,7 @@ import { join } from "path";
 import type { ProviderQuery, ProviderQueryArgs, GateCall } from "../../plugins";
 import { AcpClient, RpcError, arr, obj, str, type Json } from "./acp";
 import { chatDir, dropChatDir, signedIn, type AuthDeps, type Env, type HttpServer } from "./auth";
-import { toolRecord } from "./record";
+import { subagentUsage, toolRecord } from "./record";
 
 export type ChatDeps = {
   auth: AuthDeps;
@@ -451,6 +451,17 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     if (closed) return;
     const counts = obj(res.usage ?? turnUsage);
     const usage = claudeUsage(counts);
+    // Subagents' calls are not in agy's turn counts: one line per model they ran on, before the main one.
+    const counted = `${mapFile}.subagents`;
+    let steps: Record<string, number> = {};
+    try { steps = JSON.parse(readFileSync(counted, "utf8")) as Record<string, number>; } catch { /* none yet */ }
+    const subs = gid && geminiDir ? subagentUsage(geminiDir, gid, steps) : [];
+    for (const s of subs) {
+      const own = claudeUsage({ inputTokens: s.input, outputTokens: s.output, cachedReadTokens: s.cacheRead });
+      line({ type: "assistant", message: { id: `msg_${crypto.randomUUID()}`, role: "assistant", model: appId(s.model), content: [], usage: own } });
+    }
+    if (subs.length) { mkdirSync(mapDir, { recursive: true }); writeFileSync(counted, JSON.stringify(steps)); }
+    const total = subs.reduce((t, s) => ({ ...t, input_tokens: t.input_tokens + s.input, output_tokens: t.output_tokens + s.output, cache_read_input_tokens: t.cache_read_input_tokens + s.cacheRead }), usage);
     flush(undefined, Object.keys(counts).length ? usage : undefined);
     if (failure) {
       const message = { id: `msg_${crypto.randomUUID()}`, role: "assistant", model: "<synthetic>", content: [{ type: "text", text: failure }] };
@@ -460,7 +471,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     }
     push({
       type: "result", subtype: failure ? "error_during_execution" : "success", is_error: !!failure, session_id: sid,
-      duration_ms: Date.now() - started, total_cost_usd: 0, usage, modelUsage: {}, ...(context ? { context } : {}),
+      duration_ms: Date.now() - started, total_cost_usd: 0, usage: total, modelUsage: {}, ...(context ? { context } : {}),
       ...(failure ? { errors: [failure] } : {}),
     });
   };

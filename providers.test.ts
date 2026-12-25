@@ -126,14 +126,25 @@ test("subscriptionUsd: month keys are always Claude, alone, beside providers, or
 
 test("subscriptionUsd: any other shape throws at load", () => {
   for (const [cfg, msg] of [
-    [{ default: 100, gemnii: { default: 0 } }, 'unknown key "gemnii"'],
-    [{ default: 100, "2026-9": 200 }, 'unknown key "2026-9"'],
     [{ claude: { default: 100 }, "2026-09": 200 }, "both"],
-    [{ gemini: { default: 0, claude: 5 } }, 'unknown key "claude" in gemini'],
     [{ default: "100" }, "not a price"],
     [[100], "not a price or a month schedule"],
   ] as [unknown, string][]) expect(() => potSchedules(cfg)).toThrow(msg);
-  expect(() => createUsageBoard({ db: null, cfg: { subscriptionUsd: { nope: 1 } }, owner: "x" })).toThrow('config subscriptionUsd: unknown key "nope"');
+});
+
+test("subscriptionUsd: a typo key bills nothing, logs one line and is named on the usage page", async () => {
+  const unknown: string[] = [];
+  const pots = potSchedules({ default: 100, "2026-9": 200, gemnii: { default: 50 }, gemini: { default: 5, claude: 9 } }, unknown);
+  expect(unknown).toEqual(["2026-9", "gemnii", "gemini.claude"]);
+  expect([potUsd(pots, "claude", "2026-09"), potUsd(pots, "gemini", "2026-09"), Object.keys(pots).sort()]).toEqual([100, 5, ["claude", "gemini"]]);
+  const lines: unknown[] = [], error = console.error;
+  console.error = (...a: unknown[]) => { lines.push(a.join(" ")); };
+  try {
+    const { db, board } = await full;
+    const lb = board({ default: 100, gemnii: { default: 50 } }).buildLeaderboard();
+    expect(lb.config_errors).toEqual(["Unknown subscriptionUsd key: gemnii"]);
+    expect([month(lb).subscription_usd, lines]).toEqual([100, ['[usage] config subscriptionUsd: unknown key "gemnii", nothing is billed for it']]);
+  } finally { console.error = error; }
 });
 
 test("collector: Claude tables stay Claude, other providers by shared or own row, no double count", async () => {

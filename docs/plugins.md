@@ -167,6 +167,18 @@ in `message.model` and the turn's counts in `message.usage` (`input_tokens` with
 there. So do the usage collectors, which find the folder through `pluginStateRoot(config)`
 (providers.ts): the server writes to the same root. A saved chat keeps its provider. A plug-in implements nothing for a change of provider (below).
 
+### A new provider id
+
+The plug-in is enough to chat. Usage and billing also know provider ids in core, so a new id (say
+`acme`) needs these in the same change:
+
+| Where | What | Without it |
+|---|---|---|
+| `billing.ts` `PROVIDER_KEYS` | the id, so `subscriptionUsd.acme` is a price schedule | the key is unknown: nothing is billed for it, one log line, one line on the usage page |
+| `providers.ts` `providerOfModel`, `LABELS` | the id prefixes of its models, and its name. Used for external peers' rows, which carry no provider | peers' rows read "Other"; a label is the id with a capital |
+| `model-weights.ts` | a weight per model (list output price / Sonnet 5's) and a family rule in `family()` | every model weighs 1.0 |
+| `plans.sharedInGuests` | `true` only if the shared plan is meant to work in a guest container | a guest has no shared plan and connects their own |
+
 ### Changing provider
 
 Picking another provider's model (Claude counts as one) in an open chat offers a new chat on it; the
@@ -253,7 +265,8 @@ on this box.
 | `signin.status()` | instead of `finish`, for a device code: the core polls every 2 s; `{pending: true}`, then `{account?}` or `{error}`; it gives up after 10 minutes |
 | `signin.cancel()` | end a started sign-in |
 | `env(home)` | env added to a chat on that plan |
-| `problem()` | one short line when the shared login cannot be used, here or by guests; else null. Log the reason |
+| `sharedInGuests` | optional; absent means no. In a guest container (`GUEST_USER` set) a provider without it has no shared plan: the Plan list holds only the guest's own connected plans |
+| `problem()` | one short line when the shared login cannot be used; else null. Log the reason |
 | `limitGroup(model)` | for a provider with several limits: the group a model draws on |
 | `limits(home, model)` | `{fiveHour?, sevenDay?}`, each `{utilization (percent), resetsAt (ISO or null)}`; omit a window the provider lacks |
 

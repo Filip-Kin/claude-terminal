@@ -252,7 +252,8 @@ type Item =
 // picker entry can carry a context-window suffix (claude-fable-5-1[1m]), so an exact id compare
 // misses and the selector shows the raw id instead of highlighting the right row. Match on the base
 // id (before any "[...]") and return the picker's own id. Unknown, or the list not loaded yet -> unchanged.
-const baseModelId = (id: string) => id.replace(/\[[^\]]*\]$/, "");
+// Without the context suffix ("[1m]") and a Claude id's release date, which a saved chat reports.
+const baseModelId = (id: string) => id.replace(/\[[^\]]*\]$/, "").replace(/^(claude-.*)-\d{8}$/, "$1");
 function canonicalModelId(reported: string, list: { id: string }[]): string {
   if (!reported || !list.length) return reported;
   if (list.some((m) => m.id === reported)) return reported;
@@ -3647,6 +3648,8 @@ function App() {
   const onInput = (e: React.ChangeEvent<HTMLTextAreaElement>) => { setInput(e.target.value); const ta = e.target; ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 220) + "px"; };
 
   const modelLabel = modelEntry?.label || prettyModel(model);
+  // A built-in Claude model keeps the mark even when no list carries its row (a retired version).
+  const modelIcon = modelEntry ? iconOf(modelEntry) : model.startsWith("claude-") ? CLAUDE_ICON : undefined;
   // Collapsed pill: drop any "(…)" qualifier so it stays short and single-line (e.g. "Default
   // (recommended)" -> "Default"). The dropdown row keeps the full name + description.
   // A provider's "(High)" is the effort, so it stays.
@@ -4127,14 +4130,14 @@ function App() {
             {phone ? (
               <div className="model-picker up">
                 <button className={"model-btn" + (modelPending || planPending ? " pending" : "")} title={modelPending || planPending ? PENDING_TIP : modelLabel} aria-label={`Chat settings: ${modelBtnLabel}`} aria-haspopup="dialog" onClick={() => { if (!models.length) loadModelsRef.current(); setChatSettings(true); }}>
-                  {modelEntry && iconOf(modelEntry) && <ModelIcon svg={iconOf(modelEntry)} />}
+                  {modelIcon && <ModelIcon svg={modelIcon} />}
                   <span>{modelBtnLabel}</span>
                 </button>
               </div>
             ) : (<>
             <div className="model-picker up">
               <button className={"model-btn" + (modelPending ? " pending" : "")} title={modelPending ? PENDING_TIP : modelLabel} aria-label={modelBtnLabel} onClick={() => { if (!models.length) loadModelsRef.current(); setPlanMenuOpen(false); setEffortMenuOpen(false); setMenuOpen((o) => !o); }}>
-                {modelEntry && iconOf(modelEntry) && <ModelIcon svg={iconOf(modelEntry)} />}
+                {modelIcon && <ModelIcon svg={modelIcon} />}
                 <span>{modelBtnLabel}</span>
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none"><path d="M6 9l6 6 6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
               </button>
