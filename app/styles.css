@@ -219,7 +219,7 @@ a { color: var(--accent-2); }
 /* A long model or plan name is cut, so the usage chips and context ring stay on a phone screen. */
 .composer-foot .model-picker { min-width: 0; }
 .composer-foot .model-picker + .model-picker { flex-shrink: 0; max-width: 34%; }
-.composer-foot .model-btn { max-width: 100%; }
+.composer-foot .model-btn { max-width: 100%; overflow: hidden; } /* squeezed by the chips, nothing spills onto the next pill */
 .composer-foot .model-btn span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* Same width and centering as .composer (its sibling in .composer-wrap), so the model pill and
    usage chips sit under the box instead of spreading out to the window edges. */
