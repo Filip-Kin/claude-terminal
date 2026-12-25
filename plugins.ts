@@ -144,6 +144,8 @@ export type ProviderSpec = {
   // The rows to show a person who has no plan to list models with, so they can pick one and connect.
   offlineModels?: () => ProviderModel[];
   startupCommands?: (cwd: string) => StartupCommands | null; // null: nothing runs by itself there
+  setupModel?: { id: string; effort?: string }; // runs the setup chat (provider-setup.ts); absent: the first model
+  setupLines?: string[]; // added to the setup chat's message: what this engine has or lacks
   owns: (model: string) => boolean; // true when this provider runs that model id
   query: (args: ProviderQueryArgs) => ProviderQuery;
   // Its history can be cut at a message: options.resumeSessionAt and forkSession are honoured. Without
@@ -642,6 +644,8 @@ function ownMemory(call: GateCall, cwd: string, memory: MemoryAccess): boolean {
   const path = given.startsWith("file:///") && !given.includes("%") ? given.slice("file://".length) : given;
   if (path.startsWith("~") || path.includes("://") || path.split("/").includes("..")) return false;
   const file = realOf(resolve(cwd, path));
+  // a setup chat's two files, only where the path does not lead out through a link
+  if (writes && memory.writable?.some((f) => file === join(realOf(dirname(f)), basename(f)))) return true;
   return file.startsWith(realOf(resolve(memory.dir)) + "/") || (reads && (file === realOf(resolve(memory.dir)) || memory.readOnly.some((f) => file === realOf(f))));
 }
 export const needsApproval = (call: GateCall, cwd: string, memory?: MemoryAccess): boolean =>

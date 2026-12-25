@@ -244,6 +244,7 @@ a { color: var(--accent-2); }
 .modal-list button:hover { background: var(--bg-3); }
 .modal-list button.active { background: var(--bg-3); }
 .handoff-modal p { padding: 14px 16px; margin: 0; line-height: 1.5; }
+.setup-modal p + p { padding-top: 0; }
 .handoff-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 0 16px 14px; }
 .handoff-actions button { min-height: 36px; padding: 0 16px; border-radius: 9px; border: 1px solid var(--line); background: transparent; color: var(--text); }
 .handoff-actions button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }

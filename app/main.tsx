@@ -381,6 +381,8 @@ const api = {
     fetch("/app/api/delete-from", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) }).then(J),
   edit: (b: { id: string; uuid: string; text: string; cid: string; model?: string }) =>
     fetch("/app/api/edit", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...b, tz: clientTz() }) }).then(J),
+  setups: (provider?: string): Promise<{ providers?: SetupRow[] }> => withTimeout(fetch("/app/api/setup" + (provider ? "?provider=" + encodeURIComponent(provider) : "")).then(J), 4000),
+  setupAnswer: (b: { provider: string; answer: "skip" | "start" }) => withTimeout(fetch("/app/api/setup", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...b, tz: clientTz() }) }).then(J)),
   handoff: (b: { id: string; model: string }) => withTimeout(fetch("/app/api/handoff", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b) }).then(J)),
   setModel: (b: { id: string; model: string }) =>
     fetch("/app/api/model", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) }).then(J),
@@ -1275,7 +1277,35 @@ function useSigninPoll(on: boolean, done: (d: { added?: string; error?: string }
     return () => { stop = true; clearTimeout(timer); };
   }, [on]);
 }
-function PlanSettings({ info, setInfo, connect }: { info: PlanInfo | null; setInfo: (p: PlanInfo) => void; connect?: string }) { // connect: the provider a person was just sent here to connect
+type SetupRow = { id: string; label: string; model: { id: string; label: string }; needed: boolean };
+// The first pick of a provider's model: its own instruction files do not exist yet (provider-setup.ts).
+// Closing it answers nothing: it shows again next time. The wording is the owner's.
+function ProviderSetup({ row, busy, onAnswer, onClose }: { row: SetupRow; busy: boolean; onAnswer: (a: "skip" | "start") => void; onClose: () => void }) {
+  useBackEntry(onClose);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  const title = `${row.label} instructions`;
+  return (
+    <div className="modal-scrim" onClick={onClose}>
+      <div className="modal handoff-modal setup-modal" role="dialog" aria-modal="true" aria-label={title} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head">{title}</div>
+        <p>You have not used a {row.label} model before. Memory is shared between families, so {row.label} reads and writes in the same place as Claude.</p>
+        <p>However, each family works in its own way, so each has its own rules and hooks.</p>
+        <p>Would you like to start a {row.model.label} chat to read Claude's rules and write its own?</p>
+        <div className="handoff-actions">
+          <button disabled={busy} onClick={() => onAnswer("skip")}>Skip</button>
+          <button className="primary" autoFocus disabled={busy} onClick={() => onAnswer("start")}>Start</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+function PlanSettings({ info, setInfo, connect, onSetup }: { info: PlanInfo | null; setInfo: (p: PlanInfo) => void; connect?: string; onSetup: (row: SetupRow) => void }) { // connect: the provider a person was just sent here to connect
+  const [setups, setSetups] = useState<SetupRow[]>([]);
+  useEffect(() => { api.setups().then((d) => setSetups(d.providers ?? [])).catch((e) => console.error("[setup]", e)); }, []);
   const [tok, setTok] = useState("");
   const [code, setCode] = useState("");
   const [link, setLink] = useState<string | null>(null);
@@ -1378,7 +1408,7 @@ function PlanSettings({ info, setInfo, connect }: { info: PlanInfo | null; setIn
   }
   return (
     <>
-      {(connected.length > 0 || others.some((o) => o.error)) && <div className="settings-section">Plans</div>}
+      {(connected.length > 0 || setups.length > 0 || others.some((o) => o.error)) && <div className="settings-section">Plans</div>}
       {others.filter((o) => o.error).map((o) => (
         <div className="settings-row" key={o.id}><span className="settings-row-main"><span className="settings-row-title">{o.label} · Shared</span><span className="settings-row-desc">{o.error}</span></span></div>
       ))}
@@ -1386,6 +1416,12 @@ function PlanSettings({ info, setInfo, connect }: { info: PlanInfo | null; setIn
         <PlanRow key={p.id} plan={p} provider={p.provider} busy={busy}
           onRename={(id, n) => void run(() => api.planRename(id, n), (d) => setInfo(d))}
           onDisconnect={(id) => void run(() => api.planDisconnect(id), (d) => setInfo(d))} />
+      ))}
+      {setups.map((o) => (
+        <div className="settings-row" key={"setup-" + o.id}>
+          <span className="settings-row-main"><span className="settings-row-title">{o.label}</span></span>
+          <button className="settings-select" aria-label={`${o.label} setup`} onClick={() => onSetup(o)}>Setup</button>
+        </div>
       ))}
       <div className="settings-section">Connect a plan</div>
       {connect && <div className="settings-row"><span className="settings-row-desc settings-row-err">Connect a {choices.find((c) => c.id === connect)?.label} plan</span></div>}
@@ -3532,8 +3568,41 @@ function App() {
   };
   const openConnect = (provider: string) => { setConnect(provider); setChatSettings(false); setSettingsOpen(true); };
   useEffect(() => { if (!settingsOpen) setConnect(undefined); }, [settingsOpen]);
+  // The setup dialog; pick: the model that was picked, chosen once the dialog is answered.
+  const [setup, setSetup] = useState<{ row: SetupRow; pick?: string; sending?: boolean } | null>(null);
+  const closeSetup = useCallback(() => setSetup(null), []);
+  const answerSetup = async (answer: "skip" | "start") => {
+    const x = setup;
+    if (!x || x.sending) return;
+    setSetup({ ...x, sending: true });
+    try {
+      const r = await api.setupAnswer({ provider: x.row.id, answer });
+      if (r?.code === "plan") { setSetup(null); openConnect(x.row.id); return; }
+      if (r?.error) throw new Error(r.error);
+      setSetup(null);
+      if (answer === "skip") { if (x.pick) applyPick(x.pick); return; }
+      // the pick stands for new chats; the setup chat is what opens now
+      if (x.pick) { setDefaultModel(x.pick); localStorage.setItem("ct-app-model", x.pick); }
+      refreshConvs();
+      await loadConvRef.current(r.id);
+      const s = activeStoreRef.current;
+      if (s && s.id === r.id) { s.model = r.model; s.signal(); }
+    } catch (e) { console.error("[setup]", e); setSetup(null); setModelError((e as Error).message); }
+  };
   const onPickModel = async (m: string) => {
     setMenuOpen(false); setOtherOpen(false); setModelError(null);
+    const picked = [...models, ...moreModels].find((x) => runsModel(x, m))?.provider;
+    const s = activeStoreRef.current, real = !!s && !s.id.startsWith("new-") && !s.id.startsWith("pending-");
+    // Another family's first model, before any chat of it: the setup dialog holds the pick.
+    if (picked && !(real && picked === modelProvider) && planInfo?.providers?.find((p) => p.id === picked)?.plans.length !== 0) {
+      try {
+        const row = (await api.setups(picked)).providers?.find((p) => p.id === picked);
+        if (row?.needed) { setChatSettings(false); setSetup({ row, pick: m }); return; }
+      } catch (e) { console.error("[setup]", e); } // unreachable: the pick is not held up
+    }
+    applyPick(m);
+  };
+  const applyPick = async (m: string) => {
     // A provider with no plan to run on here (a guest before connecting one): the connect steps.
     const picked = [...models, ...moreModels].find((x) => runsModel(x, m))?.provider;
     const unconnected = !!picked && planInfo?.providers?.find((p) => p.id === picked)?.plans.length === 0;
@@ -3802,6 +3871,7 @@ function App() {
         <WrappedAnnounce year={wrappedYear} onOpen={() => setWrappedOpen(true)} onDismiss={() => recordWrappedSeen("dismissed")} onLater={() => { wrapSeenHere.current = true; setWrapPrompt(false); setWrapShow(false); }} />
       )}
       {phone && chatSettings && <ChatSettings errors={modelErrors} onClose={closeChatSettings} settings={chatSettingsList()} />}
+      {setup && <ProviderSetup row={setup.row} busy={!!setup.sending} onAnswer={(a) => void answerSetup(a)} onClose={closeSetup} />}
       {handoff && (
         <div className="modal-scrim" onClick={() => setHandoff(null)}>
           <div className="modal handoff-modal" role="dialog" aria-modal="true" aria-label={`New chat on ${handoff.label}`} onClick={(e) => e.stopPropagation()}>
@@ -3861,7 +3931,7 @@ function App() {
                   {pluginThemes.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
                 </select>
               </label>
-              <PlanSettings info={planInfo} setInfo={setPlanInfo} connect={connect} />
+              <PlanSettings info={planInfo} setInfo={setPlanInfo} connect={connect} onSetup={(row) => { setSettingsOpen(false); setSetup({ row }); }} />
               <PluginManager />
               <PluginSettings convId={activeId} />
               <div className="settings-section">Notifications</div>

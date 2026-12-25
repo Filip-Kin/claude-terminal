@@ -658,11 +658,12 @@ if (typeof document !== "undefined") {
 // added, capture or not.
 let lightBack: (() => void) | null = null; // the open viewer's close
 let dropping = false;                      // our own history.back() is on its way
+let afterDrop: (() => void) | null = null; // an entry that waits for that back to finish
 if (typeof window !== "undefined") {
   window.addEventListener("popstate", (e) => {
     if (!dropping && !lightBack) return;
     e.stopImmediatePropagation();
-    if (dropping) dropping = false; else lightBack?.();
+    if (dropping) { dropping = false; afterDrop?.(); afterDrop = null; } else lightBack?.();
   }, true);
 }
 
@@ -675,9 +676,18 @@ export function useBackEntry(onClose: () => void) {
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
   useEffect(() => {
-    history.pushState({ ctLightbox: true }, "");
-    lightBack = () => { popped.current = true; closeRef.current(); };
+    let entered = false, gone = false;
+    const enter = () => {
+      if (gone) return;
+      entered = true;
+      history.pushState({ ctLightbox: true }, "");
+      lightBack = () => { popped.current = true; closeRef.current(); };
+    };
+    // One dialog closing as another opens: the push must not race the first one's back.
+    if (dropping) afterDrop = enter; else enter();
     return () => {
+      gone = true;
+      if (!entered) return;
       lightBack = null;
       if (popped.current) return;
       dropping = true;

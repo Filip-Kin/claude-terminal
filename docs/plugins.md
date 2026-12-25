@@ -221,6 +221,18 @@ working folder or above, it reads every `.claude/AGENTS.md` up the tree, so a ch
 reads `<config>/AGENTS.md` (seen on Haiku; https://code.claude.com/docs/en/memory). Where a project
 `CLAUDE.md` exists, add `@AGENTS.md` to `<config>/CLAUDE.md` to have Claude read it too.
 
+### Setup chat
+
+A provider's models follow their own instruction files (above), which do not exist at first. The first
+time a person picks a model of a provider with neither `AGENTS.md` nor `<PROVIDER>.md`, a dialog offers
+a chat that reads Claude's rules and hooks and writes them. Start and Skip are remembered per provider
+(`claude-app-provider-setup.json`); closing the dialog is no answer. Settings > Plans has a Setup button
+per provider. The first message is core's template (`provider-setup.ts`); with cards on, that chat alone
+writes the two files without one. A plug-in implements nothing. It may set `setupModel: {id, effort?}`
+(default: its first model) and `setupLines` (what its engine has or lacks, e.g. its subagent tool).
+Every provider chat is also told that a new rule goes into the shared file when it fits any model, else
+into the provider's file.
+
 ### Permissions
 
 Cards are an install option, off by default: `"providerApprovals": "ask"` in the server config turns them

@@ -51,10 +51,13 @@ function expand(file: string, depth: number, seen: Set<string>, log: (line: stri
   }).join("\n");
 }
 
-export type MemoryAccess = { dir: string; readOnly: string[] }; // what runs with no approval card
+// What runs with no approval card. writable: files a setup chat also writes (provider-setup.ts).
+export type MemoryAccess = { dir: string; readOnly: string[]; writable?: string[] };
+// The shared instruction file and the provider's own.
+export const instructionFiles = (provider: string, config = configDir()): [string, string] => [join(config, "AGENTS.md"), join(config, `${provider.toUpperCase()}.md`)];
 
 export function providerInstructions(provider: string, cwd: string, log: (line: string) => void = (l) => console.warn(`[${provider}] ${l}`), config = configDir()): { text: string; access: MemoryAccess } {
-  const files = [join(config, "AGENTS.md"), join(config, `${provider.toUpperCase()}.md`)];
+  const files = instructionFiles(provider, config);
   const dir = memoryDir(cwd, config), seen = new Set<string>();
   try { mkdirSync(dir, { recursive: true }); } catch (e) { log(`instructions: ${dir} not made: ${(e as Error).message}`); }
   let left = INSTRUCTIONS_MAX;
@@ -70,6 +73,9 @@ export function providerInstructions(provider: string, cwd: string, log: (line: 
   });
   let index = "";
   try { index = capped(readFileSync(join(dir, "MEMORY.md"), "utf8").trim(), join(dir, "MEMORY.md")); } catch { /* no notes yet */ }
+  parts.push(`## Rules
+
+A new or changed rule goes into ${files[0]} when it fits any model, else into ${files[1]}. Claude's own instruction file is not edited from here.`);
   parts.push(`## Memory
 
 Folder: ${dir}

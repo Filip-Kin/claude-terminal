@@ -15,7 +15,7 @@ import { z } from "zod";
 import { armResume, cancelResume } from "./subscription-resume.ts";
 import { mcpServersForQuery } from "./app-mcp.ts";
 import { copyHandoff, pendingContext, setDelivered } from "./provider-handoff.ts";
-import { providerInstructions, type MemoryAccess } from "./provider-instructions.ts";
+import { instructionFiles, providerInstructions, type MemoryAccess } from "./provider-instructions.ts";
 import { classifyUserRow, HIDDEN_STRIP, noticeText, RESUME_PROMPT_RE, skillLoadName, textOfContent, type RowState } from "./user-rows.ts";
 import { sessionHolders, heldMessage } from "./session-lock.ts";
 import { transcriptLines } from "./transcript-lines.ts";
@@ -592,6 +592,9 @@ export function onModelChoice(fn: (id: string, model: string) => void) { modelCh
 type StartupStore = { allowed: (id: string) => string | undefined; allow: (id: string, hash: string) => void };
 let startupStore: StartupStore | null = null;
 export function setStartupStore(store: StartupStore) { startupStore = store; }
+// Which chats are a provider's setup chat (provider-setup.ts): the provider, or undefined.
+let setupChatOf: (id: string) => string | undefined = () => undefined;
+export function setSetupChats(fn: typeof setupChatOf) { setupChatOf = fn; }
 let planChoiceHook: ((id: string, plan: PlanId) => void) | null = null;
 export function onPlanChoice(fn: (id: string, plan: PlanId) => void) { planChoiceHook = fn; }
 // Every session id this runner starts or forks into (the init message). The chat list shows only
@@ -1434,7 +1437,7 @@ export class Conversation {
       // Its CLI cannot call into this process, so the in-process servers go behind a loopback bridge.
       // read at each launch, so an edit applies to the next chat or reopen
       const own = providerInstructions(this.provider.spec.id, this.cwd);
-      this.memory = own.access;
+      this.memory = setupChatOf(this.id) === this.provider.spec.id ? { ...own.access, writable: instructionFiles(this.provider.spec.id) } : own.access;
       const sys = APP_UI_SYSTEM_APPEND + pluginPrompt() + own.text;
       bridge = await bridgeMcp({ ...BUILTIN_MCP, ...this.pluginServers, ...stored, "app-ui": this.askServer! });
       const home = planHome(this.plan);

@@ -23,7 +23,8 @@ applyPlanEnv(); // new Claude children inherit the active plan's token
 // A login plan's token is refreshed by the CLI during its usage query; poll every 5 min, then re-read the token for new children.
 setInterval(() => { void refreshLoginPlans().then(() => applyPlanEnv()).catch(() => {}); }, 5 * 60_000);
 import { cursorOf, eventsAfter } from "./chat-cursor";
-import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, onPlanChoice, startedChats, hookBlockedPrompt, onAppSession, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier } from "./app-runner";
+import { setupMessage, setupNeeded, setupStore } from "./provider-setup";
+import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, onPlanChoice, startedChats, hookBlockedPrompt, onAppSession, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier } from "./app-runner";
 import { sessionHolders, heldMessage } from "./session-lock";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { MAX_UPLOAD_BYTES, FILE_TOO_LARGE } from "./app/limits";
@@ -164,6 +165,22 @@ function savePlanChoice(id: string, plan: string) {
   planChoices[id] = plan;
   void Bun.write(planChoicesFile, JSON.stringify(planChoices)).catch(() => {});
 }
+// #region provider setup chat (provider-setup.ts)
+let setups: ReturnType<typeof setupStore>;
+// The row and the model id that run a provider's setup chat: its setupModel, else its first model.
+async function setupModelOf(p: LoadedProvider): Promise<{ id: string; label: string } | null> {
+  const home = planHome(chatPlan(p.spec.id, undefined));
+  let rows = await Promise.resolve(p.spec.models(home)).catch((e) => { console.error(`[setup] ${p.spec.id} models:`, e); return []; });
+  if (!rows.length) rows = p.spec.offlineModels?.() ?? [];
+  const want = p.spec.setupModel;
+  const row = (want && rows.find((m) => m.id === want.id || m.efforts?.some((e) => e.model === want.id))) || rows[0];
+  if (!row) return null;
+  const effort = row.efforts?.find((e) => e.id === (want?.effort ?? row.effort)) ?? row.efforts?.[0];
+  return { id: effort?.model ?? row.id, label: row.label };
+}
+const setupRow = async (p: LoadedProvider) => ({ id: p.spec.id, label: p.spec.label, model: await setupModelOf(p), needed: setupNeeded(p.spec.id, setups.answered(p.spec.id)) });
+// #endregion
+
 function ensureModelChoices(ctx: AppCtx) {
   if (modelChoicesFile) return;
   const file = join(dirname(ctx.mcpFile), "claude-app-models.json"); // beside the other claude-app-* state
@@ -172,6 +189,8 @@ function ensureModelChoices(ctx: AppCtx) {
   try { const o = JSON.parse(readFileSync(planChoicesFile, "utf8")); if (o && typeof o === "object") planChoices = o; } catch { /* none yet */ }
   onPlanChoice(savePlanChoice);
   setHandoffDir(join(dirname(ctx.mcpFile), "claude-app-handoffs"));
+  setups = setupStore(join(dirname(ctx.mcpFile), "claude-app-provider-setup.json"));
+  setSetupChats(setups.chatProvider);
   const startupFile = join(dirname(ctx.mcpFile), "claude-app-folder-hooks.json");
   let startup: Record<string, string> = {};
   try { const o = JSON.parse(readFileSync(startupFile, "utf8")); if (o && typeof o === "object") startup = o; } catch { /* none yet */ }
@@ -678,6 +697,37 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     if (!err) { dropPlanUsage(planRoute[1]); dropLimits(planRoute[1]); }
     return err ? planErr(err) : jsonRes(planBody(), ctx, req);
   }
+  if (path === "/app/api/setup" && req.method === "GET") {
+    const asked = new URL(req.url).searchParams.get("provider");
+    const list = providerList().filter((p) => !asked || p.spec.id === asked);
+    return jsonRes({ providers: (await Promise.all(list.map(setupRow))).filter((r) => r.model) }, ctx, req);
+  }
+  // The answer to the setup dialog. "start" opens the setup chat and sends its first message.
+  if (path === "/app/api/setup" && req.method === "POST") {
+    let b: any = {}; try { b = await req.json(); } catch {}
+    const p = providerById(String(b.provider ?? ""));
+    if (!p || (b.answer !== "skip" && b.answer !== "start")) return jsonRes({ error: "provider and answer required" }, ctx, req, 400);
+    if (b.answer === "skip") { setups.answer(p.spec.id, "skip"); return jsonRes({ ok: true }, ctx, req); }
+    const id = p.spec.id, model = await setupModelOf(p);
+    if (!model) return jsonRes({ error: `No ${p.spec.label} model` }, ctx, req, 409);
+    const refusal = providerRefusal(id, model.id, undefined);
+    if (refusal) return jsonRes({ error: refusal }, ctx, req, 429);
+    const connect = noPlan(id, undefined);
+    if (connect) return jsonRes({ error: connect, code: "plan", provider: id }, ctx, req, 409);
+    loadAppSessions(ctx); // lists the chat
+    const conv = getOrCreate(null, { cwd: ctx.defaultCwd, model: model.id, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile });
+    setups.addChat(conv.id, id); // before the run: it reads this to open the two files for writing
+    setups.answer(id, "start");
+    const titles = await loadTitles(ctx.titlesFile);
+    titles[conv.id] = `${p.spec.label} setup`;
+    await saveTitles(ctx.titlesFile);
+    tlog("accept", { route: "setup", conv: conv.id, provider: id });
+    conv.setClientTz(b.tz);
+    void conv.run(setupMessage(id, p.spec.label, p.spec.setupLines), undefined, false); // not typed by the person: a notice
+    notifyListChanged();
+    return jsonRes({ id: conv.id, model: model.id }, ctx, req);
+  }
+
   if (req.method === "GET" && path === "/app/api/models") {
     // ?model=<id>: who runs a saved chat's model that a provider no longer lists. Only that answer.
     const asked = new URL(req.url).searchParams.get("model");
