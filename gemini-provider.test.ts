@@ -13,7 +13,7 @@ import { loadPlugins, providerForModel, providerModels, providerForSession, need
 import { replayTranscript } from "./app-runner";
 import { bridgeMcp } from "./mcp-bridge";
 import { errorLine } from "./plugins/gemini/chat";
-import { parseUsage, publishShared, sharedProblem, tokenFileOf, type AuthDeps } from "./plugins/gemini/auth";
+import { parseUsage, tokenFileOf } from "./plugins/gemini/auth";
 import { tmpTracker } from "./tmpdirs";
 const tmp = tmpTracker();
 afterAll(tmp.clean);
@@ -29,7 +29,7 @@ let p: LoadedProvider;
 beforeAll(async () => {
   process.env.HOME = HOME;
   process.env.FAKE_TRACE = TRACE;
-  await loadPlugins({ plugins: { gemini: { bin: FAKE, guestShareDir: join(HOME, "no-share") } } }, import.meta.dir, STATE);
+  await loadPlugins({ plugins: { gemini: { bin: FAKE } } }, import.meta.dir, STATE);
   p = providerForModel("gemini-fake-pro")!;
 });
 afterAll(() => { process.env.HOME = oldHome; delete process.env.FAKE_TRACE; });
@@ -254,21 +254,6 @@ test("limits are the model group's two windows", async () => {
   expect(parseUsage({ command: { data: {} } })).toBeNull();
 });
 
-test("the shared token file is copied for guests only into an existing folder, and removed with the login", () => {
-  const share = join(HOME, "share");
-  const d = { sharedMount: join(HOME, "no-mount"), log: () => {} } as unknown as AuthDeps;
-  publishShared(share, d);
-  expect(existsSync(share)).toBe(false);
-  mkdirSync(share);
-  publishShared(share, d);
-  const copy = join(share, "antigravity-oauth-token-unified");
-  expect(readFileSync(copy, "utf8")).toBe("owner@example.test\n");
-  expect(statSync(copy).mode & 0o777).toBe(0o640);
-  rmSync(tokenFileOf(HOME));
-  publishShared(share, d);
-  expect(existsSync(copy)).toBe(false);
-});
-
 test("every tool asks before it runs; a refusal reaches the model and no tool runs", async () => {
   signIn(HOME, "owner@example.test");
   const dir = tmp.dir("ct-gemini-cwd-"), asked: unknown[] = [], finished: string[] = [];
@@ -403,21 +388,3 @@ test("a page never waits on a provider's models: pending first, the list on a la
   } finally { spec.models = real; }
 });
 
-test("a shared plan with no token file says so: guest and host; a box that shares nothing is silent", () => {
-  const dir = tmp.dir("ct-gemini-share-"), mount = join(dir, "mount"), share = join(dir, "share"), said: string[] = [];
-  const d = { sharedMount: mount, log: (...a: unknown[]) => { said.push(a.join(" ")); } } as unknown as AuthDeps;
-  const old = process.env.HOME;
-  process.env.HOME = join(dir, "home"); // no login here
-  try {
-    expect(sharedProblem(share, d)).toBeNull();
-    mkdirSync(mount); // a guest with an empty mount
-    expect(sharedProblem(share, d)).toBe("Shared sign-in missing");
-    rmSync(mount, { recursive: true });
-    mkdirSync(share); // a host that shares, not signed in
-    expect(sharedProblem(share, d)).toBe("Shared sign-in missing");
-    expect(said.length).toBe(2);
-    signIn(join(dir, "home"), "owner@example.test");
-    expect(sharedProblem(share, d)).toBeNull();
-    expect(existsSync(join(share, "antigravity-oauth-token-unified"))).toBe(true);
-  } finally { process.env.HOME = old; }
-});

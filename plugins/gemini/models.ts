@@ -28,6 +28,15 @@ const KNOWN: [id: string, description: string][] = [
   // https://antigravity.google/blog/gemini-4-hydrogen-in-google-antigravity
   ["gemini-4-hydrogen", "Everyday speed and efficiency"],
 ];
+// The rows shown to a person with no plan yet (there is no login to ask agy with), so they can pick one
+// and be led to connect.
+const LEVELS_OF: [family: string, name: string, levels: string[]][] = [
+  ["gemini-4-neon", "Gemini Neon", ["low", "medium", "high", "xhigh"]],
+  ["gemini-4-carbon", "Gemini Carbon", ["low", "medium", "high"]],
+  ["gemini-helium", "Gemini Helium", ["low", "medium", "high", "xhigh"]],
+  ["gemini-4-hydrogen", "Gemini Hydrogen", ["low", "medium", "high", "xhigh"]],
+];
+export const OFFERED = LEVELS_OF.flatMap(([family, name, levels]) => levels.map((l) => ({ id: `${family}-${l}`, name: `${name} (${l === "xhigh" ? "XHigh" : l[0].toUpperCase() + l.slice(1)})` })));
 const rank = (id: string): number => { const i = KNOWN.findIndex(([k]) => k === id); return i < 0 ? KNOWN.length : i; };
 
 /** `list`: agy's models under their app ids. */

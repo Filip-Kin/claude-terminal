@@ -4,14 +4,13 @@ import { homedir } from "os";
 import { join } from "path";
 import type { PluginCtx, ProviderModel } from "../../plugins";
 import { AcpClient, arr, obj, str } from "./acp";
-import { geminiDirOf, planEnv, prepare, publishShared, sharedProblem, signedIn, signinFlow, usage, type AuthDeps } from "./auth";
+import { geminiDirOf, planEnv, prepare, signedIn, signinFlow, usage, type AuthDeps } from "./auth";
 import { GEMINI_ICON } from "./icons";
-import { modelRows } from "./models";
+import { modelRows, OFFERED } from "./models";
 import { quietDir, startupCommands } from "./startup";
 import { INIT, acpArgs, appId, childEnv, geminiQuery, type ChatDeps } from "./chat";
 
-const MODELS_TTL = 10 * 60_000, EMPTY_TTL = 60_000, PUBLISH_MS = 5 * 60_000;
-let publisher: ReturnType<typeof setInterval> | undefined; // one per process: a reload replaces it
+const MODELS_TTL = 10 * 60_000, EMPTY_TTL = 60_000;
 
 export default async function (ctx: PluginCtx) {
   const num = (v: unknown, d: number) => (typeof v === "number" && v > 0 ? v : d);
@@ -23,19 +22,11 @@ export default async function (ctx: PluginCtx) {
   };
   const auth: AuthDeps = {
     bin, stateDir: ctx.stateDir, log: ctx.log,
-    sharedMount: str(ctx.config.sharedMount) || "/gemini-shared",
     loginTimeoutMs: num(ctx.config.loginTimeoutMs, 60_000),
   };
   const startTimeoutMs = num(ctx.config.startTimeoutMs, 60_000);
   const probeTimeoutMs = num(ctx.config.probeTimeoutMs, 10_000);
   const modelRetries = num(ctx.config.modelRetries, 2); // agy retries a quota error with growing waits
-
-  const shareDir = str(ctx.config.guestShareDir) || "/var/lib/claude-terminal/gemini-shared";
-  if (publisher) clearInterval(publisher);
-  const refresh = () => publishShared(shareDir, auth);
-  publisher = setInterval(() => void refresh(), PUBLISH_MS);
-  publisher.unref?.();
-  await refresh(); // the plan list asks signedIn() straight away
 
   // #region models
   type Cache = { at: number; list: ProviderModel[] };
@@ -68,7 +59,7 @@ export default async function (ctx: PluginCtx) {
 
   const models = async (home: string | null = null): Promise<ProviderModel[]> => {
     const path = bin(), key = home ?? "";
-    if (!path || !signedIn(home, auth)) { cache.delete(key); return []; }
+    if (!path || !signedIn(home)) { cache.delete(key); return []; }
     const have = cache.get(key);
     if (have && Date.now() - have.at < (have.list.length ? MODELS_TTL : EMPTY_TTL)) return have.list;
     let run = loading.get(key);
@@ -94,13 +85,14 @@ export default async function (ctx: PluginCtx) {
     label: "Gemini",
     icon: GEMINI_ICON,
     plans: {
-      signedIn: (home) => signedIn(home, auth),
+      signedIn: (home) => signedIn(home),
       signin: signinFlow(auth),
       env: () => planEnv(),
-      problem: () => sharedProblem(shareDir, auth),
+      sharedInGuests: false, // the box's Google login never goes into a guest's container
       limits: (home) => usage(home, auth),
     },
     models,
+    offlineModels: () => modelRows(OFFERED),
     startupCommands,
     owns: (m) => m.startsWith("gemini-") || m.startsWith("agy-"),
     query: (args) => geminiQuery(args, deps),

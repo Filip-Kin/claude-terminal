@@ -50,7 +50,7 @@ export default function (ctx) {
   ctx.hooks.postToolUse("Bash", (ev) => { appendFileSync(${JSON.stringify(seen)}, String(ev.result)); });
 }
 `);
-    await loadPlugins({ pluginDirs: [join(HOME, "gate-plugin")], plugins: { gemini: { bin: join(import.meta.dir, "plugins", "gemini", "fake-agent.ts"), guestShareDir: join(HOME, "no-share") } } }, import.meta.dir, join(HOME, "state"));
+    await loadPlugins({ pluginDirs: [join(HOME, "gate-plugin")], plugins: { gemini: { bin: join(import.meta.dir, "plugins", "gemini", "fake-agent.ts") } } }, import.meta.dir, join(HOME, "state"));
     const { appRoutes } = await import("./app-server");
     const runner = await import("./app-runner");
     const ctx = { allowed: () => true, cors: () => ({}), dataDir: join(HOME, ".claude", "projects"), claudeDir: join(HOME, ".claude"), defaultCwd: HOME, historyHide: [], hideProjectDirs: [], downloadRoots: [], models: [], moreModels: [], mcpFile: join(HOME, ".claude", "claude-app-mcp.json") } as unknown as Parameters<typeof appRoutes>[2];

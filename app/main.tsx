@@ -1274,7 +1274,7 @@ function useSigninPoll(on: boolean, done: (d: { added?: string; error?: string }
     return () => { stop = true; clearTimeout(timer); };
   }, [on]);
 }
-function PlanSettings({ info, setInfo }: { info: PlanInfo | null; setInfo: (p: PlanInfo) => void }) {
+function PlanSettings({ info, setInfo, connect }: { info: PlanInfo | null; setInfo: (p: PlanInfo) => void; connect?: string }) { // connect: the provider a person was just sent here to connect
   const [tok, setTok] = useState("");
   const [code, setCode] = useState("");
   const [link, setLink] = useState<string | null>(null);
@@ -1292,7 +1292,7 @@ function PlanSettings({ info, setInfo }: { info: PlanInfo | null; setInfo: (p: P
   if (!info || !info.signin) return null;
   const others = (info.providers ?? []).filter((p) => p.signin);
   const choices = [{ id: "claude", label: "Claude" }, ...others];
-  const provider = choices.some((p) => p.id === picked) ? picked : "claude";
+  const provider = [picked, connect].find((id) => choices.some((p) => p.id === id)) || "claude";
   const named = others.length > 0; // rows say whose plan they are once there is more than one provider
   const every: (PlanEntry & { provider?: string })[] = [...info.plans.map((p) => ({ ...p, provider: named ? "Claude" : undefined })), ...others.flatMap((o) => o.plans.map((p) => ({ ...p, provider: o.label })))];
   const connected = every.filter((p) => p.id !== "shared" && p.id !== added);
@@ -1387,6 +1387,7 @@ function PlanSettings({ info, setInfo }: { info: PlanInfo | null; setInfo: (p: P
           onDisconnect={(id) => void run(() => api.planDisconnect(id), (d) => setInfo(d))} />
       ))}
       <div className="settings-section">Connect a plan</div>
+      {connect && <div className="settings-row"><span className="settings-row-desc settings-row-err">Connect a {choices.find((c) => c.id === connect)?.label} plan</span></div>}
       {!added && !link && choices.length > 1 && (
         <div className="settings-row">
           <span className="settings-row-main"><span className="settings-row-title">Provider</span></span>
@@ -2023,7 +2024,8 @@ function App() {
   const fableSelected = /fable/i.test(rawModel) || /fable/i.test(model);
   // A provider chat always shows its plan's limits; a Claude chat only on a connected plan (shared has the ration bars).
   const ownPlanLabel = !modelProvider && activePlan === "shared" ? null : planList.find((p) => p.id === activePlan)?.label ?? (activePlan === "shared" ? "Shared" : "Plan");
-  const planUsage = usePlanUsage(ownPlanLabel === null ? null : activePlan, modelProvider, modelProvider ? model : undefined);
+  const noPlan = !!modelProvider && !!providerPlans && !providerPlans.plans.length; // nothing connected: no limits to show
+  const planUsage = usePlanUsage(ownPlanLabel === null || noPlan ? null : activePlan, modelProvider, modelProvider ? model : undefined);
   const [modelError, setModelError] = useState<string | null>(null); // the server refused a model pick
   const [input, setInput] = useState<string>(() => { try { return loadDraft(new URLSearchParams(location.search).get("c")); } catch { return ""; } });
   const editChipsRef = useRef(false); // the composer chips came from an edited turn (cleared on chat switch)
@@ -2122,6 +2124,7 @@ function App() {
   const [favorites, setFavorites] = useState<Set<string>>(() => loadFavsLocal()); // seed from cache so it shows instantly + offline
   const [hasMore, setHasMore] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [connect, setConnect] = useState<string | undefined>(); // Settings opened to connect this provider's plan
   const [theme, setThemeState] = useState<ThemePref>(loadThemePref);
   const pluginThemes = usePluginThemes();
   const setTheme = useCallback((t: ThemePref) => { setThemeState(t); try { localStorage.setItem(THEME_LS, t); } catch { /* */ } applyTheme(t); }, []);
@@ -3190,6 +3193,7 @@ function App() {
         refreshConvs();
         s!.connect(false); if (s!.sendState === "sending") s!.setSendState("delivered"); return r.id;
       }
+      if (r?.code === "plan") openConnect(r.provider);
       if (r?.error) s!.sendRefused(String(r.error)); else s!.setBusy(false);
       return null;
     } catch { await queue(); return null; } // network died / timed out mid-send -> queue for reconnect
@@ -3525,13 +3529,19 @@ function App() {
       if (s && s.id === r.id) { s.model = h.model; s.signal(); }
     } catch (e) { console.error("[handoff]", e); setHandoff(null); setModelError((e as Error).message); }
   };
+  const openConnect = (provider: string) => { setConnect(provider); setChatSettings(false); setSettingsOpen(true); };
+  useEffect(() => { if (!settingsOpen) setConnect(undefined); }, [settingsOpen]);
   const onPickModel = async (m: string) => {
     setMenuOpen(false); setOtherOpen(false); setModelError(null);
+    // A provider with no plan to run on here (a guest before connecting one): the connect steps.
+    const picked = [...models, ...moreModels].find((x) => runsModel(x, m))?.provider;
+    const unconnected = !!picked && planInfo?.providers?.find((p) => p.id === picked)?.plans.length === 0;
+    if (unconnected) openConnect(picked);
     const s = activeStoreRef.current;
     if (s && !s.id.startsWith("new-") && !s.id.startsWith("pending-")) {
       const to = [...models, ...moreModels].find((x) => runsModel(x, m));
       // Another provider cannot continue this chat: offer a new one on its model, at its default effort.
-      if (to && to.provider !== modelProvider) { setHandoff({ id: s.id, model: modelAt(to), label: to.label, to: to.providerLabel ?? "Claude", from: roleLabel ?? "Claude" }); return; }
+      if (to && to.provider !== modelProvider) { if (!unconnected) setHandoff({ id: s.id, model: modelAt(to), label: to.label, to: to.providerLabel ?? "Claude", from: roleLabel ?? "Claude" }); return; }
       const before = s.model;
       s.model = m; s.signal(); // this conversation only; the server's model event confirms it for every device
       try {
@@ -3848,7 +3858,7 @@ function App() {
                   {pluginThemes.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
                 </select>
               </label>
-              <PlanSettings info={planInfo} setInfo={setPlanInfo} />
+              <PlanSettings info={planInfo} setInfo={setPlanInfo} connect={connect} />
               <PluginManager />
               <PluginSettings convId={activeId} />
               <div className="settings-section">Notifications</div>
@@ -3989,7 +3999,7 @@ function App() {
       </aside>
 
       <main className="main">
-        {ownPlanLabel !== null ? <PlanLimitsBar name={ownPlanLabel} u={planUsage} /> : <><UsageNotesBar /><RationBar fableSelected={fableSelected} own={null} /></>}
+        {noPlan ? null : ownPlanLabel !== null ? <PlanLimitsBar name={ownPlanLabel} u={planUsage} /> : <><UsageNotesBar /><RationBar fableSelected={fableSelected} own={null} /></>}
         <div className="topbar">
           <button className="icon-btn" onClick={() => setDrawer((d) => !d)} aria-label="Menu">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" strokeWidth="2" strokeLinecap="round" /></svg>

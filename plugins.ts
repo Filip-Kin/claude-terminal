@@ -15,6 +15,7 @@
 // live in any folder without node_modules. Types for authors: `import type { PluginCtx } from "<repo>/plugins"`
 // (erased at run time). Front-end types: app/plugin-api.ts.
 
+import { inGuest } from "./plan.ts";
 import type { MemoryAccess } from "./provider-instructions.ts";
 import { basename, dirname, join, resolve } from "path";
 import { existsSync, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync, renameSync, rmSync, realpathSync } from "fs";
@@ -127,6 +128,8 @@ export type ProviderPlans = {
   // One short line when the shared login cannot be used, here or by the guests it is shared with;
   // null when it works or this box shares none. The provider logs the reason.
   problem?: () => string | null;
+  // Whether the shared plan (the box's own login) may be used inside a guest container. Absent: no.
+  sharedInGuests?: boolean;
   // Which limit a model draws on, for a provider with several; limits(home, model) reports that one.
   limitGroup?: (model: string) => string;
   env?: (home: string | null) => Record<string, string>; // added to a chat's env on that plan
@@ -138,6 +141,8 @@ export type ProviderSpec = {
   icon?: string; // the provider's mark as inline SVG, for its group heading and its models
   plans?: ProviderPlans; // absent: one login, no plan selector
   models: (home?: string | null) => Promise<ProviderModel[]> | ProviderModel[]; // what that plan can use
+  // The rows to show a person who has no plan to list models with, so they can pick one and connect.
+  offlineModels?: () => ProviderModel[];
   startupCommands?: (cwd: string) => StartupCommands | null; // null: nothing runs by itself there
   owns: (model: string) => boolean; // true when this provider runs that model id
   query: (args: ProviderQueryArgs) => ProviderQuery;
@@ -701,6 +706,12 @@ export function providerForSession(id: string): LoadedProvider | undefined {
   return undefined;
 }
 export function providerTranscriptRoots(): string[] { return [...providers.values()].map((p) => p.transcriptDir); }
+// Whether this install has a shared plan for the provider: its default login, never in a guest
+// container unless the provider says so.
+export function sharedPlan(p: LoadedProvider): boolean {
+  const plans = p.spec.plans;
+  return !plans || ((!inGuest() || !!plans.sharedInGuests) && plans.signedIn(null));
+}
 export function providerList(): LoadedProvider[] { return [...providers.values()]; }
 export function providerById(id: string): LoadedProvider | undefined { return providers.get(id); }
 // The last answer of each provider and plan home. A page never waits on a provider's models(): that
@@ -732,7 +743,8 @@ export async function providerModels(homes: (id: string) => (string | null)[] = 
   const out: ProviderModelList = { models: [], pending: false, errors: [] };
   for (const { p, entries } of asked) {
     const found = entries.find((e) => e.list?.length);
-    for (const m of found?.list ?? []) {
+    // no plan at all to ask with: the provider's fixed rows, which lead to connecting one
+    for (const m of found?.list ?? (entries.length ? [] : p.spec.offlineModels?.() ?? [])) {
       const icon = m.icon ?? p.spec.icon;
       out.models.push({ ...m, provider: p.spec.id, providerLabel: p.spec.label, ...(icon ? { icon } : {}), ...(p.spec.icon ? { providerIcon: p.spec.icon } : {}), ...(p.spec.rewind ? { rewind: true } : {}) });
     }

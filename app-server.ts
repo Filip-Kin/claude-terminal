@@ -28,7 +28,7 @@ import { sessionHolders, heldMessage } from "./session-lock";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { MAX_UPLOAD_BYTES, FILE_TOO_LARGE } from "./app/limits";
 import { streamToFile, safeUploadName, UploadTooLarge } from "./upload-stream";
-import { pluginInfos, pluginRoute, pluginAsset, installPlugin, updatePlugin, removePlugin, setPluginEnabled, WIDGET_DATA_MAX, providerTranscriptRoots, providerModels, providerForModel, providerForSession, providerList, providerById, type LoadedProvider, type ModelEffort } from "./plugins";
+import { pluginInfos, pluginRoute, pluginAsset, installPlugin, updatePlugin, removePlugin, setPluginEnabled, WIDGET_DATA_MAX, providerTranscriptRoots, providerModels, providerForModel, providerForSession, providerList, providerById, sharedPlan, type LoadedProvider, type ModelEffort } from "./plugins";
 
 // Curated Kokoro voices (validated against the local TTS sidecar). Default af_heart matches the
 // sidecar's own default. The picker in Settings lets the user switch male/female/accent.
@@ -123,14 +123,19 @@ const noRewind = (id: string): boolean => { const p = providerForSession(id); re
 // The plan a chat of a provider starts on: its own pick, else the provider's selection.
 function chatPlan(provider: string, choice: string | undefined): string {
   const plan = choice ?? readPlan(undefined, provider);
-  return provider === "claude" ? usablePlan(plan) : usableProviderPlan(plan, provider, providerById(provider)?.spec.plans?.signedIn(null) ?? true);
+  return provider === "claude" ? usablePlan(plan) : usableProviderPlan(plan, provider, hasShared(provider));
+}
+const hasShared = (provider: string): boolean => { const p = providerById(provider); return !p || sharedPlan(p); };
+// A provider chat with no plan to run on: the line that leads to connecting one.
+function noPlan(provider: string, choice: string | undefined): string | null {
+  return provider !== "claude" && chatPlan(provider, choice) === "shared" && !hasShared(provider) ? `Connect a ${providerById(provider)?.spec.label ?? provider} plan in Settings` : null;
 }
 // The ration line for a message on another provider's shared plan, or null.
 const providerRefusal = (provider: string, model: string, choice: string | undefined): string | null =>
   provider !== "claude" && chatPlan(provider, choice) === "shared" ? providerRationRefusal(provider, model) : null;
 // A provider's plans as the client lists them. Shared is listed only when the provider's own login exists.
 function providerPlanBody(p: LoadedProvider) {
-  const id = p.spec.id, shared = p.spec.plans!.signedIn(null), error = p.spec.plans!.problem?.();
+  const id = p.spec.id, shared = sharedPlan(p), error = p.spec.plans!.problem?.();
   return {
     ...(error ? { error } : {}),
     id, label: p.spec.label, signin: true,
@@ -696,9 +701,8 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     // Plug-in providers (Codex and the like) add their models to the quick picks.
     // Asked on the selected plan first, then the person's other plans of that provider.
     const homes = (id: string) => {
-      const plans = providerById(id)?.spec.plans;
-      const first = usableProviderPlan(readPlan(undefined, id), id, plans?.signedIn(null) ?? true);
-      return [...new Set([first, "shared", ...plansOf(id).map((p) => p.id)])].map((p) => planHome(p));
+      const shared = hasShared(id), first = usableProviderPlan(readPlan(undefined, id), id, shared);
+      return [...new Set([first, "shared", ...plansOf(id).map((p) => p.id)])].filter((p) => shared || p !== "shared").map((p) => planHome(p));
     };
     const provided = await providerModels(homes);
     for (const pm of provided.models) if (!models.some((m) => m.id === pm.id)) models = [...models, { id: pm.id, label: pm.label, provider: pm.provider, providerLabel: pm.providerLabel, icon: pm.icon, providerIcon: pm.providerIcon, rewind: pm.rewind, description: pm.description, efforts: pm.efforts, effort: pm.effort }];
@@ -1252,6 +1256,8 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     if (other) {
       const refusal = providerRefusal(other, existing?.model ?? model ?? (resume ? modelChoices?.[resume] : undefined) ?? "", existing?.planChoice ?? (typeof b.plan === "string" ? b.plan : resume ? planChoices[resume] : undefined));
       if (refusal) return jsonRes({ error: refusal }, ctx, req, 429);
+      const connect = noPlan(other, existing?.planChoice ?? (typeof b.plan === "string" ? b.plan : resume ? planChoices[resume] : undefined));
+      if (connect) return jsonRes({ error: connect, code: "plan", provider: other }, ctx, req, 409);
     }
     if (existing) { tlog("accept", { route: "start", conv: existing.id, cid: shortCid(b.cid), chars: text.length, mode: "resumed-live" }); existing.setClientTz(b.tz); existing.send(text, typeof b.cid === "string" ? b.cid : undefined, human); dedupRecord(b.cid, existing.id); return jsonRes({ id: existing.id, resumed: true }, ctx, req); }
     // The chat's plan: the sender's pick, else the plan this chat was last set to, else the selection.
@@ -1276,6 +1282,8 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     // track for a Fable model. Another provider's shared plan: its own weekly window (provider-ration.ts).
     const refusal = providerRefusal(conv.providerId(), conv.model ?? "", conv.planChoice);
     if (refusal) return jsonRes({ error: refusal }, ctx, req, 429);
+    const connect = noPlan(conv.providerId(), conv.planChoice);
+    if (connect) return jsonRes({ error: connect, code: "plan", provider: conv.providerId() }, ctx, req, 409);
     const tracks = drawsOnRation(conv.providerId(), conv.planChoice) ? readRation()?.tracks : null;
     if (tracks?.weekly?.active && tracks.weekly.spent) return jsonRes({ error: rationLine(tracks.weekly) }, ctx, req, 429);
     if (/fable/i.test(conv.model ?? "") && tracks?.fable?.active && tracks.fable.spent) return jsonRes({ error: rationLine(tracks.fable, "Fable ration") }, ctx, req, 429);

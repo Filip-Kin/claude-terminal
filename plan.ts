@@ -19,6 +19,8 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, unl
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+// A guest's container (add-guest.sh sets GUEST_USER there).
+export const inGuest = (): boolean => !!process.env.GUEST_USER;
 export type PlanId = string; // "shared" or a connected plan's id
 // account: "<org uuid>|<email>" of a Claude login plan, or what a provider's sign-in reports.
 // provider: the model provider the plan is for (plugins.ts); absent means Claude.

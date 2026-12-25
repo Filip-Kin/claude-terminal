@@ -334,7 +334,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     stop();
     const bin = deps.auth.bin();
     if (!bin) throw new Error("Antigravity CLI not found");
-    if (!signedIn(planHome, deps.auth)) throw new Error(planHome ? "Google sign-in missing" : "Shared sign-in missing");
+    if (!signedIn(planHome)) throw new Error(planHome ? "Google sign-in missing" : "Shared sign-in missing");
     geminiDir = chatDir(planHome, chatId, split.app, deps.auth); // always: it carries the permission hook
     const c = new AcpClient({ bin, cwd: o.cwd, env: childEnv(o.env, deps.modelRetries), args: acpArgs(geminiDir), onUpdate, onPermission, log: deps.log });
     client = c;

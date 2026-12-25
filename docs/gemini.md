@@ -91,12 +91,13 @@ empty folder of their own.
 
 ## Guests
 
-`add-guest.sh` mounts `/var/lib/claude-terminal/gemini-shared` read-only at `/gemini-shared`. The host
-server copies the owner's token file there (group www-data, 640). A guest can read that token. With no
-file, Settings and the model menu show "Shared sign-in missing".
+A guest container has no shared Gemini plan: the box's Google token carries cloud-platform scope and a
+refresh token for the owner's account, so it never leaves the host. A guest connects their own plan
+(Settings > Plans). With none, the Gemini rows still show; picking one opens those steps. The guest
+image holds the `agy` binary and `plugins/` for that. The shared plan's ration is the owner's only.
 
 Config (`plugins.gemini`): `bin`, `startTimeoutMs` (60000), `heartbeatMs` (20000), `modelRetries` (2),
-`probeTimeoutMs` (10000, the model list), `loginTimeoutMs` (60000), `guestShareDir`, `sharedMount`.
+`probeTimeoutMs` (10000, the model list), `loginTimeoutMs` (60000).
 
 ## Not supported
 

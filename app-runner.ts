@@ -26,7 +26,7 @@ import { loginExpiresSoon, renewLogin } from "./login-renew.ts";
 import { fetchSharedUsage, readSharedToken, usageSource } from "./shared-usage-token.ts";
 import { mergeStatus, spawnQueryOpts, type LiveStatus } from "./app-sessions.ts";
 import { sameProcess } from "./session-lock.ts";
-import { pluginMcpServers, pluginHooks, pluginPrompt, widgetSpec, providerForModel, providerForSession, preToolDenial, postToolHooks, needsApproval, type LoadedProvider, type GateCall, type WidgetResult } from "./plugins.ts";
+import { pluginMcpServers, pluginHooks, pluginPrompt, widgetSpec, providerForModel, providerForSession, sharedPlan, preToolDenial, postToolHooks, needsApproval, type LoadedProvider, type GateCall, type WidgetResult } from "./plugins.ts";
 
 // Turn logging, paired with the "[turn] accept" lines app-server writes. An accept with no matching
 // done/error/closed is a turn the runner swallowed; a done with the user still seeing nothing points at
@@ -768,7 +768,7 @@ export class Conversation {
   }
   // The plan this chat can start on: among its own provider's plans.
   usable(plan: PlanId): PlanId {
-    return this.provider ? usableProviderPlan(plan, this.provider.spec.id, this.provider.spec.plans?.signedIn(null) ?? true) : usablePlan(plan);
+    return this.provider ? usableProviderPlan(plan, this.provider.spec.id, sharedPlan(this.provider)) : usablePlan(plan);
   }
 
   // fromNow: subscribe to FUTURE events only (no buffer replay). Used when a client reopens a
@@ -1421,6 +1421,13 @@ export class Conversation {
     this.spawnAt = Date.now();
     if (first !== undefined && human && !this.resume && !this.inited) this.firstText = first;
     let bridge: McpBridge | undefined;
+    // every path to an engine (restart-wake included): no plan to run on, nothing is started
+    if (this.provider && this.plan === "shared" && !sharedPlan(this.provider)) {
+      this.queue = [];
+      this.emit({ t: "error", message: `Connect a ${this.provider.spec.label} plan in Settings` });
+      this.setPhase("idle");
+      return;
+    }
     if (this.provider) {
       // A plug-in provider: same message loop, its own engine. No Claude preset, token or skills.
       // Its CLI cannot call into this process, so the in-process servers go behind a loopback bridge.
