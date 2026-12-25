@@ -1282,7 +1282,7 @@ function useSigninPoll(on: boolean, done: (d: { added?: string; error?: string }
 type SetupRow = { id: string; label: string; model: { id: string; label: string }; needed: boolean };
 // The first pick of a provider's model: its own instruction files do not exist yet (provider-setup.ts).
 // Closing it answers nothing: it shows again next time. The wording is the owner's.
-function ProviderSetup({ row, busy, onAnswer, onClose }: { row: SetupRow; busy: boolean; onAnswer: (a: "skip" | "start") => void; onClose: () => void }) {
+function ProviderSetup({ row, first, busy, onAnswer, onClose }: { row: SetupRow; first: boolean; busy: boolean; onAnswer: (a: "skip" | "start") => void; onClose: () => void }) {
   useBackEntry(onClose);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
@@ -1294,7 +1294,7 @@ function ProviderSetup({ row, busy, onAnswer, onClose }: { row: SetupRow; busy: 
     <div className="modal-scrim" onClick={onClose}>
       <div className="modal handoff-modal setup-modal" role="dialog" aria-modal="true" aria-label={title} onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">{title}</div>
-        <p>You have not used a {row.label} model before. Memory is shared between families, so {row.label} reads and writes in the same place as Claude.</p>
+        <p>{first && `You have not used a ${row.label} model before. `}Memory is shared between families, so {row.label} reads and writes in the same place as Claude.</p>
         <p>However, each family works in its own way, so each has its own rules and hooks.</p>
         <p>Would you like to start a {row.model.label} chat to read Claude's rules and write its own?</p>
         <div className="handoff-actions">
@@ -3879,7 +3879,7 @@ function App() {
         <WrappedAnnounce year={wrappedYear} onOpen={() => setWrappedOpen(true)} onDismiss={() => recordWrappedSeen("dismissed")} onLater={() => { wrapSeenHere.current = true; setWrapPrompt(false); setWrapShow(false); }} />
       )}
       {phone && chatSettings && <ChatSettings errors={modelErrors} onClose={closeChatSettings} settings={chatSettingsList()} />}
-      {setup && <ProviderSetup row={setup.row} busy={!!setup.sending} onAnswer={(a) => void answerSetup(a)} onClose={closeSetup} />}
+      {setup && <ProviderSetup row={setup.row} first={!!setup.pick} busy={!!setup.sending} onAnswer={(a) => void answerSetup(a)} onClose={closeSetup} />}
       {handoff && (
         <div className="modal-scrim" onClick={() => setHandoff(null)}>
           <div className="modal handoff-modal" role="dialog" aria-modal="true" aria-label={`New chat on ${handoff.label}`} onClick={(e) => e.stopPropagation()}>
