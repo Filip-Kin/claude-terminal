@@ -97,6 +97,31 @@ test("computeState: the override moves the weekly track only", () => {
 });
 // #endregion
 
+// #region plan start override (a limit reset in the middle of the window)
+// The reset of 2026-12-24 23:44 EST: 98% to 0% with the window reset unchanged. Plan end 12-27 14:00 EST.
+const XRESET = "2026-12-28T07:00:00Z", START = "2026-12-24T23:44:00-05:00", XNOW = T("2026-12-25T05:01:51Z");
+test("a fresh limit is paced from the reset, not from the window start", () => {
+  const x = (util: number) => ({ util, resetAt: XRESET });
+  // Without the start the line stands at 60% and the limit near 72%: 50% used in 17 min would pass.
+  expect(computeTrack(x(50), 0, null, XNOW)).toMatchObject({ spent: false, planned: 60.28 });
+  expect(computeTrack(x(50), 0, null, XNOW, null, START)).toMatchObject({ spent: true, planned: 0.48, allowance: 15.25 });
+  expect(computeTrack(x(2), 0, null, XNOW, null, START)).toMatchObject({ spent: false, ahead: 1.52 });
+  expect(plannedPct(XRESET, T(START), null, START)).toBe(0);
+  expect(plannedPct(XRESET, T("2026-12-27T14:00:00-05:00"), null, START)).toBe(100);
+});
+test("start outside the window, at or after the plan end, or unreadable is ignored", () => {
+  for (const bad of ["2026-11-21T07:00:00Z", "2026-11-29T19:00:00Z", "2026-12-05T07:00:00Z", "soon", "", null, undefined]) expect(plannedPct(RESET, NOW, null, bad)).toBe(50);
+  expect(plannedPct("2027-01-04T07:00:00Z", T("2026-12-31T13:00:00Z"), null, START)).toBe(50); // the next window
+});
+test("computeState: the start moves both tracks", () => {
+  const d = db();
+  addSample(d, NOW, 5, {}, fableScoped(5));
+  const { weekly, fable } = computeState(d, {}, NOW, { planStart: "2026-11-26T07:00:00Z" }).tracks;
+  expect(weekly.planned).toBe(7.14); // 6 h of 84 h
+  expect(fable?.planned).toBe(7.14);
+});
+// #endregion
+
 // #region tokens since the last whole-percent step
 test("tokens since the last step add a fraction below the next step", () => {
   expect(estimatedUtil(60, 500, 1000)).toBe(60.5);

@@ -13,7 +13,7 @@ const force = process.argv.includes("--force-spent");
 const cfg = JSON.parse(readFileSync(join(import.meta.dir, "config.json"), "utf8"));
 
 const db = new Database(cfg.db, { readonly: true });
-const state = computeState(db, cfg.modelWeights || {}, Date.now(), { weeklyPlanEnd: cfg.ration?.planEnd });
+const state = computeState(db, cfg.modelWeights || {}, Date.now(), { planStart: cfg.ration?.planStart, weeklyPlanEnd: cfg.ration?.planEnd });
 if (force) state.tracks.weekly = { ...state.tracks.weekly, active: true, spent: true, remaining: -0.1, nextAtLabel: state.tracks.weekly.nextAtLabel ?? "00:00" };
 if (!dry) writeRation(state);
 const { weekly, fable } = state.tracks;

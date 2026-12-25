@@ -547,7 +547,7 @@ const NOTE_TIME = new Intl.DateTimeFormat("en-US", {timeZone:"America/Detroit", 
 function usageNotesLine(notes, nowMs){
   const parts = notes
     .filter(n => Date.parse(n.until) > nowMs)
-    .map(n => n.label+" until "+(n.show ?? NOTE_DAY.format(Date.parse(n.until))+" "+NOTE_TIME.format(Date.parse(n.until))));
+    .map(n => n.text ?? n.label+" until "+(n.show ?? NOTE_DAY.format(Date.parse(n.until))+" "+NOTE_TIME.format(Date.parse(n.until))));
   return parts.length ? parts.join(" · ") : null;
 }
 async function loadUsageNotes(){

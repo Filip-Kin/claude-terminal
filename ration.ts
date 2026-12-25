@@ -1,6 +1,7 @@
 // Usage ration: the ONE computation. Two tracks, the shared weekly limit and the Fable model limit.
-// The plan (0% at the window start, 100% at reset - 12 h, or earlier on the weekly track by
-// config ration.planEnd) is cut into 6 h blocks. The budget of a
+// The plan (0% at the window start, 100% at reset - 12 h) is cut into 6 h blocks. Two config keys move
+// it inside the current window: ration.planStart (both tracks; a limit reset in the middle of the
+// window) and ration.planEnd (weekly track; an earlier end). The budget of a
 // block is the planned utilization at the END of that block; the limit is the budget plus
 // EXTRA_POINTS. A track is spent while the limit's utilization is at or over that limit, and stays
 // spent until a later block's limit is above it. No state is kept: the same formula every minute.
@@ -52,9 +53,19 @@ export function planEndMs(resetAt: string, override?: string | null): number {
   return t > resetMs - WINDOW_MS && t < def ? t : def;
 }
 
-/** Planned utilization: 0% at the window start (reset - 7 d) rising straight to 100% at the plan end. */
-export function plannedPct(resetAt: string, nowMs: number, planEnd?: string | null): number {
-  const from = Date.parse(resetAt) - WINDOW_MS, to = planEndMs(resetAt, planEnd);
+/**
+ * When the plan leaves 0%: the window start (reset - 7 d), or the override when it lies between that
+ * and the plan end. Any other override belongs to another window or is unreadable, and is ignored.
+ */
+export function planStartMs(resetAt: string, planEnd?: string | null, override?: string | null): number {
+  const def = Date.parse(resetAt) - WINDOW_MS;
+  const t = override ? Date.parse(override) : NaN;
+  return t > def && t < planEndMs(resetAt, planEnd) ? t : def;
+}
+
+/** Planned utilization: 0% at the plan start rising straight to 100% at the plan end. */
+export function plannedPct(resetAt: string, nowMs: number, planEnd?: string | null, planStart?: string | null): number {
+  const from = planStartMs(resetAt, planEnd, planStart), to = planEndMs(resetAt, planEnd);
   return Math.min(100, Math.max(0, (100 * (nowMs - from)) / (to - from)));
 }
 
@@ -158,9 +169,9 @@ export function latestReading(db: Db, track: TrackName): Reading | null {
 
 // #region track
 /** Planned utilization at the end of the 6 h block that holds nowMs (never past the plan end). */
-export function blockBudget(resetAt: string, nowMs: number, planEnd?: string | null): { budget: number; blockEnd: number } {
+export function blockBudget(resetAt: string, nowMs: number, planEnd?: string | null, planStart?: string | null): { budget: number; blockEnd: number } {
   const blockEnd = floorToGrid(nowMs) + PERIOD_MS;
-  return { budget: plannedPct(resetAt, Math.min(blockEnd, planEndMs(resetAt, planEnd)), planEnd), blockEnd };
+  return { budget: plannedPct(resetAt, Math.min(blockEnd, planEndMs(resetAt, planEnd)), planEnd, planStart), blockEnd };
 }
 
 /** The limit's utilization with the tokens since its last whole-percent step added, below the next step. */
@@ -172,28 +183,28 @@ export function estimatedUtil(util: number, tokensSinceTick: number, tokensPerPc
  * The track now. limit = block budget + EXTRA_POINTS; spent when the estimated utilization is at or
  * over it. While spent, nextAt is the start of the first later block whose limit is above it.
  */
-export function computeTrack(r: Reading | null, tokensSinceTick: number, tokensPerPct: number | null, nowMs: number, planEnd?: string | null): Track {
+export function computeTrack(r: Reading | null, tokensSinceTick: number, tokensPerPct: number | null, nowMs: number, planEnd?: string | null, planStart?: string | null): Track {
   if (!r) return { active: false, spent: false, used: 0, allowance: 0, remaining: 0, nextAt: null, nextAtLabel: null, util: 0, planned: 0, ahead: 0, tokensPerPct };
   const est = estimatedUtil(r.util, tokensSinceTick, tokensPerPct);
-  const { budget, blockEnd } = blockBudget(r.resetAt, nowMs, planEnd);
+  const { budget, blockEnd } = blockBudget(r.resetAt, nowMs, planEnd, planStart);
   const limit = budget + EXTRA_POINTS, remaining = limit - est, spent = remaining <= 0;
-  const planned = plannedPct(r.resetAt, nowMs, planEnd);
+  const planned = plannedPct(r.resetAt, nowMs, planEnd, planStart);
   let next: Date | null = null;
   if (spent) {
     const end = planEndMs(r.resetAt, planEnd);
     for (let start = blockEnd; start < Date.parse(r.resetAt); start += PERIOD_MS) {
-      if (plannedPct(r.resetAt, Math.min(start + PERIOD_MS, end), planEnd) + EXTRA_POINTS > est) { next = new Date(start); break; }
+      if (plannedPct(r.resetAt, Math.min(start + PERIOD_MS, end), planEnd, planStart) + EXTRA_POINTS > est) { next = new Date(start); break; }
     }
   }
   return { active: true, spent, used: r2(est), allowance: r2(limit), remaining: r2(remaining), nextAt: next?.toISOString() ?? null, nextAtLabel: next ? hhmmDetroit(next) : null, util: r.util, planned: r2(planned), ahead: r2(est - planned), tokensPerPct };
 }
 
-/** One tick: both tracks from the database. weeklyPlanEnd moves the weekly plan end only. */
-export function computeState(db: Db, modelWeights: Record<string, number>, nowMs: number, opts?: { weeklyPlanEnd?: string | null }): RationState {
+/** One tick: both tracks from the database. planStart moves both plan starts, weeklyPlanEnd the weekly plan end only. */
+export function computeState(db: Db, modelWeights: Record<string, number>, nowMs: number, opts?: { planStart?: string | null; weeklyPlanEnd?: string | null }): RationState {
   const track = (name: TrackName, r: Reading | null): Track => {
     const samples = loadSamples(db, nowMs - SAMPLE_LOOKBACK_MS, modelWeights, name);
     const tick = lastTickMs(samples);
-    return computeTrack(r, r && tick ? sharedWeightedSince(db, tick, modelWeights, name) : 0, measureTokensPerPct(samples), nowMs, name === "weekly" ? opts?.weeklyPlanEnd : undefined);
+    return computeTrack(r, r && tick ? sharedWeightedSince(db, tick, modelWeights, name) : 0, measureTokensPerPct(samples), nowMs, name === "weekly" ? opts?.weeklyPlanEnd : undefined, opts?.planStart);
   };
   const weeklyReading = latestReading(db, "weekly");
   const fableReading = latestReading(db, "fable");
