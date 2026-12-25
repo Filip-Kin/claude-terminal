@@ -634,29 +634,63 @@ export function AssistantContent({ text, convId, onOpenArtifact, v }: { text: st
 
 // The open image lives in a module store and renders once at the app root (LightboxHost), not inside
 // the message that owns the image: a message block re-renders or leaves the mounted window when new
-// chat or tool events arrive, and the viewer must stay open through that.
-let lightSrc: string | null = null;
+// chat or tool events arrive, and the viewer must stay open through that. The store holds the images
+// to step through as URLs, read once at open time, so later re-renders cannot change the set.
+
+// Every image in a conversation that opens in the viewer: a user's attachment, an inline image in a
+// reply, and an image file card's thumbnail. Document order is on-screen order.
+const LIGHT_IMGS = "img.msg-img-zoom, .md-root img";
+const LIGHT_ROOTS = ".thread, .sv-body"; // the chat, and the spawned-work transcript
+
+// openLightbox gets only a URL. The clicked element says which of two equal pictures it was.
+let clickedImg: HTMLImageElement | null = null;
+if (typeof document !== "undefined") {
+  document.addEventListener("click", (e) => {
+    const t = e.target instanceof Element ? e.target : null;
+    const el = t?.closest(".ct-file-open")?.querySelector("img") ?? t;
+    clickedImg = el instanceof HTMLImageElement && el.matches(LIGHT_IMGS) ? el : null;
+  }, true);
+}
+
+type LightState = { set: string[]; index: number };
+let light: LightState | null = null;
 const lightSubs = new Set<() => void>();
-const setLightSrc = (src: string | null) => { lightSrc = src; lightSubs.forEach((f) => f()); };
-export const openLightbox = (src: string) => setLightSrc(src);
-const closeLightbox = () => setLightSrc(null);
+const setLight = (next: LightState | null) => { light = next; lightSubs.forEach((f) => f()); };
+export const openLightbox = (src: string) => {
+  const abs = (u: string) => new URL(u, location.href).href;
+  const want = abs(src);
+  const root = clickedImg?.closest(LIGHT_ROOTS) ?? document.querySelector(".thread");
+  const els = root ? Array.from(root.querySelectorAll<HTMLImageElement>(LIGHT_IMGS)).filter((el) => el.getAttribute("src")) : [];
+  const set = els.map((el) => abs(el.currentSrc || el.src));
+  let index = clickedImg ? els.indexOf(clickedImg) : -1;
+  if (set[index] !== want) index = set.indexOf(want);
+  clickedImg = null;
+  setLight(index < 0 ? { set: [want], index: 0 } : { set, index });
+};
+const closeLightbox = () => setLight(null);
+const stepLightbox = (by: -1 | 1) => {
+  if (!light) return;
+  const index = light.index + by;
+  if (index >= 0 && index < light.set.length) setLight({ set: light.set, index });
+};
 const subLight = (f: () => void) => { lightSubs.add(f); return () => { lightSubs.delete(f); }; };
 export function LightboxHost() {
-  const src = useSyncExternalStore(subLight, () => lightSrc);
-  return src ? <Lightbox key={src} src={src} onClose={closeLightbox} /> : null;
+  const cur = useSyncExternalStore(subLight, () => light);
+  // No key: one mount per opening, so stepping keeps the one history entry.
+  return cur ? <Lightbox set={cur.set} index={cur.index} onStep={stepLightbox} onClose={closeLightbox} /> : null;
 }
 
 // Full-screen image viewer with its own pinch-zoom + pan (never the page's), and Android-back-to-close.
 // touch-action:none stops the browser from turning a pinch on the image into a page zoom; the gesture
 // math drives a CSS transform on the image instead. On open it pushes a history entry so the phone's
 // back button (a popstate) closes the viewer rather than navigating the SPA away.
-function Lightbox({ src, onClose }: { src: string; onClose: () => void }) {
+function Lightbox({ set, index, onStep, onClose }: { set: string[]; index: number; onStep: (by: -1 | 1) => void; onClose: () => void }) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
   const st = useRef({ s: 1, tx: 0, ty: 0 });
   const pts = useRef(new Map<number, { x: number; y: number }>());
   const pinch = useRef<{ dist: number; s: number; mx: number; my: number } | null>(null);
-  const tap = useRef<{ x: number; y: number; img: boolean; moved: boolean } | null>(null);
+  const tap = useRef<{ x: number; y: number; img: boolean; moved: boolean; swipe: boolean } | null>(null);
   const lastTap = useRef(0);
   const [zoomed, setZoomed] = useState(false);
 
@@ -673,11 +707,32 @@ function Lightbox({ src, onClose }: { src: string; onClose: () => void }) {
     window.addEventListener("popstate", onPop);
     return () => { window.removeEventListener("popstate", onPop); if (!popped.current) history.back(); };
   }, []);
+  // Zoom and pan belong to one picture. Reset before the next one's element mounts.
+  const step = (by: -1 | 1) => {
+    if (index + by < 0 || index + by >= set.length) return;
+    st.current = { s: 1, tx: 0, ty: 0 };
+    pinch.current = null; tap.current = null; lastTap.current = 0;
+    setZoomed(false);
+    onStep(by);
+  };
+  const stepRef = useRef(step);
+  stepRef.current = step;
   // Escape to close on desktop.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") closeRef.current(); };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
+  }, []);
+  // Left / right arrows step. Capture phase, so the page behind never sees them. With a modifier they
+  // stay the browser's (Alt+Left is Back).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.key !== "ArrowLeft" && e.key !== "ArrowRight") || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      e.preventDefault(); e.stopPropagation();
+      stepRef.current(e.key === "ArrowLeft" ? -1 : 1);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, []);
 
   const apply = () => { const el = imgRef.current; if (el) el.style.transform = `translate(${st.current.tx}px,${st.current.ty}px) scale(${st.current.s})`; };
@@ -702,7 +757,8 @@ function Lightbox({ src, onClose }: { src: string; onClose: () => void }) {
   const onDown = (e: React.PointerEvent) => {
     (e.target as Element).setPointerCapture?.(e.pointerId);
     pts.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pts.current.size === 1) tap.current = { x: e.clientX, y: e.clientY, img: e.target === imgRef.current, moved: false };
+    if (pts.current.size === 1) tap.current = { x: e.clientX, y: e.clientY, img: e.target === imgRef.current, moved: false, swipe: e.pointerType !== "mouse" && st.current.s === 1 };
+    else if (tap.current) { tap.current.moved = true; tap.current.swipe = false; } // two fingers: neither a tap nor a swipe
     if (pts.current.size === 2) pinch.current = null; // re-seed on the next move
   };
   const onMove = (e: React.PointerEvent) => {
@@ -728,7 +784,10 @@ function Lightbox({ src, onClose }: { src: string; onClose: () => void }) {
     pts.current.delete(e.pointerId);
     if (pts.current.size < 2) pinch.current = null;
     const t = tap.current;
-    if (t && !t.moved && pts.current.size === 0) {
+    const dx = t ? e.clientX - t.x : 0, dy = t ? e.clientY - t.y : 0;
+    if (t && t.swipe && e.type === "pointerup" && pts.current.size === 0 && st.current.s === 1 && Math.abs(dx) >= 50 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+      step(dx < 0 ? 1 : -1); // finger moves left: next
+    } else if (t && !t.moved && pts.current.size === 0) {
       const now = performance.now(), dbl = now - lastTap.current < 300;
       lastTap.current = dbl ? 0 : now;
       if (dbl && t.img) zoomAt(t.x, t.y, st.current.s > 1 ? 1 : 2.5);
@@ -760,7 +819,28 @@ function Lightbox({ src, onClose }: { src: string; onClose: () => void }) {
       onMouseUp={(e) => e.stopPropagation()}
       onWheel={onWheel}
     >
-      <img ref={imgRef} src={src} alt="" draggable={false} />
+      {/* Keyed by position: a new element per step, so the old picture never shows in the new one's place. */}
+      <img key={index} ref={imgRef} src={set[index]} alt="" draggable={false} />
+      {set.length > 1 && ([-1, 1] as const).map((by) => {
+        // At an end the button is invisible but still takes the tap: a second quick tap on "Next" at
+        // the last picture must not fall through to the backdrop and close the viewer.
+        const off = index + by < 0 || index + by >= set.length;
+        return (
+          <button
+            key={by}
+            className={"ct-lightbox-nav " + (by < 0 ? "prev" : "next") + (off ? " off" : "")}
+            aria-label={by < 0 ? "Previous" : "Next"}
+            aria-hidden={off || undefined}
+            tabIndex={off ? -1 : undefined}
+            // The viewer's gesture handlers would read a press here as a backdrop tap and close.
+            onPointerDown={(e) => e.stopPropagation()}
+            onPointerUp={(e) => e.stopPropagation()}
+            onClick={(e) => { e.stopPropagation(); step(by); }}
+          >
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d={by < 0 ? "M15 6l-6 6 6 6" : "M9 6l6 6-6 6"} /></svg>
+          </button>
+        );
+      })}
       <button className="ct-lightbox-x" onClick={onClose} aria-label="Close">×</button>
     </div>
   );
@@ -835,6 +915,11 @@ function injectArtifactCss() {
   .ct-lightbox img{max-width:100%;max-height:100%;border-radius:8px;box-shadow:0 20px 60px rgba(0,0,0,.6);transform-origin:center center;will-change:transform;user-select:none;-webkit-user-select:none;-webkit-user-drag:none;touch-action:none}
   .ct-lightbox-x{position:fixed;top:14px;right:16px;width:40px;height:40px;border-radius:50%;background:rgba(255,255,255,.12);border:none;color:#fff;font-size:26px;line-height:1}
   .ct-lightbox-x:hover{background:rgba(255,255,255,.22)}
+  .ct-lightbox-nav{position:fixed;top:50%;transform:translateY(-50%);display:flex;align-items:center;justify-content:center;width:44px;height:44px;padding:0;border-radius:50%;background:rgba(255,255,255,.12);border:none;color:#fff;cursor:pointer;-webkit-tap-highlight-color:transparent}
+  .ct-lightbox-nav:hover{background:rgba(255,255,255,.22)}
+  .ct-lightbox-nav.prev{left:calc(12px + env(safe-area-inset-left,0px))}
+  .ct-lightbox-nav.next{right:calc(12px + env(safe-area-inset-right,0px))}
+  .ct-lightbox-nav.off{opacity:0;cursor:default}
   /* highlight.js — warm dark theme tuned to the app palette */
   .hljs{color:#ece7e1;background:transparent}
   .hljs-comment,.hljs-quote{color:#8a8078;font-style:italic}
