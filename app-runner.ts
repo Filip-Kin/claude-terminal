@@ -1378,7 +1378,9 @@ export class Conversation {
       else this.emit({ t: "user", text: first, uuid, ...(cid ? { cid } : {}) });
       this.setPhase("starting");
       this.titleScan = true; this.titleBuf = ""; // this is the conversation's first turn -> ask for a title
-      yield userMsg(this.carry(first) + first + "\n\n" + TITLE_DIRECTIVE + "\n\n" + this.turnContext(), human, uuid);
+      const msg = userMsg(this.carry(first) + first + "\n\n" + TITLE_DIRECTIVE + "\n\n" + this.turnContext(), human, uuid);
+      // A setup chat's built-in message is stamped as the app's, so it reopens as a notice, not as typed.
+      yield !human && setupChatOf(this.id) ? { ...msg, origin: { kind: "channel" as const, server: "setup" } } : msg;
     }
     while (!this.closed) {
       const next = this.queue.shift() ?? (await new Promise<SDKUserMessage | null>((res) => { this.waiter = res; }));

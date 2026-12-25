@@ -13,7 +13,7 @@ import { VoiceMode, type VoiceBridge, readAloud, stopReadAloud } from "./voice";
 import { useDictation } from "./dictation";
 import { AskCard } from "./askcard";
 import * as offline from "./offline";
-import { AssistantContent, ArtifactViewer, FileCard, LightboxHost, openLightbox, registerMountAll, useBackEntry, downloadUrl, type Artifact } from "./artifacts";
+import { AssistantContent, ArtifactViewer, FileCard, LightboxHost, openLightbox, registerMountAll, useBackEntry, backSettled, downloadUrl, type Artifact } from "./artifacts";
 import { isAgentTool, AgentToolCard, SpawnedWork, registerTranscriptRenderer, isSpawnTabTool, SpawnTabButton, setOpenConversation } from "./agents";
 import { toolDisplay } from "./toollabels";
 import { extractShopCards, ShopGallery } from "./shopcards";
@@ -638,6 +638,7 @@ class ConvStore {
   items: Item[] = [];
   version = 0;           // bumped on any change — the useSyncExternalStore snapshot
   seq = -1;             // last _seq seen: the resume cursor, sent as ?since= on every reconnect
+  fromStart = false;    // a chat the server began: take the whole replayed turn, this page holds none of it
   epoch: string | null = null; // which live log `seq` belongs to; a different epoch on the server means reload
   private connectMode: "resume" | "tail" | "full" = "full"; // how the current socket was opened (decides what hello does to seq)
   lastHb = 0;           // last heartbeat or event; a socket quiet past HB_DEAD is dead, not idle
@@ -729,7 +730,8 @@ class ConvStore {
       // send Last-Event-ID, so the server replays the gap right after this hello; bumping to the top
       // first made every gap event look already-seen and dropped it, cutting the START off a block
       // that was mid-stream when the socket dropped. Let the replayed events advance seq themselves.
-      if (this.seq < 0) this.seq = e.seq;
+      if (this.seq < 0 && !this.fromStart) this.seq = e.seq;
+      this.fromStart = false;
       return;
     }
     if (typeof e._seq === "number") { if (e._seq <= this.seq) return; this.seq = e._seq; }
@@ -3579,14 +3581,20 @@ function App() {
       const r = await api.setupAnswer({ provider: x.row.id, answer });
       if (r?.code === "plan") { setSetup(null); openConnect(x.row.id); return; }
       if (r?.error) throw new Error(r.error);
-      setSetup(null);
+      flushSync(() => setSetup(null)); // the dialog leaves the history before the chat takes the address
+      await backSettled();
       if (answer === "skip") { if (x.pick) applyPick(x.pick); return; }
       // the pick stands for new chats; the setup chat is what opens now
       if (x.pick) { setDefaultModel(x.pick); localStorage.setItem("ct-app-model", x.pick); }
+      // Like a chat just sent: it has no transcript to load yet, so its stream is the way in.
+      const s = manager.ensure(r.id);
+      s.model = r.model; s.fromStart = true; s.setBusy(true); s.connect(false);
+      activeStoreRef.current?.flushCache();
+      setActiveStore(s); activeStoreRef.current = s; activeIdRef.current = r.id;
+      setEditing(null); setEditError(null); clearChips(); setInput(loadDraft(r.id)); setDrawer(false);
+      history.replaceState(null, "", `/app?c=${r.id}`);
+      trail.resume(); setAtBottom(true);
       refreshConvs();
-      await loadConvRef.current(r.id);
-      const s = activeStoreRef.current;
-      if (s && s.id === r.id) { s.model = r.model; s.signal(); }
     } catch (e) { console.error("[setup]", e); setSetup(null); setModelError((e as Error).message); }
   };
   const onPickModel = async (m: string) => {

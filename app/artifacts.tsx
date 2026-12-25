@@ -658,12 +658,14 @@ if (typeof document !== "undefined") {
 // added, capture or not.
 let lightBack: (() => void) | null = null; // the open viewer's close
 let dropping = false;                      // our own history.back() is on its way
-let afterDrop: (() => void) | null = null; // an entry that waits for that back to finish
+const afterDrop: (() => void)[] = [];      // what waits for that back to finish
+// Resolves once a closing overlay's own back is done: an address set before it would be undone by it.
+export const backSettled = (): Promise<void> => new Promise((done) => { if (dropping) afterDrop.push(done); else done(); });
 if (typeof window !== "undefined") {
   window.addEventListener("popstate", (e) => {
     if (!dropping && !lightBack) return;
     e.stopImmediatePropagation();
-    if (dropping) { dropping = false; afterDrop?.(); afterDrop = null; } else lightBack?.();
+    if (dropping) { dropping = false; afterDrop.splice(0).forEach((f) => f()); } else lightBack?.();
   }, true);
 }
 
@@ -684,7 +686,7 @@ export function useBackEntry(onClose: () => void) {
       lightBack = () => { popped.current = true; closeRef.current(); };
     };
     // One dialog closing as another opens: the push must not race the first one's back.
-    if (dropping) afterDrop = enter; else enter();
+    if (dropping) afterDrop.push(enter); else enter();
     return () => {
       gone = true;
       if (!entered) return;
