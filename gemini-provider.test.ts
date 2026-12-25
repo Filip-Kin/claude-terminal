@@ -301,8 +301,8 @@ test("a read outside the chat's folder needs a card", () => {
   writeFileSync(join(out, "key"), "k");
   symlinkSync(out, join(cwd, "link"));
   const need = (path: string | undefined, kind = "read", name = "Read") => needsApproval({ id: "1", name, kind, input: path === undefined ? {} : { file_path: path }, readRoots: [own] }, cwd);
-  for (const p of [join(cwd, "a.txt"), "a.txt", cwd, join(cwd, "not-yet"), join(own, "step.txt"), join(root, "store", "step.txt")]) expect([p, need(p)]).toEqual([p, false]);
-  for (const p of [join(out, "key"), "/etc/passwd", "~/.ssh/id", `file://${join(out, "key")}`, `${cwd}/link/key`, `${cwd}/link/../a.txt`, `${cwd}x`, "../secret/key", ""]) expect([p, need(p)]).toEqual([p, true]);
+  for (const p of [join(cwd, "a.txt"), "a.txt", cwd, join(cwd, "not-yet"), join(own, "step.txt"), join(root, "store", "step.txt"), `file://${own}/step.txt`]) expect([p, need(p)]).toEqual([p, false]);
+  for (const p of [join(out, "key"), "/etc/passwd", "~/.ssh/id", `file://${join(out, "key")}`, `file://localhost${cwd}/a.txt`, `file://${cwd}/%2e%2e/secret/key`, `${cwd}/link/key`, `${cwd}/link/../a.txt`, `${cwd}x`, "../secret/key", ""]) expect([p, need(p)]).toEqual([p, true]);
   expect(need(undefined)).toBe(true); // a Read that names no file
   expect(need(undefined, "read", "list_resources")).toBe(false);
   expect(need(join(out, "key"), "search", "Grep")).toBe(true);

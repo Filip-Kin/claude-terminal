@@ -590,12 +590,14 @@ function realOf(path: string): string {
   try { return realpathSync(path); } catch { return dirname(path) === path ? path : join(realOf(dirname(path)), basename(path)); }
 }
 // Whether a read or a file search reaches outside the chat's folder. Anything that is not a plain
-// path (a URL, "~", "..", which a symlink can turn into another folder) counts as outside, and so does
+// path or a plain file:/// URI, which agy names its saved tool output by, (another URL, "~", "..", which a symlink can turn into another folder) counts as outside, and so does
 // a Read that names no file.
 function readsOutside(call: GateCall, cwd: string): boolean {
   if (call.kind !== "read" && call.kind !== "search") return false;
-  const path = call.input.file_path ?? call.input.path;
-  if (typeof path !== "string" || !path) return path !== undefined || call.name === "Read";
+  const given = call.input.file_path ?? call.input.path;
+  if (typeof given !== "string" || !given) return given !== undefined || call.name === "Read";
+  // an escaped URI stays a URI: "%2e%2e" must not get past the ".." check
+  const path = given.startsWith("file:///") && !given.includes("%") ? given.slice("file://".length) : given;
   if (path.startsWith("~") || path.includes("://") || path.split("/").includes("..")) return true;
   const real = realOf(resolve(cwd, path));
   return ![cwd, ...(call.readRoots ?? [])].some((root) => { const r = realOf(resolve(root)); return real === r || real.startsWith(r.endsWith("/") ? r : r + "/"); });
