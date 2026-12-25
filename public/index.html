@@ -87,6 +87,7 @@
   .billrow .bd { font-weight:750; font-variant-numeric:tabular-nums; font-size:17px; min-width:70px; text-align:right; letter-spacing:-.01em; }
   .billfoot { margin:14px 4px 4px; padding-top:12px; border-top:1px dashed var(--line); font-size:13.5px; color:var(--muted); }
   .billfoot b { color:var(--ink); font-size:19px; font-weight:750; }
+  .pot h3 { font-size:13.5px; font-weight:650; margin:18px 4px 0; }
   footer { margin-top:26px; color:var(--muted); font-size:12px; }
   .err { background:var(--card); border:1px solid #ef4444; border-radius:14px; padding:16px; color:#ef4444; }
 
@@ -157,10 +158,14 @@
     <div class="billbar" id="billBar"></div>
     <div class="billrows" id="billRows"></div>
     <div class="billfoot" id="billFoot"></div>
+    <div id="billPots"></div>
   </div>
 
   <div class="panel" id="monthlyPanel">
-    <h2>Weighted output by month</h2>
+    <div class="billhead">
+      <h2>Weighted output by month</h2>
+      <select id="monthlyMode" class="msel" aria-label="Plan" style="display:none"></select>
+    </div>
     <p>Weighted output tokens each person used, month by month. <span id="weightsLine"></span></p>
     <div id="monthlyChart" style="height:300px"></div>
   </div>
@@ -265,9 +270,17 @@ function sparkOpts(user, data){
 
 // Bottom chart. Shared plan: users on this box, shared-plan output only. All: every user (external
 // peers included) and every plan. The choice persists per browser.
-let mainMode = localStorage.getItem("mainMode") === "all" ? "all" : "shared";
-const mainUsers = (d) => mainMode === "all" ? d.users : d.users.filter(u => !u.external);
-const mainSeries = (d) => mainUsers(d).map(u => ({ name:u.name, data:(mainMode === "all" ? (u.hourly_all || u.hourly) : u.hourly).map((y,j)=>[d.hour_ms[j], y]) }));
+// Each other provider's shared plan is its own view ("p:<provider>"), and so is external peers' usage of
+// it ("x:<provider>").
+let mainMode = localStorage.getItem("mainMode") || "shared";
+const providerMode = () => mainMode.startsWith("p:") ? mainMode.slice(2) : null;
+const peerMode = () => mainMode.startsWith("x:") ? mainMode.slice(2) : null;
+const mainUsers = (d) => mainMode === "all" ? d.users
+  : peerMode() ? d.users.filter(u => u.peer_hourly?.[peerMode()])
+  : providerMode() ? d.users.filter(u => u.provider_hourly?.[providerMode()])
+  : d.users.filter(u => !u.external);
+const mainData = (u) => mainMode === "all" ? (u.hourly_all || u.hourly) : peerMode() ? u.peer_hourly[peerMode()] : providerMode() ? u.provider_hourly[providerMode()] : u.hourly;
+const mainSeries = (d) => mainUsers(d).map(u => ({ name:u.name, data:mainData(u).map((y,j)=>[d.hour_ms[j], y]) }));
 function mainOpts(d){
   return {
     chart:{ type:"area", height:320, fontFamily:"inherit", background:"transparent",
@@ -292,13 +305,16 @@ function mainOpts(d){
 
 // External peers are excluded here: this chart pairs with the money split, and peers
 // are not in the split. Their activity still shows on the hourly chart and their card.
-const splitUsers = (d) => d.users.filter(u => !u.external && u.billed !== false);
+let monthlyMode = "claude";
+const monthlyUsage = (m, u) => monthlyMode.startsWith("x:") ? m.peer_usage?.[monthlyMode.slice(2)]?.[u.user] : m.usage?.[monthlyMode]?.[u.user];
+const splitUsers = (d) => d.users.filter(u => monthlyMode === "claude" ? !u.external && u.billed !== false : d.months.some(m => monthlyUsage(m, u)));
 // The early months (Dec 2025 through May 2026) are sparse and gappy, so drop them from this
 // chart. Keys are "YYYY-MM", so a plain string compare is enough. June 2026 onward only.
 const MONTH_CUTOFF = "2026-06";
 const chartMonths = (d) => d.months.filter(m => m.key >= MONTH_CUTOFF);
 const monthlySeries = (d) => splitUsers(d).map(u => ({ name:u.name,
-  data: chartMonths(d).map(m => { const r=m.rows.find(x=>x.user===u.user); return r ? (r.weighted ?? r.output) : 0; }) }));
+  data: chartMonths(d).map(m => { if (monthlyMode !== "claude") return monthlyUsage(m, u) || 0;
+    const r=m.rows.find(x=>x.user===u.user); return r ? (r.weighted ?? r.output) : 0; }) }));
 function monthlyOpts(d){
   const mm = chartMonths(d);
   return {
@@ -332,6 +348,38 @@ function populateMonths(d){
             : (keys.includes(d.current_month) ? d.current_month : keys[keys.length-1]);
 }
 
+// #region plan views
+function renderPlanModes(d){
+  const providers = d.providers || [], peers = d.peer_providers || [];
+  const opt = (v, label) => `<option value="${esc(v)}">${esc(label)}</option>`;
+  const main = document.getElementById("mainMode");
+  main.innerHTML = opt("shared", "Shared plan") + providers.map(p => opt("p:"+p.id, p.label+" shared plan")).join("")
+    + peers.map(p => opt("x:"+p.id, p.label+", external")).join("") + opt("all", "All");
+  if (![...main.options].some(o => o.value === mainMode)) mainMode = "shared";
+  main.value = mainMode;
+  const monthly = document.getElementById("monthlyMode");
+  monthly.innerHTML = opt("claude", "Claude shared plan") + providers.map(p => opt(p.id, p.label+" shared plan")).join("")
+    + peers.map(p => opt("x:"+p.id, p.label+", external")).join("");
+  if (![...monthly.options].some(o => o.value === monthlyMode)) monthlyMode = "claude";
+  monthly.value = monthlyMode;
+  monthly.style.display = providers.length || peers.length ? "" : "none";
+}
+// The other providers' pots for a month (amounts are $0 before a price starts).
+function renderPots(m){
+  const box = document.getElementById("billPots"); box.innerHTML="";
+  (m.pots || []).forEach(p => {
+    const el = document.createElement("div"); el.className="pot";
+    el.innerHTML = `<h3>${esc(p.label)} shared plan</h3><div class="billbar">`
+      + p.rows.filter(r => r.pct).map(r => `<span style="background:${colorFor(r.user)};width:${r.pct}%" title="${esc(r.name)}: ${money(r.share_usd)} (${r.pct}%)"></span>`).join("")
+      + `</div><div class="billrows">`
+      + p.rows.map(r => `<div class="billrow"><span class="bn"><span class="swatch" style="background:${colorFor(r.user)}"></span>${esc(r.name)}</span>`
+        + `<span class="bp">${fmt(r.weighted)} weighted</span><span class="bd">${money(r.share_usd)}</span></div>`).join("")
+      + `</div><div class="billfoot"><b>${fmt(p.weighted_total)}</b> weighted output tokens, ${money(p.subscription_usd)}</div>`;
+    box.appendChild(el);
+  });
+}
+// #endregion
+
 function renderSplit(d, key){
   const m = d.months.find(x=>x.key===key) || d.months[d.months.length-1];
   if(!m) return;
@@ -355,10 +403,11 @@ function renderSplit(d, key){
   document.getElementById("billFoot").innerHTML =
     `<b>${fmt(m.weighted_total ?? m.total)}</b> weighted output tokens in ${m.label}, split into the ${money(m.subscription_usd ?? d.subscription_usd)} above. `
     + `A rough gauge of the value each person got.`;
+  renderPots(m);
 }
 
 let DATA=null, mainChart=null, monthlyChart=null; const sparks={}, sparkN={}; let lastSig="";
-const sig = d => d.users.map(u=>u.user).join(",")+"|"+d.months.map(m=>m.key).join(",");
+const sig = d => d.users.map(u=>u.user).join(",")+"|"+d.months.map(m=>m.key).join(",")+"|"+(d.providers||[]).map(p=>p.id).join(",")+"|"+(d.peer_providers||[]).map(p=>p.id).join(",");
 
 // Create each chart once, then update in place. Destroying + re-rendering on every poll/stream
 // tick (which fires whenever the ranking reshuffles) restarted the grow-from-zero animation each
@@ -378,10 +427,13 @@ function syncMonthly(d, animate){
   }, false, false);
   monthlyChart.updateSeries(monthlySeries(d), !!animate);
 }
-document.getElementById("mainMode").value = mainMode;
 document.getElementById("mainMode").addEventListener("change", (e) => {
   mainMode = e.target.value; localStorage.setItem("mainMode", mainMode);
   if (DATA) syncMain(DATA, true);
+});
+document.getElementById("monthlyMode").addEventListener("change", (e) => {
+  monthlyMode = e.target.value;
+  if (DATA) syncMonthly(DATA, true);
 });
 function syncMain(d, animate){
   if(!mainChart){
@@ -400,7 +452,8 @@ const WEIGHT_MODELS = [["claude-fable-5-2","Fable 5.2"], ["claude-opus-5-6","Opu
 function renderWeights(d){
   const w = d.model_weights || {};
   document.getElementById("weightsLine").textContent =
-    WEIGHT_MODELS.filter(([id]) => w[id] != null).map(([id,label]) => label+" "+Number(w[id])+"x").join(", ");
+    WEIGHT_MODELS.concat((d.other_models || []).map(id => [id, id]))
+      .filter(([id]) => w[id] != null).map(([id,label]) => label+" "+Number(w[id])+"x").join(", ");
 }
 // #endregion
 
@@ -441,6 +494,7 @@ function build(d){
   });
 
   renderWeights(d);
+  renderPlanModes(d);
   populateMonths(d);
   document.getElementById("monthSel").onchange = e => renderSplit(DATA, e.target.value);
   renderSplit(d, document.getElementById("monthSel").value);
