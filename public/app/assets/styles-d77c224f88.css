@@ -244,6 +244,11 @@ a { color: var(--accent-2); }
 .modal-list button { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; padding: 10px 12px; background: transparent; border: none; color: var(--text); border-radius: 9px; }
 .modal-list button:hover { background: var(--bg-3); }
 .modal-list button.active { background: var(--bg-3); }
+.handoff-modal p { padding: 14px 16px; margin: 0; line-height: 1.5; }
+.handoff-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 0 16px 14px; }
+.handoff-actions button { min-height: 36px; padding: 0 16px; border-radius: 9px; border: 1px solid var(--line); background: transparent; color: var(--text); }
+.handoff-actions button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.copied-label { align-self: flex-start; font-size: 11px; color: var(--text-3); border: 1px solid var(--line); border-radius: 6px; padding: 1px 7px; }
 .modal-list .mm-label { display: flex; align-items: center; gap: 8px; font-weight: 500; }
 .modal-list .mm-id { flex: 1; font-family: var(--mono); font-size: 11.5px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .modal-list .dot { color: var(--accent); }
