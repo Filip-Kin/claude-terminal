@@ -13,7 +13,7 @@ import { VoiceMode, type VoiceBridge, readAloud, stopReadAloud } from "./voice";
 import { useDictation } from "./dictation";
 import { AskCard } from "./askcard";
 import * as offline from "./offline";
-import { AssistantContent, ArtifactViewer, FileCard, LightboxHost, openLightbox, registerMountAll, downloadUrl, type Artifact } from "./artifacts";
+import { AssistantContent, ArtifactViewer, FileCard, LightboxHost, openLightbox, registerMountAll, useBackEntry, downloadUrl, type Artifact } from "./artifacts";
 import { isAgentTool, AgentToolCard, SpawnedWork, registerTranscriptRenderer, isSpawnTabTool, SpawnTabButton, setOpenConversation } from "./agents";
 import { toolDisplay } from "./toollabels";
 import { extractShopCards, ShopGallery } from "./shopcards";
@@ -182,7 +182,7 @@ function pressedExtras(target: Element | null): { link?: string; code?: string }
 }
 
 // #region types
-type Model = { id: string; label: string; description?: string; provider?: string; providerLabel?: string; icon?: string; providerIcon?: string; rewind?: boolean; efforts?: { id: string; label: string; model: string }[]; effort?: string }; // efforts: reasoning levels, each with the model id that runs it // provider: the plug-in provider that runs it; rewind: it can edit and delete messages
+type Model = { id: string; label: string; description?: string; provider?: string; providerLabel?: string; icon?: string; rewind?: boolean; efforts?: { id: string; label: string; model: string }[]; effort?: string }; // efforts: reasoning levels, each with the model id that runs it // provider: the plug-in provider that runs it; rewind: it can edit and delete messages
 // A model maker's mark, painted in the text colour: the SVG is only a mask, so no markup from it runs.
 // Without one the empty box keeps the rows aligned.
 const ModelIcon = ({ svg }: { svg?: string }) => {
@@ -195,21 +195,6 @@ const runsModel = (m: Model, id: string): boolean => m.id === id || !!m.efforts?
 // The id a pick of this row means: the current level where the row has it, else its default.
 const modelAt = (m: Model, effort?: string): string => (m.efforts?.find((e) => e.id === effort) ?? m.efforts?.find((e) => e.id === m.effort) ?? m.efforts?.[0])?.model ?? m.id;
 
-// A pill with no room for its label turns into a round button (data-squeezed, styles.css).
-function watchSqueeze(foot: HTMLDivElement | null) {
-  if (!foot) return;
-  const fit = () => {
-    const pills = [...foot.querySelectorAll<HTMLElement>("[data-squeeze]")];
-    for (const b of pills) b.removeAttribute("data-squeezed");
-    const cut = pills.filter((b) => { const s = b.querySelector("span"); return !!s && s.clientWidth < Math.min(24, s.scrollWidth); });
-    for (const b of cut) b.setAttribute("data-squeezed", "");
-  };
-  const size = new ResizeObserver(fit), text = new MutationObserver(fit);
-  size.observe(foot);
-  text.observe(foot, { childList: true, subtree: true, characterData: true });
-  fit();
-  return () => { size.disconnect(); text.disconnect(); };
-}
 type Conv = { sessionId: string; title: string; cwd: string | null; mtime: number; pending?: boolean; queuedText?: string };
 type AppEvent =
   | { t: "init"; sessionId: string; model: string; plan?: string; cwd: string; _seq?: number }
@@ -1508,6 +1493,42 @@ function UsageNotesBar() {
 }
 // #endregion
 
+const PHONE = "(max-width: 820px)"; // the phone layout, as in styles.css
+function useMedia(query: string): boolean {
+  return useSyncExternalStore((onChange) => {
+    const m = window.matchMedia(query);
+    m.addEventListener("change", onChange);
+    return () => m.removeEventListener("change", onChange);
+  }, () => window.matchMedia(query).matches);
+}
+
+// The phone's one dialog for what the desktop footer holds in separate boxes: a select per setting.
+type Setting = { label: string; value: string; options: { id: string; label: string }[]; onPick: (id: string) => void };
+function ChatSettings({ settings, errors, onClose }: { settings: Setting[]; errors: ModelError[]; onClose: () => void }) {
+  useBackEntry(onClose);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  return (
+    <div className="modal-scrim" onClick={onClose}>
+      <div className="modal chat-settings" role="dialog" aria-modal="true" aria-label="Chat settings" onClick={(e) => e.stopPropagation()}>
+        {settings.map((s) => (
+          <label key={s.label}>
+            <span>{s.label}</span>
+            <select className="settings-select" value={s.value} onChange={(e) => s.onPick(e.target.value)}>
+              {s.options.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
+            </select>
+          </label>
+        ))}
+        {errors.map((e) => <div key={e.provider} className="model-error"><ModelIcon svg={e.icon} />{e.error}</div>)}
+        <div className="handoff-actions"><button className="primary" onClick={onClose}>Done</button></div>
+      </div>
+    </div>
+  );
+}
+
 function SubscriptionChip({ sub, url }: { sub: Subscription; url?: string }) {
   if (!sub?.available || !sub.fiveHour || sub.fiveHour.utilization == null) return null;
   const u = Math.round(sub.fiveHour.utilization);
@@ -2066,9 +2087,11 @@ function App() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [planMenuOpen, setPlanMenuOpen] = useState(false);
   const [effortMenuOpen, setEffortMenuOpen] = useState(false);
+  const phone = useMedia(PHONE);
+  const [chatSettings, setChatSettings] = useState(false); // the phone's model, effort and plan dialog
   // A press outside the model/plan picker, or Escape, closes whichever menu is open (no mouse on a phone).
   useEffect(() => {
-    if (!menuOpen && !planMenuOpen) return;
+    if (!menuOpen && !planMenuOpen && !effortMenuOpen) return;
     const onDown = (e: PointerEvent) => {
       const t = e.target;
       if (t instanceof Element && t.closest(".model-picker")) return;
@@ -3463,6 +3486,24 @@ function App() {
   const draftStartRef = useRef(0);
   useEffect(() => { if (!input.trim()) draftStartRef.current = 0; else if (!draftStartRef.current) draftStartRef.current = Date.now(); }, [input]);
 
+  const closeChatSettings = useCallback(() => setChatSettings(false), []);
+  const chatSettingsList = (): Setting[] => {
+    const all = [...new Map([...models, ...(modelEntry ? [modelEntry] : [])].map((m) => [m.id, m])).values()];
+    const list: Setting[] = [{
+      label: "Model", value: modelEntry?.id ?? model,
+      options: [...(modelEntry ? [] : [{ id: model, label: modelLabel }]), ...all.map((m) => ({ id: m.id, label: m.label })), ...(moreModels.length ? [{ id: "", label: "Other versions…" }] : [])],
+      onPick: (id) => {
+        const m = all.find((x) => x.id === id);
+        if (!m) { setChatSettings(false); setOtherOpen(true); return; }
+        const s = activeStoreRef.current;
+        if (m.provider !== modelProvider && s && !s.id.startsWith("new-") && !s.id.startsWith("pending-")) setChatSettings(false); // the new chat dialog takes over
+        void onPickModel(modelAt(m, effortNow?.id));
+      },
+    }];
+    if (effortNow) list.push({ label: "Effort", value: effortNow.id, options: modelEntry!.efforts!, onPick: (id) => { const e = modelEntry!.efforts!.find((x) => x.id === id); if (e) void onPickModel(e.model); } });
+    if (planList.length > 1) list.push({ label: "Plan", value: activePlan, options: planList, onPick: (id) => void onPickPlan(id) });
+    return list;
+  };
   const [handoff, setHandoff] = useState<{ id: string; model: string; label: string; to: string; from: string; sending?: boolean } | null>(null);
   useEffect(() => {
     if (!handoff) return;
@@ -3747,6 +3788,7 @@ function App() {
       {wrapPrompt && wrapShow && !wrappedOpen && wrappedYear && (
         <WrappedAnnounce year={wrappedYear} onOpen={() => setWrappedOpen(true)} onDismiss={() => recordWrappedSeen("dismissed")} onLater={() => { wrapSeenHere.current = true; setWrapPrompt(false); setWrapShow(false); }} />
       )}
+      {phone && chatSettings && <ChatSettings errors={modelErrors} onClose={closeChatSettings} settings={chatSettingsList()} />}
       {handoff && (
         <div className="modal-scrim" onClick={() => setHandoff(null)}>
           <div className="modal handoff-modal" role="dialog" aria-modal="true" aria-label={`New chat on ${handoff.label}`} onClick={(e) => e.stopPropagation()}>
@@ -4071,18 +4113,26 @@ function App() {
               </button>
             </div>
           </div>
-          <div className="composer-foot" ref={watchSqueeze}>
+          <div className="composer-foot">
+            {phone ? (
+              <div className="model-picker up">
+                <button className={"model-btn" + (modelPending || planPending ? " pending" : "")} title={modelPending || planPending ? PENDING_TIP : modelLabel} aria-label={`Chat settings: ${modelBtnLabel}`} aria-haspopup="dialog" onClick={() => { if (!models.length) loadModelsRef.current(); setChatSettings(true); }}>
+                  {modelEntry && iconOf(modelEntry) && <ModelIcon svg={iconOf(modelEntry)} />}
+                  <span>{modelBtnLabel}</span>
+                </button>
+              </div>
+            ) : (<>
             <div className="model-picker up">
-              <button className={"model-btn" + (modelPending ? " pending" : "")} title={modelPending ? PENDING_TIP : modelLabel} aria-label={modelBtnLabel} data-squeeze={modelEntry && iconOf(modelEntry) ? "" : undefined} onClick={() => { if (!models.length) loadModelsRef.current(); setPlanMenuOpen(false); setEffortMenuOpen(false); setMenuOpen((o) => !o); }}>
+              <button className={"model-btn" + (modelPending ? " pending" : "")} title={modelPending ? PENDING_TIP : modelLabel} aria-label={modelBtnLabel} onClick={() => { if (!models.length) loadModelsRef.current(); setPlanMenuOpen(false); setEffortMenuOpen(false); setMenuOpen((o) => !o); }}>
                 {modelEntry && iconOf(modelEntry) && <ModelIcon svg={iconOf(modelEntry)} />}
                 <span>{modelBtnLabel}</span>
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none"><path d="M6 9l6 6 6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
               </button>
               {menuOpen && (
                 <div className="model-menu" onMouseLeave={() => setMenuOpen(false)}>
-                  {modelGroups.map(([group, list]) => (
+                  {modelGroups.map(([group, list], g) => (
                     <React.Fragment key={group}>
-                      {(modelGroups.length > 1 || modelErrors.length > 0) && <div className="model-group"><ModelIcon svg={list[0].provider ? list[0].providerIcon : CLAUDE_ICON} />{group}</div>}
+                      {g > 0 && <div className="model-sep" role="separator" />}
                       {list.map((m) => (
                         <button key={m.id} className="model-row" onClick={() => onPickModel(modelAt(m, effortNow?.id))}>
                           <span className="model-line"><ModelIcon svg={iconOf(m)} /><span className="model-name">{m.label}</span>{runsModel(m, model) && <span className="dot">●</span>}</span>
@@ -4091,16 +4141,15 @@ function App() {
                       ))}
                     </React.Fragment>
                   ))}
-                  {modelErrors.map((e) => <React.Fragment key={e.provider}><div className="model-group"><ModelIcon svg={e.icon} />{e.label}</div><div className="model-error">{e.error}</div></React.Fragment>)}
+                  {modelErrors.map((e) => <div key={e.provider} className="model-error"><ModelIcon svg={e.icon} />{e.error}</div>)}
                   {moreModels.length > 0 && <button className="model-other" onClick={() => { setMenuOpen(false); setOtherOpen(true); }}>Other versions…</button>}
                 </div>
               )}
             </div>
             {effortNow && (
               <div className="model-picker up effort-picker">
-                <button className={"model-btn" + (modelPending ? " pending" : "")} title={modelPending ? PENDING_TIP : effortNow.label} aria-label={`Effort: ${effortNow.label}`} data-squeeze="" onClick={() => { setMenuOpen(false); setPlanMenuOpen(false); setEffortMenuOpen((o) => !o); }}>
+                <button className={"model-btn" + (modelPending ? " pending" : "")} title={modelPending ? PENDING_TIP : effortNow.label} aria-label={`Effort: ${effortNow.label}`} onClick={() => { setMenuOpen(false); setPlanMenuOpen(false); setEffortMenuOpen((o) => !o); }}>
                   <span>{effortNow.label}</span>
-                  <b className="effort-short" aria-hidden="true">{effortNow.label.slice(0, 1)}</b>
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none"><path d="M6 9l6 6 6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
                 </button>
                 {effortMenuOpen && (
@@ -4131,8 +4180,8 @@ function App() {
                 )}
               </div>
             )}
+            </>)}
             <div className="cf-spacer" />
-            {activeId && context && <span className="cf-convtok" title="Total tokens in this conversation right now">{fmtTokens(context.total)}</span>}
             {usage5h && (
               <a className="usage-chip" href={usage5h.url} target="_blank" rel="noreferrer" title="Output tokens in the last 5 hours — open the usage dashboard">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M3 3v18h18" /><path d="M7 14l4-4 3 3 5-6" /></svg>

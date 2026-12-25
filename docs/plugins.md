@@ -132,7 +132,7 @@ provider. A call with another id, or a second call, fails that plug-in's load wi
 | `owns(model)` | true for every id this provider runs, the ones `models()` no longer lists included: a saved chat opens by it |
 | `startupCommands(cwd)` | optional; the commands the engine would run by itself for a chat in `cwd` (folder hooks, folder MCP servers), as `{hash, commands}`, or null. See Permissions |
 | `query({ prompt, options })` | one chat, as below |
-| `icon` | optional; the provider's mark for its group heading in the model menu. A model's own `icon` (in `models()`) is its maker's mark; without one it takes the provider's. Inline SVG, one colour, `viewBox` set and `xmlns="http://www.w3.org/2000/svg"`: the page uses it as a mask and paints it in the text colour, so its own colours and scripts do nothing. |
+| `icon` | optional; the provider's mark. A model's own `icon` (in `models()`) is its maker's mark; without one it takes the provider's. Inline SVG, one colour, `viewBox` set and `xmlns="http://www.w3.org/2000/svg"`: the page uses it as a mask and paints it in the text colour, so its own colours and scripts do nothing. |
 | `plans` | optional; absent means one login and no plan selector |
 | `rewind` | optional; the history can be cut at a message (`options.resumeSessionAt`, `forkSession`). Without it Edit and Delete are hidden and refused |
 

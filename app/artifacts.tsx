@@ -666,6 +666,26 @@ if (typeof window !== "undefined") {
   }, true);
 }
 
+// One history entry while something is over the page: the phone's back button closes it. Closing it from its
+// own controls drops the entry; after a real Back it is already gone. onClose is read through a ref and the
+// effect runs once per mount: the owner passes a new closure on every render, and re-running the effect
+// would call history.back(), whose popstate then closes what is open.
+export function useBackEntry(onClose: () => void) {
+  const popped = useRef(false);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    history.pushState({ ctLightbox: true }, "");
+    lightBack = () => { popped.current = true; closeRef.current(); };
+    return () => {
+      lightBack = null;
+      if (popped.current) return;
+      dropping = true;
+      history.back();
+    };
+  }, []);
+}
+
 // The chat mounts only its newest blocks. Its owner registers how to mount the rest (synchronously,
 // without moving the view); only opening the viewer calls it.
 let mountAll: (() => void) | null = null;
@@ -735,23 +755,9 @@ function Lightbox({ set, index, pos, onStep, onClose }: { set: string[]; index: 
   const lastTap = useRef(0);
   const [zoomed, setZoomed] = useState(false);
 
-  // Back button / history: closing via UI pops our pushed entry; a real back-press pops it for us.
-  // onClose is read through a ref and both effects run once per mount: the owner passes a new
-  // closure on every render (a streaming message re-renders often), and re-running the history
-  // effect would call history.back(), whose popstate then closes the viewer.
-  const popped = useRef(false);
+  useBackEntry(onClose);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
-  useEffect(() => {
-    history.pushState({ ctLightbox: true }, "");
-    lightBack = () => { popped.current = true; closeRef.current(); };
-    return () => {
-      lightBack = null;
-      if (popped.current) return;
-      dropping = true;
-      history.back();
-    };
-  }, []);
   // Zoom and pan belong to one picture. Reset before the next one's element mounts.
   const step = (by: -1 | 1) => {
     if (index + by < 0 || index + by >= set.length) return;
