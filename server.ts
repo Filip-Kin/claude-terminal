@@ -27,6 +27,7 @@ import { installRestartWake } from "./restart-wake.ts";
 import { startStatusPush, type StatusPayload } from "./status-push.ts";
 import { liveActivity, IN_GUEST } from "./app-runner.ts";
 import { loadPlugins, pluginOverlayJs } from "./plugins.ts";
+import { pluginStateRoot } from "./providers.ts";
 import { initBstats, recordSample, countEvent, buildReport } from "./battery-stats.ts";
 import { importUserFor, applyImport } from "./claudeai-import.ts";
 import { startLink, finishLink, linkStatus, unlink } from "./claudeai-link.ts";

@@ -20,6 +20,7 @@ import { sampleSubscriptionUsage } from "./subscription-collector.ts";
 import { sampleClaudeaiLinks } from "./claudeai-link.ts";
 import { readRation } from "./ration.ts";
 import { runPluginCollectors } from "./plugins.ts";
+import { pluginStateRoot } from "./providers.ts";
 
 const CONFIG_PATH = process.argv[2] || join(import.meta.dir, "config.json");
 const cfg = JSON.parse(await Bun.file(CONFIG_PATH).text());
