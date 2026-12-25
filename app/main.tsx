@@ -182,7 +182,7 @@ function pressedExtras(target: Element | null): { link?: string; code?: string }
 }
 
 // #region types
-type Model = { id: string; label: string; description?: string; provider?: string; providerLabel?: string; icon?: string; rewind?: boolean; efforts?: { id: string; label: string; model: string }[]; effort?: string }; // efforts: reasoning levels, each with the model id that runs it // provider: the plug-in provider that runs it; rewind: it can edit and delete messages
+type Model = { id: string; label: string; description?: string; provider?: string; providerLabel?: string; icon?: string; rewind?: boolean; efforts?: { id: string; label: string; model: string }[]; effort?: string; supportsEffort?: boolean; supportedEffortLevels?: string[] }; // supportsEffort: a Claude model that takes a level // efforts: reasoning levels, each with the model id that runs it // provider: the plug-in provider that runs it; rewind: it can edit and delete messages
 // A model maker's mark, painted in the text colour: the SVG is only a mask, so no markup from it runs.
 // Without one the empty box keeps the rows aligned.
 const ModelIcon = ({ svg }: { svg?: string }) => {
@@ -190,6 +190,8 @@ const ModelIcon = ({ svg }: { svg?: string }) => {
   return <i className={"model-icon" + (url ? "" : " none")} aria-hidden="true" style={url ? { maskImage: url, WebkitMaskImage: url } : undefined} />;
 };
 const iconOf = (m: Model): string | undefined => (m.provider ? m.icon : CLAUDE_ICON);
+// Claude's effort pick; "auto" sends none. A provider's levels come with its model rows instead.
+const EFFORT_LABELS: Record<string, string> = { auto: "Auto", low: "Low", medium: "Medium", high: "High", xhigh: "Extra", max: "Max" };
 // A row runs under its own id, or one of its effort levels' ids.
 const runsModel = (m: Model, id: string): boolean => m.id === id || !!m.efforts?.some((e) => e.model === id);
 // The id a pick of this row means: the current level where the row has it, else its default.
@@ -227,6 +229,7 @@ type AppEvent =
   | { t: "context"; used: number; max?: number; _seq?: number }        // context occupancy, from the usage on each assistant message
   | { t: "model"; model: string; _seq?: number }                       // the model this conversation runs on
   | { t: "plan"; plan: string; _seq?: number }                         // the plan the live process runs on
+  | { t: "effort"; effort: string; _seq?: number }                     // the Claude effort pick a turn started on
   | { t: "agent_done"; id: string; status: "completed" | "failed" | "stopped"; summary?: string; _seq?: number }; // a background subagent finished
 type Phase = "starting" | "waiting" | "thinking" | "writing" | "tool" | "retrying" | "limited" | "compacting" | "idle";
 
@@ -373,7 +376,7 @@ const api = {
   // `store`: the answer goes into the cache with its cursor, so without the half-written reply.
   conversation: (id: string, since?: string, store?: boolean) =>
     withTimeout(fetch(`/app/api/conversation/${encodeURIComponent(id)}?${new URLSearchParams({ ...(since ? { since } : {}), ...(store ? { src: "sw" } : {}) })}`).then(J)),
-  start: (b: { text: string; resume?: string; model?: string; cwd?: string; cid?: string; voice?: boolean }) =>
+  start: (b: { text: string; resume?: string; model?: string; effort?: string; cwd?: string; cid?: string; voice?: boolean }) =>
     fetch("/app/api/start", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...b, human: true, tz: clientTz() }) }).then(J),
   send: (b: { id: string; text: string; cid?: string }) =>
     fetch("/app/api/send", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...b, human: true, tz: clientTz() }) }).then(J),
@@ -384,7 +387,7 @@ const api = {
   setups: (provider?: string): Promise<{ providers?: SetupRow[] }> => withTimeout(fetch("/app/api/setup" + (provider ? "?provider=" + encodeURIComponent(provider) : "")).then(J), 4000),
   setupAnswer: (b: { provider: string; answer: "skip" | "start" }) => withTimeout(fetch("/app/api/setup", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...b, tz: clientTz() }) }).then(J)),
   handoff: (b: { id: string; model: string }) => withTimeout(fetch("/app/api/handoff", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b) }).then(J)),
-  setModel: (b: { id: string; model: string }) =>
+  setModel: (b: { id: string; model?: string; effort?: string }) =>
     fetch("/app/api/model", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) }).then(J),
   interrupt: (id: string) => fetch("/app/api/interrupt", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id }) }),
   reads: () => withTimeout(fetch("/app/api/reads").then(J)),
@@ -647,6 +650,8 @@ class ConvStore {
   phaseDetail: string | undefined = undefined;
   model: string | null = null;  // what THIS conversation runs on (init / model events / replay), not the picker default
   runModel: string | null = null; // the model the live process runs on: only init / model events set it, a pick does not
+  effort: string | null = null;    // this conversation's Claude effort pick (replay / effort events / a pick); null: not known yet
+  runEffort: string | null = null; // the pick the running turn started on: effort events only
   plan: string | null = null;     // the plan THIS conversation's next message runs on (replay / init / plan events / a pick)
   runPlan: string | null = null;  // the plan the live process runs on: init / plan events only
   ctx: { used: number; max?: number } | null = null; // context occupancy from the stream; the ring reads this
@@ -763,6 +768,7 @@ class ConvStore {
       case "context": this.ctx = { used: e.used, max: e.max ?? this.ctx?.max }; this.signal(); this.mgr.hooks?.onContext(this); return;
       case "model": this.model = e.model; this.runModel = e.model; this.signal(); return;
       case "plan": this.plan = e.plan; this.runPlan = e.plan; this.signal(); return;
+      case "effort": this.effort = e.effort; this.runEffort = e.effort; this.signal(); return;
       case "busy": if (this.busy !== e.busy) { this.busy = e.busy; if (!e.busy) { this.items = freezeOpen(this.items); this.touch(); } else this.signal(); } return;
       case "compacting":
         this.compacting = e.active; this.compactStart = e.active ? (this.compactStart || Date.now()) : 0; this.signal(); return;
@@ -867,7 +873,8 @@ class ConvStore {
   // the item fold drops them: a reloaded page showed the new-chat default for every chat that was not
   // streaming, instead of the model that chat ran on (Ian, 2026-11-29). The server's per-chat choice
   // wins; an older chat with no stored choice falls back to the transcript's last model event.
-  adoptModel(d: { model?: string | null; modelChoice?: string | null; plan?: string | null; planChoice?: string | null; live?: boolean; events?: AppEvent[] }) {
+  adoptModel(d: { model?: string | null; modelChoice?: string | null; plan?: string | null; planChoice?: string | null; effort?: string; live?: boolean; events?: AppEvent[] }) {
+    if (d.effort && d.effort !== this.effort) { this.effort = d.effort; this.signal(); }
     if (d.live && d.plan) this.runPlan = d.plan;
     if (d.planChoice && d.planChoice !== this.plan) { this.plan = d.planChoice; this.signal(); }
     let evModel: string | null = null;
@@ -2045,6 +2052,16 @@ function App() {
     if (model && models.length && !modelEntry) api.unlistedModel(model).then((d) => { if (d.unlisted) setUnlisted(d.unlisted); }).catch((e) => console.error("[models] unlisted", e));
   }, [model, models, !!modelEntry]);
   const effortNow = modelEntry?.efforts?.find((e) => e.model === model) ?? modelEntry?.efforts?.find((e) => e.id === modelEntry.effort);
+  // The effort box: a provider row's own levels (each another model id), or Auto and the levels a Claude model takes.
+  const [defaultEffort, setDefaultEffort] = useState<string>(() => localStorage.getItem("ct-app-effort") || "auto");
+  const effortRef = useRef(defaultEffort); // what a NEW chat starts on, for stable callbacks
+  effortRef.current = defaultEffort;
+  const claudeEffort = modelEntry && !modelEntry.provider && modelEntry.supportsEffort ? (isRealConv ? activeStore!.effort ?? "auto" : defaultEffort) : null;
+  const effortOptions: { id: string; label: string }[] = claudeEffort
+    ? ["auto", ...(modelEntry!.supportedEffortLevels ?? [])].map((id) => ({ id, label: EFFORT_LABELS[id] ?? id }))
+    : modelEntry?.efforts ?? [];
+  const effortValue = claudeEffort ?? effortNow?.id;
+  const effortLabel = effortOptions.find((o) => o.id === effortValue)?.label;
   const roleLabel = modelEntry?.providerLabel; // the name over replies: "Claude" unless a plug-in provider runs this chat
   const modelProvider = modelEntry?.provider; // unset: Claude
   const canRewind = !modelProvider || !!modelEntry?.rewind; // Edit and Delete in the message menu
@@ -2053,6 +2070,7 @@ function App() {
   // Pending: a prompt is running and the selection differs from what that prompt runs on. With no
   // prompt running the selection is what the next message uses, so nothing is pending.
   const modelPending = busy && isRealConv && !!activeStore!.runModel && canonicalModelId(activeStore!.runModel!, [...models, ...moreModels]) !== model;
+  const effortPending = busy && isRealConv && claudeEffort != null && activeStore!.runEffort != null && activeStore!.runEffort !== claudeEffort;
   // The plans of the selected model's provider.
   const providerPlans = modelProvider ? planInfo?.providers?.find((p) => p.id === modelProvider) : undefined;
   const planList: PlanEntry[] = modelProvider ? providerPlans?.plans ?? [] : planInfo?.plans ?? [];
@@ -2951,7 +2969,7 @@ function App() {
       for (const { store: s, text } of take) {
         const cid = newId();
         s.addOptimisticUser(text, cid); // now renders below the compaction divider (card already applied)
-        const body = { text, cid, resume: s.id.startsWith("new-") ? undefined : s.id, model: (s.id.startsWith("new-") ? modelRef.current : s.model) || undefined, cwd: cwdRef.current || undefined };
+        const body = { text, cid, resume: s.id.startsWith("new-") ? undefined : s.id, model: (s.id.startsWith("new-") ? modelRef.current : s.model) || undefined, effort: (s.id.startsWith("new-") ? effortRef.current : s.effort) || undefined, cwd: cwdRef.current || undefined };
         try { if (s.connected) await api.send({ id: s.id, text, cid }); else { const r = await api.start(body); if (r?.id) { manager.rebind(s, r.id); s.connect(false); } else if (r?.error) s.sendRefused(String(r.error)); } }
         catch { await offline.enqueueSend(body); void refreshQueue(); }
       }
@@ -3207,7 +3225,8 @@ function App() {
     // instead of posting the same turn twice, and so the server's echo of this turn matches it exactly.
     const cid = newId();
     s!.addOptimisticUser(text, cid); // renders the turn, flips busy, sets sendState "sending"
-    const body = { text, cid, resume: s!.id.startsWith("new-") ? undefined : s!.id, model: (s!.id.startsWith("new-") ? modelRef.current : s!.model) || undefined, plan: s!.plan || undefined, cwd: cwdRef.current || undefined, voice: opts?.voice || undefined };
+    if (s!.id.startsWith("new-")) s!.effort = effortRef.current; // shown until the chat's own effort event
+    const body = { text, cid, resume: s!.id.startsWith("new-") ? undefined : s!.id, model: (s!.id.startsWith("new-") ? modelRef.current : s!.model) || undefined, effort: (s!.id.startsWith("new-") ? effortRef.current : s!.effort) || undefined, plan: s!.plan || undefined, cwd: cwdRef.current || undefined, voice: opts?.voice || undefined };
     const queue = async () => {
       await offline.enqueueSend(body); offline.requestBackgroundSync(); offline.queueCount().then(setQueued);
       // A chat STARTED offline has no server id yet, so it wouldn't show anywhere. Drop a local
@@ -3294,7 +3313,7 @@ function App() {
       if (!s || s.id.startsWith("pending-")) { s = manager.ensure("new-" + Date.now().toString(36) + Math.floor(performance.now())); setActiveStore(s); activeStoreRef.current = s; }
       trail.resume(); setAtBottom(true);
       const fresh = s.id.startsWith("new-");
-      uploads.hold(s.id, raw, sentLive, { resume: fresh ? undefined : s.id, model: (fresh ? modelRef.current : s.model) || undefined, plan: s.plan || undefined, cwd: cwdRef.current || undefined, tz: clientTz() });
+      uploads.hold(s.id, raw, sentLive, { resume: fresh ? undefined : s.id, model: (fresh ? modelRef.current : s.model) || undefined, effort: (fresh ? effortRef.current : s.effort) || undefined, plan: s.plan || undefined, cwd: cwdRef.current || undefined, tz: clientTz() });
       return;
     }
     // Everything is uploaded: the chips hold their finished files only until the text is built.
@@ -3543,7 +3562,7 @@ function App() {
         void onPickModel(modelAt(m, effortNow?.id));
       },
     }];
-    if (effortNow) list.push({ label: "Effort", value: effortNow.id, options: modelEntry!.efforts!, onPick: (id) => { const e = modelEntry!.efforts!.find((x) => x.id === id); if (e) void onPickModel(e.model); } });
+    if (effortValue) list.push({ label: "Effort", value: effortValue, options: effortOptions, onPick: (id) => void onPickEffort(id) });
     if (planList.length > 1) list.push({ label: "Plan", value: activePlan, options: planList, onPick: (id) => void onPickPlan(id) });
     return list;
   };
@@ -3630,6 +3649,21 @@ function App() {
       return;
     }
     setDefaultModel(m); localStorage.setItem("ct-app-model", m); // new-chat page: the default for future chats
+  };
+
+  /** Picks an effort: a provider's level is another model id; Claude's is kept for the open chat, or for new ones. */
+  const onPickEffort = async (id: string) => {
+    setEffortMenuOpen(false);
+    if (claudeEffort == null) { const e = modelEntry?.efforts?.find((x) => x.id === id); if (e && e.model !== model) await onPickModel(e.model); return; }
+    if (id === claudeEffort) return;
+    const s = activeStoreRef.current;
+    if (s && !s.id.startsWith("new-") && !s.id.startsWith("pending-")) {
+      s.effort = id; s.signal();
+      try { const r = await api.setModel({ id: s.id, effort: id }); if (r?.error) setModelError(r.error); }
+      catch (e) { console.error("[effort]", e); /* offline: the next send resumes with s.effort */ }
+      return;
+    }
+    setDefaultEffort(id); localStorage.setItem("ct-app-effort", id);
   };
 
   /** Picks a plan: for the open chat from its next message, and as the plan new chats start on. An error leaves both as they were. */
@@ -3748,7 +3782,7 @@ function App() {
   const everyPlan: PlanEntry[] = [...(planInfo?.plans ?? []), ...(planInfo?.providers ?? []).flatMap((p) => p.plans)];
   const planLabelOf = (id: string) => (id === "shared" ? "Shared" : everyPlan.find((p) => p.id === id)?.label || "Plan");
   const hasPlans = !!planInfo && (planInfo.plans.length > 1 || !!planInfo.providers?.some((p) => p.plans.length > 1));
-  const heldOn = [modelPending ? modelBtnLabel : null, planPending ? planLabelOf(activePlan) : null].filter(Boolean).join(" · ");
+  const heldOn = [modelPending ? modelBtnLabel : null, effortPending ? "Effort " + effortLabel : null, planPending ? planLabelOf(activePlan) : null].filter(Boolean).join(" · ");
   const heldNote = "Held until this answer finishes" + (heldOn ? ", then runs on " + heldOn : "") + ".";
   const ranNotes = items.map((it) => (it.kind === "user" && it.ranOn ? "Ran on " + shortModel(it.ranOn.model) + (hasPlans ? " · " + planLabelOf(it.ranOn.plan) : "") : "")).join("\n");
   const sendHeldNow = useCallback(() => { const s = activeStoreRef.current; if (s) void api.interrupt(s.id); }, []);
@@ -4207,7 +4241,7 @@ function App() {
           <div className="composer-foot">
             {phone ? (
               <div className="model-picker up">
-                <button className={"model-btn" + (modelPending || planPending ? " pending" : "")} title={modelPending || planPending ? PENDING_TIP : modelLabel} aria-label={`Chat settings: ${modelBtnLabel}`} aria-haspopup="dialog" onClick={() => { if (!models.length) loadModelsRef.current(); setChatSettings(true); }}>
+                <button className={"model-btn" + (modelPending || effortPending || planPending ? " pending" : "")} title={modelPending || effortPending || planPending ? PENDING_TIP : modelLabel} aria-label={`Chat settings: ${modelBtnLabel}`} aria-haspopup="dialog" onClick={() => { if (!models.length) loadModelsRef.current(); setChatSettings(true); }}>
                   {modelIcon && <ModelIcon svg={modelIcon} />}
                   <span>{modelBtnLabel}</span>
                 </button>
@@ -4237,17 +4271,17 @@ function App() {
                 </div>
               )}
             </div>
-            {effortNow && (
+            {effortValue && (
               <div className="model-picker up effort-picker">
-                <button className={"model-btn" + (modelPending ? " pending" : "")} title={modelPending ? PENDING_TIP : effortNow.label} aria-label={`Effort: ${effortNow.label}`} onClick={() => { setMenuOpen(false); setPlanMenuOpen(false); setEffortMenuOpen((o) => !o); }}>
-                  <span>{effortNow.label}</span>
+                <button className={"model-btn" + (modelPending || effortPending ? " pending" : "")} title={modelPending || effortPending ? PENDING_TIP : effortLabel} aria-label={`Effort: ${effortLabel}`} onClick={() => { setMenuOpen(false); setPlanMenuOpen(false); setEffortMenuOpen((o) => !o); }}>
+                  <span>{effortLabel}</span>
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none"><path d="M6 9l6 6 6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
                 </button>
                 {effortMenuOpen && (
                   <div className="model-menu" aria-label="Effort" onMouseLeave={() => setEffortMenuOpen(false)}>
-                    {modelEntry!.efforts!.map((e) => (
-                      <button key={e.id} onClick={() => { setEffortMenuOpen(false); if (e.model !== model) void onPickModel(e.model); }}>
-                        <span>{e.label}</span>{e.id === effortNow.id && <span className="dot">●</span>}
+                    {effortOptions.map((e) => (
+                      <button key={e.id} onClick={() => void onPickEffort(e.id)}>
+                        <span>{e.label}</span>{e.id === effortValue && <span className="dot">●</span>}
                       </button>
                     ))}
                   </div>

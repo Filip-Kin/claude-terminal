@@ -24,7 +24,7 @@ applyPlanEnv(); // new Claude children inherit the active plan's token
 setInterval(() => { void refreshLoginPlans().then(() => applyPlanEnv()).catch(() => {}); }, 5 * 60_000);
 import { cursorOf, eventsAfter } from "./chat-cursor";
 import { setupMessage, setupNeeded, setupStore } from "./provider-setup";
-import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, onPlanChoice, startedChats, hookBlockedPrompt, onAppSession, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier } from "./app-runner";
+import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, hookBlockedPrompt, onAppSession, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier } from "./app-runner";
 import { sessionHolders, heldMessage } from "./session-lock";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { MAX_UPLOAD_BYTES, FILE_TOO_LARGE } from "./app/limits";
@@ -165,6 +165,17 @@ function savePlanChoice(id: string, plan: string) {
   planChoices[id] = plan;
   void Bun.write(planChoicesFile, JSON.stringify(planChoices)).catch(() => {});
 }
+// #region effort per conversation: only a level is stored, auto is no entry
+let effortChoices: Record<string, string> = {};
+let effortChoicesFile = "";
+const effortChoice = (id: string) => asEffort(effortChoices[id]);
+function saveEffortChoice(id: string, effort: string | undefined) {
+  if (effortChoices[id] === effort) return;
+  if (effort) effortChoices[id] = effort; else delete effortChoices[id];
+  void Bun.write(effortChoicesFile, JSON.stringify(effortChoices)).catch((e) => console.error("[effort] not saved:", e));
+}
+// #endregion
+
 // #region provider setup chat (provider-setup.ts)
 let setups: ReturnType<typeof setupStore>;
 // The row and the model id that run a provider's setup chat: its setupModel, else its first model.
@@ -188,6 +199,10 @@ function ensureModelChoices(ctx: AppCtx) {
   planChoicesFile = join(dirname(ctx.mcpFile), "claude-app-plans.json");
   try { const o = JSON.parse(readFileSync(planChoicesFile, "utf8")); if (o && typeof o === "object") planChoices = o; } catch { /* none yet */ }
   onPlanChoice(savePlanChoice);
+  effortChoicesFile = join(dirname(ctx.mcpFile), "claude-app-efforts.json");
+  effortChoices = {};
+  try { const o = JSON.parse(readFileSync(effortChoicesFile, "utf8")); if (o && typeof o === "object") effortChoices = o; } catch { /* none yet */ }
+  onEffortChoice(saveEffortChoice);
   setHandoffDir(join(dirname(ctx.mcpFile), "claude-app-handoffs"));
   setups = setupStore(join(dirname(ctx.mcpFile), "claude-app-provider-setup.json"));
   setSetupChats(setups.chatProvider);
@@ -739,10 +754,14 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     // The "Other models" dialog ALWAYS carries the full config list, minus anything already a quick-
     // pick, so every model (Fable, Opus 4.8, ...) stays selectable even when a box's probe reports a
     // short menu. A dialog id is passed straight to --model, so a probe-omitted model still works.
-    let models: { id: string; label: string; provider?: string; providerLabel?: string; icon?: string; providerIcon?: string; rewind?: boolean; description?: string; efforts?: ModelEffort[]; effort?: string }[] = ctx.models;
+    let models: { id: string; label: string; provider?: string; providerLabel?: string; icon?: string; providerIcon?: string; rewind?: boolean; description?: string; efforts?: ModelEffort[]; effort?: string; supportsEffort?: boolean; supportedEffortLevels?: string[] }[] = ctx.models;
     try { const dyn = await getSupportedModels(); if (dyn.length) models = dyn; } catch { /* keep config quick-picks */ }
     const quick = new Set(models.map((m) => m.id.replace(/\[[^\]]*\]$/, "")));
-    const moreModels = ctx.moreModels.filter((m) => !quick.has(m.id.replace(/\[[^\]]*\]$/, "")));
+    // a listed id the probe knows under another name ("claude-opus-5-6" is what "opus" runs) has its effort levels too
+    const moreModels = ctx.moreModels.filter((m) => !quick.has(m.id.replace(/\[[^\]]*\]$/, ""))).map((m) => {
+      const p = probedModel(m.id);
+      return p?.supportsEffort ? { ...m, supportsEffort: true, supportedEffortLevels: p.supportedEffortLevels } : m;
+    });
     // The default model a NEW chat starts on, on a device that has not picked one: the user's CLI
     // default from ~/.claude/settings.json, so one setting drives the terminal and the app. The
     // probe's "Default" entry is the account default, which for guests is Sonnet.
@@ -1267,6 +1286,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       epoch: live?.epoch ?? null, seq: live?.seq ?? -1, phase: live?.phase ?? "idle", model: live?.turnModel ?? chosen ?? lastModelEvent(events),
       modelChoice: live?.model ?? chosen ?? null, plan: live?.plan ?? null,
       planChoice: chatPlan(chatProvider(id), live?.planChoice ?? planChoices[id]),
+      effort: (live ? live.effort : effortChoice(id)) ?? "auto",
     }, ctx, req);
   }
 
@@ -1311,10 +1331,11 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       const connect = noPlan(other, existing?.planChoice ?? (typeof b.plan === "string" ? b.plan : resume ? planChoices[resume] : undefined));
       if (connect) return jsonRes({ error: connect, code: "plan", provider: other }, ctx, req, 409);
     }
-    if (existing) { tlog("accept", { route: "start", conv: existing.id, cid: shortCid(b.cid), chars: text.length, mode: "resumed-live" }); existing.setClientTz(b.tz); existing.send(text, typeof b.cid === "string" ? b.cid : undefined, human); dedupRecord(b.cid, existing.id); return jsonRes({ id: existing.id, resumed: true }, ctx, req); }
+    const effort = typeof b.effort === "string" ? asEffort(b.effort) : resume ? effortChoice(resume) : undefined;
+    if (existing) { tlog("accept", { route: "start", conv: existing.id, cid: shortCid(b.cid), chars: text.length, mode: "resumed-live" }); existing.setClientTz(b.tz); if (typeof b.effort === "string") await existing.setEffort(effort); existing.send(text, typeof b.cid === "string" ? b.cid : undefined, human); dedupRecord(b.cid, existing.id); return jsonRes({ id: existing.id, resumed: true }, ctx, req); }
     // The chat's plan: the sender's pick, else the plan this chat was last set to, else the selection.
     const plan: string | undefined = typeof b.plan === "string" ? b.plan : resume ? planChoices[resume] : undefined;
-    const conv = getOrCreate(resume || unstarted?.id || null, { cwd, model, plan, resume, spawnName: resume ? loadSpawned(ctx)[resume] : undefined, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile });
+    const conv = getOrCreate(resume || unstarted?.id || null, { cwd, model, plan, effort, resume, spawnName: resume ? loadSpawned(ctx)[resume] : undefined, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile });
     tlog("accept", { route: "start", conv: conv.id, cid: shortCid(b.cid), chars: text.length, mode: resume ? "resume" : "new" });
     conv.setClientTz(b.tz);
     void conv.run(text, typeof b.cid === "string" ? b.cid : undefined, human);
@@ -1370,7 +1391,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       const held = sessionHolders(id);
       if (held.length) { tlog("reject", { route: "edit", conv: id, why: "held", pid: held[0].pid, entrypoint: held[0].entrypoint }); return jsonRes({ error: heldMessage(held[0]), code: "held", pid: held[0].pid }, ctx, req, 409); }
     }
-    if (!conv) { conv = getOrCreate(id, { cwd: meta.cwd || ctx.defaultCwd, model: b.model || undefined, resume: id, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile }); await conv.bootForRewind(); }
+    if (!conv) { conv = getOrCreate(id, { cwd: meta.cwd || ctx.defaultCwd, model: b.model || undefined, effort: effortChoice(id), resume: id, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile }); await conv.bootForRewind(); }
     const text = b.voice ? decorateVoiceTurn(rawText, b.voice) : rawText;
     tlog("accept", { route: "edit", conv: conv.id, cid: shortCid(b.cid), chars: text.length, uuid });
     conv.setClientTz(b.tz);
@@ -1449,6 +1470,15 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   if (req.method === "POST" && path === "/app/api/model") {
     let b: any = {}; try { b = await req.json(); } catch {}
     const conv = b.id ? get(String(b.id)) : undefined;
+    // `effort` alone, or with a model: stored also for a chat that is not live, so a reload keeps it.
+    if (typeof b.effort === "string") {
+      const effort = asEffort(b.effort);
+      if ((!effort && b.effort !== "auto") || !/^[A-Za-z0-9-]{6,}$/.test(String(b.id ?? ""))) return jsonRes({ error: "Bad effort" }, ctx, req, 400);
+      if (chatProvider(String(b.id)) !== "claude") return jsonRes({ error: "Effort not supported for this model" }, ctx, req, 400);
+      saveEffortChoice(String(b.id), effort);
+      await conv?.setEffort(effort);
+      if (b.model === undefined) return jsonRes({ ok: true, effort: b.effort }, ctx, req);
+    }
     if (typeof b.model !== "string" || !b.model) return jsonRes({ error: "model required" }, ctx, req, 400);
     // Refused for a chat that is not live too: its next send would only fail then.
     if (b.id && (providerForModel(b.model)?.spec.id ?? "claude") !== chatProvider(String(b.id))) return jsonRes({ error: "Model from another provider: new chat needed", code: "provider" }, ctx, req, 409);

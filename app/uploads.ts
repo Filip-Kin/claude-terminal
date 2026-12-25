@@ -21,7 +21,7 @@ export interface Upload {
   retryable?: boolean; // false: a retry cannot help (file over the limit)
 }
 
-export interface StartBody { resume?: string; model?: string; plan?: string; cwd?: string; tz?: string }
+export interface StartBody { resume?: string; model?: string; effort?: string; plan?: string; cwd?: string; tz?: string }
 
 export interface HeldSend {
   id: string;

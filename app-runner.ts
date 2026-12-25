@@ -7,7 +7,7 @@
 // Auth: inherits the box's Claude login (claude.ai subscription, apiKeySource "none") —
 // no ANTHROPIC_API_KEY needed. Verified live 2026-08-26.
 
-import { query, createSdkMcpServer, tool, type SDKMessage, type SDKUserMessage, type Query, type McpServerConfig, type McpServerStatus } from "@anthropic-ai/claude-agent-sdk";
+import { query, createSdkMcpServer, tool, type SDKMessage, type SDKUserMessage, type Query, type McpServerConfig, type McpServerStatus, type EffortLevel } from "@anthropic-ai/claude-agent-sdk";
 import { mkdirSync, readdirSync, readFileSync, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -126,6 +126,7 @@ export type AppEvent =
   // The model this conversation runs on: at init, and whenever it is switched.
   | { t: "model"; model: string }  // a turn started on this model
   | { t: "plan"; plan: PlanId }      // a turn started on this plan
+  | { t: "effort"; effort: EffortChoice } // a Claude turn started on this effort pick
   // A background subagent finished. Its Task tool_result was only a launch ack, so without this the
   // card said "Running" forever after the work was done.
   | { t: "agent_done"; id: string; status: "completed" | "failed" | "stopped"; summary?: string };
@@ -342,7 +343,7 @@ const TITLE_DIRECTIVE = "<title-request>Before anything else in your reply, outp
 // Sourced from a throwaway streaming query whose supportedModels() is a control request — it spends
 // no tokens and runs no turn. Stale-while-revalidate cached (the probe spawns a CLI subprocess, ~1-2s,
 // so we never do it per request); falls back to the caller's config list when the probe fails.
-export type AppModel = { id: string; label: string; description?: string; resolvedModel?: string; supportsEffort?: boolean };
+export type AppModel = { id: string; label: string; description?: string; resolvedModel?: string; supportsEffort?: boolean; supportedEffortLevels?: EffortLevel[] };
 let modelCache: { at: number; models: AppModel[] } | null = null;
 let modelInFlight: Promise<AppModel[]> | null = null;
 const MODEL_TTL_MS = 10 * 60_000;
@@ -354,7 +355,7 @@ async function probeSupportedModels(): Promise<AppModel[]> {
   const q = query({ prompt: idle(), options: { permissionMode: "bypassPermissions", allowDangerouslySkipPermissions: true } });
   try {
     const raw = await q.supportedModels();
-    return (raw || []).map((m) => ({ id: m.value, label: m.displayName || m.value, description: m.description, resolvedModel: m.resolvedModel, supportsEffort: m.supportsEffort }));
+    return (raw || []).map((m) => ({ id: m.value, label: m.displayName || m.value, description: m.description, resolvedModel: m.resolvedModel, supportsEffort: m.supportsEffort, supportedEffortLevels: m.supportedEffortLevels }));
   } finally {
     try { q.close(); } catch { /* */ }
   }
@@ -378,6 +379,25 @@ export async function getSupportedModels(): Promise<AppModel[]> {
   }
   try { return await refreshModels(); } catch { return []; }
 }
+
+// #region effort: how much a Claude model thinks. "auto" is no pick: no option is sent at all.
+const EFFORT_LEVELS: readonly EffortLevel[] = ["low", "medium", "high", "xhigh", "max"];
+export type EffortChoice = EffortLevel | "auto";
+export const asEffort = (v: unknown): EffortLevel | undefined => EFFORT_LEVELS.find((l) => l === v);
+
+// The probed row for a model id: a menu alias, the same with a "[1m]" suffix, or the model it resolves to.
+export function probedModel(id: string | undefined): AppModel | undefined {
+  const base = (s: string) => s.replace(/\[[^\]]*\]$/, "");
+  const want = id || "default", rows = modelCache?.models ?? [];
+  return rows.find((m) => m.id === want) ?? rows.find((m) => base(m.id) === base(want) || (!!m.resolvedModel && base(m.resolvedModel) === base(want)));
+}
+// The level a query on `model` is given. A model the probe does not mark is given none. Before the
+// first probe answers (a resume right after a restart) the pick goes through: the CLI drops it for
+// a model without effort.
+function effortFor(model: string | undefined, effort: EffortLevel | undefined): EffortLevel | undefined {
+  return !modelCache || probedModel(model)?.supportsEffort ? effort : undefined;
+}
+// #endregion
 
 // Appended to the Claude Code system prompt for /app chats so Claude actually USES the chat UI's rich
 // rendering (it otherwise defaults to terminal-style plain text). The UI renders these inline.
@@ -451,6 +471,7 @@ export interface ConvOpts {
   skills?: string[] | "all"; // which skills this chat may use (the SDK `skills` option); omit for CLI defaults
   spawnName?: string; // set for a chat started by claude-spawn: its name and its CLAUDE_SPAWNED_TAB
   plan?: PlanId; // the plan this chat's next turn starts on; omit for the person's selection
+  effort?: EffortLevel; // omit for auto
 }
 
 // Metadata for a still-open ask_user prompt, so a reconnecting client can re-render it.
@@ -597,6 +618,8 @@ let setupChatOf: (id: string) => string | undefined = () => undefined;
 export function setSetupChats(fn: typeof setupChatOf) { setupChatOf = fn; }
 let planChoiceHook: ((id: string, plan: PlanId) => void) | null = null;
 export function onPlanChoice(fn: (id: string, plan: PlanId) => void) { planChoiceHook = fn; }
+let effortChoiceHook: ((id: string, effort: EffortLevel | undefined) => void) | null = null;
+export function onEffortChoice(fn: (id: string, effort: EffortLevel | undefined) => void) { effortChoiceHook = fn; }
 // Every session id this runner starts or forks into (the init message). The chat list shows only
 // these plus interactive terminal tabs, so SDK runs from other apps (email agent, classifiers) that
 // share ~/.claude/projects for usage billing never appear as chats (Filip 2026-11-18).
@@ -733,6 +756,8 @@ export class Conversation {
   firstText?: string;             // a new chat's first message: its title until the transcript has one
   readonly startedAt = Date.now();
   private runModel?: string;      // the model the live query runs on; a pick waits in pendingModel
+  effort?: EffortLevel;           // the person's pick; unset is auto
+  private runEffort?: EffortLevel; // the level the live query was given; unset is none
   turnModel?: string;             // the model the last turn started on
   private pendingModel?: string; // a model change waiting for an idle boundary to be pushed to the live query
   private titleScan = false;   // true during a new chat's first turn: withhold a leading <title> from the stream
@@ -751,6 +776,7 @@ export class Conversation {
     this.cwd = opts.cwd;
     this.model = opts.model;
     this.resume = opts.resume;
+    this.effort = opts.effort;
     this.spawnName = opts.spawnName;
     this.notifier = opts.notifier;
     this.mcpFile = opts.mcpFile;
@@ -927,13 +953,15 @@ export class Conversation {
     return `<turn-context>Local time is now ${stamp}. ${gap} Use these figures for anything time-related; do not estimate elapsed time any other way.</turn-context>`;
   }
 
-  // A model or plan pick that the running process is not on yet.
-  private pickWaiting(): boolean { return (this.model || "default") !== (this.runModel || "default") || this.usable(this.planChoice) !== this.plan; }
+  // A model, effort or plan pick that the running process is not on yet.
+  private pickWaiting(): boolean { return (this.model || "default") !== (this.runModel || "default") || this.wantEffort() !== this.runEffort || this.usable(this.planChoice) !== this.plan; }
+  private wantEffort(): EffortLevel | undefined { return this.provider ? undefined : effortFor(this.model, this.effort); }
 
   // The turn ended (or was stopped): put a waiting model pick on the live query, then run the held
   // messages. The first starts the turn (and restarts the process on a new plan); the rest join it.
   private async releaseHeld() {
     await this.applyPendingModel();
+    await this.applyEffort();
     const held = this.held; this.held = [];
     for (const m of held) this.send(m.text, m.cid, true, m.uuid);
   }
@@ -982,6 +1010,7 @@ export class Conversation {
       this.turnModel = (restarted ? this.model : this.runModel ?? this.model) || "default";
       this.emit({ t: "model", model: this.turnModel });
       this.emit({ t: "plan", plan: this.plan });
+      if (!this.provider) this.emit({ t: "effort", effort: this.effort ?? "auto" });
     }
     this.lastActivity = Date.now();
     this.currentTurnText = text; // remember it so a subscription-limit rejection can re-run this turn
@@ -1060,7 +1089,24 @@ export class Conversation {
     this.model = model;
     this.pendingModel = model;
     if (!this.id.startsWith("new-")) modelChoiceHook?.(this.id, model); // a new chat persists at init
-    if (!this.busy) await this.applyPendingModel();
+    if (!this.busy) { await this.applyPendingModel(); await this.applyEffort(); }
+  }
+  // Effort for THIS conversation; undefined is auto. Like a model pick, it reaches the live query only
+  // between turns.
+  async setEffort(effort: EffortLevel | undefined) {
+    this.effort = effort;
+    if (!this.id.startsWith("new-")) effortChoiceHook?.(this.id, effort);
+    await this.applyEffort();
+  }
+  // applyFlagSettings changes the level of the running process, so no restart (which would end its
+  // background work). null puts it back on the model's default.
+  private async applyEffort() {
+    const want = this.wantEffort();
+    if (want === this.runEffort || !this.q || !this.inited || this.closed || this.busy) return;
+    const before = this.runEffort;
+    this.runEffort = want; // taken, as applyPendingModel does
+    try { await this.q.applyFlagSettings({ effortLevel: want ?? null }); tlog("effort", { conv: this.id, effort: want ?? "auto" }); }
+    catch (e) { this.runEffort = before; tlog("seteffort-defer", { conv: this.id, msg: String((e as Error)?.message || e).slice(0, 80) }); }
   }
   // Change the plan for THIS conversation. A plan's token is fixed when the process starts, so the
   // pick applies at the next turn start (the plan-restart in send), like a model picked mid-turn.
@@ -1425,6 +1471,8 @@ export class Conversation {
     // The child gets this chat's plan and that plan's current token (re-read from its credentials file).
     this.plan = this.usable(this.planChoice); this.runModel = this.model; this.tokenUsed = this.plan === "shared" ? undefined : planToken(this.plan) ?? undefined;
     this.spawnAt = Date.now();
+    const effort = this.runEffort = this.wantEffort();
+    if (effort) tlog("effort", { conv: this.id, effort, at: "start" });
     if (first !== undefined && human && !this.resume && !this.inited) this.firstText = first;
     let bridge: McpBridge | undefined;
     // every path to an engine (restart-wake included): no plan to run on, nothing is started
@@ -1465,6 +1513,7 @@ export class Conversation {
         env: { ...process.env, ...chatPlanEnv(this.plan), CLAUDE_CODE_RESUME_PROMPT: RESUME_PROMPT, ...spawn.env },
         ...(spawn.extraArgs ? { extraArgs: spawn.extraArgs } : {}),
         ...(this.model ? { model: this.model } : {}),
+        ...(effort ? { effort } : {}),
         ...(this.resume ? { resume: this.resume } : {}),
         // A brand-new chat runs under the id it was created with (a UUID made at /app/api/start), so
         // the start reply already carries the real session id. Only on the very first run: a later
@@ -1583,7 +1632,10 @@ export class Conversation {
           appSessionHook?.(String(anyM.session_id || this.id));
           this.emit({ t: "model", model: chosen });
           this.emit({ t: "plan", plan: this.plan });
+          if (!this.provider) this.emit({ t: "effort", effort: this.effort ?? "auto" });
           if (this.model && anyM.session_id) modelChoiceHook?.(anyM.session_id, this.model);
+          // a new chat, or a fork under its new id, keeps the pick
+          if (!this.provider && anyM.session_id) effortChoiceHook?.(anyM.session_id, this.effort);
           // The plan this process runs on, for the usage counters (by session and start time), and
           // the chat's pick, so a reopened chat comes back on its own plan.
           recordSessionPlan(String(anyM.session_id || this.id), this.plan, this.spawnAt);
@@ -1777,6 +1829,7 @@ export class Conversation {
         this.setPhase("idle");
         this.apiErrors = 0; // per-turn counter
         void this.applyPendingModel(); // a model change picked mid-turn takes effect now the turn is done
+        void this.applyEffort();
         tlog("done", { conv: this.id, subtype: anyM.subtype, ms: anyM.duration_ms || 0, listeners: this.subs.size });
         this.armRateLimitedResume(); // if this turn was rejected by the limit, queue an auto-resume
         const u = anyM.usage || {};
