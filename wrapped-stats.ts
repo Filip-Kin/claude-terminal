@@ -157,6 +157,7 @@ export function wordCount(s: string): number {
 export function cleanPrompt(raw: string): string {
   let t = raw;
   t = t.replace(/<title-request>[\s\S]*?<\/title-request>/g, "");
+  t = t.replace(/<prior-conversation[^>]*>[\s\S]*?<\/prior-conversation>/g, "");
   t = t.replace(/<turn-context>[\s\S]*?<\/turn-context>/g, "");
   t = t.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "");
   t = t.replace(/^Attached files:\n(?:\/[^\n]*\n?)+/, "");

@@ -13,6 +13,8 @@ import { loadMcp, upsertServer, removeServer, mcpServersForQuery } from "./app-m
 import { listMemory, readMemory, writeMemory, listSkills, readSkill, writeSkill, setSkillEnabled, type MemSkillCtx } from "./app-mem-skills";
 import { listSpawned, getSpawnedTranscript, type SpawnedCtx } from "./spawned";
 import { wrappedApi } from "./wrapped";
+import { HIDDEN_STRIP } from "./user-rows";
+import { createHandoff, deleteHandoff, listHandoffs, readHandoff, setHandoffDir } from "./provider-handoff";
 import { readRation, rationLine } from "./ration";
 import { cachedLimits, dropLimits, providerRationRefusal, startProviderRation } from "./provider-ration";
 import { addPlan, applyPlanEnv, cancelSignin, defaultName, drawsOnRation, finishProviderSignin, finishSignin, isLoginPlan, pendingProviderSignin, planHome, providerSigninState, planName, plansOf, readPlan, removePlan, renamePlan, setPlan, signinMode, startProviderSignin, startSignin, usablePlan, usableProviderPlan, validateToken } from "./plan";
@@ -110,7 +112,12 @@ async function loadModelChoices(file: string): Promise<Record<string, string>> {
 }
 // #region provider plans
 // The provider a chat runs on: the live chat's, else the one holding its transcript.
-const chatProvider = (id: string): string => get(id)?.providerId() ?? providerForSession(id)?.spec.id ?? "claude";
+const chatProvider = (id: string): string => {
+  const live = get(id)?.providerId() ?? providerForSession(id)?.spec.id;
+  if (live) return live;
+  const copied = readHandoff(id); // carried over and not started yet
+  return (copied && providerForModel(copied.model)?.spec.id) || "claude";
+};
 // A provider chat whose history cannot be cut at a message.
 const noRewind = (id: string): boolean => { const p = providerForSession(id); return !!p && !p.spec.rewind; };
 // The plan a chat of a provider starts on: its own pick, else the provider's selection.
@@ -159,6 +166,7 @@ function ensureModelChoices(ctx: AppCtx) {
   planChoicesFile = join(dirname(ctx.mcpFile), "claude-app-plans.json");
   try { const o = JSON.parse(readFileSync(planChoicesFile, "utf8")); if (o && typeof o === "object") planChoices = o; } catch { /* none yet */ }
   onPlanChoice(savePlanChoice);
+  setHandoffDir(join(dirname(ctx.mcpFile), "claude-app-handoffs"));
   const startupFile = join(dirname(ctx.mcpFile), "claude-app-folder-hooks.json");
   let startup: Record<string, string> = {};
   try { const o = JSON.parse(readFileSync(startupFile, "utf8")); if (o && typeof o === "object") startup = o; } catch { /* none yet */ }
@@ -253,7 +261,7 @@ async function saveReads(file: string) { if (readMap) await Bun.write(file, JSON
 // #region AI conversation titles — a short Haiku summary instead of the first line of the message.
 // Generated once per conversation (in the background off the list path) and cached server-side so it
 // syncs across devices and never regenerates. A user rename still wins over it.
-const HIDDEN_TAG = /\s*<(voice-mode|turn-context|title-request)>[\s\S]*?<\/\1>\s*/g; // mirror app-runner's HIDDEN_STRIP
+const HIDDEN_TAG = HIDDEN_STRIP;
 let autoTitleMap: Record<string, string> | null = null;
 const titleInFlight = new Set<string>();
 async function loadAutoTitles(file: string): Promise<Record<string, string>> {
@@ -1068,6 +1076,10 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
         const title = c.text.replace(HIDDEN_TAG, "").replace(/\s+/g, " ").trim().slice(0, 400);
         if (title) out.push({ sessionId: c.id, title, cwd: c.cwd, mtime: c.at, project: "" });
       }
+      for (const h of listHandoffs()) {
+        if (present.has(h.id) || out.some((o) => o.sessionId === h.id) || findTranscript(ctx, h.id) || ctx.historyHide.some((d) => h.cwd.startsWith(d))) continue;
+        out.push({ sessionId: h.id, title: titles[h.id] ?? h.title, cwd: h.cwd, mtime: h.createdAt, project: "" });
+      }
       out.sort((a, b) => b.mtime - a.mtime);
     }
     // First page always carries the favorited conversations too — even if a starred chat has aged
@@ -1101,12 +1113,14 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const id = String(b.id || "");
     if (!/^[A-Za-z0-9-]{6,}$/.test(id)) return jsonRes({ error: "bad id" }, ctx, req, 400);
     const t = findTranscript(ctx, id);
-    if (!t) return jsonRes({ error: "not found" }, ctx, req, 404);
+    if (!t && !readHandoff(id)) return jsonRes({ error: "not found" }, ctx, req, 404);
+    if (!t) { discard(id); deleteHandoff(id); notifyListChanged(); return jsonRes({ ok: true }, ctx, req); }
     const pdir = dirname(t.path); // Claude projects dir or a plug-in provider transcript dir
     if (ctx.hideProjectDirs.some((d) => pdir === d || pdir.startsWith(d + "/"))) return jsonRes({ error: "forbidden" }, ctx, req, 403);
     try { get(id)?.close(); } catch {} // stop a live session first
     try { unlinkSync(t.path); } catch {}
     try { rmSync(join(pdir, id), { recursive: true, force: true }); } catch {} // subagents/<id> sidecar dir
+    deleteHandoff(id);
     const favs = await loadFavs(ctx.favoritesFile); if (favs.delete(id)) await saveFavs(ctx.favoritesFile);
     const titles = await loadTitles(ctx.titlesFile); if (titles[id]) { delete titles[id]; await saveTitles(ctx.titlesFile); }
     return jsonRes({ ok: true }, ctx, req);
@@ -1129,8 +1143,8 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
         let o: any; try { o = JSON.parse(line); } catch { return; }
         if (o.type !== "user" && o.type !== "assistant") return;
         const c = o.message?.content;
-        const msg = typeof c === "string" ? c : Array.isArray(c) ? c.map((b: any) => (b?.type === "text" ? b.text : "")).join(" ") : "";
-        if (!msg) return;
+        const msg = (typeof c === "string" ? c : Array.isArray(c) ? c.map((b: any) => (b?.type === "text" ? b.text : "")).join(" ") : "").replace(HIDDEN_TAG, " ");
+        if (!msg.trim()) return;
         const idx = msg.toLowerCase().indexOf(q);
         if (idx < 0) return;
         count++;
@@ -1153,9 +1167,13 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const live = get(id);
     // A chat whose first message was just sent has no transcript until its process is up: it opens
     // (on any screen) with that message, and the stream carries the rest.
-    if (!found && !live?.firstText) return jsonRes({ error: "not found" }, ctx, req, 404);
-    const events = found ? await replayTranscript(found.path) : [{ t: "user", text: live!.firstText!.replace(HIDDEN_TAG, "") } as AppEvent];
-    const meta: ConvMeta = found ? await convMeta(found.path) : { title: null, cwd: live!.cwd, first: live!.firstText };
+    const copied = readHandoff(id);
+    if (!found && !live?.firstText && !copied) return jsonRes({ error: "not found" }, ctx, req, 404);
+    const own: AppEvent[] = found ? await replayTranscript(found.path) : live?.firstText ? [{ t: "user", text: live.firstText.replace(HIDDEN_TAG, "") }] : [];
+    // a chat carried over from another provider shows the copied turns first
+    const events: AppEvent[] = copied ? [...copied.events, { t: "model", model: copied.model }, ...own] : own;
+    const meta: ConvMeta = found ? await convMeta(found.path) : { title: null, cwd: live?.cwd ?? copied!.cwd, first: live?.firstText ?? null };
+    if (copied) meta.title = (await loadTitles(ctx.titlesFile))[id] ?? copied.title;
     const chosen = (await loadModelChoices(modelChoicesFile))[id];
     if (chosen && !live) {
       // Swap the trailing concrete-model event for the user's choice (same index, so delta cursors hold).
@@ -1210,7 +1228,10 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     // subscription-resume, ct-auto-update, any future script) is automated by default and renders
     // as a grey notice, so a new sender can never show as the user (user-rows.ts).
     const human = b.human === true;
-    const resume: string | undefined = b.resume && /^[A-Za-z0-9-]{6,}$/.test(b.resume) ? b.resume : undefined;
+    const asked: string | undefined = b.resume && /^[A-Za-z0-9-]{6,}$/.test(b.resume) ? b.resume : undefined;
+    // A carried-over chat has no session yet: its first message starts one under its own id.
+    const unstarted = asked && !findTranscript(ctx, asked) ? readHandoff(asked) : null;
+    const resume = unstarted ? undefined : asked;
     // One process per session id: a session a terminal tab (or any other process) runs is never
     // resumed in a second process here (session-lock.ts; 2026-11-21, session a336eb2d ran twice).
     if (resume) {
@@ -1219,12 +1240,12 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     }
     let transcriptCwd: string | null = null;
     if (resume) { const found = findTranscript(ctx, resume); if (found) transcriptCwd = (await convMeta(found.path)).cwd || null; }
-    const cwd = startCwd({ resume: !!resume, transcriptCwd, clientCwd: b.cwd, defaultCwd: ctx.defaultCwd });
-    const model: string | undefined = typeof b.model === "string" && b.model ? b.model : undefined;
+    const cwd = unstarted?.cwd ?? startCwd({ resume: !!resume, transcriptCwd, clientCwd: b.cwd, defaultCwd: ctx.defaultCwd });
+    const model: string | undefined = typeof b.model === "string" && b.model ? b.model : unstarted?.model;
     // A saved chat keeps its provider: a Claude chat cannot resume on a Codex model or the reverse.
     if (resume && model && (providerForSession(resume)?.spec.id ?? "claude") !== (providerForModel(model)?.spec.id ?? "claude")) return jsonRes({ error: "Model from another provider: new chat needed", code: "provider" }, ctx, req, 409);
     // if already live under this session id, just send into it
-    const existing = resume ? get(resume) : undefined;
+    const existing = asked ? get(asked) : undefined;
     // A provider's spent ration stops a chat's first message too: Claude's is stopped by the CLI's prompt
     // hook, a provider's CLI has none.
     const other = existing?.providerId() ?? (resume ? providerForSession(resume)?.spec.id : providerForModel(model)?.spec.id);
@@ -1235,12 +1256,12 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     if (existing) { tlog("accept", { route: "start", conv: existing.id, cid: shortCid(b.cid), chars: text.length, mode: "resumed-live" }); existing.setClientTz(b.tz); existing.send(text, typeof b.cid === "string" ? b.cid : undefined, human); dedupRecord(b.cid, existing.id); return jsonRes({ id: existing.id, resumed: true }, ctx, req); }
     // The chat's plan: the sender's pick, else the plan this chat was last set to, else the selection.
     const plan: string | undefined = typeof b.plan === "string" ? b.plan : resume ? planChoices[resume] : undefined;
-    const conv = getOrCreate(resume || null, { cwd, model, plan, resume, spawnName: resume ? loadSpawned(ctx)[resume] : undefined, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile });
+    const conv = getOrCreate(resume || unstarted?.id || null, { cwd, model, plan, resume, spawnName: resume ? loadSpawned(ctx)[resume] : undefined, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile });
     tlog("accept", { route: "start", conv: conv.id, cid: shortCid(b.cid), chars: text.length, mode: resume ? "resume" : "new" });
     conv.setClientTz(b.tz);
     void conv.run(text, typeof b.cid === "string" ? b.cid : undefined, human);
     dedupRecord(b.cid, conv.id);
-    if (!resume) notifyListChanged(); // a new chat exists from this moment, on every screen
+    if (!resume && !unstarted) notifyListChanged(); // a new chat exists from this moment, on every screen
     return jsonRes({ id: conv.id, cwd, model: model || null, epoch: conv.epoch }, ctx, req);
   }
 
@@ -1340,6 +1361,29 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     // asks -> stream only future events so the current turn isn't rendered twice.
     const tail = new URL(req.url).searchParams.get("tail") === "1";
     return sseStream(conv, ctx, req, tail);
+  }
+
+  // Another provider's model on an open chat: a new chat on it, with the conversation copied. The
+  // source stays as it is; nothing is sent until the person types.
+  if (req.method === "POST" && path === "/app/api/handoff") {
+    let b: any = {}; try { b = await req.json(); } catch {}
+    const id = String(b.id || ""), model = typeof b.model === "string" ? b.model : "";
+    if (!/^[A-Za-z0-9-]{6,}$/.test(id) || !model) return jsonRes({ error: "id and model required" }, ctx, req, 400);
+    const live = get(id), found = findTranscript(ctx, id), earlier = readHandoff(id);
+    if (live?.busy) return jsonRes({ error: "Answer still running" }, ctx, req, 409);
+    if (!found && !earlier) return jsonRes({ error: "Chat not found" }, ctx, req, 404);
+    if ((providerForModel(model)?.spec.id ?? "claude") === chatProvider(id)) return jsonRes({ error: "Same provider" }, ctx, req, 400);
+    const events = [...(earlier?.events ?? []), ...(found ? await replayTranscript(found.path) : [])];
+    const meta: ConvMeta = found ? await convMeta(found.path) : { title: null, cwd: earlier!.cwd };
+    const title = pickTitle(id, meta, await loadTitles(ctx.titlesFile), await loadAutoTitles(ctx.autoTitlesFile)) ?? earlier?.title ?? "Chat";
+    const h = createHandoff({ source: id, model, cwd: meta.cwd || ctx.defaultCwd, title, events });
+    const titles = await loadTitles(ctx.titlesFile); titles[h.id] = title; await saveTitles(ctx.titlesFile);
+    const choices = await loadModelChoices(modelChoicesFile);
+    choices[h.id] = model;
+    await Bun.write(modelChoicesFile, JSON.stringify(choices)).catch((e) => console.error("[handoff] model choice not saved:", e));
+    tlog("accept", { route: "handoff", conv: h.id, from: id, copied: h.events.length });
+    notifyListChanged();
+    return jsonRes({ id: h.id, cwd: h.cwd, title, model }, ctx, req);
   }
 
   if (req.method === "POST" && path === "/app/api/model") {

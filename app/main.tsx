@@ -252,7 +252,7 @@ type SubscriptionWin = { utilization: number | null; resetsAt: string | null };
 type Subscription = { available: boolean; subscription: string | null; fiveHour: SubscriptionWin | null; sevenDay: SubscriptionWin | null } | null;
 
 type Item =
-  | { kind: "user"; text: string; midTurn?: boolean; uuid?: string; held?: boolean; ranOn?: { model: string; plan: string } } // held: waiting for the running answer to end, then runs on the new model or plan pick
+  | { kind: "user"; text: string; copied?: boolean; midTurn?: boolean; uuid?: string; held?: boolean; ranOn?: { model: string; plan: string } } // held: waiting for the running answer to end, then runs on the new model or plan pick
   | { kind: "assistant"; text: string; usage?: TurnUsage; bid?: string; thought?: Extract<Item, { kind: "thinking" }> } // thought: view only, see showStatusThoughts
   | { kind: "thinking"; text: string; tokens?: number; started?: number; elapsed?: number; _peak?: number; _base?: number; bid?: string }
   | { kind: "tool"; id: string; name: string; input: unknown; result?: unknown; isError?: boolean; progress?: { tokens?: number; toolUses?: number; durationMs?: number; lastTool?: string }; done?: "completed" | "failed" | "stopped" }
@@ -395,6 +395,7 @@ const api = {
     fetch("/app/api/delete-from", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) }).then(J),
   edit: (b: { id: string; uuid: string; text: string; cid: string; model?: string }) =>
     fetch("/app/api/edit", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...b, tz: clientTz() }) }).then(J),
+  handoff: (b: { id: string; model: string }) => withTimeout(fetch("/app/api/handoff", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b) }).then(J)),
   setModel: (b: { id: string; model: string }) =>
     fetch("/app/api/model", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) }).then(J),
   interrupt: (id: string) => fetch("/app/api/interrupt", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id }) }),
@@ -502,6 +503,13 @@ function findBlock(items: Item[], bid: string): number {
 // their own block by id, and the few events that update an existing item (tool results, subagent
 // progress, ask answers, usage stamps) find it by its own id.
 function applyEvent(items: Item[], e: AppEvent): Item[] {
+  const out = foldEvent(items, e);
+  // A message carried over from another chat (server: provider-handoff.ts) is marked: read-only.
+  const last = out[out.length - 1];
+  if ((e as { copied?: boolean }).copied && out.length > items.length && last.kind === "user") out[out.length - 1] = { ...last, copied: true };
+  return out;
+}
+function foldEvent(items: Item[], e: AppEvent): Item[] {
   switch (e.t) {
     case "user": {
       // A loaded skill arrives as a user message that dumps the whole skill file. Render a compact card.
@@ -2934,7 +2942,7 @@ function App() {
     try {
       // Every user bubble must carry its transcript id (edit and delete act on it). Bubbles from the
       // offline cache or a live stream have none, so a store holding any of those loads in full.
-      const missingIds = s.items.some((x) => x.kind === "user" && !x.midTurn && !(x as { uuid?: string }).uuid);
+      const missingIds = s.items.some((x) => x.kind === "user" && !x.midTurn && !x.copied && !x.uuid);
       const useDelta = !!s.cur && !s.evDirty && !missingIds;
       const asked = s.cur;
       let d = await api.conversation(id, useDelta ? s.cur : undefined);
@@ -3314,8 +3322,9 @@ function App() {
     } catch { s.restore(snapshot); return "Couldn't reach the server to edit, so nothing was sent and nothing was duplicated. Try again."; }
   };
   // The first real user turn is the whole conversation: it has Delete on the conversation instead.
+  const isCopied = (i: number) => !!(activeStore?.items[i] as { copied?: boolean } | undefined)?.copied;
   const isFirstTurn = (items: Item[], i: number) => {
-    for (let k = 0; k < i; k++) { const x = items[k]; if (x.kind === "user" && !x.midTurn) return false; }
+    for (let k = 0; k < i; k++) { const x = items[k]; if (x.kind === "user" && !x.midTurn && !x.copied) return false; }
     return true;
   };
   // Delete a sent message and everything after it: the server cuts the transcript back to just
@@ -3452,10 +3461,34 @@ function App() {
   const draftStartRef = useRef(0);
   useEffect(() => { if (!input.trim()) draftStartRef.current = 0; else if (!draftStartRef.current) draftStartRef.current = Date.now(); }, [input]);
 
+  const [handoff, setHandoff] = useState<{ id: string; model: string; label: string; to: string; from: string; sending?: boolean } | null>(null);
+  useEffect(() => {
+    if (!handoff) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setHandoff(null); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [!!handoff]);
+  const doHandoff = async () => {
+    const h = handoff;
+    if (!h || h.sending) return;
+    setHandoff({ ...h, sending: true });
+    try {
+      const r = await api.handoff({ id: h.id, model: h.model });
+      if (!r?.id) throw new Error(r?.error || "New chat failed");
+      setHandoff(null);
+      refreshConvs();
+      await loadConvRef.current(r.id);
+      const s = activeStoreRef.current;
+      if (s && s.id === r.id) { s.model = h.model; s.signal(); }
+    } catch (e) { console.error("[handoff]", e); setHandoff(null); setModelError((e as Error).message); }
+  };
   const onPickModel = async (m: string) => {
     setMenuOpen(false); setOtherOpen(false); setModelError(null);
     const s = activeStoreRef.current;
     if (s && !s.id.startsWith("new-") && !s.id.startsWith("pending-")) {
+      const to = [...models, ...moreModels].find((x) => runsModel(x, m));
+      // Another provider cannot continue this chat: offer a new one on its model, at its default effort.
+      if (to && to.provider !== modelProvider) { setHandoff({ id: s.id, model: modelAt(to), label: to.label, to: to.providerLabel ?? "Claude", from: roleLabel ?? "Claude" }); return; }
       const before = s.model;
       s.model = m; s.signal(); // this conversation only; the server's model event confirms it for every device
       try {
@@ -3694,6 +3727,7 @@ function App() {
       }
       const tr = thinkingRun(view, i, liveThinkIdx);
       if (tr) { nodes.push(<ThinkingCard key={"th" + i} it={tr.merged} isLast={false} busy={busy} />); i = tr.end - 1; continue; }
+      if (cur.kind === "user" && cur.copied && !view.slice(0, i).some((x) => x.kind === "user" && x.copied)) nodes.push(<div key="copied" className="copied-label">Copied</div>);
       nodes.push(<MessageBlock key={i} items={view} i={i} busy={busy} role={roleLabel} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={setArtifact} sendStatus={i === lastUserIdx ? sendState : null} reading={reading?.i === i ? reading.phase : undefined} note={cur.kind !== "user" ? undefined : cur.held ? heldNote : cur.ranOn ? ranNoteAt[i] : undefined} onSendNow={sendHeldNow} />);
     }
     return nodes;
@@ -3710,6 +3744,18 @@ function App() {
       )}
       {wrapPrompt && wrapShow && !wrappedOpen && wrappedYear && (
         <WrappedAnnounce year={wrappedYear} onOpen={() => setWrappedOpen(true)} onDismiss={() => recordWrappedSeen("dismissed")} onLater={() => { wrapSeenHere.current = true; setWrapPrompt(false); setWrapShow(false); }} />
+      )}
+      {handoff && (
+        <div className="modal-scrim" onClick={() => setHandoff(null)}>
+          <div className="modal handoff-modal" role="dialog" aria-modal="true" aria-label={`New chat on ${handoff.label}`} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-head">New chat on {handoff.label}</div>
+            <p>{handoff.to} cannot continue a {handoff.from} chat. The conversation is copied into a new chat; this chat stays as it is.</p>
+            <div className="handoff-actions">
+              <button onClick={() => setHandoff(null)}>Cancel</button>
+              <button className="primary" autoFocus disabled={handoff.sending} onClick={() => void doHandoff()}>Continue</button>
+            </div>
+          </div>
+        </div>
       )}
       {limitToast && !modelProvider && (
         <div className="limit-toast" role="status">
@@ -4127,8 +4173,8 @@ function App() {
             {msgMenu.link && <button onClick={() => { window.open(msgMenu.link!, "_blank", "noopener"); setMsgMenu(null); }}>Open link</button>}
             {msgMenu.code !== undefined && <button onClick={() => { copyText(msgMenu.code!); setMsgMenu(null); }}>Copy code</button>}
             <button onClick={() => { copyText(msgMenu.text); setMsgMenu(null); }}>Copy text</button>
-            {canRewind && msgMenu.kind === "user" && !(activeStore?.items[msgMenu.i] as { midTurn?: boolean } | undefined)?.midTurn && <button onClick={() => startEdit(msgMenu.i, msgMenu.text)}>Edit &amp; rerun</button>}
-            {canRewind && msgMenu.kind === "user" && activeStore && !(activeStore.items[msgMenu.i] as { midTurn?: boolean } | undefined)?.midTurn && !isFirstTurn(activeStore.items, msgMenu.i) && !busy && <button className="ctx-danger" onClick={() => void deleteFrom(msgMenu.i)}>Delete from here</button>}
+            {canRewind && msgMenu.kind === "user" && !isCopied(msgMenu.i) && !(activeStore?.items[msgMenu.i] as { midTurn?: boolean } | undefined)?.midTurn && <button onClick={() => startEdit(msgMenu.i, msgMenu.text)}>Edit &amp; rerun</button>}
+            {canRewind && msgMenu.kind === "user" && !isCopied(msgMenu.i) && activeStore && !(activeStore.items[msgMenu.i] as { midTurn?: boolean } | undefined)?.midTurn && !isFirstTurn(activeStore.items, msgMenu.i) && !busy && <button className="ctx-danger" onClick={() => void deleteFrom(msgMenu.i)}>Delete from here</button>}
           </div>
         </>
       )}

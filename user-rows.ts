@@ -70,7 +70,7 @@ export function classifyUserRow(txt: string, origin: Origin, isMeta: boolean, st
 // #region row text, shared with the transcript readers
 // Machine-added blocks appended to a user turn. Stripped everywhere a turn is displayed, compared
 // or replayed, so the user only ever sees what they actually typed.
-export const HIDDEN_STRIP = /\s*<(voice-mode|turn-context|title-request)>[\s\S]*?<\/\1>\s*/g;
+export const HIDDEN_STRIP = /\s*<(voice-mode|turn-context|title-request|prior-conversation)(?: [^>]*)?>[\s\S]*?<\/\1>\s*/g;
 
 // When Claude loads a skill, its whole body is injected as a user message that starts with
 // "Base directory for this skill: <path>/<name>". We render a small "loaded skill" card instead of

@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { armResume, cancelResume } from "./subscription-resume.ts";
 import { mcpServersForQuery } from "./app-mcp.ts";
+import { copyHandoff, pendingContext, setDelivered } from "./provider-handoff.ts";
 import { classifyUserRow, HIDDEN_STRIP, noticeText, RESUME_PROMPT_RE, skillLoadName, textOfContent, type RowState } from "./user-rows.ts";
 import { sessionHolders, heldMessage } from "./session-lock.ts";
 import { transcriptLines } from "./transcript-lines.ts";
@@ -754,6 +755,15 @@ export class Conversation {
     this.plan = this.planChoice = this.usable(opts.plan ?? readPlan(homedir(), this.providerId()));
   }
   providerId(): string { return this.provider?.spec.id ?? "claude"; }
+  // A chat carried over from another provider: the earlier turns go in front of the first message
+  // that reaches the engine, and again after a turn that failed.
+  private carried = false;
+  private carry(text: string): string {
+    if (this.carried || text.startsWith("/")) return "";
+    const context = pendingContext(this.id);
+    this.carried = !!context;
+    return context;
+  }
   // The plan this chat can start on: among its own provider's plans.
   usable(plan: PlanId): PlanId {
     return this.provider ? usableProviderPlan(plan, this.provider.spec.id, this.provider.spec.plans?.signedIn(null) ?? true) : usablePlan(plan);
@@ -980,7 +990,7 @@ export class Conversation {
     if (!human) this.emit({ t: "notice", kind: "info", text: machineNotice(text) });
     else this.emit({ t: "user", text, uuid, ...(cid ? { cid } : {}), ...(midTurn ? { midTurn } : {}), ...(release ? { ranOn: { model: this.turnModel || "default", plan: this.plan } } : {}) });
     this.setPhase(this.inited ? "waiting" : "starting");
-    const msg = userMsg(text + "\n\n" + this.turnContext(), human, uuid);
+    const msg = userMsg(this.carry(text) + text + "\n\n" + this.turnContext(), human, uuid);
     // Arm the hung-query watchdog before dispatching. A dead subprocess answers neither a live waiter
     // nor the queue, and its dead inputGen is parked exactly at the waiter below, so the healthy-path
     // early return must be covered too. handle() clears this the instant any real message arrives.
@@ -1029,7 +1039,7 @@ export class Conversation {
     // The hung query usually swallowed the turn into its dead waiter, leaving the queue empty; only
     // re-inject when nothing is queued, so a turn still sitting in the queue is never double-sent.
     if (pending && this.queue.length === 0) {
-      this.queue.push(userMsg(pending + "\n\n" + this.turnContext(), this.currentTurnHuman));
+      this.queue.push(userMsg(this.carry(pending) + pending + "\n\n" + this.turnContext(), this.currentTurnHuman));
     }
     void this.run();
     this.armHungWatch();           // the fresh query must answer too, or recycle again (now rate-limited)
@@ -1232,7 +1242,7 @@ export class Conversation {
     this.queue = [];
     if (this.waiter) { const w = this.waiter; this.waiter = undefined; w(null); } // release the old input generator
     if (forkAtUuid) { this.resume = this.id; this.forkAt = forkAtUuid; this.forkNext = true; }
-    else { this.resume = undefined; this.forkAt = undefined; this.forkNext = false; } // editing the first turn -> fresh session
+    else { this.resume = undefined; this.forkAt = undefined; this.forkNext = false; setDelivered(this.id, false); this.carried = false; } // editing the first turn -> fresh session
     this.closed = false;
     void this.run(text, cid, true);              // the edit box is a person typing; bumps runGen, starts the forked query, emits the edited user turn
     try { oldQ?.close(); } catch { /* the old run's finally is superseded (older gen) -> stays silent */ }
@@ -1362,7 +1372,7 @@ export class Conversation {
       else this.emit({ t: "user", text: first, uuid, ...(cid ? { cid } : {}) });
       this.setPhase("starting");
       this.titleScan = true; this.titleBuf = ""; // this is the conversation's first turn -> ask for a title
-      yield userMsg(first + "\n\n" + TITLE_DIRECTIVE + "\n\n" + this.turnContext(), human, uuid);
+      yield userMsg(this.carry(first) + first + "\n\n" + TITLE_DIRECTIVE + "\n\n" + this.turnContext(), human, uuid);
     }
     while (!this.closed) {
       const next = this.queue.shift() ?? (await new Promise<SDKUserMessage | null>((res) => { this.waiter = res; }));
@@ -1533,7 +1543,7 @@ export class Conversation {
     // The query is alive: any message clears the hung-query watchdog until the next send arms it.
     this.lastMsgAt = Date.now();
     if (this.hungWatch) { clearTimeout(this.hungWatch); this.hungWatch = undefined; }
-    if (anyM.session_id && anyM.session_id !== this.id) this.id = anyM.session_id;
+    if (anyM.session_id && anyM.session_id !== this.id) { copyHandoff(this.id, anyM.session_id); this.id = anyM.session_id; }
     switch (m.type) {
       case "system":
         if (anyM.subtype === "init") {
@@ -1769,6 +1779,8 @@ export class Conversation {
         this.cumModel = { out: cOut, in: cIn, cr: cCr, cc: cCc };
         const usage: TurnUsage = { input, output, thinking, cacheCreate, cacheRead, context, total: context + output, costUsd: anyM.total_cost_usd || 0, durationMs: anyM.duration_ms || 0 };
         this.lastUsage = usage;
+        // the engine has the copied turns once a turn succeeded; a failed one sends them again
+        if (this.carried) { if (anyM.subtype === "success") setDelivered(this.id, true); else this.carried = false; }
         this.emit({ t: "result", subtype: anyM.subtype, sessionId: anyM.session_id || this.id, costUsd: usage.costUsd, usage });
         this.open.clear(); // the turn is over: every block is in the transcript
         if (context > 0) this.emit({ t: "context", used: context, ...(this.ctxMax ? { max: this.ctxMax } : {}) });

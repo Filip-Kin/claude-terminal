@@ -165,8 +165,21 @@ format (`type: user|assistant`, `message`, `sessionId`, `cwd`, `timestamp`, `uui
 in `message.model` and the turn's counts in `message.usage` (`input_tokens` without cached,
 `output_tokens`, `cache_read_input_tokens`). The chat list, reopening, search and delete read it
 there. So do the usage collectors, which find the folder through `pluginStateRoot(config)`
-(providers.ts): the server writes to the same root. A saved chat keeps its provider: picking a model from another
-provider answers "Model from another provider: new chat needed".
+(providers.ts): the server writes to the same root. A saved chat keeps its provider. A plug-in implements nothing for a change of provider (below).
+
+### Changing provider
+
+Picking another provider's model (Claude counts as one) in an open chat offers a new chat on it; the
+old one stays as it is. `POST /app/api/handoff {id, model}` (`provider-handoff.ts`) makes it, in the
+same folder under the same title, and refuses while an answer runs. It shows the copied turns,
+marked "Copied" and without Edit or Delete. Its first message carries them to the engine inside
+`<prior-conversation from="<source id>">`, which every reader hides and which records in the
+transcript where the chat came from: user and assistant text, one line per tool call, no tool results,
+images as a note. Over 400,000 characters the oldest turns are left out, with a line that says so.
+Nothing is sent by itself and nothing is written for the source provider; the copy is input of the new
+chat's first turn. A turn that fails sends it again with the next message. The other direct routes
+(`/app/api/model`, `/app/api/start` on an existing chat) still answer "Model from another provider:
+new chat needed".
 
 ### Permissions
 
