@@ -190,7 +190,9 @@ type Loaded = {
 // #endregion
 
 // #region discovery (also used by collector.ts, so no server state here)
-export type PluginConfig = { pluginDirs?: string[]; pluginsDisabled?: string[]; plugins?: Record<string, Record<string, unknown>> };
+// providerApprovals "ask": a provider chat's tools, folder hooks and risky reads wait on an Allow / Deny
+// card. Absent (the default): they run; plug-in hooks still see every call.
+export type PluginConfig = { providerApprovals?: "ask"; pluginDirs?: string[]; pluginsDisabled?: string[]; plugins?: Record<string, Record<string, unknown>> };
 export type Found = { m: PluginManifest; dir: string } | { error: string; dir: string; id?: string };
 
 function readManifest(dir: string): Found {
@@ -284,6 +286,7 @@ let loadGen = 0; // bumps per load, so a reloaded server.ts is imported fresh
 const sourceOf = (dir: string, repoDir: string, stateRoot: string): PluginSource =>
   dir.startsWith(resolve(installedDir(stateRoot)) + "/") ? "installed" : dir.startsWith(resolve(join(repoDir, "plugins")) + "/") ? "repo" : "config";
 
+export const approvalCards = (): boolean => lastLoad?.cfg.providerApprovals === "ask";
 export async function loadPlugins(cfg: PluginConfig, repoDir: string, stateRoot: string, inGuest = false): Promise<PluginInfo[]> {
   lastLoad = { cfg, repoDir, stateRoot, inGuest };
   loadGen++;

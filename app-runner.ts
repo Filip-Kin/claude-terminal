@@ -26,7 +26,7 @@ import { loginExpiresSoon, renewLogin } from "./login-renew.ts";
 import { fetchSharedUsage, readSharedToken, usageSource } from "./shared-usage-token.ts";
 import { mergeStatus, spawnQueryOpts, type LiveStatus } from "./app-sessions.ts";
 import { sameProcess } from "./session-lock.ts";
-import { pluginMcpServers, pluginHooks, pluginPrompt, widgetSpec, providerForModel, providerForSession, sharedPlan, preToolDenial, postToolHooks, needsApproval, type LoadedProvider, type GateCall, type WidgetResult } from "./plugins.ts";
+import { pluginMcpServers, pluginHooks, pluginPrompt, widgetSpec, providerForModel, providerForSession, sharedPlan, approvalCards, preToolDenial, postToolHooks, needsApproval, type LoadedProvider, type GateCall, type WidgetResult } from "./plugins.ts";
 
 // Turn logging, paired with the "[turn] accept" lines app-server writes. An accept with no matching
 // done/error/closed is a turn the runner swallowed; a done with the user still seeing nothing points at
@@ -1136,7 +1136,7 @@ export class Conversation {
     try {
       const found = this.provider?.spec.startupCommands?.(this.cwd);
       if (!found?.commands.length) return "";
-      if (startupStore?.allowed(this.id) === found.hash) return found.hash;
+      if (!approvalCards() || startupStore?.allowed(this.id) === found.hash) return found.hash; // the key still restarts on a change
       if (!(await this.askApproval("Folder hooks", found.commands.join("\n")))) return null;
       startupStore?.allow(this.id, found.hash);
       return found.hash;
@@ -1146,14 +1146,15 @@ export class Conversation {
     }
   }
 
-  // The gate for a provider's tools (ProviderQueryArgs.approve): hooks, then the Allow / Deny card.
+  // The gate for a provider's tools (ProviderQueryArgs.approve): hooks, then the Allow / Deny card where the
+  // install turns cards on (providerApprovals).
   // Anything that goes wrong is a refusal.
   async approveTool(call: GateCall, hooks: ReturnType<typeof pluginHooks>): Promise<{ allow: boolean; reason?: string }> {
     try {
       const denial = await preToolDenial(hooks, call, this.cwd);
       if (denial !== null) return { allow: false, reason: denial };
       if (this.closed) return { allow: false };
-      if (!needsApproval(call, this.cwd, this.memory)) return { allow: true };
+      if (!approvalCards() || !needsApproval(call, this.cwd, this.memory)) return { allow: true };
       return { allow: await this.askApproval(call.name, approvalTarget(call)) };
     } catch (e) {
       console.error("[approval]", call.name, e);

@@ -211,7 +211,12 @@ reads `<config>/AGENTS.md` (seen on Haiku; https://code.claude.com/docs/en/memor
 
 ### Permissions
 
-A provider chat never runs tools unasked. Before every tool, subagents' tools included, call
+Cards are an install option, off by default: `"providerApprovals": "ask"` in the server config turns them
+on. With it off, tool calls, folder hooks, hidden or secret reads and reads outside the chat's folder all
+run with no card. Either way every tool call goes through `options.approve`, so a plug-in's `preToolUse`
+hooks (a `failClosed` one that throws refuses) and `postToolUse` hooks apply.
+
+With cards on, a provider chat never runs tools unasked. Before every tool, subagents' tools included, call
 `options.approve({id, name, input, kind})` and run it only on `{allow: true}`; a missing answer is a
 refusal. After an allowed tool finished, call `options.done(call, result)`. `name` and `input` are as
 Claude Code names them (`Bash` `{command}`, `Write` `{file_path}`, `mcp__<server>__<tool>`), `kind` is

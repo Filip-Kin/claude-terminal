@@ -50,6 +50,9 @@ in the chat's dir; the refresh token does not change, so the source login stays 
 
 ## Permissions per tool (agy 1.6.4)
 
+The cards below show only with `"providerApprovals": "ask"` in the server config (off by default,
+[plugins.md](plugins.md), Permissions). The permission hook stays either way.
+
 | Tool | ACP kind | Card |
 |---|---|---|
 | `read_file` | read | outside the chat's folder, and hidden or secret files in it |

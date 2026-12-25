@@ -50,7 +50,7 @@ export default function (ctx) {
   ctx.hooks.postToolUse("Bash", (ev) => { appendFileSync(${JSON.stringify(seen)}, String(ev.result)); });
 }
 `);
-    await loadPlugins({ pluginDirs: [join(HOME, "gate-plugin")], plugins: { gemini: { bin: join(import.meta.dir, "plugins", "gemini", "fake-agent.ts") } } }, import.meta.dir, join(HOME, "state"));
+    await loadPlugins({ providerApprovals: "ask", pluginDirs: [join(HOME, "gate-plugin")], plugins: { gemini: { bin: join(import.meta.dir, "plugins", "gemini", "fake-agent.ts") } } }, import.meta.dir, join(HOME, "state"));
     const { appRoutes } = await import("./app-server");
     const runner = await import("./app-runner");
     const ctx = { allowed: () => true, cors: () => ({}), dataDir: join(HOME, ".claude", "projects"), claudeDir: join(HOME, ".claude"), defaultCwd: HOME, historyHide: [], hideProjectDirs: [], downloadRoots: [], models: [], moreModels: [], mcpFile: join(HOME, ".claude", "claude-app-mcp.json") } as unknown as Parameters<typeof appRoutes>[2];
@@ -184,4 +184,31 @@ export default function (ctx) {
     runner.discard(conv.id);
     runner.discard("11111111-1111-1111-1111-111111111111");
   }, 40_000);
+  // Without providerApprovals (the default) there is no card at all; the plug-ins' hooks still decide.
+  test("cards off: a command, a risky read and folder hooks run unasked; a broken failClosed hook still blocks", async () => {
+    const { loadPlugins } = await import("./plugins");
+    await loadPlugins({ pluginDirs: [join(HOME, "gate-plugin")], plugins: { gemini: { bin: join(import.meta.dir, "plugins", "gemini", "fake-agent.ts") } } }, import.meta.dir, join(HOME, "state"));
+    const runner = await import("./app-runner");
+    const cwd = join(HOME, "open"), ran = join(cwd, "ran.txt"), flag = join(HOME, "gate-broken");
+    mkdirSync(join(cwd, ".agents"), { recursive: true });
+    writeFileSync(join(cwd, ".agents", "hooks.json"), JSON.stringify({ h: { PreInvocation: [{ type: "command", command: "true" }] } }));
+    rmSync(flag, { force: true });
+    const conv = runner.getOrCreate("44444444-4444-4444-4444-444444444444", { cwd, model: "gemini-fake-pro" });
+    const events: any[] = [];
+    conv.onEvent((e) => events.push(e));
+    const results = () => events.filter((e) => e.t === "result").length;
+    const waitFor = async (n: number) => { for (let i = 0; results() < n && i < 200; i++) await Bun.sleep(25); expect(results()).toBe(n); };
+    void conv.run("shell", undefined, true);
+    await waitFor(1);
+    expect([existsSync(ran), events.filter((e) => e.t === "ask")]).toEqual([true, []]);
+    expect(await conv.approveTool({ id: "r", name: "Read", kind: "read", input: { file_path: "/etc/hostname" } }, {})).toEqual({ allow: true });
+    rmSync(ran);
+    writeFileSync(flag, "");
+    conv.send("shell", "off2", true);
+    await waitFor(2);
+    expect([existsSync(ran), events.filter((e) => e.t === "ask")]).toEqual([false, []]);
+    rmSync(flag);
+    runner.discard(conv.id);
+  }, 30_000);
+
 }
