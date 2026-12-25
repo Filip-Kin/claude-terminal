@@ -101,5 +101,10 @@ if (!process.env.CT_SETUP_CHILD) {
     expect(first).toContain(setupMessage("fake-llm", "Fake"));
     const convs = (await call("GET", "/app/api/conversations")).body.conversations;
     expect(convs.map((c: any) => [c.sessionId, c.title])).toEqual([[made.id, "Fake setup"]]);
+
+    // a resume that names no model (a restart wake) runs on the chat's model, not the engine's default
+    runner.discard(made.id);
+    expect((await call("POST", "/app/api/start", { resume: made.id, text: "again" })).status).toBe(200);
+    expect(runner.get(made.id)!.model).toBe("fake-1");
   }, 20_000);
 }

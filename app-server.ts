@@ -1295,7 +1295,9 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     let transcriptCwd: string | null = null;
     if (resume) { const found = findTranscript(ctx, resume); if (found) transcriptCwd = (await convMeta(found.path)).cwd || null; }
     const cwd = unstarted?.cwd ?? startCwd({ resume: !!resume, transcriptCwd, clientCwd: b.cwd, defaultCwd: ctx.defaultCwd });
-    const model: string | undefined = typeof b.model === "string" && b.model ? b.model : unstarted?.model;
+    // A provider's engine resumes on its own default: a resume that names no model (a restart wake) keeps the chat's.
+    const kept = resume && providerForSession(resume) ? (await loadModelChoices(modelChoicesFile))[resume] : undefined;
+    const model: string | undefined = typeof b.model === "string" && b.model ? b.model : unstarted?.model ?? kept;
     // A saved chat keeps its provider: a Claude chat cannot resume on a Codex model or the reverse.
     if (resume && model && (providerForSession(resume)?.spec.id ?? "claude") !== (providerForModel(model)?.spec.id ?? "claude")) return jsonRes({ error: "Model from another provider: new chat needed", code: "provider" }, ctx, req, 409);
     // if already live under this session id, just send into it
