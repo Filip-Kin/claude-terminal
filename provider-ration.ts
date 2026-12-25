@@ -92,8 +92,9 @@ export function bypassUntil(provider: string, now = Date.now()): string | null {
     return until && Date.parse(until) > now ? until : null;
   } catch (e) { console.error(`[ration] ${bypassFile(provider)}:`, (e as Error).message); return null; }
 }
-// Starts a bypass that ends at the spent track's next block (`nextAt`). `model` picks the group that
-// refused; without one the earliest of the spent groups. Null: nothing is spent, nothing to bypass.
+// Starts a bypass that ends when the next 6-hour block starts (or at the reset, if that is sooner), also
+// when the line's `nextAt` is blocks later. `model` picks the group that refused; without one the
+// earliest of the spent groups. Null: nothing is spent, nothing to bypass.
 export function startBypass(provider: string, model: string | undefined, now = Date.now()): string | null {
   const running = bypassUntil(provider, now);
   if (running) return running;
@@ -102,8 +103,7 @@ export function startBypass(provider: string, model: string | undefined, now = D
   const ends = (model ? [groupOf(p, model)] : Object.keys(state.groups)).flatMap((group) => {
     const t = trackOf(state, group, now);
     if (!t?.spent) return [];
-    // no later block opens before the reset: the next block all the same
-    return [t.nextAt ? Date.parse(t.nextAt) : Math.min(blockBudget(t.resetAt, now).blockEnd, Date.parse(t.resetAt))];
+    return [Math.min(blockBudget(t.resetAt, now).blockEnd, Date.parse(t.resetAt))];
   });
   if (!ends.length) return null;
   const until = new Date(Math.min(...ends)).toISOString();

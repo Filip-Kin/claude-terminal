@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
 import { loadPlugins, providerById } from "./plugins";
 import { bypassUntil, providerRationRefusal, sampleProviderRation, startBypass } from "./provider-ration";
-import { rationLine, computeTrack } from "./ration";
+import { rationLine, computeTrack, blockBudget, PERIOD_MS } from "./ration";
 import { tmpTracker } from "./tmpdirs";
 
 const tmp = tmpTracker();
@@ -49,8 +49,12 @@ test("a provider's shared plan is rationed on its weekly window, per model group
     expect(providerRationRefusal("metered", "metered-b", NOW)).toBe(line);
     expect(providerRationRefusal("metered", "metered-b", NOW + 16 * 60_000)).toBeNull(); // old state is off
 
-    // the owner's bypass: off until the next block the spent track names, then on again by itself
-    const next = computeTrack({ util: 95, resetAt: RESET }, 0, null, NOW).nextAt!;
+    // the owner's bypass: off until the next block starts, then on again by itself. Here the spent
+    // track's nextAt is several blocks later, and the bypass does not wait for it.
+    const far = computeTrack({ util: 95, resetAt: RESET }, 0, null, NOW).nextAt!;
+    const next = new Date(blockBudget(RESET, NOW).blockEnd).toISOString();
+    expect(Date.parse(far) - Date.parse(next)).toBeGreaterThanOrEqual(2 * PERIOD_MS);
+    expect(Date.parse(next) - NOW).toBeLessThanOrEqual(PERIOD_MS);
     expect(startBypass("metered", "metered-a", NOW)).toBeNull(); // that group is not spent
     expect(bypassUntil("metered", NOW)).toBeNull();
     expect(startBypass("metered", "metered-b", NOW)).toBe(next);
