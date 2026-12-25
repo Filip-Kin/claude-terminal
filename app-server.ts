@@ -118,6 +118,9 @@ function chatPlan(provider: string, choice: string | undefined): string {
   const plan = choice ?? readPlan(undefined, provider);
   return provider === "claude" ? usablePlan(plan) : usableProviderPlan(plan, provider, providerById(provider)?.spec.plans?.signedIn(null) ?? true);
 }
+// The ration line for a message on another provider's shared plan, or null.
+const providerRefusal = (provider: string, model: string, choice: string | undefined): string | null =>
+  provider !== "claude" && chatPlan(provider, choice) === "shared" ? providerRationRefusal(provider, model) : null;
 // A provider's plans as the client lists them. Shared is listed only when the provider's own login exists.
 function providerPlanBody(p: LoadedProvider) {
   const id = p.spec.id, shared = p.spec.plans!.signedIn(null), error = p.spec.plans!.problem?.();
@@ -1212,6 +1215,13 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     if (resume && model && (providerForSession(resume)?.spec.id ?? "claude") !== (providerForModel(model)?.spec.id ?? "claude")) return jsonRes({ error: "Model from another provider: new chat needed", code: "provider" }, ctx, req, 409);
     // if already live under this session id, just send into it
     const existing = resume ? get(resume) : undefined;
+    // A provider's spent ration stops a chat's first message too: Claude's is stopped by the CLI's prompt
+    // hook, a provider's CLI has none.
+    const other = existing?.providerId() ?? (resume ? providerForSession(resume)?.spec.id : providerForModel(model)?.spec.id);
+    if (other) {
+      const refusal = providerRefusal(other, existing?.model ?? model ?? (resume ? modelChoices?.[resume] : undefined) ?? "", existing?.planChoice ?? (typeof b.plan === "string" ? b.plan : resume ? planChoices[resume] : undefined));
+      if (refusal) return jsonRes({ error: refusal }, ctx, req, 429);
+    }
     if (existing) { tlog("accept", { route: "start", conv: existing.id, cid: shortCid(b.cid), chars: text.length, mode: "resumed-live" }); existing.setClientTz(b.tz); existing.send(text, typeof b.cid === "string" ? b.cid : undefined, human); dedupRecord(b.cid, existing.id); return jsonRes({ id: existing.id, resumed: true }, ctx, req); }
     // The chat's plan: the sender's pick, else the plan this chat was last set to, else the selection.
     const plan: string | undefined = typeof b.plan === "string" ? b.plan : resume ? planChoices[resume] : undefined;
@@ -1233,11 +1243,8 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     if (!rawText) return jsonRes({ error: "empty message" }, ctx, req, 400);
     // A connected plan never draws on a shared ration. Shared Claude: the weekly track, and the Fable
     // track for a Fable model. Another provider's shared plan: its own weekly window (provider-ration.ts).
-    const other = conv.providerId();
-    if (other !== "claude" && chatPlan(other, conv.planChoice) === "shared") {
-      const refusal = providerRationRefusal(other, conv.model ?? "");
-      if (refusal) return jsonRes({ error: refusal }, ctx, req, 429);
-    }
+    const refusal = providerRefusal(conv.providerId(), conv.model ?? "", conv.planChoice);
+    if (refusal) return jsonRes({ error: refusal }, ctx, req, 429);
     const tracks = drawsOnRation(conv.providerId(), conv.planChoice) ? readRation()?.tracks : null;
     if (tracks?.weekly?.active && tracks.weekly.spent) return jsonRes({ error: rationLine(tracks.weekly) }, ctx, req, 429);
     if (/fable/i.test(conv.model ?? "") && tracks?.fable?.active && tracks.fable.spent) return jsonRes({ error: rationLine(tracks.fable, "Fable ration") }, ctx, req, 429);

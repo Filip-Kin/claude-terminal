@@ -156,6 +156,8 @@ export default function (ctx) {
     state.groups.gemini = { utilization: 99, resetsAt: new Date(Date.now() + 4 * 86_400_000).toISOString() };
     writeFileSync(rationFile, JSON.stringify(state));
     expect(await call("POST", "/app/api/send", { id: conv.id, text: "over", cid: "r1" })).toMatchObject({ status: 429, body: { error: expect.stringContaining("Ration spent") } });
+    // a new chat's first message is refused the same way (a provider CLI has no prompt hook)
+    expect(await call("POST", "/app/api/start", { model: "gemini-fake-pro", plan: "shared", text: "over", cid: "r0" })).toMatchObject({ status: 429, body: { error: expect.stringContaining("Ration spent") } });
     await call("POST", "/app/api/plan", { plan: id, provider: "gemini", id: conv.id });
     expect((await call("POST", "/app/api/send", { id: conv.id, text: "own plan", cid: "r2" })).status).toBe(200);
     rmSync(rationFile);
