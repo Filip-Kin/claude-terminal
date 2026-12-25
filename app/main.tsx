@@ -12,7 +12,7 @@ import { VoiceMode, type VoiceBridge, readAloud, stopReadAloud } from "./voice";
 import { useDictation } from "./dictation";
 import { AskCard } from "./askcard";
 import * as offline from "./offline";
-import { AssistantContent, ArtifactViewer, FileCard, LightboxHost, openLightbox, downloadUrl, type Artifact } from "./artifacts";
+import { AssistantContent, ArtifactViewer, FileCard, LightboxHost, openLightbox, registerMountAll, downloadUrl, type Artifact } from "./artifacts";
 import { isAgentTool, AgentToolCard, SpawnedWork, registerTranscriptRenderer, isSpawnTabTool, SpawnTabButton, setOpenConversation } from "./agents";
 import { toolDisplay } from "./toollabels";
 import { extractShopCards, ShopGallery } from "./shopcards";
@@ -2608,6 +2608,16 @@ function App() {
     flushSync(() => setVisible((v) => Math.max(v, activeStoreRef.current?.items.length ?? 0)));
     el.scrollTop = 0;
   }, []);
+
+  // The picture viewer steps through the whole chat: mount the rest, keeping the view where it is.
+  useEffect(() => registerMountAll(() => {
+    const el = scrollRef.current, all = activeStoreRef.current?.items.length ?? 0; if (!el) return;
+    flushSync(() => setVisible((v) => {
+      if (v >= all) return v;
+      growAnchor.current = { height: el.scrollHeight, top: el.scrollTop };
+      return all;
+    }));
+  }), []);
 
   // Page Up / Page Down / Home / End move the thread whatever has focus. Home and End stay caret keys in a
   // composer with text (Ctrl+Home / Ctrl+End jump there) and in every other field; a dialog keeps them all.

@@ -652,39 +652,80 @@ if (typeof document !== "undefined") {
   }, true);
 }
 
-type LightState = { set: string[]; index: number };
+// Back belongs to the viewer while it is up: a sheet under it (spawned work) must not also act, neither
+// on that Back nor on the one that drops the viewer's entry when it is closed from its own controls.
+// Added at import, ahead of any sheet's listener: Chromium runs window listeners in the order they were
+// added, capture or not.
+let lightBack: (() => void) | null = null; // the open viewer's close
+let dropping = false;                      // our own history.back() is on its way
+if (typeof window !== "undefined") {
+  window.addEventListener("popstate", (e) => {
+    if (!dropping && !lightBack) return;
+    e.stopImmediatePropagation();
+    if (dropping) dropping = false; else lightBack?.();
+  }, true);
+}
+
+// The chat mounts only its newest blocks. Its owner registers how to mount the rest (synchronously,
+// without moving the view); only opening the viewer calls it.
+let mountAll: (() => void) | null = null;
+export const registerMountAll = (f: () => void) => { mountAll = f; return () => { if (mountAll === f) mountAll = null; }; };
+
+// `base` is where the picture first in the opening set now sits: pictures added before it move the
+// index, and index - base still names the same picture.
+type LightState = { els: HTMLImageElement[]; set: string[]; index: number; base: number };
 let light: LightState | null = null;
+let opening = 0;
 const lightSubs = new Set<() => void>();
 const setLight = (next: LightState | null) => { light = next; lightSubs.forEach((f) => f()); };
-export const openLightbox = (src: string) => {
-  const abs = (u: string) => new URL(u, location.href).href;
-  const want = abs(src);
-  const root = clickedImg?.closest(LIGHT_ROOTS) ?? document.querySelector(".thread");
+const absUrl = (u: string) => new URL(u, location.href).href;
+const collect = (root: Element | null) => {
   const els = root ? Array.from(root.querySelectorAll<HTMLImageElement>(LIGHT_IMGS)).filter((el) => el.getAttribute("src")) : [];
-  const set = els.map((el) => abs(el.currentSrc || el.src));
+  return { els, set: els.map((el) => absUrl(el.currentSrc || el.src)) };
+};
+// Mount the whole chat, then rebuild the set around the picture now showing.
+const extendLight = (root: Element, token: number) => {
+  if (!light || token !== opening || !mountAll) return;
+  mountAll();
+  const all = collect(root);
+  const url = light.set[light.index]!;
+  let index = all.els.indexOf(light.els[light.index]!);
+  if (index < 0) { // a re-render replaced the element: same distance from the end, else the last copy
+    index = all.set.length - (light.set.length - light.index);
+    if (all.set[index] !== url) index = all.set.lastIndexOf(url);
+  }
+  if (index >= 0) setLight({ ...all, index, base: light.base + index - light.index });
+};
+export const openLightbox = (src: string) => {
+  const want = absUrl(src);
+  const root = clickedImg?.closest(LIGHT_ROOTS) ?? document.querySelector(".thread");
+  const { els, set } = collect(root);
   let index = clickedImg ? els.indexOf(clickedImg) : -1;
   if (set[index] !== want) index = set.indexOf(want);
   clickedImg = null;
-  setLight(index < 0 ? { set: [want], index: 0 } : { set, index });
+  const token = ++opening;
+  setLight(index < 0 ? { els: [], set: [want], index: 0, base: 0 } : { els, set, index, base: 0 });
+  // After a paint, so the picture shows before a long chat's blocks are built.
+  if (index >= 0 && root?.matches(".thread")) requestAnimationFrame(() => setTimeout(() => extendLight(root, token), 0));
 };
 const closeLightbox = () => setLight(null);
 const stepLightbox = (by: -1 | 1) => {
   if (!light) return;
   const index = light.index + by;
-  if (index >= 0 && index < light.set.length) setLight({ set: light.set, index });
+  if (index >= 0 && index < light.set.length) setLight({ ...light, index });
 };
 const subLight = (f: () => void) => { lightSubs.add(f); return () => { lightSubs.delete(f); }; };
 export function LightboxHost() {
   const cur = useSyncExternalStore(subLight, () => light);
   // No key: one mount per opening, so stepping keeps the one history entry.
-  return cur ? <Lightbox set={cur.set} index={cur.index} onStep={stepLightbox} onClose={closeLightbox} /> : null;
+  return cur ? <Lightbox set={cur.set} index={cur.index} pos={cur.index - cur.base} onStep={stepLightbox} onClose={closeLightbox} /> : null;
 }
 
 // Full-screen image viewer with its own pinch-zoom + pan (never the page's), and Android-back-to-close.
 // touch-action:none stops the browser from turning a pinch on the image into a page zoom; the gesture
 // math drives a CSS transform on the image instead. On open it pushes a history entry so the phone's
 // back button (a popstate) closes the viewer rather than navigating the SPA away.
-function Lightbox({ set, index, onStep, onClose }: { set: string[]; index: number; onStep: (by: -1 | 1) => void; onClose: () => void }) {
+function Lightbox({ set, index, pos, onStep, onClose }: { set: string[]; index: number; pos: number; onStep: (by: -1 | 1) => void; onClose: () => void }) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
   const st = useRef({ s: 1, tx: 0, ty: 0 });
@@ -703,9 +744,13 @@ function Lightbox({ set, index, onStep, onClose }: { set: string[]; index: numbe
   closeRef.current = onClose;
   useEffect(() => {
     history.pushState({ ctLightbox: true }, "");
-    const onPop = () => { popped.current = true; closeRef.current(); };
-    window.addEventListener("popstate", onPop);
-    return () => { window.removeEventListener("popstate", onPop); if (!popped.current) history.back(); };
+    lightBack = () => { popped.current = true; closeRef.current(); };
+    return () => {
+      lightBack = null;
+      if (popped.current) return;
+      dropping = true;
+      history.back();
+    };
   }, []);
   // Zoom and pan belong to one picture. Reset before the next one's element mounts.
   const step = (by: -1 | 1) => {
@@ -717,16 +762,11 @@ function Lightbox({ set, index, onStep, onClose }: { set: string[]; index: numbe
   };
   const stepRef = useRef(step);
   stepRef.current = step;
-  // Escape to close on desktop.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") closeRef.current(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
-  // Left / right arrows step. Capture phase, so the page behind never sees them. With a modifier they
-  // stay the browser's (Alt+Left is Back).
+  // Escape closes, left / right arrows step. Capture phase, so nothing behind sees them. An arrow with a
+  // modifier stays the browser's (Alt+Left is Back).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); closeRef.current(); return; }
       if ((e.key !== "ArrowLeft" && e.key !== "ArrowRight") || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
       e.preventDefault(); e.stopPropagation();
       stepRef.current(e.key === "ArrowLeft" ? -1 : 1);
@@ -820,7 +860,7 @@ function Lightbox({ set, index, onStep, onClose }: { set: string[]; index: numbe
       onWheel={onWheel}
     >
       {/* Keyed by position: a new element per step, so the old picture never shows in the new one's place. */}
-      <img key={index} ref={imgRef} src={set[index]} alt="" draggable={false} />
+      <img key={pos} ref={imgRef} src={set[index]} alt="" draggable={false} />
       {set.length > 1 && ([-1, 1] as const).map((by) => {
         // At an end the button is invisible but still takes the tap: a second quick tap on "Next" at
         // the last picture must not fall through to the backdrop and close the viewer.
