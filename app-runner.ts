@@ -461,7 +461,7 @@ export type PendingAsk = { askId: string; question: string; options: { label: st
 // interrupted. CLAUDE_CODE_RESUME_PROMPT replaces it; this text says what happened and what to do.
 export const RESUME_PROMPT = [
   "The service hosting this conversation restarted while you were in the middle of a turn.",
-  "Your previous turn was interrupted: any tool call that had not returned did not complete, and any background agents or workflows you had running were killed with it.",
+  "Your previous turn was interrupted: any tool call that had not returned did not complete, and every background agent, workflow, background task, watcher, cron job and scheduled wakeup you had running was killed with it. Recreate the ones that are still needed.",
   "Read your last few messages to see what you were doing, then continue that work from where it stopped.",
   "Do not reply \"No response requested\", do not ask whether to continue, and do not summarise what happened unless the work itself needs it.",
 ].join(" ");
@@ -472,6 +472,31 @@ export const HOLD_PROMPT = [
   "Recreate the ones that are still needed, the same way you set them up, then stop.",
   "Do not redo finished work, do not reply \"No response requested\", and do not summarise what happened.",
 ].join(" ");
+// The text a cut-off chat is woken with, naming the work it lost.
+export function wakeText(e: { interrupted: boolean; work?: string[] }): string {
+  if (e.interrupted) return RESUME_PROMPT;
+  const work = (e.work || []).filter(Boolean);
+  return HOLD_PROMPT + (work.length ? "\nIt was running:\n" + work.map((w) => "- " + w).join("\n") : "");
+}
+// When a 5-field cron expression fires next (local time), within 7 days; null when it does not or is not readable.
+export function cronNext(expr: string, from: number): number | null {
+  const f = expr.trim().split(/\s+/);
+  if (f.length !== 5) return null;
+  const hit = (field: string, v: number) => field.split(",").some((part) => {
+    const m = /^(\*|(\d+)(?:-(\d+))?)(?:\/(\d+))?$/.exec(part);
+    if (!m) return false;
+    const lo = m[2] === undefined ? 0 : Number(m[2]);
+    const hi = m[2] === undefined || (m[3] === undefined && m[4]) ? Infinity : Number(m[3] ?? m[2]);
+    return v >= lo && v <= hi && (v - lo) % Number(m[4] || 1) === 0;
+  });
+  for (let t = Math.floor(from / 60_000) * 60_000 + 60_000; t <= from + 7 * 86_400_000; t += 60_000) {
+    const d = new Date(t);
+    if (!hit(f[0], d.getMinutes()) || !hit(f[1], d.getHours()) || !hit(f[3], d.getMonth() + 1)) continue;
+    const dom = hit(f[2], d.getDate()), dow = hit(f[4], d.getDay()) || (d.getDay() === 0 && f[4] !== "*" && hit(f[4], 7));
+    if (f[2] !== "*" && f[4] !== "*" ? dom || dow : dom && dow) return t;
+  }
+  return null;
+}
 // Who sent a turn is decided by the sender, never by matching its text (see user-rows.ts). Only the
 // browser marks a turn human; restart-wake, ct-redeploy, subscription-resume and ct-auto-update send
 // automated turns, which render as one grey line.
@@ -601,13 +626,25 @@ export class Conversation {
   private wakeHoldUntil = 0;
   private noteScheduling(name: string, input: any) {
     const now = Date.now();
-    if (name === "CronCreate") { this.cronCreated++; this.cronHoldUntil = now + 7 * 86_400_000; }
+    if (name === "CronCreate") {
+      this.cronCreated++;
+      // A one-shot job is gone once it has fired (a few minutes of grace); a recurring one expires after 7 days.
+      const fires = input?.recurring === false ? cronNext(String(input?.cron || ""), now) : null;
+      this.cronHoldUntil = Math.max(this.cronHoldUntil, fires ? fires + 5 * 60_000 : now + 7 * 86_400_000);
+    }
     else if (name === "CronDelete") { this.cronDeleted++; if (this.cronDeleted >= this.cronCreated) this.cronHoldUntil = 0; }
     else if (name === "ScheduleWakeup") {
       if (input?.stop) this.wakeHoldUntil = 0;
       else this.wakeHoldUntil = now + Math.max(0, Number(input?.delaySeconds) || 0) * 1000 + 15 * 60_000;
     }
   }
+  private freshProcess = false; // run() started a process whose first init has not arrived yet
+  private clearHeldWork() {
+    this.liveTasks.clear(); this.liveTaskInfo = [];
+    this.cronCreated = this.cronDeleted = this.cronHoldUntil = this.wakeHoldUntil = 0;
+  }
+  // A turn is running now (background work alone does not count: that is holdsWork).
+  get midTurn(): boolean { return this.phase !== "idle"; }
   // True while closing this conversation would kill work the user started: a background task, a
   // cron job or a pending wakeup. The sweeper skips it.
   holdsWork(): boolean {
@@ -1339,6 +1376,7 @@ export class Conversation {
     });
     if (first === undefined && !this.inited) this.setPhase("starting"); // a resume: the subprocess is coming up before any turn is queued
     this.running = true;
+    this.freshProcess = true;
     try {
       for await (const m of this.q) this.handle(m);
     } catch (e: any) {
@@ -1348,6 +1386,7 @@ export class Conversation {
       // Superseded by a refork -> stay silent; the new run owns the stream now.
       if (myGen === this.runGen) {
         this.running = false;
+        this.clearHeldWork(); // it died with the process
         this.setPhase("idle"); // emits busy:false itself if it was busy
         tlog("closed", { conv: this.id, listeners: this.subs.size });
         this.emit({ t: "closed" });
@@ -1414,9 +1453,12 @@ export class Conversation {
       case "system":
         if (anyM.subtype === "init") {
           this.inited = true;
-          this.bgTasks.clear(); // the level is per-process: a (re)start resets it; the CLI re-sends a snapshot
-          this.liveTasks.clear();
-          this.cronCreated = this.cronDeleted = this.cronHoldUntil = this.wakeHoldUntil = 0; // a new process has none of the old one's jobs
+          this.bgTasks.clear(); // display only: a chat with a standing watcher reads idle again after its next turn
+          // The CLI sends init at the start of EVERY turn, not once per process, and does not re-send the
+          // task list. Clearing the held work here made any turn after the one that armed a watcher
+          // forget it (2026-12-25 04:56: four chats with armed check-ins, 0 woken). Only a new
+          // process starts with none.
+          if (this.freshProcess) { this.freshProcess = false; this.clearHeldWork(); }
           // The model the user CHOSE (an alias like "default" or "opus[1m]", or a pinned id) is what drives
           // the query and what the selector shows. anyM.model is only what that choice resolved to
           // today. Overwriting the choice with it pinned every chat to the concrete model of the moment,
@@ -1740,8 +1782,7 @@ export function wakeSnapshot(): { convId: string; interrupted: boolean; holds: b
   const out: ReturnType<typeof wakeSnapshot> = [];
   for (const c of new Set(conversations.values())) {
     if (c.isClosed()) continue;
-    const s = c.statusInfo();
-    const interrupted = s.busy || s.waiting;
+    const interrupted = c.midTurn || c.statusInfo().waiting;
     const holds = c.holdsWork();
     const held = c.heldMessages();
     if (interrupted || holds) out.push({ convId: c.id, interrupted, holds, work: c.workSummary(), cwd: c.cwd, ...(held.length ? { held } : {}) });
