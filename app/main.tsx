@@ -1,6 +1,7 @@
 // Chat-app front-end. A Claude-app-style UI that drives Claude Code through the
 // headless Agent SDK via the /app* routes in app-server.ts. The terminal stays one
 // click away (the "Terminal" link -> "/").
+import { CLAUDE_ICON } from "../model-icons.ts";
 import "../bstats-client.js"; // first: patches EventSource/WebSocket/setInterval for battery diagnostics
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
@@ -181,7 +182,14 @@ function pressedExtras(target: Element | null): { link?: string; code?: string }
 }
 
 // #region types
-type Model = { id: string; label: string; description?: string; provider?: string; providerLabel?: string; rewind?: boolean }; // provider: the plug-in provider that runs it; rewind: it can edit and delete messages
+type Model = { id: string; label: string; description?: string; provider?: string; providerLabel?: string; icon?: string; providerIcon?: string; rewind?: boolean }; // provider: the plug-in provider that runs it; rewind: it can edit and delete messages
+// A model maker's mark, painted in the text colour: the SVG is only a mask, so no markup from it runs.
+// Without one the empty box keeps the rows aligned.
+const ModelIcon = ({ svg }: { svg?: string }) => {
+  const url = svg ? `url("data:image/svg+xml,${encodeURIComponent(svg)}")` : undefined;
+  return <i className={"model-icon" + (url ? "" : " none")} aria-hidden="true" style={url ? { maskImage: url, WebkitMaskImage: url } : undefined} />;
+};
+const iconOf = (m: Model): string | undefined => (m.provider ? m.icon : CLAUDE_ICON);
 type Conv = { sessionId: string; title: string; cwd: string | null; mtime: number; pending?: boolean; queuedText?: string };
 type AppEvent =
   | { t: "init"; sessionId: string; model: string; plan?: string; cwd: string; _seq?: number }
@@ -1209,7 +1217,7 @@ function ReauthCard({ name, provider }: { name: string; provider?: string }) {
 // #region plan (the person's plans and the connect-your-plan sign-in, state from /app/api/plan)
 type PlanEntry = { id: string; label: string; login?: boolean };
 type ProviderPlanInfo = { id: string; label: string; plans: PlanEntry[]; plan: string; signin?: boolean; error?: string };
-type ModelError = { provider: string; label: string; error: string };
+type ModelError = { provider: string; label: string; error: string; icon?: string };
 type PlanInfo = { plans: PlanEntry[]; plan: string; signin?: "flow" | "token"; providers?: ProviderPlanInfo[] };
 const SIGNIN_FAILED = "Sign-in failed";
 
@@ -3687,7 +3695,7 @@ function App() {
                 const active = baseModelId(m.id) === baseModelId(model); // match across [1m]/alias variants, not just exact id
                 return (
                   <button key={m.id} className={active ? "active" : ""} onClick={() => onPickModel(m.id)}>
-                    <span className="mm-label">{m.label}</span>
+                    <span className="mm-label"><ModelIcon svg={iconOf(m)} />{m.label}</span>
                     <span className="mm-id">{m.id}</span>
                     {active && <span className="dot">●</span>}
                   </button>
@@ -3983,6 +3991,7 @@ function App() {
           <div className="composer-foot">
             <div className="model-picker up">
               <button className={"model-btn" + (modelPending ? " pending" : "")} title={modelPending ? PENDING_TIP : undefined} onClick={() => { if (!models.length) loadModelsRef.current(); setPlanMenuOpen(false); setMenuOpen((o) => !o); }}>
+                {modelEntry && iconOf(modelEntry) && <ModelIcon svg={iconOf(modelEntry)} />}
                 <span>{modelBtnLabel}</span>
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none"><path d="M6 9l6 6 6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
               </button>
@@ -3990,16 +3999,16 @@ function App() {
                 <div className="model-menu" onMouseLeave={() => setMenuOpen(false)}>
                   {modelGroups.map(([group, list]) => (
                     <React.Fragment key={group}>
-                      {(modelGroups.length > 1 || modelErrors.length > 0) && <div className="model-group">{group}</div>}
+                      {(modelGroups.length > 1 || modelErrors.length > 0) && <div className="model-group"><ModelIcon svg={list[0].provider ? list[0].providerIcon : CLAUDE_ICON} />{group}</div>}
                       {list.map((m) => (
                         <button key={m.id} className="model-row" onClick={() => onPickModel(m.id)}>
-                          <span className="model-line">{m.label}{m.id === model && <span className="dot">●</span>}</span>
+                          <span className="model-line"><ModelIcon svg={iconOf(m)} /><span className="model-name">{m.label}</span>{m.id === model && <span className="dot">●</span>}</span>
                           {m.description && <span className="model-desc">{m.description}</span>}
                         </button>
                       ))}
                     </React.Fragment>
                   ))}
-                  {modelErrors.map((e) => <React.Fragment key={e.provider}><div className="model-group">{e.label}</div><div className="model-error">{e.error}</div></React.Fragment>)}
+                  {modelErrors.map((e) => <React.Fragment key={e.provider}><div className="model-group"><ModelIcon svg={e.icon} />{e.label}</div><div className="model-error">{e.error}</div></React.Fragment>)}
                   {moreModels.length > 0 && <button className="model-other" onClick={() => { setMenuOpen(false); setOtherOpen(true); }}>Other versions…</button>}
                 </div>
               )}

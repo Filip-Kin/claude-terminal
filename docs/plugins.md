@@ -130,6 +130,7 @@ folder id: the usage collector keys the provider's pot by that folder name.
 | `models(home?)` | `[{id, label}]` that plan can use; `[]` when not signed in. Ids must not start with `claude-` (usage pages read that as Claude). No page waits on it: the core keeps the last answer and the client asks again. Time out the CLI yourself and log why |
 | `owns(model)` | true for every id this provider runs |
 | `query({ prompt, options })` | one chat, as below |
+| `icon` | optional; the provider's mark for its group heading in the model menu. A model's own `icon` (in `models()`) is its maker's mark; without one it takes the provider's. Inline SVG, one colour, `viewBox` set and `xmlns="http://www.w3.org/2000/svg"`: the page uses it as a mask and paints it in the text colour, so its own colours and scripts do nothing. `ctx.claudeIcon` is the Claude mark, for Claude models served on another plan |
 | `plans` | optional; absent means one login and no plan selector |
 | `rewind` | optional; the history can be cut at a message (`options.resumeSessionAt`, `forkSession`). Without it Edit and Delete are hidden and refused |
 
@@ -202,6 +203,7 @@ without a weekly window have no ration.
 | Contract | Codex (names from the runner in brandmcd's fork) |
 |---|---|
 | `signin.start/status` | `codex login --device-auth` with `CODEX_HOME=<home>`; it prints a link and a code to type there, so `start` returns `{url, userCode}`, and `status` answers `{pending: true}` until the CLI exits, then `{account}` or `{error}` |
+| `icon` | the OpenAI mark as SVG (Simple Icons 15 `openai`; 16 dropped it), in the plug-in folder; its models need none of their own |
 | plan home | `CODEX_HOME` (`auth.json` inside, mode 0600) |
 | `signedIn` | `<home or ~/.codex>/auth.json` exists |
 | `env(home)` | `{ CODEX_HOME: home }` |

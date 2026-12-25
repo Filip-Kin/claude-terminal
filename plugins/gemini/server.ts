@@ -5,6 +5,7 @@ import { join } from "path";
 import type { PluginCtx, ProviderModel } from "../../plugins";
 import { AcpClient, arr, obj, str } from "./acp";
 import { geminiDirOf, planEnv, prepare, publishShared, sharedProblem, signedIn, signinFlow, usage, type AuthDeps } from "./auth";
+import { GEMINI_ICON, OPENAI_ICON } from "./icons";
 import { INIT, acpArgs, appId, childEnv, geminiQuery, type ChatDeps } from "./chat";
 
 const MODELS_TTL = 10 * 60_000, EMPTY_TTL = 60_000, PUBLISH_MS = 5 * 60_000;
@@ -39,8 +40,10 @@ export default async function (ctx: PluginCtx) {
   const cache = new Map<string, Cache>();
   const loading = new Map<string, Promise<ProviderModel[]>>();
 
+  // The plan serves other makers' models too: each row shows its maker's mark (Gemini's is the provider's).
+  const maker = (id: string): { icon?: string } => (id.startsWith("claude-") ? { icon: ctx.claudeIcon } : id.startsWith("gpt-") ? { icon: OPENAI_ICON } : {});
   const remember = (home: string | null, available: unknown): ProviderModel[] => {
-    const list = arr(available).map(obj).filter((m) => str(m.modelId)).map((m) => ({ id: appId(str(m.modelId)), label: str(m.name) || str(m.modelId) }));
+    const list = arr(available).map(obj).filter((m) => str(m.modelId)).map((m) => ({ id: appId(str(m.modelId)), label: str(m.name) || str(m.modelId), ...maker(str(m.modelId)) }));
     if (list.length) cache.set(home ?? "", { at: Date.now(), list });
     return list;
   };
@@ -90,6 +93,7 @@ export default async function (ctx: PluginCtx) {
   ctx.provider({
     id: "gemini",
     label: "Gemini",
+    icon: GEMINI_ICON,
     plans: {
       signedIn: (home) => signedIn(home, auth),
       signin: signinFlow(auth),

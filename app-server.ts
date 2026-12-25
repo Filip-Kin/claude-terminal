@@ -666,7 +666,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     // The "Other models" dialog ALWAYS carries the full config list, minus anything already a quick-
     // pick, so every model (Fable, Opus 4.8, ...) stays selectable even when a box's probe reports a
     // short menu. A dialog id is passed straight to --model, so a probe-omitted model still works.
-    let models: { id: string; label: string; provider?: string; providerLabel?: string; rewind?: boolean }[] = ctx.models;
+    let models: { id: string; label: string; provider?: string; providerLabel?: string; icon?: string; providerIcon?: string; rewind?: boolean }[] = ctx.models;
     try { const dyn = await getSupportedModels(); if (dyn.length) models = dyn; } catch { /* keep config quick-picks */ }
     const quick = new Set(models.map((m) => m.id.replace(/\[[^\]]*\]$/, "")));
     const moreModels = ctx.moreModels.filter((m) => !quick.has(m.id.replace(/\[[^\]]*\]$/, "")));
@@ -683,7 +683,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       return [...new Set([first, "shared", ...plansOf(id).map((p) => p.id)])].map((p) => planHome(p));
     };
     const provided = await providerModels(homes);
-    for (const pm of provided.models) if (!models.some((m) => m.id === pm.id)) models = [...models, { id: pm.id, label: pm.label, provider: pm.provider, providerLabel: pm.providerLabel, rewind: pm.rewind }];
+    for (const pm of provided.models) if (!models.some((m) => m.id === pm.id)) models = [...models, { id: pm.id, label: pm.label, provider: pm.provider, providerLabel: pm.providerLabel, icon: pm.icon, providerIcon: pm.providerIcon, rewind: pm.rewind }];
     return jsonRes({ models, ...(provided.pending ? { modelsPending: true } : {}), ...(provided.errors.length ? { modelErrors: provided.errors } : {}), moreModels, defaultModel, defaultCwd: ctx.defaultCwd, voice: !!(ctx.sttUrl && ctx.ttsUrl), voices: ctx.ttsUrl ? TTS_VOICES : [], defaultVoice: "af_heart" }, ctx, req);
   }
 

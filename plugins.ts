@@ -19,6 +19,7 @@ import { basename, dirname, join, resolve } from "path";
 import { existsSync, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync, renameSync, rmSync, realpathSync } from "fs";
 import { createSdkMcpServer, tool, type McpServerConfig, type HookCallbackMatcher, type HookEvent, type HookJSONOutput, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
+import { CLAUDE_ICON } from "./model-icons.ts";
 
 export const PLUGIN_API = 1; // bump on a breaking change to PluginCtx or the app plug-in shape
 export const PLUGIN_API_MIN = 1; // oldest api a manifest may declare and still load
@@ -89,7 +90,9 @@ export type ProviderQueryArgs = {
 // the provider's own files for this chat (tool output, tool schemas), read with no card like the chat's.
 export type GateCall = { id: string; name: string; input: Record<string, unknown>; kind: string; readRoots?: string[] };
 export type ProviderQuery = AsyncIterable<unknown> & { close: () => void; interrupt?: () => Promise<void>; setModel?: (model: string) => Promise<void> };
-export type ProviderModel = { id: string; label: string };
+// icon: the maker's mark as inline SVG (one colour; the page paints it in the text colour). A model
+// without one takes its provider's.
+export type ProviderModel = { id: string; label: string; icon?: string };
 // Plans. The core owns the plan records, their names, the selection and each chat's choice; the
 // provider only knows how to sign an account in to a directory and how to use one. A "home" is that
 // directory (the core makes one per connected plan); null is the shared plan, the provider's default
@@ -121,6 +124,7 @@ export type ProviderPlans = {
 export type ProviderSpec = {
   id: string; // short name, e.g. "codex"; "claude" is taken. Must equal the plug-in's folder id.
   label: string;
+  icon?: string; // the provider's mark as inline SVG, for its group heading and its models
   plans?: ProviderPlans; // absent: one login, no plan selector
   models: (home?: string | null) => Promise<ProviderModel[]> | ProviderModel[]; // what that plan can use
   owns: (model: string) => boolean; // true when this provider runs that model id
@@ -136,6 +140,7 @@ export interface PluginCtx {
   dir: string;
   config: Record<string, unknown>; // config.json plugins.<id>
   stateDir: string; // writable folder for this plug-in's state, created on load
+  claudeIcon: string; // the Claude mark (SVG), for a provider that serves Claude models
   z: typeof z;
   log: (...a: unknown[]) => void;
   tool: (name: string, description: string, shape: Record<string, z.ZodTypeAny>, fn: ToolHandler) => void;
@@ -285,7 +290,7 @@ export async function loadPlugins(cfg: PluginConfig, repoDir: string, stateRoot:
       const pendingProviders: LoadedProvider[] = []; // registered only when the whole init succeeds
       if (m.server) {
         const ctx: PluginCtx = {
-          id: m.id, dir, config: cfg.plugins?.[m.id] || {}, stateDir, z,
+          id: m.id, dir, config: cfg.plugins?.[m.id] || {}, stateDir, z, claudeIcon: CLAUDE_ICON,
           log: (...a) => console.log(`[plugin ${m.id}]`, ...a),
           tool: (name, description, shape, fn) => {
             if (!NAME_RE.test(name)) throw new Error(`bad tool name ${name}`);
@@ -677,7 +682,7 @@ function loadModels(p: LoadedProvider, home: string | null): ModelList {
     .finally(() => { e.loading = undefined; });
   return e;
 }
-export type ProviderModelList = { models: (ProviderModel & { provider: string; providerLabel: string; rewind?: boolean })[]; pending: boolean; errors: { provider: string; label: string; error: string }[] };
+export type ProviderModelList = { models: (ProviderModel & { provider: string; providerLabel: string; providerIcon?: string; rewind?: boolean })[]; pending: boolean; errors: { provider: string; label: string; icon?: string; error: string }[] };
 // homes(id): the plan homes to ask, in order; the first that lists models wins (the selected plan, then
 // the others, so a person with only a connected plan still gets that provider's models). waitMs is all
 // the time spent on answers that are not there yet.
@@ -690,11 +695,14 @@ export async function providerModels(homes: (id: string) => (string | null)[] = 
   const out: ProviderModelList = { models: [], pending: false, errors: [] };
   for (const { p, entries } of asked) {
     const found = entries.find((e) => e.list?.length);
-    for (const m of found?.list ?? []) out.models.push({ ...m, provider: p.spec.id, providerLabel: p.spec.label, ...(p.spec.rewind ? { rewind: true } : {}) });
+    for (const m of found?.list ?? []) {
+      const icon = m.icon ?? p.spec.icon;
+      out.models.push({ ...m, provider: p.spec.id, providerLabel: p.spec.label, ...(icon ? { icon } : {}), ...(p.spec.icon ? { providerIcon: p.spec.icon } : {}), ...(p.spec.rewind ? { rewind: true } : {}) });
+    }
     if (!found && entries.some((e) => !e.list)) out.pending = true;
     // no models at all: say why rather than leave the provider out without a word
     const error = found ? null : p.spec.plans?.problem?.() ?? null;
-    if (error) out.errors.push({ provider: p.spec.id, label: p.spec.label, error });
+    if (error) out.errors.push({ provider: p.spec.id, label: p.spec.label, ...(p.spec.icon ? { icon: p.spec.icon } : {}), error });
   }
   return out;
 }
