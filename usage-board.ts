@@ -539,5 +539,8 @@ export function createUsageBoard({ db, cfg, owner: OWNER }: { db: Database | nul
     return { output_5h: me.output_5h_claude ?? me.output_5h ?? null, share_usd: me.share_usd ?? null, month_label: lb.month_label };
   }
 
-  return { buildLeaderboard, buildExport, ownerFigure, rolling, qUsers, qHours, qMeta, ACTIVE_MS };
+  // An import can create the external tables: look for them again.
+  const resetExternal = (): void => { extQ = null; };
+
+  return { buildLeaderboard, buildExport, ownerFigure, resetExternal, rolling, qUsers, qHours, qMeta, ACTIVE_MS };
 }

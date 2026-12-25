@@ -153,7 +153,8 @@ Write the transcript to `options.transcriptDir/<project>/<session id>.jsonl` in 
 format (`type: user|assistant`, `message`, `sessionId`, `cwd`, `timestamp`, `uuid`). Put the model id
 in `message.model` and the turn's counts in `message.usage` (`input_tokens` without cached,
 `output_tokens`, `cache_read_input_tokens`). The chat list, reopening, search and delete read it
-there; the usage collectors do not. A saved chat keeps its provider: picking a model from another
+there. So do the usage collectors, which find the folder through `pluginStateRoot(config)`
+(providers.ts): the server writes to the same root. A saved chat keeps its provider: picking a model from another
 provider answers "Model from another provider: new chat needed".
 
 ### Permissions

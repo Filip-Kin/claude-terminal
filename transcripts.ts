@@ -7,7 +7,7 @@
 // counted as those users, not as the owner, so the owner's walk excludes them.
 import { readdirSync, statSync, readFileSync, readSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import type { Provider } from "./providers.ts";
+import { pluginStateRoot, type Provider } from "./providers.ts";
 
 export interface CollectorConfig {
   owner: string;
@@ -133,12 +133,12 @@ export function userTranscripts(cfg: CollectorConfig, user: string): string[] {
 // providerTranscriptRoots). Read from disk, because the collector loads no plug-ins. The folder name
 // is the provider of every record in the file, whatever its model id. Map: file -> provider.
 export function providerTranscripts(cfg: CollectorConfig, user: string): Map<string, Provider> {
-  const configDirs = user === cfg.owner
-    ? [cfg.stateDir || dirname(cfg.dataDir)]
-    : projDirs(cfg, user).filter((d) => basename(d) === "projects").map((d) => dirname(d));
+  // A tracked user's own server has no stateDir: its root follows from its projects dir.
+  const roots = user === cfg.owner
+    ? [pluginStateRoot(cfg)]
+    : projDirs(cfg, user).filter((d) => basename(d) === "projects").map((d) => pluginStateRoot({ dataDir: d }));
   const files = new Map<string, Provider>();
-  for (const dir of new Set(configDirs)) {
-    const root = join(dir, "claude-terminal-plugins");
+  for (const root of new Set(roots)) {
     let ids: string[] = [];
     try { ids = readdirSync(root).sort(); } catch { continue; }
     for (const id of ids) for (const f of walkJsonl(join(root, id, "transcripts")).sort()) files.set(f, id);

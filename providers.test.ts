@@ -5,7 +5,9 @@ import { Database } from "bun:sqlite";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpTracker } from "./tmpdirs";
-import { providerOfModel } from "./providers.ts";
+import { pluginStateRoot, providerOfModel } from "./providers.ts";
+import { loadPlugins, providerList } from "./plugins.ts";
+import { providerTranscripts } from "./transcripts.ts";
 import { potSchedules, potUsd } from "./billing.ts";
 import { makeModelWeight } from "./model-weights.ts";
 import { sharedModelOutput, sharedWeightedSince } from "./ration.ts";
@@ -228,3 +230,31 @@ test("export: provider per model row, other providers in the totals", async () =
   expect(ian.cumulative.output).toBe(3600);
   expect(ian.hourly.reduce((a: number, h: any) => a + h.output, 0)).toBe(3600);
 });
+
+// #region one transcript folder on both sides
+test("the server writes provider transcripts where the collector reads them: owner and guest layouts", async () => {
+  const root = tmp.dir("contract-");
+  const owner = { owner: "owner", dataDir: join(root, "owner", ".claude", "projects") };
+  // A guest server's config (entrypoint.sh): its own projects dir, which the host config names as guestProjectsDir.
+  const guest = { owner: "ian", dataDir: join(root, "guests", "ian", ".claude", "projects") };
+  writeFileSync(join(root, "guests.tsv"), "ian\tx\n");
+  const host = { ...owner, guestsFile: join(root, "guests.tsv"), guestProjectsDir: join(root, "guests", "{user}", ".claude", "projects") };
+  for (const server of [owner, guest]) {
+    await loadPlugins({ pluginDirs: [join(import.meta.dir, "plugin-fixtures", "fake-llm")], pluginsDisabled: ["gemini", "sign-pdf"] }, import.meta.dir, pluginStateRoot(server));
+    const p = providerList()[0];
+    const file = join(p.transcriptDir, "cwd", `${sid(1)}.jsonl`);
+    mkdirSync(join(p.transcriptDir, "cwd"), { recursive: true });
+    writeFileSync(file, "{}\n");
+    expect([...providerTranscripts(host, server.owner)]).toEqual([[file, p.plugin]]); // keyed by the plug-in folder
+  }
+});
+
+test("effort suffixes of Antigravity's Gemini ids take the model's weight", () => {
+  const { modelWeight } = makeModelWeight();
+  expect(modelWeight("gemini-helium-low")).toBe(0.75);
+  expect(modelWeight("gemini-4-neon-xhigh")).toBe(1.5);
+  expect(modelWeight("gemini-4-carbon-medium")).toBe(2.0);
+  expect(modelWeight("gemini-4-hydrogen-high")).toBe(0.75);
+  expect(makeModelWeight({ "gemini-helium-low": 0.5 }).modelWeight("gemini-helium-low")).toBe(0.5);
+});
+// #endregion

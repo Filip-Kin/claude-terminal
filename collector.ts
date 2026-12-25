@@ -270,7 +270,7 @@ try {
 // Plug-in usage collectors (plugins.ts runPluginCollectors): each one that fails is logged and skipped.
 try {
   const cfgNow = JSON.parse(await Bun.file(CONFIG_PATH).text());
-  await runPluginCollectors(cfgNow, import.meta.dir, join(cfgNow.stateDir || join(process.env.HOME || "/home/filip", ".claude"), "claude-terminal-plugins"), db);
+  await runPluginCollectors(cfgNow, import.meta.dir, pluginStateRoot(cfgNow), db);
 } catch (e) {
   console.error("plug-in collectors failed:", e);
 }

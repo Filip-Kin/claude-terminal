@@ -70,7 +70,7 @@ try { initBstats(join(STATE_DIR, "claude-terminal-bstats.db")); } catch (e) { co
 const PWA_DIR = join(import.meta.dir, "pwa");
 // Plug-ins (plugins.ts): <repo>/plugins plus cfg.pluginDirs. A plug-in that fails to load is reported
 // at /app/api/plugins and skipped; it never stops the server.
-try { await loadPlugins(cfg, import.meta.dir, join(STATE_DIR, "claude-terminal-plugins"), IN_GUEST); } catch (e) { console.error("[plugin] loader failed", e); }
+try { await loadPlugins(cfg, import.meta.dir, pluginStateRoot(cfg), IN_GUEST); } catch (e) { console.error("[plugin] loader failed", e); }
 const swPath = join(import.meta.dir, "sw.js");
 const PWA_MIME: Record<string, string> = { ".png": "image/png", ".svg": "image/svg+xml", ".ico": "image/x-icon" };
 // #endregion
@@ -88,7 +88,7 @@ const db: Database | null = USAGE_PAGE ? new Database(DB_PATH, { readonly: true 
 if (db) db.exec("PRAGMA busy_timeout = 5000;");
 
 // #region usage leaderboard (usage-board.ts)
-const { buildLeaderboard, buildExport, ownerFigure, rolling, qUsers, qHours, qMeta, ACTIVE_MS } = createUsageBoard({ db, cfg, owner: OWNER });
+const { buildLeaderboard, buildExport, ownerFigure, resetExternal, rolling, qUsers, qHours, qMeta, ACTIVE_MS } = createUsageBoard({ db, cfg, owner: OWNER });
 // #endregion
 
 // #region SSE live stream (push when the collector updates the DB)
@@ -567,7 +567,7 @@ const server = Bun.serve({
         try { payload = await req.json(); } catch { return Response.json({ error: "body is not JSON" }, { status: 400 }); }
         try {
           const r = applyImport(cfg.db, who, payload);
-          if (r.status === 200) { extQ = null; broadcast(); }
+          if (r.status === 200) { resetExternal(); broadcast(); }
           return Response.json(r.body, { status: r.status, headers: { "Cache-Control": "no-store" } });
         } catch (e) {
           console.error("[claudeai-import] write failed:", e);

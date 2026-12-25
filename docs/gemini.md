@@ -67,5 +67,4 @@ Config (`plugins.gemini`): `bin`, `startTimeoutMs` (60000), `heartbeatMs` (20000
 
 - Edit-and-rerun and Delete from here (an agy session cannot be cut at a message), file rewind, `/compact`, skills.
 - A plug-in hook that rewrites a tool's input: agy cannot take the rewrite, so the call is refused.
-- The usage pages do not collect the transcripts in `<stateDir>/transcripts/` yet.
 - agy titles each new conversation with a small extra model call that is not in the turn's usage.

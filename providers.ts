@@ -1,3 +1,14 @@
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+
+// The one folder plug-ins keep their state in, provider transcripts included
+// (<root>/<plugin>/transcripts). The server writes it and the collectors read it, so both derive it
+// here, from the config alone: the collector runs as another user with another HOME.
+export function pluginStateRoot(cfg: { stateDir?: string; dataDir?: string }): string {
+  const configDir = cfg.stateDir || (cfg.dataDir ? dirname(cfg.dataDir) : join(process.env.HOME || homedir(), ".claude"));
+  return join(configDir, "claude-terminal-plugins");
+}
+
 // Provider of a usage row. A LOCAL row's provider is where it was read: a Claude transcript root is
 // "claude", a plug-in transcript root is that plug-in's id (transcripts.ts providerTranscripts), and it
 // is stored (model_usage and hourly* are Claude; provider_* carry a provider column). Only EXTERNAL

@@ -62,7 +62,9 @@ const family = (m: string): number | undefined => {
 // A model the map does not know is weighted 1.0 (treated as a Sonnet-class token) rather than
 // dropped, so a new model still counts toward the bill until its weight is added.
   const modelWeight = (m: string): number => {
-    const own = MODEL_WEIGHTS[m] ?? MODEL_WEIGHTS[String(m).replace(/-\d{8}$/, "")];
+    let own = MODEL_WEIGHTS[m] ?? MODEL_WEIGHTS[String(m).replace(/-\d{8}$/, "")];
+    // Antigravity puts the effort in the id ("gemini-helium-low"): same model, same price.
+    if (own === undefined && String(m).startsWith("gemini-")) own = MODEL_WEIGHTS[String(m).replace(/-(low|medium|high|xhigh)$/, "")];
     if (own !== undefined) return own;
     if (!String(m).startsWith("agy-")) return family(String(m)) ?? 1.0;
     const base = String(m).slice(4);
