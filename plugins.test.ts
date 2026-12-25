@@ -133,7 +133,7 @@ test("plug-in collectors run with the db and their own state dir", async () => {
 test("a provider model runs through the plug-in's engine and its transcript is found again", async () => {
   expect(providerForModel("fake-1")?.spec.id).toBe("fake");
   expect(providerForModel("claude-opus-5-5")).toBeUndefined();
-  expect((await providerModels()).map((m) => m.id)).toEqual(["fake-1"]);
+  expect((await providerModels()).models.map((m) => m.id)).toEqual(["fake-1"]);
   const id = crypto.randomUUID();
   const c = new Conversation(id, { cwd: "/tmp/ct-fake", model: "fake-1" });
   expect(c.providerId()).toBe("fake");

@@ -181,7 +181,7 @@ function pressedExtras(target: Element | null): { link?: string; code?: string }
 }
 
 // #region types
-type Model = { id: string; label: string; description?: string; providerLabel?: string }; // providerLabel: a plug-in provider (Codex) runs it
+type Model = { id: string; label: string; description?: string; provider?: string; providerLabel?: string; rewind?: boolean }; // provider: the plug-in provider that runs it; rewind: it can edit and delete messages
 type Conv = { sessionId: string; title: string; cwd: string | null; mtime: number; pending?: boolean; queuedText?: string };
 type AppEvent =
   | { t: "init"; sessionId: string; model: string; plan?: string; cwd: string; _seq?: number }
@@ -195,7 +195,7 @@ type AppEvent =
   | { t: "agent_progress"; id: string; tokens?: number; toolUses?: number; durationMs?: number; lastTool?: string; subagentType?: string; description?: string; _seq?: number }
   | { t: "compact"; trigger: string; preTokens?: number; postTokens?: number; durationMs?: number; _seq?: number }
   | { t: "compacting"; active: boolean; _seq?: number }
-  | { t: "ask"; askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean; _seq?: number }
+  | { t: "ask"; askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean; code?: string; approval?: boolean; _seq?: number }
   | { t: "ask_done"; askId: string; answer: string; _seq?: number }
   | { t: "widget"; widgetId: string; plugin: string; widget: string; props: Record<string, unknown>; title?: string; _seq?: number }
   | { t: "widget_done"; widgetId: string; result: { data: unknown } | { cancelled: true }; _seq?: number }
@@ -205,7 +205,7 @@ type AppEvent =
   | { t: "notice"; kind: "task" | "peer" | "info" | "skill" | "error"; text: string; from?: string; status?: string; _seq?: number }
   | { t: "busy"; busy: boolean; _seq?: number }
   | { t: "error"; message: string; _seq?: number }
-  | { t: "plan_reauth"; plan: string; name: string; _seq?: number } // this chat's plan needs a sign-in
+  | { t: "plan_reauth"; plan: string; name: string; provider?: string; _seq?: number } // this chat's plan needs a sign-in
   | { t: "closed"; _seq?: number }
   | { t: "hello"; epoch: string; seq: number; resync: boolean }        // first frame of every stream: the log's identity + cursor
   | { t: "hb" }                                                        // liveness, every 15s while the socket is up
@@ -228,10 +228,10 @@ type Item =
   | { kind: "assistant"; text: string; usage?: TurnUsage; bid?: string; thought?: Extract<Item, { kind: "thinking" }> } // thought: view only, see showStatusThoughts
   | { kind: "thinking"; text: string; tokens?: number; started?: number; elapsed?: number; _peak?: number; _base?: number; bid?: string }
   | { kind: "tool"; id: string; name: string; input: unknown; result?: unknown; isError?: boolean; progress?: { tokens?: number; toolUses?: number; durationMs?: number; lastTool?: string }; done?: "completed" | "failed" | "stopped" }
-  | { kind: "ask"; askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean; answered?: string }
+  | { kind: "ask"; askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean; code?: string; approval?: boolean; answered?: string }
   | { kind: "widget"; widgetId: string; plugin: string; widget: string; props: Record<string, unknown>; title?: string; result?: { data: unknown } | { cancelled: true } }
   | { kind: "notice"; noticeKind: "task" | "peer" | "info" | "skill" | "error"; text: string; from?: string; status?: string }
-  | { kind: "reauth"; plan: string; name: string } // sign-in card for a plan whose token died
+  | { kind: "reauth"; plan: string; name: string; provider?: string } // sign-in card for a plan whose token died
   | { kind: "compact"; savedTokens?: number; durationMs?: number; pctBefore?: number; pctAfter?: number };
 // #endregion
 
@@ -547,7 +547,7 @@ function applyEvent(items: Item[], e: AppEvent): Item[] {
       return [...items, { kind: "compact", savedTokens: saved || undefined, durationMs: e.durationMs, pctBefore, pctAfter }];
     }
     case "notice": return [...items, { kind: "notice", noticeKind: e.kind, text: e.text, from: e.from, status: e.status }];
-    case "plan_reauth": return [...items, { kind: "reauth", plan: e.plan, name: e.name }];
+    case "plan_reauth": return [...items, { kind: "reauth", plan: e.plan, name: e.name, ...(e.provider ? { provider: e.provider } : {}) }];
     case "result": {
       // Stamp the turn's real token usage onto the most recent assistant block so the summary can
       // show it (output = tokens Claude actually generated, incl. thinking + tool-call args).
@@ -558,7 +558,7 @@ function applyEvent(items: Item[], e: AppEvent): Item[] {
     }
     case "ask": {
       if (items.some((it) => it.kind === "ask" && it.askId === e.askId)) return items; // de-dupe (transcript + live)
-      return [...items, { kind: "ask", askId: e.askId, question: e.question, options: e.options, multiSelect: e.multiSelect, allowText: e.allowText }];
+      return [...items, { kind: "ask", askId: e.askId, question: e.question, options: e.options, multiSelect: e.multiSelect, allowText: e.allowText, code: e.code, approval: e.approval }];
     }
     case "ask_done": {
       const idx = items.findIndex((it) => it.kind === "ask" && it.askId === e.askId);
@@ -796,12 +796,12 @@ class ConvStore {
   // the turn): add any we never received, and close any the server no longer has (answered on another
   // device, or a transcript copy of an ask that the live runner replaced). A closed one keeps its
   // place in the thread but can no longer be answered or be the target of the composer.
-  mergeAsks(pending: { askId: string; question: string; options?: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean }[]) {
+  mergeAsks(pending: { askId: string; question: string; options?: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean; code?: string; approval?: boolean }[]) {
     const ids = new Set(pending.map((a) => a.askId));
     let items = this.items.map((it) => (it.kind === "ask" && it.answered === undefined && !ids.has(it.askId) ? { ...it, answered: "" } : it));
     for (const a of pending) {
       if (!items.some((it) => it.kind === "ask" && it.askId === a.askId)) {
-        items = [...items, { kind: "ask", askId: a.askId, question: a.question, options: a.options || [], multiSelect: a.multiSelect, allowText: a.allowText }];
+        items = [...items, { kind: "ask", askId: a.askId, question: a.question, options: a.options || [], multiSelect: a.multiSelect, allowText: a.allowText, code: a.code, approval: a.approval }];
       }
     }
     this.items = items; this.touch();
@@ -1159,7 +1159,7 @@ const PENDING_TIP = "Applies from your next message";
 
 // #region reauth card (a chat whose plan token died and could not be renewed: sign in again, same plan)
 /** Sign-in card in the chat: log in (new tab), paste the code. The same account keeps its plan id, so the chat stays on the plan. */
-function ReauthCard({ name }: { name: string }) {
+function ReauthCard({ name, provider }: { name: string; provider?: string }) {
   const [link, setLink] = useState<string | null>(null);
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
@@ -1171,11 +1171,16 @@ function ReauthCard({ name }: { name: string }) {
     catch (e) { console.error("[reauth]", e); setErr(SIGNIN_FAILED); }
     setBusy(false);
   };
+  const [device, setDevice] = useState<Device | null>(null);
+  useSigninPoll(!!device?.wait, (d) => {
+    setDevice(null);
+    if (d.added) setDone(true); else { setLink(null); setErr(d.error ?? SIGNIN_FAILED); }
+  });
   const login = () => {
     const tab = window.open("", "_blank");
-    void run(() => api.planPost("/signin").then((d) => { if (d?.error) tab?.close(); return d; }), (d) => {
+    void run(() => api.planPost("/signin", provider ? { provider } : {}).then((d) => { if (d?.error) tab?.close(); return d; }), (d) => {
       if (tab) { tab.opener = null; tab.location.href = d.url; }
-      setLink(d.url);
+      setLink(d.url); setDevice({ userCode: d.userCode, wait: d.wait });
     });
   };
   const submit = () => void run(() => api.planPost("/signin/code", { code: code.trim() }).then((d) => { if (d?.error) { setLink(null); setCode(""); } return d; }), () => setDone(true));
@@ -1186,8 +1191,10 @@ function ReauthCard({ name }: { name: string }) {
         {name} sign-in expired
         {done ? <> · Signed in</> : !link ? (
           <> <button className="settings-select" disabled={busy} onClick={login}>{busy ? "Opening" : "Log in"}</button></>
+        ) : device?.wait ? (
+          <> {device.userCode && <code className="device-code">{device.userCode}</code>} <a href={link} target="_blank" rel="noreferrer">Sign-in page</a></>
         ) : (
-          <> <input className="settings-select" value={code} autoComplete="off" spellCheck={false} autoFocus disabled={busy} aria-label="Code" onChange={(e) => setCode(e.target.value)}
+          <> {device?.userCode && <code className="device-code">{device.userCode}</code>} <input className="settings-select" value={code} autoComplete="off" spellCheck={false} autoFocus disabled={busy} aria-label="Code" onChange={(e) => setCode(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter" && code.trim()) submit(); }} />
           {" "}<button className="settings-select" disabled={busy || !code.trim()} onClick={submit}>{busy ? "Checking" : "Submit"}</button>
           {" "}<a href={link} target="_blank" rel="noreferrer">Sign-in page</a></>
@@ -1200,11 +1207,14 @@ function ReauthCard({ name }: { name: string }) {
 // #endregion
 
 // #region plan (the person's plans and the connect-your-plan sign-in, state from /app/api/plan)
-type PlanInfo = { plans: { id: string; label: string; login?: boolean }[]; plan: string; signin?: "flow" | "token" };
+type PlanEntry = { id: string; label: string; login?: boolean };
+type ProviderPlanInfo = { id: string; label: string; plans: PlanEntry[]; plan: string; signin?: boolean; error?: string };
+type ModelError = { provider: string; label: string; error: string };
+type PlanInfo = { plans: PlanEntry[]; plan: string; signin?: "flow" | "token"; providers?: ProviderPlanInfo[] };
 const SIGNIN_FAILED = "Sign-in failed";
 
 /** One connected plan: its name, editable in place (saved on Enter or leaving the field), and Disconnect. */
-function PlanRow({ plan, busy, onRename, onDisconnect }: { plan: { id: string; label: string; login?: boolean }; busy: boolean; onRename: (id: string, name: string) => void; onDisconnect: (id: string) => void }) {
+function PlanRow({ plan, provider, busy, onRename, onDisconnect }: { plan: PlanEntry; provider?: string; busy: boolean; onRename: (id: string, name: string) => void; onDisconnect: (id: string) => void }) {
   const [draft, setDraft] = useState(plan.label);
   useEffect(() => setDraft(plan.label), [plan.label]);
   const save = () => { const n = draft.trim(); if (n && n !== plan.label) onRename(plan.id, n); else setDraft(plan.label); };
@@ -1212,6 +1222,7 @@ function PlanRow({ plan, busy, onRename, onDisconnect }: { plan: { id: string; l
     <div className="settings-row">
       <input className="settings-select settings-name" value={draft} maxLength={40} autoComplete="off" spellCheck={false} disabled={busy} aria-label="Plan name"
         onChange={(e) => setDraft(e.target.value)} onBlur={save} onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }} />
+      {provider && <span className="settings-row-desc">{provider}</span>}
       {plan.login === false && <span className="settings-row-desc">Sign in again</span>}
       <button className="settings-select" disabled={busy} onClick={() => onDisconnect(plan.id)}>Disconnect</button>
     </div>
@@ -1219,17 +1230,48 @@ function PlanRow({ plan, busy, onRename, onDisconnect }: { plan: { id: string; l
 }
 
 /** The plans setting: each connected plan (rename, disconnect), and connecting another: sign-in link, then code, then a name. */
+type Device = { userCode?: string; wait?: boolean };
+/** Asks how a sign-in with no pasted code stands, until it is done or refused. */
+function useSigninPoll(on: boolean, done: (d: { added?: string; error?: string }) => void) {
+  const cb = useRef(done);
+  cb.current = done;
+  useEffect(() => {
+    if (!on) return;
+    let stop = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const ask = async () => {
+      let d: { pending?: boolean; added?: string; error?: string } = { pending: true };
+      try { d = await fetch("/app/api/plan/signin").then((r) => r.json()); }
+      catch (e) { console.error("[signin]", e); } // a dropped request: ask again
+      if (stop) return;
+      if (d.pending) timer = setTimeout(ask, 2000); else cb.current(d);
+    };
+    timer = setTimeout(ask, 2000);
+    return () => { stop = true; clearTimeout(timer); };
+  }, [on]);
+}
 function PlanSettings({ info, setInfo }: { info: PlanInfo | null; setInfo: (p: PlanInfo) => void }) {
   const [tok, setTok] = useState("");
   const [code, setCode] = useState("");
   const [link, setLink] = useState<string | null>(null);
+  const [device, setDevice] = useState<Device | null>(null); // a sign-in with nothing to paste back
   const [blocked, setBlocked] = useState(false); // the browser refused the new tab: the code row offers the link
   const [added, setAdded] = useState<string | null>(null); // id of the plan just connected, while it is being named
   const [name, setName] = useState("");
+  const [picked, setPicked] = useState(""); // the provider a new plan is for
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  useSigninPoll(!!device?.wait, (d) => {
+    setDevice(null);
+    if (d.added) connectedNow(d as PlanInfo & { added: string }); else { setLink(null); setErr(d.error ?? SIGNIN_FAILED); }
+  });
   if (!info || !info.signin) return null;
-  const connected = info.plans.filter((p) => p.id !== "shared" && p.id !== added);
+  const others = (info.providers ?? []).filter((p) => p.signin);
+  const choices = [{ id: "claude", label: "Claude" }, ...others];
+  const provider = choices.some((p) => p.id === picked) ? picked : "claude";
+  const named = others.length > 0; // rows say whose plan they are once there is more than one provider
+  const every: (PlanEntry & { provider?: string })[] = [...info.plans.map((p) => ({ ...p, provider: named ? "Claude" : undefined })), ...others.flatMap((o) => o.plans.map((p) => ({ ...p, provider: o.label })))];
+  const connected = every.filter((p) => p.id !== "shared" && p.id !== added);
   /** Runs one plan request; a body with `error` or a network failure leaves the plans unchanged and shows the message. */
   const run = async (req: () => Promise<any>, ok: (d: any) => void) => {
     setBusy(true); setErr(null);
@@ -1239,13 +1281,13 @@ function PlanSettings({ info, setInfo }: { info: PlanInfo | null; setInfo: (p: P
     } catch { setErr(SIGNIN_FAILED); }
     setBusy(false);
   };
-  const reset = () => { setTok(""); setCode(""); setLink(null); setAdded(null); setName(""); setErr(null); };
+  const reset = () => { setTok(""); setCode(""); setLink(null); setDevice(null); setAdded(null); setName(""); setErr(null); setPicked(""); };
   /** A plan was connected under a default name: show the name step for it. */
   const connectedNow = (d: PlanInfo & { added: string }) => {
-    setInfo({ plans: d.plans, plan: d.plan, signin: d.signin });
+    setInfo({ plans: d.plans, plan: d.plan, signin: d.signin, providers: d.providers });
     setTok(""); setCode(""); setLink(null); setAdded(d.added); setName("");
   };
-  const addedLabel = info.plans.find((x) => x.id === added)?.label;
+  const addedLabel = every.find((x) => x.id === added)?.label;
   const saveName = () => {
     const n = name.trim();
     if (!added || !n || n === addedLabel) { reset(); return; }
@@ -1256,9 +1298,9 @@ function PlanSettings({ info, setInfo }: { info: PlanInfo | null; setInfo: (p: P
   /** Opens the authorization page in a new tab. The tab is opened in the click itself so the browser allows it, then pointed at the link. */
   const login = () => {
     const tab = window.open("", "_blank");
-    void run(() => api.planPost("/signin").then((d) => { if (d?.error) tab?.close(); return d; }), (d) => {
+    void run(() => api.planPost("/signin", provider === "claude" ? {} : { provider }).then((d) => { if (d?.error) tab?.close(); return d; }), (d) => {
       if (tab) { tab.opener = null; tab.location.href = d.url; }
-      setBlocked(!tab); setLink(d.url);
+      setBlocked(!tab); setLink(d.url); setDevice({ userCode: d.userCode, wait: d.wait });
     });
   };
   let steps: React.ReactNode;
@@ -1273,7 +1315,7 @@ function PlanSettings({ info, setInfo }: { info: PlanInfo | null; setInfo: (p: P
         </span>
       </div>
     );
-  } else if (info.signin === "token") {
+  } else if (info.signin === "token" && provider === "claude") {
     steps = (
       <div className="settings-row">
         <span className="settings-row-main"><span className="settings-row-title">Token</span></span>
@@ -1286,14 +1328,21 @@ function PlanSettings({ info, setInfo }: { info: PlanInfo | null; setInfo: (p: P
   } else if (!link) {
     steps = (
       <div className="settings-row">
-        <span className="settings-row-main"><span className="settings-row-title">Sign in</span><span className="settings-row-desc">Claude subscription</span></span>
+        <span className="settings-row-main"><span className="settings-row-title">Sign in</span><span className="settings-row-desc">{provider === "claude" ? "Claude subscription" : `${choices.find((p) => p.id === provider)?.label} plan`}</span></span>
         <button className="settings-select" disabled={busy} onClick={login}>{busy ? "Opening" : "Log in"}</button>
+      </div>
+    );
+  } else if (device?.wait) {
+    steps = (
+      <div className="settings-row">
+        <span className="settings-row-main"><span className="settings-row-title">{device.userCode ? "Code" : "Sign in"}</span><a className="settings-row-desc" href={link} target="_blank" rel="noreferrer">Sign-in page</a></span>
+        <span className="settings-ctl">{device.userCode && <code className="device-code">{device.userCode}</code>}</span>
       </div>
     );
   } else {
     steps = (
       <div className="settings-row">
-        <span className="settings-row-main"><span className="settings-row-title">Code</span>{blocked && <a className="settings-row-desc" href={link} target="_blank" rel="noreferrer">Open sign-in page</a>}</span>
+        <span className="settings-row-main"><span className="settings-row-title">Code</span>{device?.userCode && <code className="device-code">{device.userCode}</code>}{blocked && <a className="settings-row-desc" href={link} target="_blank" rel="noreferrer">Open sign-in page</a>}</span>
         <span className="settings-ctl">
           <input className="settings-select" value={code} autoComplete="off" spellCheck={false} autoFocus disabled={busy} onChange={(e) => setCode(e.target.value)} aria-label="Code"
             onKeyDown={(e) => { if (e.key === "Enter" && code.trim()) submitCode(); }} />
@@ -1304,13 +1353,24 @@ function PlanSettings({ info, setInfo }: { info: PlanInfo | null; setInfo: (p: P
   }
   return (
     <>
-      {connected.length > 0 && <div className="settings-section">Plans</div>}
+      {(connected.length > 0 || others.some((o) => o.error)) && <div className="settings-section">Plans</div>}
+      {others.filter((o) => o.error).map((o) => (
+        <div className="settings-row" key={o.id}><span className="settings-row-main"><span className="settings-row-title">{o.label} · Shared</span><span className="settings-row-desc">{o.error}</span></span></div>
+      ))}
       {connected.map((p) => (
-        <PlanRow key={p.id} plan={p} busy={busy}
+        <PlanRow key={p.id} plan={p} provider={p.provider} busy={busy}
           onRename={(id, n) => void run(() => api.planRename(id, n), (d) => setInfo(d))}
           onDisconnect={(id) => void run(() => api.planDisconnect(id), (d) => setInfo(d))} />
       ))}
       <div className="settings-section">Connect a plan</div>
+      {!added && !link && choices.length > 1 && (
+        <div className="settings-row">
+          <span className="settings-row-main"><span className="settings-row-title">Provider</span></span>
+          <select className="settings-select" value={provider} disabled={busy} aria-label="Provider" onChange={(e) => { setPicked(e.target.value); setErr(null); }}>
+            {choices.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
+          </select>
+        </div>
+      )}
       {steps}
       {err && <div className="settings-row"><span className="settings-row-desc settings-row-err">{err}</span></div>}
     </>
@@ -1339,15 +1399,27 @@ const hhmm = (iso: string | null | undefined): string | null => {
   const t = iso ? Date.parse(iso) : NaN;
   return isNaN(t) ? null : new Intl.DateTimeFormat("en-GB", { timeZone: "America/Detroit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(t);
 };
-/** The connected plan's own limits: "Name · 5h NN% · Week NN% · resets HH:MM" (the nearer reset, America/Detroit). */
-function PlanLimitsBar({ name, plan }: { name: string; plan: string }) {
+/** A plan's limit windows, polled; a provider plan's also depend on the model. Null plan: nothing to ask. */
+function usePlanUsage(plan: string | null, provider?: string, model?: string): PlanUsage | null {
   const [u, setU] = useState<PlanUsage | null>(null);
   useEffect(() => {
-    const pull = () => fetch("/app/api/plan/usage?plan=" + encodeURIComponent(plan)).then((r) => r.json()).then((d) => setU(d)).catch(() => setU({ error: "Plan limits unavailable" }));
-    pull();
-    const t = setInterval(pull, 30000);
-    return () => clearInterval(t);
-  }, [name, plan]);
+    setU(null);
+    if (!plan) return;
+    const q = new URLSearchParams({ plan, ...(provider ? { provider, model: model ?? "" } : {}) });
+    let timer: ReturnType<typeof setTimeout>, live = true;
+    // a first answer is often "pending": ask again soon, then every 30 s
+    const pull = () => fetch("/app/api/plan/usage?" + q).then((r) => r.json()).catch(() => ({ error: "Plan limits unavailable" })).then((d: PlanUsage) => {
+      if (!live) return;
+      setU(d); timer = setTimeout(pull, d.pending ? 4000 : 30000);
+    });
+    void pull();
+    return () => { live = false; clearTimeout(timer); };
+  }, [plan, provider, model]);
+  return u;
+}
+
+/** The connected plan's own limits: "Name · 5h NN% · Week NN% · resets HH:MM" (the nearer reset, America/Detroit). */
+function PlanLimitsBar({ name, u }: { name: string; u: PlanUsage | null }) {
   const pct = (w?: { utilization: number | null } | null) => (w?.utilization != null ? `${Math.round(w.utilization)}%` : null);
   const resets = [u?.fiveHour?.resetsAt, u?.sevenDay?.resetsAt].filter((x): x is string => !!x).sort((a, b) => Date.parse(a) - Date.parse(b));
   const parts = [name, u?.fiveHour ? `5h ${pct(u.fiveHour) ?? "-"}` : null, u?.sevenDay ? `Week ${pct(u.sevenDay) ?? "-"}` : null, resets.length ? `resets ${hhmm(resets[0])}` : null].filter(Boolean);
@@ -1748,7 +1820,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
     if (isPluginTool(it.name)) { let txt: string | undefined; try { txt = it.result === undefined ? undefined : contentToText(it.result) || ""; } catch { txt = undefined; } return <PluginToolCard name={it.name} input={it.input} result={it.result} resultText={txt} isError={it.isError} convId={convId} fallback={<ToolCard it={it} />} />; }
     return <ToolCard it={it} />;
   }
-  if (it.kind === "reauth") return <ReauthCard name={it.name} />;
+  if (it.kind === "reauth") return <ReauthCard name={it.name} provider={it.provider} />;
   if (it.kind === "notice") {
     if (it.noticeKind === "skill") {
       return (
@@ -1866,17 +1938,27 @@ function App() {
   const isRealConv = !!activeStore && !activeStore.id.startsWith("new-") && !activeStore.id.startsWith("pending-");
   const rawModel = isRealConv && activeStore!.model ? activeStore!.model : defaultModel;
   const model = canonicalModelId(rawModel, [...models, ...moreModels]);
-  const roleLabel = models.find((m) => m.id === model)?.providerLabel; // the name over replies: "Claude" unless a plug-in provider runs this chat
+  const modelEntry = [...models, ...moreModels].find((m) => m.id === model);
+  const roleLabel = modelEntry?.providerLabel; // the name over replies: "Claude" unless a plug-in provider runs this chat
+  const modelProvider = modelEntry?.provider; // unset: Claude
+  const canRewind = !modelProvider || !!modelEntry?.rewind; // Edit and Delete in the message menu
   // The person's plans and selection (the plan a new chat starts on). A failed poll keeps the last good value.
   const [planInfo, setPlanInfo] = useState<PlanInfo | null>(null);
   // Pending: a prompt is running and the selection differs from what that prompt runs on. With no
   // prompt running the selection is what the next message uses, so nothing is pending.
   const modelPending = busy && isRealConv && !!activeStore!.runModel && canonicalModelId(activeStore!.runModel!, [...models, ...moreModels]) !== model;
+  // The plans of the selected model's provider.
+  const providerPlans = modelProvider ? planInfo?.providers?.find((p) => p.id === modelProvider) : undefined;
+  const planList: PlanEntry[] = modelProvider ? providerPlans?.plans ?? [] : planInfo?.plans ?? [];
   // The plan the open chat's next message runs on: its own pick, else the selection (new chat, or a chat from before per-chat plans).
-  const activePlan = (isRealConv && activeStore!.plan) || planInfo?.plan || "shared";
+  const chatPlanId = isRealConv ? activeStore!.plan : null;
+  const activePlan = (chatPlanId && (!modelProvider || planList.some((p) => p.id === chatPlanId)) ? chatPlanId : null) || (modelProvider ? providerPlans?.plan : planInfo?.plan) || "shared";
   const planPending = busy && isRealConv && !!activeStore!.runPlan && activeStore!.runPlan !== activePlan;
   const fableSelected = /fable/i.test(rawModel) || /fable/i.test(model);
-  const ownPlanLabel = activePlan === "shared" ? null : planInfo?.plans.find((p) => p.id === activePlan)?.label ?? "Plan";
+  // A provider chat always shows its plan's limits; a Claude chat only on a connected plan (shared has the ration bars).
+  const ownPlanLabel = !modelProvider && activePlan === "shared" ? null : planList.find((p) => p.id === activePlan)?.label ?? (activePlan === "shared" ? "Shared" : "Plan");
+  const planUsage = usePlanUsage(ownPlanLabel === null ? null : activePlan, modelProvider, modelProvider ? model : undefined);
+  const [modelError, setModelError] = useState<string | null>(null); // the server refused a model pick
   const [input, setInput] = useState<string>(() => { try { return loadDraft(new URLSearchParams(location.search).get("c")); } catch { return ""; } });
   const editChipsRef = useRef(false); // the composer chips came from an edited turn (cleared on chat switch)
   const [attachments, setAttachments] = useState<string[]>([]); // upload ids (see uploads.ts)
@@ -2242,11 +2324,15 @@ function App() {
   // answer (a slow first probe of the CLI past the timeout, a restart in progress) used to leave the
   // model menu empty until the app was reloaded, so it retries, and opening an empty menu asks again.
   const modelsTry = useRef(0);
+  const [modelErrors, setModelErrors] = useState<ModelError[]>([]); // providers with no models, and why
   const loadModelsRef = useRef<() => void>(() => {});
   loadModelsRef.current = () => {
     api.models().then((d) => {
       if (!d.models?.length) throw new Error("no models");
-      modelsTry.current = 0;
+      setModelErrors(d.modelErrors || []);
+      // a provider's models arrive after its CLI answers: ask again, a few times
+      if (d.modelsPending && modelsTry.current < 6) { modelsTry.current++; setTimeout(() => loadModelsRef.current(), 3000); }
+      else modelsTry.current = 0;
       { // Menu: aliases only (latest of each family). Pinned "claude-*" versions go to the Other dialog.
         const all: Model[] = d.models || [];
         const quick = all.filter((m) => !m.id.startsWith("claude-"));
@@ -2833,7 +2919,7 @@ function App() {
       // swap any unanswered asks for the server's real pending asks.
       if (d.live && Array.isArray(d.pendingAsks) && d.pendingAsks.length) {
         for (let i = serverItems.length - 1; i >= 0; i--) if (serverItems[i].kind === "ask" && (serverItems[i] as any).answered === undefined) serverItems.splice(i, 1);
-        for (const a of d.pendingAsks) serverItems.push({ kind: "ask", askId: a.askId, question: a.question, options: a.options || [], multiSelect: a.multiSelect, allowText: a.allowText });
+        for (const a of d.pendingAsks) serverItems.push({ kind: "ask", askId: a.askId, question: a.question, options: a.options || [], multiSelect: a.multiSelect, allowText: a.allowText, code: a.code, approval: a.approval });
       }
       // Same for open plug-in widgets: the live widget id is the one that unblocks the tool.
       if (d.live && Array.isArray(d.pendingWidgets) && d.pendingWidgets.length) {
@@ -3081,7 +3167,7 @@ function App() {
     // typing when a question popped up is the mid-turn message they meant, not an answer. That goes
     // out as a normal (queued) message and the card stays open for them to answer.
     const askStore = activeStoreRef.current;
-    const openAsk = live.length ? undefined : (askStore?.items.find((it) => it.kind === "ask" && it.answered === undefined) as Extract<Item, { kind: "ask" }> | undefined);
+    const openAsk = live.length ? undefined : (askStore?.items.find((it) => it.kind === "ask" && it.answered === undefined && !it.approval) as Extract<Item, { kind: "ask" }> | undefined);
     const typedForAsk = !!openAsk && draftStartRef.current >= (askSeenRef.current[openAsk.askId] ?? 0);
     if (askStore && openAsk && typedForAsk) {
       askStore.answerAsk(openAsk.askId, raw);
@@ -3329,11 +3415,16 @@ function App() {
   useEffect(() => { if (!input.trim()) draftStartRef.current = 0; else if (!draftStartRef.current) draftStartRef.current = Date.now(); }, [input]);
 
   const onPickModel = async (m: string) => {
-    setMenuOpen(false); setOtherOpen(false);
+    setMenuOpen(false); setOtherOpen(false); setModelError(null);
     const s = activeStoreRef.current;
     if (s && !s.id.startsWith("new-") && !s.id.startsWith("pending-")) {
+      const before = s.model;
       s.model = m; s.signal(); // this conversation only; the server's model event confirms it for every device
-      if (s.connected) { try { await api.setModel({ id: s.id, model: m }); } catch { /* not live: the next send resumes with s.model */ } }
+      try {
+        const r = await api.setModel({ id: s.id, model: m });
+        // another provider's model: the chat stays as it was. Any other refusal is "not live": the next send resumes with s.model
+        if (r?.code === "provider") { s.model = before; s.signal(); setModelError(r.error); }
+      } catch (e) { console.error("[model]", e); /* offline: the next send resumes with s.model */ }
       return;
     }
     setDefaultModel(m); localStorage.setItem("ct-app-model", m); // new-chat page: the default for future chats
@@ -3345,7 +3436,7 @@ function App() {
     if (id === activePlan) return;
     const s = activeStoreRef.current, real = !!s && !s.id.startsWith("new-") && !s.id.startsWith("pending-");
     try {
-      const d = await api.planPost("", { plan: id, ...(real ? { id: s!.id } : {}) });
+      const d = await api.planPost("", { plan: id, ...(modelProvider ? { provider: modelProvider } : {}), ...(real ? { id: s!.id } : {}) });
       if (!d?.plans) return;
       setPlanInfo(d);
       if (real) { s!.plan = id; s!.signal(); }
@@ -3434,12 +3525,20 @@ function App() {
   const modelLabel = [...models, ...moreModels].find((m) => m.id === model)?.label || prettyModel(model);
   // Collapsed pill: drop any "(…)" qualifier so it stays short and single-line (e.g. "Default
   // (recommended)" -> "Default"). The dropdown row keeps the full name + description.
-  const modelBtnLabel = modelLabel.replace(/\s*\([^)]*\)\s*$/, "").trim() || modelLabel;
+  // A provider's "(High)" is the effort, so it stays.
+  const modelBtnLabel = modelProvider ? modelLabel : modelLabel.replace(/\s*\([^)]*\)\s*$/, "").trim() || modelLabel;
+  // The menu in groups: Claude, then one per provider. Headings only when there is more than one.
+  const modelGroups = useMemo(() => {
+    const groups = new Map<string, Model[]>();
+    for (const m of models) { const g = m.providerLabel ?? "Claude"; groups.set(g, [...(groups.get(g) ?? []), m]); }
+    return [...groups];
+  }, [models]);
   // The line under a held message (what it waits for and what it will run on, from the picks as they
   // are now) and under one that was held (what it ran on). The plan is named only to a person with one.
   const shortModel = (id: string) => { const all = [...models, ...moreModels]; const l = all.find((m) => m.id === canonicalModelId(id, all))?.label || prettyModel(id); return l.replace(/\s*\([^)]*\)\s*$/, "").trim() || l; };
-  const planLabelOf = (id: string) => planInfo?.plans.find((p) => p.id === id)?.label || (id === "shared" ? "Shared" : "Plan");
-  const hasPlans = !!planInfo && planInfo.plans.length > 1;
+  const everyPlan: PlanEntry[] = [...(planInfo?.plans ?? []), ...(planInfo?.providers ?? []).flatMap((p) => p.plans)];
+  const planLabelOf = (id: string) => (id === "shared" ? "Shared" : everyPlan.find((p) => p.id === id)?.label || "Plan");
+  const hasPlans = !!planInfo && (planInfo.plans.length > 1 || !!planInfo.providers?.some((p) => p.plans.length > 1));
   const heldOn = [modelPending ? modelBtnLabel : null, planPending ? planLabelOf(activePlan) : null].filter(Boolean).join(" · ");
   const heldNote = "Held until this answer finishes" + (heldOn ? ", then runs on " + heldOn : "") + ".";
   const ranNotes = items.map((it) => (it.kind === "user" && it.ranOn ? "Ran on " + shortModel(it.ranOn.model) + (hasPlans ? " · " + planLabelOf(it.ranOn.plan) : "") : "")).join("\n");
@@ -3569,7 +3668,7 @@ function App() {
       {wrapPrompt && wrapShow && !wrappedOpen && wrappedYear && (
         <WrappedAnnounce year={wrappedYear} onOpen={() => setWrappedOpen(true)} onDismiss={() => recordWrappedSeen("dismissed")} onLater={() => { wrapSeenHere.current = true; setWrapPrompt(false); setWrapShow(false); }} />
       )}
-      {limitToast && (
+      {limitToast && !modelProvider && (
         <div className="limit-toast" role="status">
           <svg className="lt-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M12 9v4" /><path d="M12 17h.01" /><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" /></svg>
           <span>
@@ -3757,7 +3856,7 @@ function App() {
       </aside>
 
       <main className="main">
-        {ownPlanLabel !== null ? <PlanLimitsBar name={ownPlanLabel} plan={activePlan} /> : <><UsageNotesBar /><RationBar fableSelected={fableSelected} own={null} /></>}
+        {ownPlanLabel !== null ? <PlanLimitsBar name={ownPlanLabel} u={planUsage} /> : <><UsageNotesBar /><RationBar fableSelected={fableSelected} own={null} /></>}
         <div className="topbar">
           <button className="icon-btn" onClick={() => setDrawer((d) => !d)} aria-label="Menu">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" strokeWidth="2" strokeLinecap="round" /></svg>
@@ -3814,6 +3913,12 @@ function App() {
           )}
           <SpawnedWork items={items} sessionId={activeId} onJump={jumpToAgent} onOpenConversation={loadConv} />
           {todos && <TodoChecklist todos={todos} />}
+          {modelError && (
+            <div className="edit-banner error" role="alert">
+              <span>{modelError}</span>
+              <button onClick={() => setModelError(null)} aria-label="Dismiss">×</button>
+            </div>
+          )}
           {editing && (
             <div className={"edit-banner" + (editError ? " error" : "")} role={editError ? "alert" : undefined}>
               <span>{editError || "Editing your message — this rewinds the chat and reruns from here, undoing any file changes since."}</span>
@@ -3831,7 +3936,7 @@ function App() {
                 ))}
               </div>
             )}
-            <textarea ref={taRef} value={input} onChange={onInput} onKeyDown={onKey} onPaste={onPaste} rows={1} placeholder={pendingAsk ? "Answer the question above…" : "Reply to Claude..."} />
+            <textarea ref={taRef} value={input} onChange={onInput} onKeyDown={onKey} onPaste={onPaste} rows={1} placeholder={pendingAsk && !pendingAsk.approval ? "Answer the question above…" : `Reply to ${roleLabel || "Claude"}...`} />
             <div className="composer-actions">
               {/* Photo/gallery picker: accept=image/* makes Android/iOS open the photo library (with a
                   camera option), not the file browser. The paperclip stays for any-file attachments. */}
@@ -3883,25 +3988,31 @@ function App() {
               </button>
               {menuOpen && (
                 <div className="model-menu" onMouseLeave={() => setMenuOpen(false)}>
-                  {models.map((m) => (
-                    <button key={m.id} className="model-row" onClick={() => onPickModel(m.id)}>
-                      <span className="model-line">{m.label}{m.id === model && <span className="dot">●</span>}</span>
-                      {m.description && <span className="model-desc">{m.description}</span>}
-                    </button>
+                  {modelGroups.map(([group, list]) => (
+                    <React.Fragment key={group}>
+                      {(modelGroups.length > 1 || modelErrors.length > 0) && <div className="model-group">{group}</div>}
+                      {list.map((m) => (
+                        <button key={m.id} className="model-row" onClick={() => onPickModel(m.id)}>
+                          <span className="model-line">{m.label}{m.id === model && <span className="dot">●</span>}</span>
+                          {m.description && <span className="model-desc">{m.description}</span>}
+                        </button>
+                      ))}
+                    </React.Fragment>
                   ))}
+                  {modelErrors.map((e) => <React.Fragment key={e.provider}><div className="model-group">{e.label}</div><div className="model-error">{e.error}</div></React.Fragment>)}
                   {moreModels.length > 0 && <button className="model-other" onClick={() => { setMenuOpen(false); setOtherOpen(true); }}>Other versions…</button>}
                 </div>
               )}
             </div>
-            {planInfo && planInfo.plans.length > 1 && (
+            {planList.length > 1 && (
               <div className="model-picker up">
                 <button className={"model-btn" + (planPending ? " pending" : "")} title={planPending ? PENDING_TIP : undefined} onClick={() => { setMenuOpen(false); setPlanMenuOpen((o) => !o); }}>
-                  <span>{planInfo.plans.find((p) => p.id === activePlan)?.label || activePlan}</span>
+                  <span>{planList.find((p) => p.id === activePlan)?.label || activePlan}</span>
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none"><path d="M6 9l6 6 6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
                 </button>
                 {planMenuOpen && (
                   <div className="model-menu" onMouseLeave={() => setPlanMenuOpen(false)}>
-                    {planInfo.plans.map((p) => (
+                    {planList.map((p) => (
                       <button key={p.id} className="model-row" onClick={() => onPickPlan(p.id)}>
                         <span className="model-line">{p.label}{p.id === activePlan && <span className="dot">●</span>}</span>
                       </button>
@@ -3918,7 +4029,8 @@ function App() {
                 <span>{fmtTokens(usage5h.output5h)}</span>
               </a>
             )}
-            <SubscriptionChip sub={subscription} url={usage5h?.url} />
+            {/* the active chat's own limit: the Claude subscription, or the provider plan's */}
+            <SubscriptionChip sub={modelProvider ? (planUsage?.fiveHour ? { available: true, fiveHour: planUsage.fiveHour, sevenDay: planUsage.sevenDay } as Subscription : null) : subscription} url={usage5h?.url} />
             {activeId && context && <ContextRing pct={context.percentage} total={context.total} max={context.max} onCompact={doCompact} busy={compacting} estimated={context.estimated} />}
           </div>
         </div>
@@ -3953,8 +4065,8 @@ function App() {
             {msgMenu.link && <button onClick={() => { window.open(msgMenu.link!, "_blank", "noopener"); setMsgMenu(null); }}>Open link</button>}
             {msgMenu.code !== undefined && <button onClick={() => { copyText(msgMenu.code!); setMsgMenu(null); }}>Copy code</button>}
             <button onClick={() => { copyText(msgMenu.text); setMsgMenu(null); }}>Copy text</button>
-            {msgMenu.kind === "user" && !(activeStore?.items[msgMenu.i] as { midTurn?: boolean } | undefined)?.midTurn && <button onClick={() => startEdit(msgMenu.i, msgMenu.text)}>Edit &amp; rerun</button>}
-            {msgMenu.kind === "user" && activeStore && !(activeStore.items[msgMenu.i] as { midTurn?: boolean } | undefined)?.midTurn && !isFirstTurn(activeStore.items, msgMenu.i) && !busy && <button className="ctx-danger" onClick={() => void deleteFrom(msgMenu.i)}>Delete from here</button>}
+            {canRewind && msgMenu.kind === "user" && !(activeStore?.items[msgMenu.i] as { midTurn?: boolean } | undefined)?.midTurn && <button onClick={() => startEdit(msgMenu.i, msgMenu.text)}>Edit &amp; rerun</button>}
+            {canRewind && msgMenu.kind === "user" && activeStore && !(activeStore.items[msgMenu.i] as { midTurn?: boolean } | undefined)?.midTurn && !isFirstTurn(activeStore.items, msgMenu.i) && !busy && <button className="ctx-danger" onClick={() => void deleteFrom(msgMenu.i)}>Delete from here</button>}
           </div>
         </>
       )}

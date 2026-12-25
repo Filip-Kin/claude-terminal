@@ -1,0 +1,497 @@
+// One /app chat on Gemini: the ProviderQuery the core drives like the Agent SDK. ACP session/update
+// notifications from `agy acp` become SDK messages, and each finished block goes into a Claude-format
+// transcript.
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { join } from "path";
+import type { ProviderQuery, ProviderQueryArgs, GateCall } from "../../plugins";
+import { AcpClient, RpcError, arr, obj, str, type Json } from "./acp";
+import { chatDir, dropChatDir, signedIn, type AuthDeps, type Env, type HttpServer } from "./auth";
+import { toolRecord } from "./record";
+
+export type ChatDeps = {
+  auth: AuthDeps;
+  onModels: (home: string | null, models: unknown) => void;
+  stateDir: string;
+  log: (...a: unknown[]) => void;
+  startTimeoutMs: number;
+  heartbeatMs: number;
+  modelRetries: number;
+};
+
+type Msg = Record<string, unknown>;
+type Block = { type: "text"; text: string } | { type: "thinking"; thinking: string };
+type Tool = { id: string; name: string; done: boolean; call: GateCall };
+type Usage = { input_tokens: number; output_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number; output_tokens_details: { thinking_tokens: number } };
+
+export const childEnv = (env: Env, retries: number): Env => ({ ...env, AGY_CLI_DISABLE_AUTO_UPDATE: "true", AGY_CLI_MODEL_API_MAX_RETRIES: String(retries) });
+export const acpArgs = (geminiDir: string): string[] => ["--gemini-dir", geminiDir, "--disable-telemetry"];
+export const INIT = { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } };
+
+// #region mapping
+// The plan also serves Claude and GPT models. Their ids get an `agy-` prefix so none of them reads as
+// one of the app's own Claude models (the usage side tells providers apart by the id).
+export const appId = (agyId: string): string => (agyId.startsWith("gemini-") ? agyId : `agy-${agyId}`);
+export const agyId = (id: string): string => (id.startsWith("agy-") ? id.slice(4) : id);
+const stripMeta = (a: Json): Json => { const { toolSummary: _s, toolAction: _a, ...rest } = a; return rest; };
+
+// An agy tool call -> the Claude name and input the chat already has cards for. MCP tools are either
+// eager (mcp_<server>_<tool>) or lazy (call_mcp_tool).
+export function chatTool(name: string, raw: Json, servers: string[]): { name: string; input: Json } {
+  const a = stripMeta(raw);
+  if (name === "call_mcp_tool") return { name: `mcp__${str(a.ServerName)}__${str(a.ToolName)}`, input: obj(a.Arguments) };
+  const server = [...servers].sort((x, y) => y.length - x.length).find((s) => name.startsWith(`mcp_${s}_`));
+  if (server) return { name: `mcp__${server}__${name.slice(server.length + 5)}`, input: a };
+  switch (name) {
+    case "search_web": return { name: "WebSearch", input: { query: str(a.query) } };
+    case "run_command": return { name: "Bash", input: { command: str(a.CommandLine), ...(str(raw.toolSummary) ? { description: str(raw.toolSummary) } : {}) } };
+    case "read_file": return { name: "Read", input: { file_path: str(a.Path) } };
+    case "write_file": return { name: "Write", input: { file_path: str(a.Path), content: str(a.Content) } };
+    case "edit_file": return { name: "Edit", input: { file_path: str(a.Path), ...(str(a.Target) ? { old_string: str(a.Target), new_string: str(a.Replacement) } : { edits: a.Edits }) } };
+    default: return { name, input: a };
+  }
+}
+
+// agy's kinds, with its own harmless tools (a checklist, MCP resource reads) put where they belong.
+const KIND: Record<string, string> = { update_steps: "think", list_resources: "read", read_resource: "read" };
+const toolKind = (u: Json): string => KIND[str(u.name)] ?? (str(u.kind) || "other");
+
+function toolOutput(u: Json): string {
+  const raw = u.rawOutput;
+  if (typeof raw === "string") return raw;
+  if (str(obj(raw).output)) return str(obj(raw).output);
+  const text = arr(u.content).map(obj).map((c) => {
+    if (c.type === "content") return str(obj(c.content).text);
+    if (c.type === "diff") return `${str(c.path)}\n${str(c.newText)}`;
+    return "";
+  }).filter(Boolean).join("\n");
+  return text || (raw === undefined ? "" : JSON.stringify(raw));
+}
+
+// ACP McpServer entries. In-process (type "sdk") servers never reach here: the core bridges them to http.
+export function mcpForAcp(servers: Record<string, unknown>): Json[] {
+  const pairs = (v: unknown) => Object.entries(obj(v)).map(([name, value]) => ({ name, value: String(value) }));
+  const out: Json[] = [];
+  for (const [name, raw] of Object.entries(servers)) {
+    const s = obj(raw);
+    if (s.type === "http" || s.type === "sse") out.push({ type: s.type, name, url: str(s.url), headers: pairs(s.headers) });
+    else if ((s.type === undefined || s.type === "stdio") && str(s.command)) out.push({ name, command: str(s.command), args: arr(s.args).map(String), env: pairs(s.env) });
+  }
+  return out;
+}
+
+// The app's bridged servers (http, from the core) go into the chat's mcp_config.json (auth.chatDir);
+// the rest go over ACP.
+const isApp = (name: string) => name === "app-ui" || name.startsWith("plugin-");
+export function splitServers(servers: Record<string, unknown>): { app: HttpServer[]; acp: Record<string, unknown> } {
+  const app: HttpServer[] = [], acp: Record<string, unknown> = {};
+  for (const [name, raw] of Object.entries(servers)) {
+    const s = obj(raw);
+    if (s.type === "http" && isApp(name)) app.push({ name, url: str(s.url), headers: Object.fromEntries(Object.entries(obj(s.headers)).map(([k, v]) => [k, String(v)])) });
+    else acp[name] = raw;
+  }
+  return { app, acp };
+}
+
+function appendedPrompt(systemPrompt: string, app: HttpServer[]): string {
+  if (!app.length) return systemPrompt;
+  const ask = app.some((s) => s.name === "app-ui") ? " To ask the person a question, call ask_user on server app-ui, never ask_question." : "";
+  return `${systemPrompt}\nIn this session call a tool written mcp__<server>__<tool> with call_mcp_tool (ServerName <server>, ToolName <tool>).${ask}`;
+}
+
+function promptBlocks(content: unknown): Json[] {
+  if (typeof content === "string") return [{ type: "text", text: content }];
+  const out: Json[] = [];
+  for (const b of arr(content).map(obj)) {
+    if (b.type === "text") out.push({ type: "text", text: str(b.text) });
+    else if (b.type === "image" && str(obj(b.source).data)) out.push({ type: "image", mimeType: str(obj(b.source).media_type), data: str(obj(b.source).data) });
+  }
+  return out;
+}
+
+// agy reports a model API failure as reply text, not as a protocol error.
+const AGENT_ERROR_RE = /^\s*⚠ agent (?:executor )?error:\s*/;
+export const isAuthFailure = (text: string): boolean => /\b401\b|UNAUTHENTICATED|invalid_grant|not logged into|Authentication required|sign-?in missing/i.test(text);
+
+// One short line with the provider's own reason.
+export function errorLine(e: unknown): string {
+  let text = (e instanceof Error ? e.message : String(e)).replace(AGENT_ERROR_RE, "");
+  const api = /Message:\s*([\s\S]*?)(?:,\s*Status:|$)/.exec(text);
+  if (api?.[1].trim()) text = api[1];
+  return `Gemini error: ${text.replace(/\s+/g, " ").trim()}`.slice(0, 300);
+}
+
+// The fallback when the saved session cannot be resumed: the earlier chat, as text.
+export function transcriptRecap(file: string, max = 200_000): string {
+  if (!existsSync(file)) return "";
+  const out: string[] = [];
+  for (const line of readFileSync(file, "utf8").split("\n")) {
+    if (!line) continue;
+    let row: Json;
+    try { row = obj(JSON.parse(line)); } catch { continue; }
+    const m = obj(row.message);
+    if (m.model === "<synthetic>") continue;
+    const who = row.type === "user" ? "User" : "Assistant";
+    if (typeof m.content === "string") { out.push(`${who}: ${m.content}`); continue; }
+    for (const b of arr(m.content).map(obj)) {
+      if (b.type === "text") out.push(`${who}: ${str(b.text)}`);
+      else if (b.type === "tool_use") out.push(`Tool call ${str(b.name)}: ${JSON.stringify(b.input).slice(0, 500)}`);
+      else if (b.type === "tool_result") out.push(`Tool result: ${String(b.content).slice(0, 2000)}`);
+    }
+  }
+  return out.join("\n").slice(-max);
+}
+
+// agy's counts: inputTokens excludes the cached ones, outputTokens includes the thinking ones, so
+// each goes over as it is.
+export function claudeUsage(u: Json): Usage {
+  const n = (v: unknown) => Number(v) || 0;
+  return {
+    input_tokens: n(u.inputTokens), output_tokens: n(u.outputTokens),
+    cache_read_input_tokens: n(u.cachedReadTokens), cache_creation_input_tokens: n(u.cachedWriteTokens),
+    output_tokens_details: { thinking_tokens: n(u.thoughtTokens) },
+  };
+}
+// #endregion
+
+export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQuery {
+  const o = args.options;
+  const planHome = o.planHome ?? null;
+  const sid = o.resume || o.sessionId || crypto.randomUUID();
+  const dir = join(o.transcriptDir, o.cwd.replace(/[^A-Za-z0-9]/g, "-"));
+  const file = join(dir, `${sid}.jsonl`);
+  const mapDir = join(deps.stateDir, "sessions");
+  const mapFile = join(mapDir, `${sid.replace(/[^A-Za-z0-9-]/g, "_")}.json`);
+  const split = splitServers(o.mcpServers);
+  const servers = mcpForAcp(split.acp);
+  const serverNames = [...servers.map((s) => str(s.name)), ...split.app.map((s) => s.name)];
+  const chatId = sid.replace(/[^A-Za-z0-9-]/g, "_");
+  let geminiDir = "";
+
+  // #region output channel
+  const out: Msg[] = [];
+  let wake: (() => void) | undefined;
+  let closed = false;
+  const push = (m: Msg) => { if (!closed) { out.push(m); wake?.(); } };
+  async function* drain(): AsyncGenerator<Msg> {
+    for (;;) {
+      while (out.length) yield out.shift() as Msg;
+      if (closed) return;
+      await new Promise<void>((r) => { wake = r; });
+      wake = undefined;
+    }
+  }
+  // #endregion
+
+  let client: AcpClient | undefined;
+  let gid = "";                 // agy's session id
+  let model = o.model;          // the chat's pick
+  let liveModel = "";           // what the session runs
+  let recap = "";               // earlier chat, when the session could not be resumed
+  let busy = false;
+  let prompting = false;        // updates count only during a prompt
+  let cancelled = false;
+  let cancelTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const init = () => push({ type: "system", subtype: "init", session_id: sid, cwd: o.cwd, model: model || liveModel || "gemini", tools: [], mcp_servers: [] });
+  const line = (row: Msg, uuid: string = crypto.randomUUID()) => {
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(file, JSON.stringify({ ...row, sessionId: sid, cwd: o.cwd, timestamp: new Date().toISOString(), uuid, entrypoint: "sdk-ts" }) + "\n");
+  };
+
+  // #region streamed blocks
+  let msgId = "";
+  let blocks: Block[] = [];
+  let openKind: "" | "text" | "thinking" = "";
+  let tools = new Map<string, Tool>();
+  let said = false;             // this turn produced text or a tool call
+  let agentError = "";          // the model API's failure, as agy reported it
+  let turnUsage: Json | undefined;
+  let context: { used: number; max: number } | undefined;
+  let chain: Promise<void> = Promise.resolve(); // a tool without ACP output waits on agy's log; updates stay in order
+  const asked = new Set<string>(); // tool ids that went through the permission gate
+  const allowed = new Set<string>();
+  let ungated = "";                // a tool that ran without asking: the gate is not working
+
+
+  const stream = (event: Msg) => push({ type: "stream_event", event, parent_tool_use_id: null, session_id: sid });
+  const startMessage = () => {
+    if (msgId) return;
+    msgId = `msg_${crypto.randomUUID()}`;
+    stream({ type: "message_start", message: { id: msgId } });
+  };
+  const closeBlock = () => {
+    if (!openKind) return;
+    stream({ type: "content_block_stop", index: blocks.length - 1 });
+    openKind = "";
+  };
+  const delta = (kind: "text" | "thinking", text: string) => {
+    if (!text) return;
+    startMessage();
+    if (openKind !== kind) {
+      closeBlock();
+      openKind = kind;
+      blocks.push(kind === "text" ? { type: "text", text: "" } : { type: "thinking", thinking: "" });
+      stream({ type: "content_block_start", index: blocks.length - 1, content_block: kind === "text" ? { type: "text", text: "" } : { type: "thinking", thinking: "" } });
+    }
+    const b = blocks[blocks.length - 1];
+    if (b.type === "text") { b.text += text; said = true; } else b.thinking += text;
+    stream({ type: "content_block_delta", index: blocks.length - 1, delta: kind === "text" ? { type: "text_delta", text } : { type: "thinking_delta", thinking: text } });
+  };
+  // Ends the message being streamed: one assistant message, live and in the transcript.
+  const flush = (toolUse?: Msg, usage?: Usage) => {
+    closeBlock();
+    const content: unknown[] = [...blocks, ...(toolUse ? [toolUse] : [])];
+    if (!content.length && !usage) return;
+    const message = { id: msgId || `msg_${crypto.randomUUID()}`, role: "assistant", model: model || liveModel || "gemini", content, ...(usage ? { usage } : {}) };
+    line({ type: "assistant", message });
+    push({ type: "assistant", message, parent_tool_use_id: null, session_id: sid });
+    msgId = "";
+    blocks = [];
+  };
+  const startTool = (u: Json): Tool => {
+    const id = str(u.toolCallId);
+    const known = tools.get(id);
+    if (known) return known;
+    const mapped = chatTool(str(u.name) || str(u.title) || str(u.kind) || "tool", obj(u.rawInput ?? u.args), serverNames);
+    const t: Tool = { id, name: mapped.name, done: false, call: { id, ...mapped, kind: toolKind(u) } };
+    tools.set(id, t);
+    said = true;
+    startMessage();
+    closeBlock();
+    const use = { type: "tool_use", id, name: t.name, input: mapped.input };
+    const index = blocks.length;
+    stream({ type: "content_block_start", index, content_block: { ...use, input: {} } });
+    stream({ type: "content_block_stop", index });
+    flush(use);
+    return t;
+  };
+  const endTool = (t: Tool, content: string, isError: boolean) => {
+    if (t.done) return;
+    t.done = true;
+    const message = { role: "user", content: [{ type: "tool_result", tool_use_id: t.id, content, is_error: isError }] };
+    line({ type: "user", message });
+    push({ type: "user", message, parent_tool_use_id: null, session_id: sid });
+  };
+
+  const apply = async (u: Json) => {
+    const kind = str(u.sessionUpdate);
+    if (kind === "agent_message_chunk") {
+      const text = str(obj(u.content).text);
+      if (AGENT_ERROR_RE.test(text)) agentError = text; else delta("text", text);
+    } else if (kind === "agent_thought_chunk") delta("thinking", `${str(obj(u.content).text)}\n\n`);
+    else if (kind === "tool_call" || kind === "tool_call_update") {
+      // Before a lazy MCP call the model reads the tool's schema file: plumbing, not a card.
+      if (str(u.name) === "read_file" && str(obj(u.rawInput ?? u.args).Path).startsWith(join(geminiDir, "antigravity-cli", "mcp") + "/")) return;
+      const t = startTool(u);
+      const status = str(u.status);
+      if (status !== "completed" && status !== "failed") return;
+      let output = toolOutput(u);
+      if (!output && str(u.name) === "search_web") {
+        // the log is written just after the notification: wait briefly for it
+        for (let i = 0; !output && i < 20; i++) {
+          output = toolRecord(geminiDir, gid, "search_web", obj(u.rawInput ?? u.args)) ?? "";
+          if (!output) await Bun.sleep(50);
+        }
+      }
+      if (status === "completed" && !asked.has(t.id)) {
+        ungated = `permission gate not active: ${t.name} ran without asking`;
+        client?.kill();
+      }
+      endTool(t, output || (status === "failed" ? "Tool failed" : "Done"), status === "failed");
+      if (allowed.delete(t.id)) await o.done(t.call, output);
+    } else if (kind === "usage_update") {
+      const turn = obj(obj(obj(u._meta).antigravity).turnUsage);
+      if (Object.keys(turn).length) turnUsage = turn;
+      if (Number(u.used) > 0) context = { used: Number(u.used), max: Number(u.size) || 0 };
+    }
+  };
+  const onPermission = async (u: Json): Promise<boolean> => {
+    const id = str(u.toolCallId);
+    asked.add(id);
+    if (closed || cancelled || str(u.name) === "ask_question") return false; // ask_user is the app's question tool
+    await chain; // the tool card is on screen before its approval card
+    const mapped = chatTool(str(u.name) || str(u.title) || "tool", obj(u.rawInput ?? u.args), serverNames);
+    const r = await o.approve({ id, ...mapped, kind: toolKind(u) });
+    if (!r.allow) { if (r.reason) deps.log(`${mapped.name} refused: ${r.reason}`); return false; }
+    if (closed || cancelled) return false;
+    allowed.add(id);
+    return true;
+  };
+  const onUpdate = (u: Json, session: string) => {
+    if (!prompting || session !== gid) return;
+    chain = chain.then(() => apply(u)).catch((e) => deps.log("update:", e instanceof Error ? e.stack : e));
+  };
+  // #endregion
+
+  // #region session
+  const stop = () => { client?.kill(); client = undefined; liveModel = ""; dropChatDir(chatId, deps.auth); };
+
+  const ensureSession = async () => {
+    if (client && !client.dead) return;
+    stop();
+    const bin = deps.auth.bin();
+    if (!bin) throw new Error("Antigravity CLI not found");
+    if (!signedIn(planHome, deps.auth)) throw new Error(planHome ? "Google sign-in missing" : "Shared sign-in missing");
+    geminiDir = chatDir(planHome, chatId, split.app, deps.auth); // always: it carries the permission hook
+    const c = new AcpClient({ bin, cwd: o.cwd, env: childEnv(o.env, deps.modelRetries), args: acpArgs(geminiDir), onUpdate, onPermission, log: deps.log });
+    client = c;
+    const wait = deps.startTimeoutMs;
+    await c.request("initialize", INIT, wait);
+    let saved = "";
+    if (existsSync(mapFile)) {
+      try { saved = str(obj(JSON.parse(readFileSync(mapFile, "utf8"))).geminiSessionId); } catch (e) { deps.log(`session map ${mapFile}:`, e); }
+    }
+    // The same _meta on resume: passing the append again replaces it, it does not stack.
+    const session = { cwd: o.cwd, mcpServers: servers, _meta: { antigravity: { systemPrompt: { append: appendedPrompt(o.systemPrompt, split.app) } } } };
+    let res: Json | undefined;
+    if (saved) {
+      try {
+        res = await c.request("session/resume", { sessionId: saved, ...session }, wait);
+        gid = saved;
+      } catch (e) {
+        if (c.dead || (e instanceof RpcError && e.code === -32000)) throw e;
+        deps.log(`session/resume ${saved} failed, replaying the transcript:`, e instanceof Error ? e.message : e);
+      }
+    }
+    if (!res) {
+      res = await c.request("session/new", session, wait);
+      gid = str(res.sessionId);
+      if (!gid) throw new Error("Antigravity CLI returned no session id");
+      recap = transcriptRecap(file);
+      mkdirSync(mapDir, { recursive: true });
+      writeFileSync(mapFile, JSON.stringify({ geminiSessionId: gid, cwd: o.cwd }));
+    }
+    const models = obj(res.models);
+    deps.onModels(planHome, models.availableModels);
+    liveModel = str(models.currentModelId) ? appId(str(models.currentModelId)) : "";
+  };
+
+  const applyModel = async () => {
+    if (!client || !gid || !model || model === liveModel) return;
+    await client.request("session/set_model", { sessionId: gid, modelId: agyId(model) }, deps.startTimeoutMs);
+    liveModel = model;
+  };
+  // #endregion
+
+  // #region turns
+  const turn = async (content: unknown, origin: unknown, uuid: string | undefined) => {
+    const started = Date.now();
+    cancelled = false;
+    busy = true;
+    said = false;
+    agentError = "";
+    turnUsage = undefined;
+    tools = new Map();
+    ungated = "";
+    init(); // every turn, like the CLI: it also clears the app's hung-query watchdog
+    const beat = setInterval(() => push({ type: "system", subtype: "heartbeat", session_id: sid }), deps.heartbeatMs);
+    let failure = "";
+    let auth = false;
+    let res: Json = {};
+    let logged = false;
+    const logUser = () => {
+      if (logged) return;
+      logged = true;
+      line({ type: "user", message: { role: "user", content }, ...(origin ? { origin } : {}) }, uuid);
+    };
+    const fail = (e: unknown) => {
+      const raw = e instanceof Error ? e.message : String(e);
+      auth = isAuthFailure(raw) || (e instanceof RpcError && e.code === -32000);
+      failure = errorLine(e);
+      deps.log(failure);
+    };
+    try {
+      try {
+        await ensureSession();
+        await applyModel();
+      } finally { logUser(); } // after ensureSession: the recap must not hold this turn
+      if (!cancelled) {
+        const extra: Json[] = recap ? [{ type: "text", text: `<earlier-conversation>\n${recap}\n</earlier-conversation>\n` }] : [];
+        prompting = true;
+        res = await (client as AcpClient).request("session/prompt", { sessionId: gid, prompt: [...extra, ...promptBlocks(content)] });
+        recap = "";
+      }
+      await chain;
+      if (ungated) throw new Error(ungated);
+      const reason = str(res.stopReason);
+      if (reason === "cancelled") cancelled = true;
+      if (cancelled) { /* nothing to report */ }
+      else if (agentError) fail(new Error(agentError));
+      else if (reason === "max_tokens") fail("token limit reached");
+      else if (reason === "max_turn_requests") fail("turn limit or tool loop reached");
+      else if (reason === "refusal") fail("request refused");
+      else if (!said) fail("no response from the model");
+      if (auth) stop(); // the next turn starts over and reads the login again
+    } catch (e) {
+      await chain;
+      if (!cancelled) {
+        fail(ungated ? new Error(ungated) : e);
+        // A request error leaves the session usable; anything else starts over next turn.
+        if (!(e instanceof RpcError) || e.code === -32000) stop();
+      }
+    } finally {
+      clearInterval(beat);
+      if (cancelTimer) clearTimeout(cancelTimer);
+      busy = false;
+      prompting = false;
+    }
+    for (const t of tools.values()) endTool(t, cancelled || closed ? "Cancelled" : "No result", true); // transcript too
+    if (closed) return;
+    const counts = obj(res.usage ?? turnUsage);
+    const usage = claudeUsage(counts);
+    flush(undefined, Object.keys(counts).length ? usage : undefined);
+    if (failure) {
+      const message = { id: `msg_${crypto.randomUUID()}`, role: "assistant", model: "<synthetic>", content: [{ type: "text", text: failure }] };
+      line({ type: "assistant", message });
+      // `error` is the contract's auth-failed signal: the app offers "Sign in again" for a connected plan
+      push({ type: "assistant", message, parent_tool_use_id: null, session_id: sid, ...(auth ? { error: "authentication_failed" } : {}) });
+    }
+    push({
+      type: "result", subtype: failure ? "error_during_execution" : "success", is_error: !!failure, session_id: sid,
+      duration_ms: Date.now() - started, total_cost_usd: 0, usage, modelUsage: {}, ...(context ? { context } : {}),
+      ...(failure ? { errors: [failure] } : {}),
+    });
+  };
+  // #endregion
+
+  const close = () => {
+    if (closed) return;
+    if (busy && client && gid) client.notify("session/cancel", { sessionId: gid });
+    closed = true;
+    if (cancelTimer) clearTimeout(cancelTimer);
+    stop();
+    wake?.();
+  };
+
+  init();
+  void (async () => {
+    try {
+      for await (const m of args.prompt) {
+        if (closed) break;
+        await turn(m.message.content, (m as { origin?: unknown }).origin, m.uuid);
+      }
+    } catch (e) {
+      deps.log("chat loop:", e instanceof Error ? e.stack : e);
+      push({ type: "result", subtype: "error_during_execution", is_error: true, session_id: sid, errors: [errorLine(e)], usage: {}, modelUsage: {} });
+    }
+    close();
+  })();
+
+  const it = drain();
+  return {
+    [Symbol.asyncIterator]: () => it,
+    close,
+    interrupt: async () => {
+      if (!busy) return;
+      cancelled = true;
+      if (!client || !gid) return; // still starting: the prompt is not sent
+      const c = client;
+      c.notify("session/cancel", { sessionId: gid });
+      cancelTimer = setTimeout(() => c.kill(), 10_000); // no answer to the cancel
+    },
+    setModel: async (m: string) => {
+      model = m;
+      if (!busy) await applyModel();
+    },
+  };
+}

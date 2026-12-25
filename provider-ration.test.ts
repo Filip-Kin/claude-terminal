@@ -1,0 +1,49 @@
+import { test, expect, afterAll } from "bun:test";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { join } from "path";
+import { loadPlugins, providerById } from "./plugins";
+import { providerRationRefusal, sampleProviderRation } from "./provider-ration";
+import { rationLine, computeTrack } from "./ration";
+import { tmpTracker } from "./tmpdirs";
+
+const tmp = tmpTracker();
+afterAll(tmp.clean);
+const DIR = tmp.dir("ct-pration-"), repo = tmp.dir("ct-pration-repo-"), plug = join(repo, "plugins", "metered");
+const NOW = Date.parse("2026-12-10T12:00:00Z"), RESET = "2026-12-14T00:00:00Z"; // about halfway: the line is near 50%
+
+test("a provider's shared plan is rationed on its weekly window, per model group", async () => {
+  const old = process.env.CT_RATION_DIR;
+  process.env.CT_RATION_DIR = DIR;
+  try {
+    mkdirSync(plug, { recursive: true });
+    writeFileSync(join(plug, "plugin.json"), JSON.stringify({ api: 1, id: "metered", name: "Metered", version: "1.0.0", server: "server.ts" }));
+    writeFileSync(join(plug, "server.ts"), `export default function (ctx) {
+  const used = { a: 20, b: 95 };
+  ctx.provider({ id: "metered", label: "Metered", owns: (m) => m.startsWith("metered-"), models: async () => [], query: () => { throw new Error("unused"); },
+    plans: { signedIn: () => true, signin: { start: async () => ({ error: "no" }), finish: async () => ({ error: "no" }), cancel: () => {} },
+      limitGroup: (m) => (m === "metered-b" ? "b" : "a"),
+      limits: async (_home, model) => ({ sevenDay: { utilization: used[model === "metered-b" ? "b" : "a"], resetsAt: "${RESET}" } }) } });
+  ctx.provider({ id: "unmetered", label: "Unmetered", owns: () => false, models: async () => [], query: () => { throw new Error("unused"); },
+    plans: { signedIn: () => true, signin: { start: async () => ({ error: "no" }), finish: async () => ({ error: "no" }), cancel: () => {} }, limits: async () => ({ fiveHour: { utilization: 100, resetsAt: "${RESET}" } }) } });
+}
+`);
+    await loadPlugins({}, repo, tmp.dir("ct-pration-state-"));
+    expect(providerById("metered")).toBeDefined();
+    expect(providerRationRefusal("metered", "metered-a", NOW)).toBeNull(); // no sample yet
+    await sampleProviderRation(NOW);
+    expect(existsSync(join(DIR, "provider-unmetered.json"))).toBe(false); // no weekly window
+    expect(providerRationRefusal("unmetered", "x", NOW)).toBeNull();
+    expect(providerRationRefusal("metered", "metered-a", NOW)).toBeNull(); // under the line
+    // only the default group was sampled (the provider lists no models): write the other by hand
+    const state = JSON.parse(readFileSync(join(DIR, "provider-metered.json"), "utf8"));
+    expect(state.groups).toEqual({ a: { utilization: 20, resetsAt: RESET } });
+    state.groups.b = { utilization: 95, resetsAt: RESET };
+    writeFileSync(join(DIR, "provider-metered.json"), JSON.stringify(state));
+    const line = rationLine(computeTrack({ util: 95, resetAt: RESET }, 0, null, NOW));
+    expect(line).toStartWith("Ration spent");
+    expect(providerRationRefusal("metered", "metered-b", NOW)).toBe(line);
+    expect(providerRationRefusal("metered", "metered-b", NOW + 16 * 60_000)).toBeNull(); // old state is off
+  } finally {
+    if (old === undefined) delete process.env.CT_RATION_DIR; else process.env.CT_RATION_DIR = old;
+  }
+});

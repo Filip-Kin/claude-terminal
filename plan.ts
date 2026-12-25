@@ -8,19 +8,24 @@
 //                           and the usage query reads it. A plan with this file is a "login" plan.
 //   $HOME/plan              "shared" | a plan id: the plan a new chat and a terminal tab start on
 // Each chat in the app runs on its own plan (app-runner.ts): its process is started with that plan's
-// token and CT_PLAN=<"shared" | plan id>. The selection is mirrored to plan.json with the plan names,
+// token and CT_PLAN=<"shared" | plan id>. A plan of a model provider (plugins.ts) is a record with
+// `provider` and its login in plans/<id>/; it has its own selection in $HOME/plan-<provider> and its
+// own "shared" plan (the owner's default login for that provider). The selection is mirrored to plan.json with the plan names,
 // the period history of the selection, and per chat the plan each of its processes started on
 // (sessions). The collectors and the ration timer read it on the host: a guest writes /plan (a host-readable bind mount of
 // /var/lib/claude-terminal/guest-plan/<user>), the host writes that directory for its own user directly.
+import type { ProviderSignin, SigninResult } from "./plugins.ts";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 export type PlanId = string; // "shared" or a connected plan's id
-export type PlanInfo = { id: string; name: string; account?: string }; // account: "<org uuid>|<email>" of a login plan
+// account: "<org uuid>|<email>" of a Claude login plan, or what a provider's sign-in reports.
+// provider: the model provider the plan is for (plugins.ts); absent means Claude.
+export type PlanInfo = { id: string; name: string; account?: string; provider?: string };
 export type Period = { since: number; plan: PlanId };
 // A disconnected login plan: kept so the same account signing in again gets its old id and name back.
-export type Retired = { id: string; name: string; account: string };
+export type Retired = { id: string; name: string; account: string; provider?: string };
 export type Mirror = { plan: PlanId; plans: PlanInfo[]; periods: Period[]; sessions: Record<string, Period[]>; retired: Retired[] };
 export const HOST_PLAN_DIR = process.env.CT_HOST_PLAN_DIR || "/var/lib/claude-terminal/guest-plan"; // env: tests
 export const GUEST_MIRROR_DIR = "/plan";
@@ -39,7 +44,9 @@ const SHARED_TOKEN = process.env.CLAUDE_CODE_OAUTH_TOKEN; // the injected shared
 const plansFile = (home: string) => join(home, "plans.json");
 const tokenDir = (home: string) => join(home, "plan-tokens");
 const tokenFile = (home: string, id: string) => join(tokenDir(home), id);
-const selectionFile = (home: string) => join(home, "plan");
+const selectionFile = (home: string, provider = CLAUDE) => join(home, provider === CLAUDE ? "plan" : `plan-${provider}`);
+export const CLAUDE = "claude";
+export const planProvider = (p: { provider?: string }): string => p.provider ?? CLAUDE;
 const ID_RE = /^[a-z0-9]{8}$/;
 
 // The connected plans, in the order they were added.
@@ -114,13 +121,25 @@ export function planToken(id: string, home = homedir()): string | null {
   try { return readFileSync(tokenFile(home, id), "utf8").trim() || null; } catch { return null; }
 }
 export const planName = (id: string, home = homedir()): string | null => readPlans(home).find((p) => p.id === id)?.name ?? null;
-// A plan a process can start on: the id of a listed plan whose token is present, else "shared".
-export function usablePlan(id: unknown, home = homedir()): PlanId {
-  return typeof id === "string" && id !== "shared" && planName(id, home) && planToken(id, home) ? id : "shared";
+export const plansOf = (provider: string, home = homedir()): PlanInfo[] => readPlans(home).filter((p) => planProvider(p) === provider);
+// A plan a process can start on: the id of a listed plan of this provider (for Claude, with its token
+// present), else "shared".
+export function usablePlan(id: unknown, home = homedir(), provider = CLAUDE): PlanId {
+  if (typeof id !== "string" || id === "shared" || !plansOf(provider, home).some((p) => p.id === id)) return "shared";
+  return provider !== CLAUDE || planToken(id, home) ? id : "shared";
 }
+// usablePlan for a provider chat: with no shared login, "shared" means the first connected plan.
+export function usableProviderPlan(id: unknown, provider: string, sharedSignedIn: boolean, home = homedir()): PlanId {
+  const plan = usablePlan(id, home, provider);
+  return plan !== "shared" || sharedSignedIn ? plan : plansOf(provider, home)[0]?.id ?? "shared";
+}
+// The directory a plan's login lives in, or null for the shared login.
+export const planHome = (plan: PlanId, home = homedir()): string | null => (plan === "shared" ? null : loginDir(home, plan));
+// The shared plan's ration applies to Claude chats on the shared plan only.
+export const drawsOnRation = (provider: string, plan: PlanId, home = homedir()): boolean => provider === CLAUDE && usablePlan(plan, home) === "shared";
 // The selected plan: the one a new chat and a terminal tab start on.
-export function readPlan(home = homedir()): PlanId {
-  try { return usablePlan(readFileSync(selectionFile(home), "utf8").trim(), home); } catch { return "shared"; /* unset */ }
+export function readPlan(home = homedir(), provider = CLAUDE): PlanId {
+  try { return usablePlan(readFileSync(selectionFile(home, provider), "utf8").trim(), home, provider); } catch { return "shared"; /* unset */ }
 }
 // The env a chat's process starts with on a plan: that plan's token (Shared: the injected token, or
 // none so the CLI uses its own login) and CT_PLAN, which the ration hook and the ration timer read.
@@ -129,12 +148,12 @@ export function chatPlanEnv(plan: PlanId, home = homedir()): Record<string, stri
   return t ? { CLAUDE_CODE_OAUTH_TOKEN: t, CT_PLAN: plan } : { CLAUDE_CODE_OAUTH_TOKEN: SHARED_TOKEN, CT_PLAN: "shared" };
 }
 // A trimmed, valid, unique (ignoring case) plan name, or an error line. exceptId is the plan being renamed.
-export function checkName(raw: unknown, home = homedir(), exceptId?: string): { name: string } | { error: string } {
+export function checkName(raw: unknown, home = homedir(), exceptId?: string, provider = CLAUDE): { name: string } | { error: string } {
   const name = typeof raw === "string" ? raw.trim() : "";
   if (!name) return { error: "Name required" };
   if (name.length > NAME_MAX) return { error: "Name too long" };
   const lower = name.toLowerCase();
-  if (lower === "shared" || readPlans(home).some((p) => p.id !== exceptId && p.name.toLowerCase() === lower)) return { error: "Name taken" };
+  if (lower === "shared" || plansOf(provider, home).some((p) => p.id !== exceptId && p.name.toLowerCase() === lower)) return { error: "Name taken" };
   return { name };
 }
 // Env override for a new Claude process: the selected plan's token and CT_PLAN=<id>, else nothing.
@@ -194,17 +213,17 @@ export function recordSessionPlan(sessionId: string, plan: PlanId, at = Date.now
   try { writeMirror(mirrorDir, m); } catch (e) { console.error("[plan] mirror write failed:", (e as Error).message); return "Plan sync unavailable"; }
   return null;
 }
-// Selects "shared" or a connected plan. Returns an error line, or null on success.
-export function setPlan(plan: PlanId, home = homedir(), mirrorDir: string | null = mirrorDirOf(), now = Date.now()): string | null {
-  if (plan !== "shared" && !(planName(plan, home) && planToken(plan, home))) return "No token";
-  const prev = readSelection(home);
-  writeFileSync(selectionFile(home), plan + "\n");
+// Selects "shared" or a connected plan of a provider. Returns an error line, or null on success.
+export function setPlan(plan: PlanId, home = homedir(), mirrorDir: string | null = mirrorDirOf(), now = Date.now(), provider = CLAUDE): string | null {
+  if (plan !== "shared" && usablePlan(plan, home, provider) !== plan) return "No token";
+  const prev = readSelection(home, provider);
+  writeFileSync(selectionFile(home, provider), plan + "\n");
   const err = syncMirror(home, mirrorDir, now);
-  if (err) { writeFileSync(selectionFile(home), prev + "\n"); return err; }
-  applyPlanEnv(home);
+  if (err) { writeFileSync(selectionFile(home, provider), prev + "\n"); return err; }
+  if (provider === CLAUDE) applyPlanEnv(home);
   return null;
 }
-const readSelection = (home: string): string => { try { return readFileSync(selectionFile(home), "utf8").trim() || "shared"; } catch { return "shared"; } };
+const readSelection = (home: string, provider = CLAUDE): string => { try { return readFileSync(selectionFile(home, provider), "utf8").trim() || "shared"; } catch { return "shared"; } };
 // An unused id: not a listed plan and not in the mirror's history, so a plan id is never reused.
 function newId(home: string, mirrorDir: string | null): string {
   const m = mirrorDir ? readMirror(mirrorDir) : null;
@@ -230,8 +249,9 @@ export function addPlan(rawName: unknown, token: string, home = homedir(), mirro
 // Renames a connected plan. Returns an error line, or null.
 export function renamePlan(id: string, rawName: unknown, home = homedir(), mirrorDir: string | null = mirrorDirOf(), now = Date.now()): string | null {
   const plans = readPlans(home);
-  if (!plans.some((p) => p.id === id)) return "No such plan";
-  const n = checkName(rawName, home, id);
+  const info = plans.find((p) => p.id === id);
+  if (!info) return "No such plan";
+  const n = checkName(rawName, home, id, planProvider(info));
   if ("error" in n) return n.error;
   writePlans(plans.map((p) => (p.id === id ? { ...p, name: n.name } : p)), home);
   syncMirror(home, mirrorDir, now);
@@ -242,12 +262,13 @@ export function renamePlan(id: string, rawName: unknown, home = homedir(), mirro
 export function removePlan(id: string, home = homedir(), mirrorDir: string | null = mirrorDirOf(), now = Date.now()): string | null {
   const plans = readPlans(home), info = plans.find((p) => p.id === id);
   if (!info) return "No such plan";
-  if (readSelection(home) === id) { const err = setPlan("shared", home, mirrorDir, now); if (err) return err; }
+  const provider = planProvider(info);
+  if (readSelection(home, provider) === id) { const err = setPlan("shared", home, mirrorDir, now, provider); if (err) return err; }
   const account = info.account ?? storedAccount(loginDir(home, id));
   writePlans(plans.filter((p) => p.id !== id), home);
   try { unlinkSync(tokenFile(home, id)); } catch { /* already gone */ }
   try { rmSync(loginDir(home, id), { recursive: true, force: true }); } catch { /* already gone */ }
-  syncMirror(home, mirrorDir, now, (r) => (account ? [...r.filter((x) => x.id !== id && x.account !== account), { id, name: info.name, account }] : r));
+  syncMirror(home, mirrorDir, now, (r) => (account ? [...r.filter((x) => x.id !== id && !(x.account === account && planProvider(x) === provider)), { id, name: info.name, account, ...(info.provider ? { provider } : {}) }] : r));
   return null;
 }
 // One real call with the token; non-zero exit means the token does not work.
@@ -333,16 +354,17 @@ export const extractToken = (raw: string): string | null => /sk-ant-[A-Za-z0-9_-
 // The sign-in screen's refusal of a pasted code.
 export const codeRefused = (raw: string): boolean => /OAuth\s*error|Press\s*Enter\s*to\s*retry/i.test(stripAnsi(raw));
 // The first free default name for a newly connected plan: "Plan", "Plan 2", ...
-export function defaultName(home = homedir()): string {
-  const taken = new Set(readPlans(home).map((p) => p.name.toLowerCase()));
+export function defaultName(home = homedir(), provider = CLAUDE): string {
+  const taken = new Set(plansOf(provider, home).map((p) => p.name.toLowerCase()));
   for (let i = 1; ; i++) { const n = i === 1 ? "Plan" : `Plan ${i}`; if (!taken.has(n.toLowerCase())) return n; }
 }
 
 type Signin = { id: string; dir: string; keep?: boolean; proc: any; out: string; wake: (() => void) | null; timer: ReturnType<typeof setTimeout> };
 let signin: Signin | null = null;
 
-// Kill the running sign-in child and forget it. Safe to call with none running.
+// Kill the running sign-in (Claude or a provider's) and forget it. Safe to call with none running.
 export function cancelSignin(): void {
+  cancelProviderSignin();
   const s = signin; signin = null;
   if (!s) return;
   clearTimeout(s.timer);
@@ -408,12 +430,14 @@ export async function finishSignin(code: string, home = homedir(), mirrorDir: st
 // an account that is connected now gets the new credentials in its own dir (running chats on it move to
 // the new token before their next turn); an account connected before gets its old id and name back;
 // any other account becomes a new plan under a default name.
-export async function placeLogin(id: string, account: string | null, home = homedir(), mirrorDir: string | null = mirrorDirOf()): Promise<{ id: string } | { error: string }> {
+export async function placeLogin(id: string, account: string | null, home = homedir(), mirrorDir: string | null = mirrorDirOf(), provider = CLAUDE): Promise<{ id: string } | { error: string }> {
   const fresh = loginDir(home, id), plans = readPlans(home);
+  const own = provider === CLAUDE ? {} : { provider };
   const drop = () => { try { rmSync(fresh, { recursive: true, force: true }); } catch { /* none */ } };
   if (account) {
     for (const p of plans) {
-      if (!isLoginPlan(p.id, home) || (p.account ?? (await accountOf(loginDir(home, p.id)))) !== account) continue;
+      if (planProvider(p) !== provider || (provider === CLAUDE && !isLoginPlan(p.id, home))) continue;
+      if ((p.account ?? (provider === CLAUDE ? await accountOf(loginDir(home, p.id)) : null)) !== account) continue;
       try {
         const old = loginDir(home, p.id), aside = `${old}.old`;
         renameSync(old, aside); renameSync(fresh, old); rmSync(aside, { recursive: true, force: true });
@@ -423,21 +447,92 @@ export async function placeLogin(id: string, account: string | null, home = home
       console.error("[plan] sign-in renewed plan", p.id);
       return { id: p.id };
     }
-    const back = mirrorDir ? readMirror(mirrorDir).retired.find((r) => r.account === account) : undefined;
+    const back = mirrorDir ? readMirror(mirrorDir).retired.find((r) => r.account === account && planProvider(r) === provider) : undefined;
     if (back && !plans.some((p) => p.id === back.id) && !existsSync(loginDir(home, back.id))) {
-      const named = checkName(back.name, home), n = "error" in named ? checkName(defaultName(home), home) : named;
+      const named = checkName(back.name, home, undefined, provider), n = "error" in named ? checkName(defaultName(home, provider), home, undefined, provider) : named;
       if ("error" in n) { drop(); return n; }
       try { renameSync(fresh, loginDir(home, back.id)); } catch (e) { console.error("[plan] reconnect move failed:", back.id, (e as Error).message); drop(); return { error: "Sign-in failed" }; }
-      writePlans([...plans, { id: back.id, name: n.name, account }], home);
+      writePlans([...plans, { id: back.id, name: n.name, account, ...own }], home);
       syncMirror(home, mirrorDir, Date.now(), (r) => r.filter((x) => x.id !== back.id));
       console.error("[plan] sign-in reconnected plan", back.id);
       return { id: back.id };
     }
   }
-  const n = checkName(defaultName(home), home);
+  const n = checkName(defaultName(home, provider), home, undefined, provider);
   if ("error" in n) { drop(); return n; }
-  writePlans([...plans, account ? { id, name: n.name, account } : { id, name: n.name }], home);
+  writePlans([...plans, account ? { id, name: n.name, account, ...own } : { id, name: n.name, ...own }], home);
   syncMirror(home, mirrorDir, Date.now()); // names only; a plan is not in use until selected
   return { id };
+}
+// #endregion
+
+// #region provider sign-in
+// The same steps for a model provider's plan. The provider (plugins.ts ProviderPlans.signin) does the
+// sign-in into the home made here; the record is filed like a Claude one.
+type Outcome = { id: string } | { error: string };
+type Pending = { provider: string; id: string; dir: string; flow: ProviderSignin; timer: ReturnType<typeof setTimeout> };
+let pending: Pending | null = null;
+let polled: Outcome | null = null; // how the last polled sign-in ended
+const EXPIRED = "Sign-in expired. Log in again";
+export const pendingProviderSignin = (): string | null => pending?.provider ?? null;
+export function cancelProviderSignin(): void {
+  const s = pending; pending = null;
+  if (!s) return;
+  clearTimeout(s.timer);
+  try { s.flow.cancel(); } catch (e) { console.error("[plan] provider sign-in cancel failed:", (e as Error).message); }
+  try { rmSync(s.dir, { recursive: true, force: true }); } catch { /* none */ }
+}
+// `wait`: nothing to paste back; providerSigninState() says when it is done.
+export async function startProviderSignin(provider: string, flow: ProviderSignin, home = homedir(), mirrorDir: string | null = mirrorDirOf(), pollMs = 2000, timeoutMs = SIGNIN_MS): Promise<{ url: string; userCode?: string; wait?: boolean } | { error: string }> {
+  cancelSignin();
+  polled = null;
+  const id = newId(home, mirrorDir), dir = loginDir(home, id);
+  const expire = () => { if (flow.status) polled = { error: EXPIRED }; cancelProviderSignin(); };
+  const s: Pending = { provider, id, dir, flow, timer: setTimeout(expire, timeoutMs) };
+  pending = s;
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o770 });
+    const r = await flow.start(dir);
+    if (pending !== s) return { error: "Sign-in failed" };
+    if ("error" in r) { cancelProviderSignin(); return r; }
+    if (flow.status) void pollSignin(s, flow.status, home, mirrorDir, pollMs);
+    return flow.status ? { ...r, wait: true } : r;
+  } catch (e) {
+    console.error(`[plan] ${provider} sign-in start failed:`, (e as Error).message);
+    if (pending === s) cancelProviderSignin();
+    return { error: "Sign-in failed" };
+  }
+}
+async function pollSignin(s: Pending, status: NonNullable<ProviderSignin["status"]>, home: string, mirrorDir: string | null, pollMs: number): Promise<void> {
+  for (;;) {
+    await Bun.sleep(pollMs);
+    if (pending !== s) return;
+    let r: Awaited<ReturnType<typeof status>>;
+    try { r = await status(); }
+    catch (e) { console.error(`[plan] ${s.provider} sign-in status failed:`, (e as Error).message); r = { error: "Sign-in failed" }; }
+    if (pending !== s) return;
+    if ("pending" in r) continue;
+    if ("error" in r) { polled = r; cancelProviderSignin(); return; }
+    polled = await fileSignin(s, r.account ?? null, home, mirrorDir);
+    return;
+  }
+}
+export function providerSigninState(): { pending: true } | Outcome {
+  return polled ?? (pending?.flow.status ? { pending: true } : { error: EXPIRED });
+}
+function fileSignin(s: Pending, account: string | null, home: string, mirrorDir: string | null): Promise<Outcome> {
+  pending = null;
+  clearTimeout(s.timer);
+  return placeLogin(s.id, account, home, mirrorDir, s.provider);
+}
+export async function finishProviderSignin(code: string, home = homedir(), mirrorDir: string | null = mirrorDirOf()): Promise<Outcome> {
+  const s = pending;
+  if (!s?.flow.finish) return { error: EXPIRED };
+  let r: SigninResult;
+  try { r = await s.flow.finish(code.trim()); }
+  catch (e) { console.error(`[plan] ${s.provider} sign-in failed:`, (e as Error).message); r = { error: "Sign-in failed" }; }
+  if (pending !== s) return { error: EXPIRED };
+  if ("error" in r) { cancelProviderSignin(); return r; }
+  return fileSignin(s, r.account ?? null, home, mirrorDir);
 }
 // #endregion

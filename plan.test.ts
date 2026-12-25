@@ -5,7 +5,7 @@ import { mkdirSync, writeFileSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { accountRouter, planRouter } from "./transcripts.ts";
 import { loadSamples, sharedModelOutput } from "./ration.ts";
-import { chatPlanEnv, planOfRecord, recordSessionPlan, sessionOfFile, usablePlan, codeRefused, defaultName, ownPlanOfEnviron, setHostUser, mirrorDirOf, setPlan, readPlan, readPlans, addPlan, renamePlan, removePlan, checkName, planAt, planEnv, planTokenStale, refreshExpiringPlans, loginDir, extractUrl, extractToken, readMirror } from "./plan.ts";
+import { chatPlanEnv, planOfRecord, recordSessionPlan, sessionOfFile, usablePlan, codeRefused, defaultName, ownPlanOfEnviron, setHostUser, mirrorDirOf, setPlan, readPlan, readPlans, addPlan, renamePlan, removePlan, checkName, planAt, planEnv, planTokenStale, refreshExpiringPlans, loginDir, extractUrl, extractToken, readMirror, startProviderSignin, finishProviderSignin, usableProviderPlan, drawsOnRation, providerSigninState } from "./plan.ts";
 import { tmpTracker } from "./tmpdirs";
 const tmp = tmpTracker();
 afterAll(tmp.clean);
@@ -381,4 +381,50 @@ echo '{"claudeAiOauth":{"accessToken":"sk-ant-oat01-T'$RANDOM'","refreshToken":"
   expect(await signIn()).toBe(a); // remove and reconnect
   expect(readPlans(home)).toEqual([{ id: a, name: "Work", account: "org9|me@x.y" }]);
   expect(Bun.spawnSync(["ls", join(home, "plans")]).stdout.toString().trim()).toBe(a);
+});
+
+test("provider plans: own names and selection, the same account keeps its id, Claude's records and periods untouched", async () => {
+  const home = tmp.dir("ct-plan-prov-"), mirror = tmp.dir("ct-plan-provm-");
+  const claude = addPlan("Work", "sk-ant-oat01-x", home, mirror) as { id: string };
+  const flow = (account: string) => ({ start: async () => ({ url: "https://x" }), finish: async () => ({ account }), cancel: () => {} });
+  const connect = async (account: string) => {
+    await startProviderSignin("gemini", flow(account), home, mirror);
+    return (await finishProviderSignin("code-1234", home, mirror) as { id: string }).id;
+  };
+  const first = await connect("a@b.c");
+  expect(readPlans(home)).toEqual([{ id: claude.id, name: "Work" }, { id: first, name: "Plan", account: "a@b.c", provider: "gemini" }]);
+  expect(await connect("a@b.c")).toBe(first); // signed in again: same plan
+  expect(renamePlan(first, "Work", home, mirror)).toBeNull(); // the name is free among Gemini plans
+  expect(setPlan(first, home, mirror, 5, "gemini")).toBeNull();
+  expect([readPlan(home), readPlan(home, "gemini")]).toEqual(["shared", first]);
+  expect(readMirror(mirror).periods).toEqual([]);
+  expect(usableProviderPlan("shared", "gemini", false, home)).toBe(first); // no shared login: the connected plan
+  expect(usableProviderPlan("shared", "gemini", true, home)).toBe("shared");
+  expect(drawsOnRation("claude", "shared", home)).toBe(true);
+  expect(drawsOnRation("claude", claude.id, home)).toBe(false);
+  expect(drawsOnRation("gemini", "shared", home)).toBe(false);
+  expect(removePlan(first, home, mirror)).toBeNull();
+  expect(readPlan(home, "gemini")).toBe("shared");
+  expect(await connect("a@b.c")).toBe(first); // connected before: the old id comes back
+});
+
+test("a device-code sign-in shows its code and is polled until done, refused or too late", async () => {
+  const home = tmp.dir("ct-device-");
+  let answer: { pending: true } | { account?: string } | { error: string } = { pending: true };
+  let cancelled = 0;
+  const flow = { start: async () => ({ url: "https://example.test/device", userCode: "ABCD-1234" }), status: async () => answer, cancel: () => { cancelled++; } };
+  const settle = async () => { for (let i = 0; "pending" in providerSigninState() && i < 100; i++) await Bun.sleep(10); return providerSigninState(); };
+  expect(await startProviderSignin("fake", flow, home, null, 10)).toEqual({ url: "https://example.test/device", userCode: "ABCD-1234", wait: true });
+  expect(providerSigninState()).toEqual({ pending: true });
+  expect(await finishProviderSignin("x", home, null)).toEqual({ error: "Sign-in expired. Log in again" }); // nothing to paste
+  answer = { account: "dev@example.test" };
+  const done = await settle() as { id: string };
+  expect(readPlans(home)).toEqual([{ id: done.id, name: "Plan", account: "dev@example.test", provider: "fake" }]);
+  answer = { error: "Sign-in refused" };
+  await startProviderSignin("fake", flow, home, null, 10);
+  expect(await settle()).toEqual({ error: "Sign-in refused" });
+  answer = { pending: true };
+  await startProviderSignin("fake", flow, home, null, 10, 40);
+  expect(await settle()).toEqual({ error: "Sign-in expired. Log in again" });
+  expect(cancelled).toBe(2);
 });
