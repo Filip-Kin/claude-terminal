@@ -1,5 +1,3 @@
 [
-  { "label": "2x usage", "until": "2027-01-04T00:00:00Z" },
-  { "text": "Free reset used", "until": "2026-12-28T07:00:00Z" },
-  { "text": "Ration 100% by Dec 27 14:00", "until": "2026-12-27T19:00:00Z" }
+  { "text": "2x usage", "until": "2027-01-04T00:00:00Z" }
 ]
