@@ -12,6 +12,7 @@
 // Configured via config.json -> externalPeers: [{ name, url, token }]. No-ops when the
 // list is absent or empty, so a vanilla install is unaffected.
 import { openDb } from "./db.ts";
+import { providerOfModel } from "./providers.ts";
 
 type Peer = { name?: string; url?: string; token?: string };
 
@@ -38,6 +39,13 @@ export async function sampleExternalPeers(configPath: string): Promise<void> {
      VALUES (?, ?, ?, ?, ?, ?)`,
   );
 
+  const getModels = db.prepare("SELECT user, mk, model, output FROM external_model_usage WHERE peer = ?");
+  const getHours = db.prepare("SELECT user, hour_utc, output FROM external_hourly WHERE peer = ?");
+  const addProviderHour = db.prepare(
+    `INSERT INTO external_provider_hourly (peer, user, provider, hour_utc, output) VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(peer, user, provider, hour_utc) DO UPDATE SET output = output + excluded.output`,
+  );
+
   const num = (v: any) => (typeof v === "number" && isFinite(v) ? Math.max(0, Math.trunc(v)) : 0);
   const MAX_MODEL_MONTH_OUTPUT = 1e11; // sanity ceiling for one model's output in one month
   const MAX_HOUR_OUTPUT = 1e9;   // ...and for one hour: output, and total incl. cache reads
@@ -60,6 +68,8 @@ export async function sampleExternalPeers(configPath: string): Promise<void> {
       const fetchedAt = new Date().toISOString().replace(/\.\d+Z$/, "+00:00");
 
       const tx = db.transaction(() => {
+        const before = getModels.all(peerName) as { user: string; mk: string; model: string; output: number }[];
+        const hoursBefore = new Map((getHours.all(peerName) as { user: string; hour_utc: string; output: number }[]).map((h) => [`${h.user}\t${h.hour_utc}`, h.output]));
         delCum.run(peerName);
         delHours.run(peerName);
         delMeta.run(peerName);
@@ -97,6 +107,19 @@ export async function sampleExternalPeers(configPath: string): Promise<void> {
             }
             insModels.run(peerName, user, String(mm.mk), String(mm.model), num(mm.output));
           }
+        }
+        // Non-Claude growth since the last pull goes to the newest hour that grew. A user with no
+        // earlier model rows records nothing: its totals are history, not this hour's output.
+        const old = new Map(before.map((r) => [`${r.user}\t${r.mk}\t${r.model}`, r.output]));
+        const known = new Set(before.map((r) => r.user));
+        const grewAt = new Map<string, string>();
+        for (const h of getHours.all(peerName) as { user: string; hour_utc: string; output: number }[])
+          if (h.output > (hoursBefore.get(`${h.user}\t${h.hour_utc}`) ?? 0) && h.hour_utc > (grewAt.get(h.user) ?? "")) grewAt.set(h.user, h.hour_utc);
+        for (const r of getModels.all(peerName) as { user: string; mk: string; model: string; output: number }[]) {
+          const provider = providerOfModel(r.model);
+          const grown = r.output - (old.get(`${r.user}\t${r.mk}\t${r.model}`) ?? 0);
+          if ((provider !== "gemini" && provider !== "openai") || !known.has(r.user) || grown <= 0) continue;
+          addProviderHour.run(peerName, r.user, provider, grewAt.get(r.user) ?? fetchedAt.slice(0, 13), grown);
         }
       });
       tx();

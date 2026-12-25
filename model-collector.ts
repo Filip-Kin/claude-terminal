@@ -17,7 +17,7 @@
 // must never disturb token collection.
 import { openSync, fstatSync, readSync, closeSync } from "node:fs";
 import { openDb } from "./db.ts";
-import { minuteKey, trackedUsers, userTranscripts, accountRouter, turnClock, type CollectorConfig } from "./transcripts.ts";
+import { minuteKey, trackedUsers, userTranscripts, providerTranscripts, accountRouter, turnClock, type CollectorConfig } from "./transcripts.ts";
 
 // IF NOT EXISTS so this ships on the next collector tick with no migration and no service
 // restart, the same way subscription_samples did.
@@ -70,17 +70,27 @@ export async function sampleModelUsage(configPath: string): Promise<void> {
          cache_read=cache_read+excluded.cache_read, total=total+excluded.total`,
     );
 
+    const upProvider = db.prepare(
+      `INSERT INTO provider_model_usage (user, provider, minute_utc, model, input, output, cache_creation, cache_read, total)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(user, provider, minute_utc, model) DO UPDATE SET
+         input=input+excluded.input, output=output+excluded.output,
+         cache_creation=cache_creation+excluded.cache_creation,
+         cache_read=cache_read+excluded.cache_read, total=total+excluded.total`,
+    );
+
     // Same per-account routing as collector.ts, so the weighted split sees the same rows.
     const routeOf = accountRouter(cfg, db as any);
     for (const user of trackedUsers(cfg)) {
       const offsets = new Map<string, number>();
       for (const r of getOffsets.all(user) as any[]) offsets.set(r.path, r.offset);
 
-      // key: row + tab + minute + tab + model, so a model id containing a space cannot split wrong
+      // key: row, provider, minute and model, tab separated, so a model id containing a space cannot split wrong
       const delta = new Map<string, Bucket>();
       const offsetUpdates = new Map<string, number>();
 
-      for (const f of userTranscripts(cfg, user)) {
+      const providerFiles = providerTranscripts(cfg, user); // file -> provider
+      for (const f of [...userTranscripts(cfg, user), ...providerFiles.keys()]) {
         let fd: number;
         try {
           fd = openSync(f, "r");
@@ -111,7 +121,8 @@ export async function sampleModelUsage(configPath: string): Promise<void> {
             const usage = rec.message?.usage;
             if (!usage || typeof usage !== "object") continue;
             const model = String(rec.message?.model || "unknown");
-            const key = routeOf(user, f, rec.timestamp || "", at) + "\t" + minuteKey(rec.timestamp || "") + "\t" + model;
+            const provider = providerFiles.get(f) ?? "claude";
+            const key = [routeOf(user, f, rec.timestamp || "", at, provider), provider, minuteKey(rec.timestamp || ""), model].join("\t");
             const b = delta.get(key) || zero();
             let lineTotal = 0;
             for (const [name, src] of Object.entries(TOKEN_KEYS)) {
@@ -131,9 +142,10 @@ export async function sampleModelUsage(configPath: string): Promise<void> {
 
       const tx = db.transaction(() => {
         for (const [key, b] of delta) {
-          const t1 = key.indexOf("\t"), t2 = key.indexOf("\t", t1 + 1);
-          const row = key.slice(0, t1), mk = key.slice(t1 + 1, t2), model = key.slice(t2 + 1);
-          if (b.total) upBucket.run(row, mk, model, b.input, b.output, b.cache_creation, b.cache_read, b.total);
+          const [row, provider, mk, ...rest] = key.split("\t"), model = rest.join("\t");
+          if (!b.total) continue;
+          if (provider === "claude") upBucket.run(row, mk, model, b.input, b.output, b.cache_creation, b.cache_read, b.total);
+          else upProvider.run(row, provider, mk, model, b.input, b.output, b.cache_creation, b.cache_read, b.total);
         }
         for (const [p, off] of offsetUpdates) setOffset.run(user, p, off);
       });

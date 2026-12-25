@@ -6,7 +6,8 @@
 // (stonkbot and sleeper both sit inside filip's ~/.claude/projects). Their transcripts must be
 // counted as those users, not as the owner, so the owner's walk excludes them.
 import { readdirSync, statSync, readFileSync, readSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import type { Provider } from "./providers.ts";
 
 export interface CollectorConfig {
   owner: string;
@@ -24,6 +25,7 @@ export interface CollectorConfig {
   guestsFile?: string;
   guestProjectsDir?: string;
   guestsExclude?: string[];
+  stateDir?: string; // the owner's Claude config dir when not dirname(dataDir)
 }
 
 function userDirMap(cfg: CollectorConfig): Record<string, string[]> {
@@ -126,6 +128,24 @@ export function userTranscripts(cfg: CollectorConfig, user: string): string[] {
   return files;
 }
 
+// Chats on a plug-in model provider write the same JSONL under their config dir:
+// <config>/claude-terminal-plugins/<plugin>/transcripts/<project>/<session>.jsonl (plugins.ts
+// providerTranscriptRoots). Read from disk, because the collector loads no plug-ins. The folder name
+// is the provider of every record in the file, whatever its model id. Map: file -> provider.
+export function providerTranscripts(cfg: CollectorConfig, user: string): Map<string, Provider> {
+  const configDirs = user === cfg.owner
+    ? [cfg.stateDir || dirname(cfg.dataDir)]
+    : projDirs(cfg, user).filter((d) => basename(d) === "projects").map((d) => dirname(d));
+  const files = new Map<string, Provider>();
+  for (const dir of new Set(configDirs)) {
+    const root = join(dir, "claude-terminal-plugins");
+    let ids: string[] = [];
+    try { ids = readdirSync(root).sort(); } catch { continue; }
+    for (const id of ids) for (const f of walkJsonl(join(root, id, "transcripts")).sort()) files.set(f, id);
+  }
+  return files;
+}
+
 // #region box login -> billed or not
 // Filip signed the box CLI in to his work account on 2026-10-08. Everything under dataDir (his own
 // chats and tabs, the stonkbot classifier, the Sleeper review sessions) then ran on that plan, not
@@ -192,37 +212,54 @@ export function turnClock(fd: number, start: number): { at: (rec: any) => number
 }
 // #endregion
 
+// A plan record's provider (plan records gain `provider`, absent = "claude"); undefined for an id the
+// mirror cannot place, which is then treated as the record's own plan (never billed).
+function providerOfPlan(m: Mirror, id: string): string | undefined {
+  const p = m.plans.find((x) => x.id === id) as { provider?: string } | undefined;
+  if (p) return p.provider ?? "claude";
+  return (m.retired.find((x) => x.id === id) as { provider?: string } | undefined)?.provider;
+}
+// The connected plan a record ran on, or "shared". A selection of another provider's plan does not
+// apply to the record.
+function connectedPlan(m: Mirror, file: string, t: number, provider: Provider): string {
+  const id = planOfRecord(m, sessionOfFile(file), t);
+  if (id === "shared") return "shared";
+  const of = providerOfPlan(m, id);
+  return of === undefined || of === provider ? id : "shared";
+}
+
 // user -> the row a record belongs to. Before the first recorded period everything is billed. `at`
 // is the time to judge by (the record's turn start, see turn clock); it defaults to the record's own.
-export function accountRouter(cfg: CollectorConfig, db: Db, planDir = HOST_PLAN_DIR): (user: string, file: string, iso: string, at?: number) => string {
+// The box login is a Claude account, so it routes Claude records only.
+export function accountRouter(cfg: CollectorConfig, db: Db, planDir = HOST_PLAN_DIR): (user: string, file: string, iso: string, at?: number, provider?: Provider) => string {
   const base = boxRouter(cfg, db);
   // A record that ran on a connected plan (plan.ts mirror on the host: per chat, else the person's
   // selection at the time) is another plan's tokens, so it lands on the unbilled "<user>_work" row
   // and leaves the shared sums.
   const cache = new Map<string, Mirror>();
-  return (user, file, iso, at) => {
-    const r = base(user, file, iso, at);
+  return (user, file, iso, at, provider = "claude") => {
+    const r = provider === "claude" ? base(user, file, iso, at) : user;
     if (isWorkUser(r)) return r;
     let m = cache.get(user);
     if (!m) { m = hostMirror(user, planDir); cache.set(user, m); }
     let t = at ?? Date.parse(iso);
     if (!isFinite(t)) t = Date.now();
-    return planOfRecord(m, sessionOfFile(file), t) !== "shared" ? r + WORK_SUFFIX : r;
+    return connectedPlan(m, file, t, provider) !== "shared" ? r + WORK_SUFFIX : r;
   };
 }
 
 // The plan id a record's tokens ran on: "shared", a connected plan's id, or "box" (the box CLI login
 // on an unbilled account, which has no plan id). Same judging time as accountRouter.
-export function planRouter(cfg: CollectorConfig, db: Db, planDir = HOST_PLAN_DIR): (user: string, file: string, iso: string, at?: number) => string {
+export function planRouter(cfg: CollectorConfig, db: Db, planDir = HOST_PLAN_DIR): (user: string, file: string, iso: string, at?: number, provider?: Provider) => string {
   const route = accountRouter(cfg, db, planDir);
   const cache = new Map<string, Mirror>();
-  return (user, file, iso, at) => {
-    if (!isWorkUser(route(user, file, iso, at))) return "shared";
+  return (user, file, iso, at, provider = "claude") => {
+    if (!isWorkUser(route(user, file, iso, at, provider))) return "shared";
     let m = cache.get(user);
     if (!m) { m = hostMirror(user, planDir); cache.set(user, m); }
     let t = at ?? Date.parse(iso);
     if (!isFinite(t)) t = Date.now();
-    const p = planOfRecord(m, sessionOfFile(file), t);
+    const p = connectedPlan(m, file, t, provider);
     return p !== "shared" ? p : "box";
   };
 }

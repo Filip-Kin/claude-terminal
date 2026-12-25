@@ -71,7 +71,7 @@ Minimal `config.json`:
 | `db` | path to the SQLite file (keep it off any synced/backed-up-as-text tree) |
 | `port` | server listen port (default 7682) |
 | `usagePage` | serve the dashboard (default true) |
-| `subscriptionUsd` | monthly cost to split across users; `0`/omit disables the split feature |
+| `subscriptionUsd` | monthly cost to split across users; `0`/omit disables the split feature. A number, or `{ "default": 100, "2026-09": 200 }` by month (= Claude), Other providers' schedules sit beside the month keys (`"gemini": { "default": 0 }`), or everything is nested per provider (`"claude"`, `"gemini"`, `"openai"`, `"codex"`). Any other key or shape stops the server at start with one error line. Each pot is split over that provider's shared-plan weighted tokens of local users; own plans and external peers are never billed |
 | `collectSeconds` | collector cadence hint (drive it from your timer) |
 | `extraUsers` | `{ name: [transcriptDir, ...] }` — extra tracked "users" (bots, agents) |
 | `guestsFile` / `guestProjectsDir` | guest registry TSV (username in column 1, read live each run) and transcript dir with `{user}` for the name; every listed guest is tracked with no config edit |

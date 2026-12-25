@@ -23,6 +23,39 @@ CREATE TABLE IF NOT EXISTS hourly_plan (
   output   INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (user, plan, hour_utc)
 );
+-- Usage read from plug-in provider transcripts. hourly, hourly_plan, cumulative, meta and model_usage
+-- hold Claude transcripts only, so their readers need no filter. provider is the plug-in's id (the
+-- transcript folder), never derived from the model id. user is the row ("<user>_work" for a connected
+-- plan); plan is "shared" or the connected plan's id.
+CREATE TABLE IF NOT EXISTS provider_hourly (
+  user     TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  plan     TEXT NOT NULL,
+  hour_utc TEXT NOT NULL,
+  total    INTEGER NOT NULL DEFAULT 0,
+  output   INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user, provider, plan, hour_utc)
+);
+CREATE TABLE IF NOT EXISTS provider_model_usage (
+  user           TEXT NOT NULL,
+  provider       TEXT NOT NULL,
+  minute_utc     TEXT NOT NULL,
+  model          TEXT NOT NULL,
+  input          INTEGER NOT NULL DEFAULT 0,
+  output         INTEGER NOT NULL DEFAULT 0,
+  cache_creation INTEGER NOT NULL DEFAULT 0,
+  cache_read     INTEGER NOT NULL DEFAULT 0,
+  total          INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user, provider, minute_utc, model)
+);
+-- One row per provider transcript with usage: session counts and last activity per row.
+CREATE TABLE IF NOT EXISTS provider_sessions (
+  user          TEXT NOT NULL,
+  provider      TEXT NOT NULL,
+  path          TEXT NOT NULL,
+  last_activity TEXT,
+  PRIMARY KEY (user, provider, path)
+);
 CREATE TABLE IF NOT EXISTS cumulative (
   user           TEXT PRIMARY KEY,
   input          INTEGER NOT NULL DEFAULT 0,
@@ -83,6 +116,16 @@ CREATE TABLE IF NOT EXISTS external_meta (
   last_activity TEXT,
   fetched_at    TEXT,
   PRIMARY KEY (peer, user)
+);
+-- A peer's non-Claude output per hour, from the growth of its monthly model totals between two pulls
+-- (its export has no per-model hours). Starts with the first pull that has a previous one.
+CREATE TABLE IF NOT EXISTS external_provider_hourly (
+  peer     TEXT NOT NULL,
+  user     TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  hour_utc TEXT NOT NULL,
+  output   INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (peer, user, provider, hour_utc)
 );
 CREATE TABLE IF NOT EXISTS external_model_usage (
   peer   TEXT NOT NULL,

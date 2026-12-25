@@ -11,7 +11,7 @@
 import { openSync, fstatSync, readSync, closeSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { openDb } from "./db.ts";
-import { hourKey, trackedUsers as listUsers, userTranscripts, recordLogin, accountRouter, planRouter, turnClock } from "./transcripts.ts";
+import { hourKey, trackedUsers as listUsers, userTranscripts, providerTranscripts, recordLogin, accountRouter, planRouter, turnClock } from "./transcripts.ts";
 import { backfillHourlyPlan, BACKFILL_MARKER } from "./plan-backfill.ts";
 import { sampleModelUsage } from "./model-collector.ts";
 import { sampleCloudCost } from "./cost-collector.ts";
@@ -66,6 +66,15 @@ const setMeta = db.prepare(
      last_activity=COALESCE(excluded.last_activity, meta.last_activity)`,
 );
 
+const upProviderHour = db.prepare(
+  `INSERT INTO provider_hourly (user, provider, plan, hour_utc, total, output) VALUES (?, ?, ?, ?, ?, ?)
+   ON CONFLICT(user, provider, plan, hour_utc) DO UPDATE SET total = total + excluded.total, output = output + excluded.output`,
+);
+const upProviderSession = db.prepare(
+  `INSERT INTO provider_sessions (user, provider, path, last_activity) VALUES (?, ?, ?, ?)
+   ON CONFLICT(user, provider, path) DO UPDATE SET last_activity = excluded.last_activity`,
+);
+
 // Per row (the user, or "<user>_work" for tokens run on an unbilled box login): token deltas,
 // hour buckets and models. Offsets stay per user and per file, so routing never re-reads a byte.
 type Acc = { cum: { input: number; output: number; cache_creation: number; cache_read: number; total: number }; hours: Map<string, { total: number; output: number }>; models: Set<string>; changed: boolean };
@@ -92,7 +101,10 @@ function collectUser(user: string): void {
   // removed. See transcripts.ts.
   const files = userTranscripts(cfg, user);
   const sessions = files.length;
-  for (const f of files) {
+  const providerFiles = providerTranscripts(cfg, user); // file -> provider
+  const providerHours = new Map<string, { total: number; output: number }>(); // row \t provider \t plan \t hour
+  const providerSessions = new Set<string>(); // row \t provider \t path
+  for (const f of [...files, ...providerFiles.keys()]) {
     let size: number;
     let fd: number;
     try {
@@ -125,6 +137,23 @@ function collectUser(user: string): void {
         const at = clock.at(rec); // every record, so prompts move the turn start
         const usage = rec.message?.usage;
         if (!usage || typeof usage !== "object") continue;
+        const provider = providerFiles.get(f);
+        if (provider !== undefined) {
+          let tot = 0, out = 0;
+          for (const [name, src] of Object.entries(TOKEN_KEYS)) {
+            const v = usage[src];
+            if (typeof v !== "number") continue;
+            tot += v; if (name === "output") out += v;
+          }
+          if (!tot) continue;
+          const row = routeOf(user, f, rec.timestamp || "", at, provider);
+          const k = [row, provider, planOf(user, f, rec.timestamp || "", at, provider), hourKey(rec.timestamp || "")].join("\t");
+          const h = providerHours.get(k) || { total: 0, output: 0 };
+          h.total += tot; h.output += out;
+          providerHours.set(k, h);
+          providerSessions.add([row, provider, f].join("\t"));
+          continue;
+        }
         const acc = accFor(accs, routeOf(user, f, rec.timestamp || "", at));
         const hk = hourKey(rec.timestamp || "");
         const b = acc.hours.get(hk) || { total: 0, output: 0 };
@@ -169,6 +198,8 @@ function collectUser(user: string): void {
       if (key === user || a.changed) setMeta.run(key, n, JSON.stringify([...a.models].sort()), a.changed ? nowIso : null);
     }
     for (const [k, b] of planHours) { const [plan, hk] = k.split("\t"); if (b.total || b.output) upPlanHour.run(user, plan, hk, b.total, b.output); }
+    for (const [k, b] of providerHours) { const [row, provider, plan, hk] = k.split("\t"); upProviderHour.run(row, provider, plan, hk, b.total, b.output); }
+    for (const k of providerSessions) { const [row, provider, path] = k.split("\t"); upProviderSession.run(row, provider, path, nowIso); }
     for (const [p, off] of offsetUpdates) setOffset.run(user, p, off);
   });
   tx();
