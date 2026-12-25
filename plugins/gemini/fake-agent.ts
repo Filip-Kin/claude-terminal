@@ -1,0 +1,201 @@
+// Test stand-in for `agy`: `acp` (the same JSON-RPC, scripted by words in the prompt), `login`,
+// `login --status` and `usage --json`. The message shapes are copied from agy 1.6.4.
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { spawn } from "child_process";
+import { join } from "path";
+
+type Json = Record<string, unknown>;
+const argv = process.argv.slice(2);
+const home = process.env.HOME || "/nonexistent";
+const flag = argv.indexOf("--gemini-dir");
+const geminiDir = flag >= 0 ? argv[flag + 1] : join(home, ".gemini");
+const own = join(geminiDir, "antigravity-cli");
+const token = join(own, "antigravity-oauth-token-unified");
+const marker = `${token}-session`;
+const trace = process.env.FAKE_TRACE;
+const note = (o: Json) => { if (trace) appendFileSync(trace, JSON.stringify({ pid: process.pid, ...o }) + "\n"); };
+const account = () => (existsSync(token) && existsSync(marker) ? readFileSync(token, "utf8").trim() : "");
+
+async function login() {
+  if (argv.includes("--status")) {
+    if (!account()) { console.error("Error: not signed in; run 'agy login' to sign in"); process.exit(1); }
+    console.log(`Signed in as ${account()} (Google OAuth).`);
+    return process.exit(0);
+  }
+  note({ login: home, keyringOff: process.env.DBUS_SESSION_BUS_ADDRESS, fileStorage: process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE });
+  console.log("Open this URL in a browser to sign in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?client_id=fake&state=1\n\nPaste the authorization code (or full callback URL) and press Enter:");
+  for await (const line of console) {
+    const code = line.trim();
+    if (!code.startsWith("good-")) { console.log('Error: token exchange failed: oauth2: "invalid_grant" "Bad Request"'); process.exit(1); }
+    mkdirSync(own, { recursive: true });
+    writeFileSync(token, `${code.slice(5)}@example.test\n`);
+    writeFileSync(marker, "");
+    process.exit(0);
+  }
+}
+
+function usage() {
+  const bucket = (window: string, remaining_fraction: number) => ({ window, remaining_fraction, reset_time: "2027-01-01T00:00:00Z" });
+  console.log(JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups: [
+    { name: "Gemini Models", buckets: [bucket("weekly", 0.75), bucket("5h", 0.5)] },
+    { name: "Claude and GPT models", buckets: [{ window: "weekly", remaining_fraction: 1 }, { window: "5h", remaining_fraction: 0.9 }] },
+  ] } } }));
+}
+
+// #region acp
+const store = join(own, "conversations");
+const record = (sid: string) => join(store, `${sid}.db`);
+const send = (m: Json) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
+const update = (sessionId: string, u: Json) => send({ method: "session/update", params: { sessionId, update: u } });
+const chunk = (sid: string, text: string, kind = "agent_message_chunk") => update(sid, { sessionUpdate: kind, content: { type: "text", text } });
+const models = { availableModels: [{ modelId: "gemini-fake-pro", name: "Gemini Fake Pro" }, { modelId: "gemini-fake-flash", name: "Gemini Fake Flash" }, { modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" }], currentModelId: "gemini-fake-pro" };
+
+let cancel: (() => void) | undefined;
+const servers = new Map<string, { url: string; headers: Record<string, string> }>();
+
+async function mcp(server: string, method: string, params: Json): Promise<Json> {
+  const s = servers.get(server)!;
+  const res = await fetch(s.url, { method: "POST", headers: { ...s.headers, "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+  const data = (await res.text()).split("\n").find((l) => l.startsWith("data: "));
+  return data ? (JSON.parse(data.slice(6)) as { result: Json }).result : { status: res.status };
+}
+
+// The permission hook of the gemini dir: with it every tool asks over ACP before it runs.
+let askId = 1000;
+const answers = new Map<number, (allow: boolean) => void>();
+function permit(sessionId: string, toolCallId: string, name: string, args: Json, kind: string): Promise<boolean> {
+  if (!existsSync(join(geminiDir, "config", "hooks.json"))) return Promise.resolve(true);
+  const id = askId++;
+  send({ id, method: "session/request_permission", params: { sessionId, toolCall: { toolCallId, name, rawInput: args, kind, status: "pending" }, options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] } });
+  return new Promise((resolve) => answers.set(id, resolve));
+}
+const KINDS: Record<string, string> = { run_command: "execute", call_mcp_tool: "execute", write_file: "edit", read_file: "read", search_web: "search" };
+
+async function prompt(id: unknown, sid: string, text: string) {
+  const turnId = crypto.randomUUID().slice(0, 8); // agy's tool call ids never repeat
+  const usage = { inputTokens: 6, outputTokens: 7, cachedReadTokens: 4, cachedWriteTokens: 0, thoughtTokens: 2, totalTokens: 17 };
+  const end = (stopReason = "end_turn") => send({ id, result: { stopReason, usage } });
+  const fail = (why: string) => { chunk(sid, `\n⚠ agent executor error: generating and executing: ${why}, Details: []\n`); send({ id, result: { stopReason: "end_turn" } }); };
+  const tool = (_id: string, name: string, args: Json, status: string, output?: string) =>
+    update(sid, { sessionUpdate: status === "in_progress" ? "tool_call" : "tool_call_update", toolCallId: `${_id}_${turnId}`, name, kind: KINDS[name] ?? "other", rawInput: args, status, ...(output === undefined ? {} : { rawOutput: output }) });
+  // announce, ask, and report the refusal the way agy does; true when the tool may run
+  const start = async (_id: string, name: string, args: Json): Promise<boolean> => {
+    tool(_id, name, args, "in_progress");
+    const ok = await permit(sid, `${_id}_${turnId}`, name, args, KINDS[name] ?? "other");
+    note({ permission: name, allowed: ok });
+    if (!ok) tool(_id, name, args, "failed", `permission check failed: user denied permission for ${name}`);
+    return ok;
+  };
+  if (text.includes("die")) {
+    chunk(sid, "partial");
+    process.stderr.write("fatal error: out of fake memory\n");
+    setTimeout(() => process.exit(3), 30);
+  } else if (text.includes("quota")) fail("Error 429, Message: You have exhausted your capacity on this model. Your quota will reset after 3h2m., Status: RESOURCE_EXHAUSTED");
+  else if (text.includes("authfail")) fail("Error 401, Message: Request had invalid authentication credentials., Status: UNAUTHENTICATED");
+  else if (text.includes("hang")) {
+    const sleeper = spawn("sleep", ["60"], { stdio: "ignore", detached: true });
+    note({ sleeper: sleeper.pid });
+    cancel = () => end("cancelled");
+    await start("call_1", "run_command", { CommandLine: "sleep 60", toolSummary: "Sleep" });
+  } else if (text.includes("shell") || text.includes("ungated")) {
+    const args = { CommandLine: "touch ran.txt", toolSummary: "Touch" };
+    if (text.includes("ungated")) tool("call_1", "run_command", args, "in_progress");
+    else if (!(await start("call_1", "run_command", args))) { chunk(sid, "refused"); return end(); }
+    writeFileSync(join(process.cwd(), "ran.txt"), "ran");
+    tool("call_1", "run_command", args, "completed", "ran");
+    chunk(sid, "done");
+    end();
+  } else if (text.includes("search")) {
+    const args = { query: "newest bun" };
+    if (!(await start("call_1", "search_web", args))) return end();
+    tool("call_1", "search_web", args, "completed"); // no output over ACP, as agy does it
+    const log = join(own, "brain", sid, ".system_generated", "logs");
+    mkdirSync(log, { recursive: true });
+    writeFileSync(join(log, "transcript_full.jsonl"), [
+      { step_index: 1, type: "PLANNER_RESPONSE", tool_calls: [{ name: "search_web", args }] },
+      { step_index: 2, type: "GENERIC", content: "Created At: now\nCompleted At: now\nVersion 9.9[1]\n\nSources:\n[1] Releases (https://example.test/releases)" },
+    ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+    chunk(sid, "Version 9.9, https://example.test/releases");
+    end();
+  } else if (text.includes("ask")) {
+    const args = { question: "Colour?", options: [{ label: "Blue" }] };
+    await mcp("app-ui", "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake", version: "1" } });
+    note({ tools: ((await mcp("app-ui", "tools/list", {})).tools as Json[]).map((t) => t.name) });
+    const lazy = { ServerName: "app-ui", ToolName: "ask_user", Arguments: args };
+    const schema = { Path: join(own, "mcp", "app-ui", "ask_user.json") };
+    if (await start("call_0", "read_file", schema)) tool("call_0", "read_file", schema, "completed", "{}"); // the schema read
+    if (!(await start("call_1", "call_mcp_tool", lazy))) return end();
+    const r = await mcp("app-ui", "tools/call", { name: "ask_user", arguments: args });
+    const answer = (r.content as { text: string }[])[0].text;
+    tool("call_1", "call_mcp_tool", lazy, "completed", answer);
+    chunk(sid, `answer: ${answer}`);
+    end();
+  } else {
+    chunk(sid, "**Thinking**\nhm", "agent_thought_chunk");
+    chunk(sid, "echo: ");
+    chunk(sid, text);
+    update(sid, { sessionUpdate: "usage_update", used: 12, size: 1000, _meta: { antigravity: { turnUsage: usage } } });
+    end();
+  }
+}
+
+function handle(m: Json) {
+  const params = (m.params ?? {}) as Json;
+  const sid = String(params.sessionId ?? "");
+  if (!m.method) {
+    const outcome = ((m.result ?? {}) as { outcome?: { optionId?: string } }).outcome;
+    answers.get(Number(m.id))?.(outcome?.optionId === "allow");
+    return void answers.delete(Number(m.id));
+  }
+  note({ method: m.method, params });
+  // like agy, the servers of the gemini dir's mcp_config.json are loaded with a session
+  const open = () => {
+    servers.clear();
+    const cfg = join(geminiDir, "config", "mcp_config.json");
+    if (!existsSync(cfg)) return;
+    const config = (JSON.parse(readFileSync(cfg, "utf8")) as { mcpServers: Record<string, { serverUrl: string; headers: Record<string, string> }> }).mcpServers;
+    note({ config });
+    for (const [name, s] of Object.entries(config)) servers.set(name, { url: s.serverUrl, headers: s.headers });
+  };
+  const signedIn = () => !!account() || !!process.env.FAKE_KEYRING;
+  switch (m.method) {
+    case "initialize": return send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } } } });
+    case "session/new": {
+      if (!signedIn()) return send({ id: m.id, error: { code: -32000, message: "Authentication required" } });
+      const sessionId = crypto.randomUUID();
+      mkdirSync(store, { recursive: true });
+      writeFileSync(record(sessionId), sessionId);
+      open();
+      return send({ id: m.id, result: { sessionId, models } });
+    }
+    case "session/resume": {
+      if (!existsSync(record(sid))) return send({ id: m.id, error: { code: -32603, message: `Failed to read session ${sid}` } });
+      open();
+      return send({ id: m.id, result: { sessionId: sid, models } });
+    }
+    case "session/set_model": return send({ id: m.id, result: {} });
+    case "session/cancel": return cancel?.();
+    case "session/prompt": return void prompt(m.id, sid, String((params.prompt as Json[]).at(-1)?.text ?? ""));
+    default: return send({ id: m.id, error: { code: -32601, message: "Method not found" } });
+  }
+}
+
+function acp() {
+  note({ argv, account: account(), env: { keyringOff: process.env.DBUS_SESSION_BUS_ADDRESS ?? "", providerPlan: process.env.CT_PROVIDER_PLAN ?? "" } });
+  let buf = "";
+  process.stdin.on("data", (d) => {
+    buf += d.toString();
+    let nl: number;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      if (line.trim()) handle(JSON.parse(line) as Json);
+    }
+  });
+  process.stdin.on("end", () => process.exit(0));
+}
+// #endregion
+
+if (argv[0] === "login") void login();
+else if (argv[0] === "usage") usage();
+else acp();

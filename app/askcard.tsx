@@ -12,6 +12,8 @@ export type AskItem = {
   multiSelect?: boolean;
   allowText?: boolean;
   answered?: string;
+  code?: string; // the command or target a tool approval is about
+  approval?: boolean; // answered by its buttons only, never by the composer
 };
 
 export function AskCard({ it, onAnswer }: { it: AskItem; onAnswer: (askId: string, answer: string) => void }) {
@@ -36,6 +38,7 @@ export function AskCard({ it, onAnswer }: { it: AskItem; onAnswer: (askId: strin
   return (
     <div className="ask-card">
       <div className="ask-q">{it.question}</div>
+      {it.code && <pre className="ask-code">{it.code}</pre>}
       {it.options.length > 0 && (
         <div className="ask-opts">
           {it.options.map((o, k) => (

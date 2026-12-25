@@ -121,19 +121,93 @@ ctx.hooks.preToolUse("^mcp__google__gmail_send$", async (ev, call) => {
 
 ## Providers
 
-`ctx.provider({ id, label, models, owns, query })`. `query({ prompt, options })` returns an async
-iterable of Agent SDK messages plus `close()` (and optional `interrupt()`, `setModel()`):
+`ctx.provider({ id, label, models, owns, query, plans? })`: another model family. Example:
+`plugins/gemini` (see [gemini.md](gemini.md)). `id` cannot be `claude`, and it must equal the plug-in's
+folder id: the usage collector keys the provider's pot by that folder name.
+
+| Member | What it does |
+|---|---|
+| `models(home?)` | `[{id, label}]` that plan can use; `[]` when not signed in. Ids must not start with `claude-` (usage pages read that as Claude). No page waits on it: the core keeps the last answer and the client asks again. Time out the CLI yourself and log why |
+| `owns(model)` | true for every id this provider runs |
+| `query({ prompt, options })` | one chat, as below |
+| `plans` | optional; absent means one login and no plan selector |
+| `rewind` | optional; the history can be cut at a message (`options.resumeSessionAt`, `forkSession`). Without it Edit and Delete are hidden and refused |
+
+`query` returns an async iterable of Agent SDK messages plus `close()` (and optional `interrupt()`,
+`setModel()`):
 
 - `system` / `init` with `session_id` first
 - text as `stream_event` deltas (`message_start`, `content_block_start`, `content_block_delta`,
   `content_block_stop`); the chat renders text from these, not from the `assistant` message
 - `assistant` messages carry `tool_use` blocks; `user` messages carry `tool_result` blocks
-- `result` ends each turn
+- `result` ends each turn; optional `context: {used, max}` when `usage` sums several model calls
+- an error is an `assistant` message with `model: "<synthetic>"` and one line of text. A dead login
+  adds `error: "authentication_failed"`: a chat on a connected plan then shows the sign-in card
+
+`options`: `cwd`, `model`, `resume`, `sessionId`, `systemPrompt` (append it natively), `mcpServers`
+(stdio and http only: the app's own tools arrive as loopback http servers `app-ui` and `plugin-<id>`
+with a bearer header, from `mcp-bridge.ts`; a question can wait for hours, so raise the CLI's tool
+timeout), `env` (includes `plans.env(planHome)`), `transcriptDir`, `planHome`.
 
 Write the transcript to `options.transcriptDir/<project>/<session id>.jsonl` in Claude Code's JSONL
-format (`type: user|assistant`, `message`, `sessionId`, `cwd`, `timestamp`, `uuid`). The chat list,
-reopening, search and delete read it there; the usage collectors do not. A saved chat keeps its
-provider: picking a model from another provider answers "Model from another provider: new chat needed".
+format (`type: user|assistant`, `message`, `sessionId`, `cwd`, `timestamp`, `uuid`). Put the model id
+in `message.model` and the turn's counts in `message.usage` (`input_tokens` without cached,
+`output_tokens`, `cache_read_input_tokens`). The chat list, reopening, search and delete read it
+there; the usage collectors do not. A saved chat keeps its provider: picking a model from another
+provider answers "Model from another provider: new chat needed".
+
+### Permissions
+
+A provider chat never runs tools unasked. Before every tool, subagents' tools included, call
+`options.approve({id, name, input, kind})` and run it only on `{allow: true}`; a missing answer is a
+refusal. After an allowed tool finished, call `options.done(call, result)`. `name` and `input` are as
+Claude Code names them (`Bash` `{command}`, `Write` `{file_path}`, `mcp__<server>__<tool>`), `kind` is
+the ACP tool kind.
+
+The core runs the plug-in `preToolUse` hooks first (a deny, a throwing `failClosed` hook or an input
+rewrite refuses), then allows `read`, `search`, `fetch`, `think` and the app's ask_user and
+show_widget. Everything else, every other MCP tool included, waits on an Allow / Deny card; an
+interrupt, a closed chat or 10 minutes without an answer (`CT_APPROVAL_TIMEOUT_MS`) is Deny.
+
+### Plans
+
+The core owns the plan records (`plans.json`, field `provider`), their names, the selection
+(`$HOME/plan-<provider>`), each chat's choice and the sign-in steps in Settings. A plan "home" is a
+directory the core makes per connected plan; `null` is the shared plan, the provider's default login
+on this box.
+
+| `plans` member | Contract |
+|---|---|
+| `signedIn(home)` | sync; is there a login. False for `null` hides "Shared" |
+| `signin.start(home)` | `{url, userCode?}` or `{error}`. Settings shows the link and, if given, the code to type there |
+| `signin.finish(code)` | paste-back sign-in: the person pastes a code; `{account?}` or `{error}`. The same account signing in again keeps its plan id |
+| `signin.status()` | instead of `finish`, for a device code: the core polls every 2 s; `{pending: true}`, then `{account?}` or `{error}`; it gives up after 10 minutes |
+| `signin.cancel()` | end a started sign-in |
+| `env(home)` | env added to a chat on that plan |
+| `problem()` | one short line when the shared login cannot be used, here or by guests; else null. Log the reason |
+| `limitGroup(model)` | for a provider with several limits: the group a model draws on |
+| `limits(home, model)` | `{fiveHour?, sevenDay?}`, each `{utilization (percent), resetsAt (ISO or null)}`; omit a window the provider lacks |
+
+The shared plan of a provider whose `limits` report `sevenDay` is rationed like Claude's weekly track
+(`provider-ration.ts`): 0% at the window start to 100% at reset minus 12 h in 6 h blocks, plus the
+extra points. The owner's server samples it every 5 minutes into `ration/provider-<id>.json`, which
+guests read; `/send` on the shared plan answers 429 while it is spent. Own plans and providers
+without a weekly window have no ration.
+
+### Codex as a plug-in
+
+| Contract | Codex (names from the runner in brandmcd's fork) |
+|---|---|
+| `signin.start/status` | `codex login --device-auth` with `CODEX_HOME=<home>`; it prints a link and a code to type there, so `start` returns `{url, userCode}`, and `status` answers `{pending: true}` until the CLI exits, then `{account}` or `{error}` |
+| plan home | `CODEX_HOME` (`auth.json` inside, mode 0600) |
+| `signedIn` | `<home or ~/.codex>/auth.json` exists |
+| `env(home)` | `{ CODEX_HOME: home }` |
+| `models` | app-server model list |
+| `query` | `codex app-server` over stdio; `turn/interrupt` for `interrupt()`; `mcp_servers` config for `options.mcpServers` |
+| `limits` | app-server `account/rateLimits/read`: `primary` / `secondary` by `windowDurationMins` 300 = `fiveHour`, 10080 = `sevenDay` |
+| usage per turn | app-server `thread/tokenUsage/updated`: difference of `total` across the turn into `message.usage` |
+| auth failed | `error: "authentication_failed"` on the synthetic error message |
+| permissions | app-server approval requests go to `options.approve`; run it with a policy that asks for every command and patch |
 
 ## Collectors
 

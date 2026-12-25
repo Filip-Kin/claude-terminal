@@ -75,18 +75,59 @@ export type ProviderQueryArgs = {
     cwd: string; model?: string; resume?: string; sessionId?: string;
     systemPrompt: string; // the app's chat instructions and plug-in lines (the claude_code preset is Claude's own)
     mcpServers: Record<string, McpServerConfig>; // stdio/http servers; in-process (type "sdk") ones need the SDK
-    env: Record<string, string | undefined>;
+    env: Record<string, string | undefined>; // includes plans.env(planHome)
     transcriptDir: string;
+    planHome?: string | null; // the chat's plan: a connected plan's home, or null for the shared login
+    resumeSessionAt?: string; forkSession?: boolean; // an edit and rerun, for a provider with `rewind`
+    // The permission gate. A provider asks approve() before every tool runs and runs it only on allow;
+    // it calls done() after an allowed tool finished. Missing or failed answers count as a refusal.
+    approve: (call: GateCall) => Promise<{ allow: boolean; reason?: string }>;
+    done: (call: GateCall, result: string) => Promise<void>;
   };
 };
+// name and input as Claude Code names them ("Bash", "Write", "mcp__server__tool"); kind is the ACP
+// tool kind: read, search, fetch, think, execute, edit, delete, move or other.
+export type GateCall = { id: string; name: string; input: Record<string, unknown>; kind: string };
 export type ProviderQuery = AsyncIterable<unknown> & { close: () => void; interrupt?: () => Promise<void>; setModel?: (model: string) => Promise<void> };
 export type ProviderModel = { id: string; label: string };
+// Plans. The core owns the plan records, their names, the selection and each chat's choice; the
+// provider only knows how to sign an account in to a directory and how to use one. A "home" is that
+// directory (the core makes one per connected plan); null is the shared plan, the provider's default
+// login on this box.
+export type LimitWindow = { utilization: number | null; resetsAt: string | null }; // utilization in percent, resetsAt ISO
+export type ProviderLimits = { fiveHour?: LimitWindow | null; sevenDay?: LimitWindow | null }; // omit a window the provider lacks
+// Two sign-in shapes. Both show the link `start` returns, with its `userCode` when there is one to
+// type there. Then either the person pastes a code back (`finish`), or nothing comes back and the
+// core polls `status` until it stops saying pending, or gives up (device-code flows).
+export type SigninResult = { account?: string } | { error: string }; // account identifies who signed in
+export type ProviderSignin = {
+  start: (home: string) => Promise<{ url: string; userCode?: string } | { error: string }>;
+  cancel: () => void; // ends a started sign-in; safe with none running
+} & (
+  | { finish: (code: string) => Promise<SigninResult>; status?: never }
+  | { status: () => Promise<{ pending: true } | SigninResult>; finish?: never }
+);
+export type ProviderPlans = {
+  signedIn: (home: string | null) => boolean;
+  signin: ProviderSignin;
+  // One short line when the shared login cannot be used, here or by the guests it is shared with;
+  // null when it works or this box shares none. The provider logs the reason.
+  problem?: () => string | null;
+  // Which limit a model draws on, for a provider with several; limits(home, model) reports that one.
+  limitGroup?: (model: string) => string;
+  env?: (home: string | null) => Record<string, string>; // added to a chat's env on that plan
+  limits?: (home: string | null, model?: string) => Promise<ProviderLimits | null>; // model: limits differ by model group
+};
 export type ProviderSpec = {
-  id: string; // short name, e.g. "codex"
+  id: string; // short name, e.g. "codex"; "claude" is taken. Must equal the plug-in's folder id.
   label: string;
-  models: () => Promise<ProviderModel[]> | ProviderModel[];
+  plans?: ProviderPlans; // absent: one login, no plan selector
+  models: (home?: string | null) => Promise<ProviderModel[]> | ProviderModel[]; // what that plan can use
   owns: (model: string) => boolean; // true when this provider runs that model id
   query: (args: ProviderQueryArgs) => ProviderQuery;
+  // Its history can be cut at a message: options.resumeSessionAt and forkSession are honoured. Without
+  // it the message menu has no Edit or Delete on this provider's chats.
+  rewind?: boolean;
 };
 export type LoadedProvider = { plugin: string; spec: ProviderSpec; transcriptDir: string };
 export type RouteHandler = (req: Request, info: { sub: string; url: URL }) => Promise<Response> | Response;
@@ -258,7 +299,7 @@ export async function loadPlugins(cfg: PluginConfig, repoDir: string, stateRoot:
             postToolUse: (matcher, fn, opts) => { new RegExp(matcher); L.post.push({ matcher, fn, opts: opts || {} }); },
           },
           provider: (spec) => {
-            if (!ID_RE.test(spec.id)) throw new Error(`bad provider id ${spec.id}`);
+            if (!ID_RE.test(spec.id) || spec.id === "claude") throw new Error(`bad provider id ${spec.id}`);
             if (providers.has(spec.id)) throw new Error(`provider ${spec.id} already registered`);
             pendingProviders.push({ plugin: m.id, spec, transcriptDir: join(stateDir, "transcripts") });
           },
@@ -534,6 +575,58 @@ export async function runPluginCollectors(cfg: PluginConfig, repoDir: string, st
 
 // #endregion
 
+// #region tool gate
+// What the app asks of a provider's tool call: plug-in hooks first, then a card for anything that can
+// change something. Claude chats get the same hooks from the SDK itself.
+const NO_APPROVAL_KINDS = new Set(["read", "search", "fetch", "think"]);
+const OWN_TOOLS = new Set(["mcp__app-ui__ask_user", "mcp__app-ui__show_widget"]);
+export const needsApproval = (call: GateCall): boolean =>
+  call.name.startsWith("mcp__") ? !OWN_TOOLS.has(call.name) : !NO_APPROVAL_KINDS.has(call.kind);
+
+// Claude Code's matcher rule: plain names (with |) match exactly, anything else is a regex.
+const matches = (matcher: string | undefined, name: string): boolean =>
+  !matcher || matcher === "*" || (/^[\w|]+$/.test(matcher) ? matcher.split("|").includes(name) : new RegExp(matcher).test(name));
+
+type Hooks = Partial<Record<HookEvent, HookCallbackMatcher[]>>;
+async function runHook(m: HookCallbackMatcher, input: Record<string, unknown>, toolUseId: string): Promise<HookJSONOutput[]> {
+  const abort = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => { abort.abort(); reject(new Error("hook timed out")); }, (m.timeout ?? 600) * 1000); });
+  try {
+    const out: HookJSONOutput[] = [];
+    for (const h of m.hooks) out.push(await Promise.race([h(input as Parameters<typeof h>[0], toolUseId, { signal: abort.signal }), late]));
+    return out;
+  } finally { clearTimeout(timer); }
+}
+
+// The PreToolUse hooks of one call: a reason when one of them refuses it, else null. An input
+// rewrite cannot reach a provider's tool, so it refuses too.
+export async function preToolDenial(hooks: Hooks, call: GateCall, cwd: string): Promise<string | null> {
+  for (const m of hooks.PreToolUse ?? []) {
+    if (!matches(m.matcher, call.name)) continue;
+    try {
+      for (const r of await runHook(m, { hook_event_name: "PreToolUse", tool_name: call.name, tool_input: call.input, tool_use_id: call.id, cwd }, call.id)) {
+        const out = (r as { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string; updatedInput?: unknown } }).hookSpecificOutput;
+        if (out?.permissionDecision === "deny") return out.permissionDecisionReason || "Refused by a plug-in hook";
+        if (out?.updatedInput) return "A plug-in hook changes this input; not supported for this model";
+      }
+    } catch (e) {
+      console.error("[plugins] preToolUse", call.name, errText(e));
+      if ((m as { onFailure?: string }).onFailure === "block") return errText(e);
+    }
+  }
+  return null;
+}
+
+export async function postToolHooks(hooks: Hooks, call: GateCall, result: string, cwd: string): Promise<void> {
+  for (const m of hooks.PostToolUse ?? []) {
+    if (!matches(m.matcher, call.name)) continue;
+    try { await runHook(m, { hook_event_name: "PostToolUse", tool_name: call.name, tool_input: call.input, tool_use_id: call.id, tool_response: result, cwd }, call.id); }
+    catch (e) { console.error("[plugins] postToolUse", call.name, errText(e)); }
+  }
+}
+// #endregion
+
 // #region providers
 export function providerForModel(model: string | undefined): LoadedProvider | undefined {
   if (!model) return undefined;
@@ -551,11 +644,42 @@ export function providerForSession(id: string): LoadedProvider | undefined {
   return undefined;
 }
 export function providerTranscriptRoots(): string[] { return [...providers.values()].map((p) => p.transcriptDir); }
-export async function providerModels(): Promise<(ProviderModel & { provider: string; providerLabel: string })[]> {
-  const out: (ProviderModel & { provider: string; providerLabel: string })[] = [];
-  for (const p of providers.values()) {
-    try { for (const m of await p.spec.models()) out.push({ ...m, provider: p.spec.id, providerLabel: p.spec.label }); }
-    catch (e) { console.error(`[plugin ${p.plugin}] models() failed:`, errText(e)); }
+export function providerList(): LoadedProvider[] { return [...providers.values()]; }
+export function providerById(id: string): LoadedProvider | undefined { return providers.get(id); }
+// The last answer of each provider and plan home. A page never waits on a provider's models(): that
+// can start its CLI. The answer arrives in the background and the client asks again (`pending`).
+type ModelList = { list?: ProviderModel[]; loading?: Promise<void> };
+const modelCache = new WeakMap<ProviderSpec, Map<string, ModelList>>();
+function loadModels(p: LoadedProvider, home: string | null): ModelList {
+  let homes = modelCache.get(p.spec);
+  if (!homes) modelCache.set(p.spec, (homes = new Map()));
+  let entry = homes.get(home ?? "");
+  if (!entry) homes.set(home ?? "", (entry = {}));
+  const e = entry;
+  e.loading ??= Promise.resolve().then(() => p.spec.models(home))
+    .then((list) => { e.list = list; })
+    .catch((err) => { console.error(`[plugin ${p.plugin}] models() failed:`, errText(err)); e.list ??= []; })
+    .finally(() => { e.loading = undefined; });
+  return e;
+}
+export type ProviderModelList = { models: (ProviderModel & { provider: string; providerLabel: string; rewind?: boolean })[]; pending: boolean; errors: { provider: string; label: string; error: string }[] };
+// homes(id): the plan homes to ask, in order; the first that lists models wins (the selected plan, then
+// the others, so a person with only a connected plan still gets that provider's models). waitMs is all
+// the time spent on answers that are not there yet.
+export async function providerModels(homes: (id: string) => (string | null)[] = () => [null], waitMs = 50): Promise<ProviderModelList> {
+  const asked = [...providers.values()].map((p) => ({ p, entries: homes(p.spec.id).map((home) => loadModels(p, home)) }));
+  const loading = asked.flatMap((a) => a.entries.flatMap((e) => (e.loading ? [e.loading] : [])));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (loading.length) await Promise.race([Promise.all(loading), new Promise<void>((r) => { timer = setTimeout(r, waitMs); })]);
+  clearTimeout(timer);
+  const out: ProviderModelList = { models: [], pending: false, errors: [] };
+  for (const { p, entries } of asked) {
+    const found = entries.find((e) => e.list?.length);
+    for (const m of found?.list ?? []) out.models.push({ ...m, provider: p.spec.id, providerLabel: p.spec.label, ...(p.spec.rewind ? { rewind: true } : {}) });
+    if (!found && entries.some((e) => !e.list)) out.pending = true;
+    // no models at all: say why rather than leave the provider out without a word
+    const error = found ? null : p.spec.plans?.problem?.() ?? null;
+    if (error) out.errors.push({ provider: p.spec.id, label: p.spec.label, error });
   }
   return out;
 }

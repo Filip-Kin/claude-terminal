@@ -17,13 +17,14 @@ import { mcpServersForQuery } from "./app-mcp.ts";
 import { classifyUserRow, HIDDEN_STRIP, noticeText, RESUME_PROMPT_RE, skillLoadName, textOfContent, type RowState } from "./user-rows.ts";
 import { sessionHolders, heldMessage } from "./session-lock.ts";
 import { transcriptLines } from "./transcript-lines.ts";
-import { chatPlanEnv, recordSessionPlan, refreshExpiringPlans, isLoginPlan, loginDir, planName, planToken, planTokenStale, planTokenExpiry, readPlan, readPlans, setPlan, usablePlan, type PlanId } from "./plan.ts";
+import { chatPlanEnv, recordSessionPlan, refreshExpiringPlans, isLoginPlan, loginDir, planName, planHome, planToken, planTokenStale, planTokenExpiry, readPlan, readPlans, setPlan, usablePlan, usableProviderPlan, type PlanId } from "./plan.ts";
+import { bridgeMcp, type McpBridge } from "./mcp-bridge.ts";
 import { makeUsageCache } from "./usage-cache.ts";
 import { loginExpiresSoon, renewLogin } from "./login-renew.ts";
 import { fetchSharedUsage, readSharedToken, usageSource } from "./shared-usage-token.ts";
 import { mergeStatus, spawnQueryOpts, type LiveStatus } from "./app-sessions.ts";
 import { sameProcess } from "./session-lock.ts";
-import { pluginMcpServers, pluginHooks, pluginPrompt, widgetSpec, providerForModel, providerForSession, type LoadedProvider, type WidgetResult } from "./plugins.ts";
+import { pluginMcpServers, pluginHooks, pluginPrompt, widgetSpec, providerForModel, providerForSession, preToolDenial, postToolHooks, needsApproval, type LoadedProvider, type GateCall, type WidgetResult } from "./plugins.ts";
 
 // Turn logging, paired with the "[turn] accept" lines app-server writes. An accept with no matching
 // done/error/closed is a turn the runner swallowed; a done with the user still seeing nothing points at
@@ -102,7 +103,7 @@ export type AppEvent =
   | { t: "busy"; busy: boolean }
   | { t: "error"; message: string }
   // This chat's plan needs a sign-in (token dead and not renewable): the client shows a sign-in card.
-  | { t: "plan_reauth"; plan: string; name: string }
+  | { t: "plan_reauth"; plan: string; name: string; provider?: string } // provider: a model provider's plan (absent: Claude)
   | { t: "closed" }
   // First frame on every SSE: which live log this is and how far it has got. A client that carries a
   // cursor from a different epoch (the runner restarted) is told to reload rather than fold a stale
@@ -453,7 +454,15 @@ export interface ConvOpts {
 // Metadata for a still-open ask_user prompt, so a reconnecting client can re-render it.
 // A still-open plug-in widget, so a reconnecting client can show it again.
 export type PendingWidget = { widgetId: string; plugin: string; widget: string; props: Record<string, unknown>; title?: string };
-export type PendingAsk = { askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean };
+// code + approval: a provider tool waiting for Allow or Deny; the composer never answers that card.
+export type PendingAsk = { askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean; code?: string; approval?: boolean };
+const APPROVAL_TIMEOUT_MS = Number(process.env.CT_APPROVAL_TIMEOUT_MS) || 10 * 60_000;
+const approvalTarget = (call: GateCall): string => {
+  const i = call.input;
+  if (typeof i.command === "string") return i.command;
+  if (typeof i.file_path === "string" && !call.name.startsWith("mcp__")) return i.file_path;
+  return JSON.stringify(i, null, 2);
+};
 
 // What Claude Code injects as the user turn when it resumes a session whose last turn was cut off.
 // Its default is the bare "Continue from where you left off.", which after a service restart got the
@@ -684,6 +693,7 @@ export class Conversation {
   private log: AppEvent[] = []; // replay buffer so a reconnecting client sees this live run
   private pendingAsks = new Map<string, (answer: string) => void>(); // ask_user awaiting a tap
   private pendingAskMeta = new Map<string, PendingAsk>(); // question/options for each open ask, so a reconnect can re-render it
+  private approvals = new Set<string>(); // open approval cards: an interrupt denies them
   private askCounter = 0;
   private pendingWidgets = new Map<string, { meta: PendingWidget; resolve: (r: WidgetResult) => void }>(); // plug-in widgets awaiting a submit
   private widgetCounter = 0;
@@ -736,10 +746,14 @@ export class Conversation {
     this.notifier = opts.notifier;
     this.mcpFile = opts.mcpFile;
     this.skills = opts.skills;
-    this.plan = this.planChoice = usablePlan(opts.plan ?? readPlan());
     this.provider = (opts.resume ? providerForSession(opts.resume) : undefined) ?? providerForModel(opts.model);
+    this.plan = this.planChoice = this.usable(opts.plan ?? readPlan(homedir(), this.providerId()));
   }
   providerId(): string { return this.provider?.spec.id ?? "claude"; }
+  // The plan this chat can start on: among its own provider's plans.
+  usable(plan: PlanId): PlanId {
+    return this.provider ? usableProviderPlan(plan, this.provider.spec.id, this.provider.spec.plans?.signedIn(null) ?? true) : usablePlan(plan);
+  }
 
   // fromNow: subscribe to FUTURE events only (no buffer replay). Used when a client reopens a
   // live conversation and has already rebuilt the current turn from the transcript + pending
@@ -895,7 +909,7 @@ export class Conversation {
   }
 
   // A model or plan pick that the running process is not on yet.
-  private pickWaiting(): boolean { return (this.model || "default") !== (this.runModel || "default") || usablePlan(this.planChoice) !== this.plan; }
+  private pickWaiting(): boolean { return (this.model || "default") !== (this.runModel || "default") || this.usable(this.planChoice) !== this.plan; }
 
   // The turn ended (or was stopped): put a waiting model pick on the live query, then run the held
   // messages. The first starts the turn (and restarts the process on a new plan); the rest join it.
@@ -934,7 +948,7 @@ export class Conversation {
     // is replaced by a fresh one resuming this session, so the turn runs on the new token.
     const turnStart = !this.busy;
     let restarted = false;
-    const want = usablePlan(this.planChoice);
+    const want = this.usable(this.planChoice);
     if (this.running && turnStart && (this.plan !== want || planTokenStale(this.plan, this.tokenUsed))) {
       tlog("plan-restart", { conv: this.id, from: this.plan });
       if (!this.resume && this.inited) this.resume = this.id;
@@ -1032,7 +1046,7 @@ export class Conversation {
   // Change the plan for THIS conversation. A plan's token is fixed when the process starts, so the
   // pick applies at the next turn start (the plan-restart in send), like a model picked mid-turn.
   setPlanChoice(plan: PlanId) {
-    this.planChoice = usablePlan(plan);
+    this.planChoice = this.usable(plan);
     if (this.inited) planChoiceHook?.(this.id, this.planChoice); // a new chat persists at init
   }
   // Push a queued model change to the live query. Only safe when the query is up and idle. On the
@@ -1056,6 +1070,11 @@ export class Conversation {
     const plan = this.plan, name = planName(plan) ?? "Plan";
     const repeat = Date.now() - this.lastAuthRetry < 60_000;
     this.setPhase("idle");
+    if (this.provider) { // a provider plan has no login to renew here: the card signs it in again
+      tlog("plan-auth", { conv: this.id, plan, provider: this.provider.spec.id, detail: JSON.stringify(detail.slice(0, 160)) });
+      this.emit({ t: "plan_reauth", plan, name, provider: this.provider.spec.id });
+      return;
+    }
     void (async () => {
       let renewed = false;
       try { renewed = !repeat && isLoginPlan(plan) && await renewLogin(loginDir(homedir(), plan), undefined, "chat-auth-failed"); }
@@ -1071,7 +1090,38 @@ export class Conversation {
     })();
   }
 
-  async interrupt() { try { await (this.q as any)?.interrupt?.(); } catch {} }
+  async interrupt() {
+    for (const askId of [...this.approvals]) this.answerAsk(askId, "Deny");
+    try { await (this.q as any)?.interrupt?.(); } catch {}
+  }
+
+  // The gate for a provider's tools (ProviderQueryArgs.approve): hooks, then the Allow / Deny card.
+  // Anything that goes wrong is a refusal.
+  async approveTool(call: GateCall, hooks: ReturnType<typeof pluginHooks>): Promise<{ allow: boolean; reason?: string }> {
+    try {
+      const denial = await preToolDenial(hooks, call, this.cwd);
+      if (denial !== null) return { allow: false, reason: denial };
+      if (this.closed) return { allow: false };
+      if (!needsApproval(call)) return { allow: true };
+      const askId = `${this.id}-ask-${this.askCounter++}`;
+      const meta: PendingAsk = { askId, question: call.name, code: approvalTarget(call), approval: true, options: [{ label: "Allow" }, { label: "Deny" }] };
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const answer = await new Promise<string>((resolve) => {
+        this.pendingAsks.set(askId, resolve);
+        this.pendingAskMeta.set(askId, meta);
+        this.approvals.add(askId);
+        timer = setTimeout(() => this.answerAsk(askId, "Deny"), APPROVAL_TIMEOUT_MS);
+        this.emit({ t: "ask", ...meta });
+        if (!this.hasSubscribers()) { try { this.notifier?.({ sessionId: this.id, question: `${call.name}: ${meta.code}`.slice(0, 200) }); } catch (e) { console.error("[approval] notify failed", e); } }
+      });
+      clearTimeout(timer);
+      this.approvals.delete(askId);
+      return { allow: answer === "Allow" && !this.closed };
+    } catch (e) {
+      console.error("[approval]", call.name, e);
+      return { allow: false };
+    }
+  }
 
   // Live status of every MCP server connected to this conversation (connected / failed /
   // needs-auth / pending / disabled), including the in-process ask_user server. Empty if not running.
@@ -1329,19 +1379,26 @@ export class Conversation {
     if (this.mcpFile) { try { stored = await mcpServersForQuery(this.mcpFile); } catch {} }
     const spawn = spawnQueryOpts(this.spawnName, !!this.resume);
     // The child gets this chat's plan and that plan's current token (re-read from its credentials file).
-    this.plan = usablePlan(this.planChoice); this.runModel = this.model; this.tokenUsed = this.plan === "shared" ? undefined : planToken(this.plan) ?? undefined;
+    this.plan = this.usable(this.planChoice); this.runModel = this.model; this.tokenUsed = this.plan === "shared" ? undefined : planToken(this.plan) ?? undefined;
     this.spawnAt = Date.now();
     if (first !== undefined && human && !this.resume && !this.inited) this.firstText = first;
+    let bridge: McpBridge | undefined;
     if (this.provider) {
-      // A plug-in provider: same message loop, its own engine. No Claude preset, plan token or skills.
+      // A plug-in provider: same message loop, its own engine. No Claude preset, token or skills.
+      // Its CLI cannot call into this process, so the in-process servers go behind a loopback bridge.
       const sys = APP_UI_SYSTEM_APPEND + pluginPrompt();
+      bridge = await bridgeMcp({ ...BUILTIN_MCP, ...this.pluginServers, ...stored, "app-ui": this.askServer! });
+      const home = planHome(this.plan);
       this.q = this.provider.spec.query({
         prompt: this.inputGen(first, cid, human),
         options: {
           cwd: this.cwd, ...(this.model ? { model: this.model } : {}), ...(this.resume ? { resume: this.resume } : {}),
           ...(!this.resume && !this.inited && UUID_RE.test(this.id) ? { sessionId: this.id } : {}),
-          systemPrompt: sys, mcpServers: { ...BUILTIN_MCP, ...this.pluginServers, ...stored, "app-ui": this.askServer! },
-          env: { ...process.env, ...spawn.env }, transcriptDir: this.provider.transcriptDir,
+          systemPrompt: sys, mcpServers: bridge.servers as Record<string, McpServerConfig>,
+          env: { ...process.env, ...spawn.env, ...this.provider.spec.plans?.env?.(home), CT_PROVIDER_PLAN: this.plan }, transcriptDir: this.provider.transcriptDir,
+          planHome: home, ...forkOpts,
+          approve: (call) => this.approveTool(call, hooks),
+          done: (call, result) => postToolHooks(hooks, call, result, this.cwd),
         },
       }) as unknown as Query;
     } else this.q = query({
@@ -1383,6 +1440,7 @@ export class Conversation {
       if (myGen === this.runGen) { tlog("error", { conv: this.id, msg: JSON.stringify(String(e?.message || e).slice(0, 200)) }); this.emit({ t: "error", message: String(e?.message || e) }); }
       this.armRateLimitedResume(); // backstop: the query threw while rate-limited -> still auto-resume
     } finally {
+      bridge?.close();
       // Superseded by a refork -> stay silent; the new run owns the stream now.
       if (myGen === this.runGen) {
         this.running = false;
@@ -1588,11 +1646,12 @@ export class Conversation {
         // sentence instead of the notice. Arm from the message's own clock time.
         if (anyM.message?.model === "<synthetic>") {
           const t = textOfContent(anyM.message?.content);
-          if (this.plan !== "shared" && (anyM.error === "authentication_failed" || OWN_AUTH_RE.test(t))) {
+          // A provider says so with `error`; the text patterns are the Claude CLI's own.
+          if (this.plan !== "shared" && (anyM.error === "authentication_failed" || (!this.provider && OWN_AUTH_RE.test(t)))) {
             this.ownPlanAuthFailed(t);
             break;
           }
-          if (SESSION_LIMIT_RE.test(t)) {
+          if (!this.provider && SESSION_LIMIT_RE.test(t)) {
             if (!this.pendingRateLimit) {
               const at = sessionLimitResetAt(t) ?? this.resetAtFrom({});
               if (at) this.pendingRateLimit = { resumeAt: at, type: "five_hour" };
@@ -1668,7 +1727,10 @@ export class Conversation {
         const input = u.input_tokens || 0;
         const cacheCreate = u.cache_creation_input_tokens || 0, cacheRead = u.cache_read_input_tokens || 0;
         const thinking = u.output_tokens_details?.thinking_tokens || 0; // exact reasoning tokens (subset of output)
-        const context = input + cacheCreate + cacheRead; // tokens read to answer (mostly cached history)
+        // tokens read to answer (mostly cached history). A provider that counts a turn's calls together
+        // says what the context holds on its own (`context`).
+        const context = anyM.context?.used || input + cacheCreate + cacheRead;
+        if (anyM.context?.max) this.ctxMax = anyM.context.max;
         // Output SINCE THE LAST IDLE across every model (main loop + subagents), via the cumulative
         // modelUsage delta — so a run with tool/subagent work isn't undercounted by the main-loop-only
         // usage field. Falls back to the per-turn output when modelUsage is absent.

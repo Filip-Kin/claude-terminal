@@ -14,7 +14,8 @@ import { listMemory, readMemory, writeMemory, listSkills, readSkill, writeSkill,
 import { listSpawned, getSpawnedTranscript, type SpawnedCtx } from "./spawned";
 import { wrappedApi } from "./wrapped";
 import { readRation, rationLine } from "./ration";
-import { addPlan, applyPlanEnv, cancelSignin, defaultName, finishSignin, isLoginPlan, planName, readPlan, readPlans, removePlan, renamePlan, setPlan, signinMode, startSignin, usablePlan, validateToken } from "./plan";
+import { cachedLimits, dropLimits, providerRationRefusal, startProviderRation } from "./provider-ration";
+import { addPlan, applyPlanEnv, cancelSignin, defaultName, drawsOnRation, finishProviderSignin, finishSignin, isLoginPlan, pendingProviderSignin, planHome, providerSigninState, planName, plansOf, readPlan, removePlan, renamePlan, setPlan, signinMode, startProviderSignin, startSignin, usablePlan, usableProviderPlan, validateToken } from "./plan";
 
 applyPlanEnv(); // new Claude children inherit the active plan's token
 // A login plan's token is refreshed by the CLI during its usage query; poll every 5 min, then re-read the token for new children.
@@ -25,7 +26,7 @@ import { sessionHolders, heldMessage } from "./session-lock";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { MAX_UPLOAD_BYTES, FILE_TOO_LARGE } from "./app/limits";
 import { streamToFile, safeUploadName, UploadTooLarge } from "./upload-stream";
-import { pluginInfos, pluginRoute, pluginAsset, installPlugin, updatePlugin, removePlugin, setPluginEnabled, WIDGET_DATA_MAX, providerTranscriptRoots, providerModels, providerForModel, providerForSession } from "./plugins";
+import { pluginInfos, pluginRoute, pluginAsset, installPlugin, updatePlugin, removePlugin, setPluginEnabled, WIDGET_DATA_MAX, providerTranscriptRoots, providerModels, providerForModel, providerForSession, providerList, providerById, type LoadedProvider } from "./plugins";
 
 // Curated Kokoro voices (validated against the local TTS sidecar). Default af_heart matches the
 // sidecar's own default. The picker in Settings lets the user switch male/female/accent.
@@ -107,6 +108,38 @@ async function loadModelChoices(file: string): Promise<Record<string, string>> {
   catch { modelChoices = {}; }
   return modelChoices!;
 }
+// #region provider plans
+// The provider a chat runs on: the live chat's, else the one holding its transcript.
+const chatProvider = (id: string): string => get(id)?.providerId() ?? providerForSession(id)?.spec.id ?? "claude";
+// A provider chat whose history cannot be cut at a message.
+const noRewind = (id: string): boolean => { const p = providerForSession(id); return !!p && !p.spec.rewind; };
+// The plan a chat of a provider starts on: its own pick, else the provider's selection.
+function chatPlan(provider: string, choice: string | undefined): string {
+  const plan = choice ?? readPlan(undefined, provider);
+  return provider === "claude" ? usablePlan(plan) : usableProviderPlan(plan, provider, providerById(provider)?.spec.plans?.signedIn(null) ?? true);
+}
+// A provider's plans as the client lists them. Shared is listed only when the provider's own login exists.
+function providerPlanBody(p: LoadedProvider) {
+  const id = p.spec.id, shared = p.spec.plans!.signedIn(null), error = p.spec.plans!.problem?.();
+  return {
+    ...(error ? { error } : {}),
+    id, label: p.spec.label, signin: true,
+    plans: [...(shared ? [{ id: "shared", label: "Shared" }] : []), ...plansOf(id).map((x) => ({ id: x.id, label: x.name, login: p.spec.plans!.signedIn(planHome(x.id)) }))],
+    plan: chatPlan(id, undefined),
+  };
+}
+// A provider plan's limit windows, from the cache provider-ration.ts keeps (the ration samples it too).
+function providerUsage(p: LoadedProvider, asked: string | null, model: string) {
+  const id = p.spec.id, plan = chatPlan(id, asked || undefined);
+  const name = plan === "shared" ? "Shared" : planName(plan) ?? "Plan";
+  if (!p.spec.plans?.limits) return { plan, name, error: "Plan limits unavailable" };
+  const { value } = cachedLimits(p, plan, planHome(plan), model);
+  if (value === undefined) return { plan, name, pending: true };
+  return value ? { plan, name, ...value } : { plan, name, error: "Plan limits unavailable" };
+}
+startProviderRation();
+// #endregion
+
 // The plan each chat's next turn starts on, by session id: same shape and place as the model choices.
 // Read at boot, written on a pick and at each process start.
 let planChoices: Record<string, string> = {};
@@ -551,8 +584,9 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   // Plans: Shared (the injected or logged-in token) plus any number of connected plans. Each chat runs
   // on its own; `plan` here is the selection, the plan a new chat starts on.
   const planBody = () => ({
-    plans: [{ id: "shared", label: "Shared" }, ...readPlans().map((p) => ({ id: p.id, label: p.name, login: isLoginPlan(p.id) }))],
+    plans: [{ id: "shared", label: "Shared" }, ...plansOf("claude").map((p) => ({ id: p.id, label: p.name, login: isLoginPlan(p.id) }))],
     plan: readPlan(), signin: signinMode(),
+    providers: providerList().filter((p) => p.spec.plans).map(providerPlanBody),
   });
   const planErr = (error: string) => jsonRes({ error }, ctx, req, 400);
   if (req.method === "GET" && path === "/app/api/plan") return jsonRes(planBody(), ctx, req);
@@ -560,17 +594,21 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     let b: any = {}; try { b = await req.json(); } catch {}
     if (typeof b.plan !== "string") return planErr("Bad plan");
     // A pick changes the selection, and with `id` that chat: from its next turn (app-runner setPlanChoice).
-    const err = setPlan(b.plan);
+    const provider = typeof b.provider === "string" && b.provider ? b.provider : "claude";
+    if (provider !== "claude" && !providerById(provider)?.spec.plans) return planErr("Bad plan");
+    const err = setPlan(b.plan, undefined, undefined, undefined, provider);
     if (err) return planErr(err);
-    if (typeof b.id === "string" && /^[A-Za-z0-9-]{6,}$/.test(b.id)) {
+    if (typeof b.id === "string" && /^[A-Za-z0-9-]{6,}$/.test(b.id) && chatProvider(b.id) === provider) {
       get(b.id)?.setPlanChoice(b.plan);
-      savePlanChoice(b.id, usablePlan(b.plan));
+      savePlanChoice(b.id, usablePlan(b.plan, undefined, provider));
     }
     return jsonRes(planBody(), ctx, req);
   }
   // A connected plan's own 5-hour and weekly limits: ?plan=<id> (the open chat's), else the selection.
   if (req.method === "GET" && path === "/app/api/plan/usage") {
-    const asked = new URL(req.url).searchParams.get("plan");
+    const q = new URL(req.url).searchParams, asked = q.get("plan");
+    const provider = providerById(q.get("provider") || "");
+    if (provider) return jsonRes(providerUsage(provider, asked, q.get("model") || ""), ctx, req);
     const id = asked ? usablePlan(asked) : readPlan();
     if (id === "shared") return jsonRes({ plan: "shared" }, ctx, req);
     const name = planName(id) ?? "Plan";
@@ -579,12 +617,26 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     return jsonRes(u ? { plan: id, name, fiveHour: u.fiveHour, sevenDay: u.sevenDay } : { plan: id, name, pending: true }, ctx, req);
   }
   if (req.method === "POST" && path === "/app/api/plan/signin" && signinMode() === "flow") {
+    let b: any = {}; try { b = await req.json(); } catch {}
+    if (typeof b.provider === "string" && b.provider && b.provider !== "claude") {
+      const flow = providerById(b.provider)?.spec.plans?.signin;
+      if (!flow) return planErr("Sign-in failed");
+      const r = await startProviderSignin(b.provider, flow);
+      return "error" in r ? planErr(r.error) : jsonRes(r, ctx, req);
+    }
     const url = await startSignin();
     return url ? jsonRes({ url }, ctx, req) : planErr("Sign-in failed");
   }
+  // A sign-in with nothing to paste back (a device code): the client asks until it is done.
+  if (req.method === "GET" && path === "/app/api/plan/signin" && signinMode() === "flow") {
+    const r = providerSigninState();
+    if ("pending" in r) return jsonRes(r, ctx, req);
+    return "error" in r ? planErr(r.error) : jsonRes({ ...planBody(), added: r.id }, ctx, req);
+  }
   if (req.method === "POST" && path === "/app/api/plan/signin/code" && signinMode() === "flow") {
     let b: any = {}; try { b = await req.json(); } catch {}
-    const r = typeof b.code === "string" ? await finishSignin(b.code) : { error: "Code not accepted" };
+    const r = typeof b.code !== "string" ? { error: "Code not accepted" }
+      : pendingProviderSignin() ? await finishProviderSignin(b.code) : await finishSignin(b.code);
     return "error" in r ? planErr(r.error) : jsonRes({ ...planBody(), added: r.id }, ctx, req);
   }
   if (req.method === "POST" && path === "/app/api/plan/token") {
@@ -603,7 +655,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   if (planRoute && req.method === "DELETE") {
     cancelSignin();
     const err = removePlan(planRoute[1]);
-    if (!err) dropPlanUsage(planRoute[1]);
+    if (!err) { dropPlanUsage(planRoute[1]); dropLimits(planRoute[1]); }
     return err ? planErr(err) : jsonRes(planBody(), ctx, req);
   }
   if (req.method === "GET" && path === "/app/api/models") {
@@ -611,7 +663,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     // The "Other models" dialog ALWAYS carries the full config list, minus anything already a quick-
     // pick, so every model (Fable, Opus 4.8, ...) stays selectable even when a box's probe reports a
     // short menu. A dialog id is passed straight to --model, so a probe-omitted model still works.
-    let models: { id: string; label: string; providerLabel?: string }[] = ctx.models;
+    let models: { id: string; label: string; provider?: string; providerLabel?: string; rewind?: boolean }[] = ctx.models;
     try { const dyn = await getSupportedModels(); if (dyn.length) models = dyn; } catch { /* keep config quick-picks */ }
     const quick = new Set(models.map((m) => m.id.replace(/\[[^\]]*\]$/, "")));
     const moreModels = ctx.moreModels.filter((m) => !quick.has(m.id.replace(/\[[^\]]*\]$/, "")));
@@ -621,8 +673,15 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     let defaultModel: string | undefined;
     try { const st = JSON.parse(await Bun.file(join(ctx.claudeDir, "settings.json")).text()); if (typeof st?.model === "string" && st.model) defaultModel = st.model; } catch { /* no settings */ }
     // Plug-in providers (Codex and the like) add their models to the quick picks.
-    for (const pm of await providerModels()) if (!models.some((m) => m.id === pm.id)) models = [...models, { id: pm.id, label: pm.label, providerLabel: pm.providerLabel }];
-    return jsonRes({ models, moreModels, defaultModel, defaultCwd: ctx.defaultCwd, voice: !!(ctx.sttUrl && ctx.ttsUrl), voices: ctx.ttsUrl ? TTS_VOICES : [], defaultVoice: "af_heart" }, ctx, req);
+    // Asked on the selected plan first, then the person's other plans of that provider.
+    const homes = (id: string) => {
+      const plans = providerById(id)?.spec.plans;
+      const first = usableProviderPlan(readPlan(undefined, id), id, plans?.signedIn(null) ?? true);
+      return [...new Set([first, "shared", ...plansOf(id).map((p) => p.id)])].map((p) => planHome(p));
+    };
+    const provided = await providerModels(homes);
+    for (const pm of provided.models) if (!models.some((m) => m.id === pm.id)) models = [...models, { id: pm.id, label: pm.label, provider: pm.provider, providerLabel: pm.providerLabel, rewind: pm.rewind }];
+    return jsonRes({ models, ...(provided.pending ? { modelsPending: true } : {}), ...(provided.errors.length ? { modelErrors: provided.errors } : {}), moreModels, defaultModel, defaultCwd: ctx.defaultCwd, voice: !!(ctx.sttUrl && ctx.ttsUrl), voices: ctx.ttsUrl ? TTS_VOICES : [], defaultVoice: "af_heart" }, ctx, req);
   }
 
   // --- MCP server management (the tools the LLM can call in /app chats) ---
@@ -1122,7 +1181,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       live: !!live, busy: !!live?.busy, pendingAsks: live?.listPendingAsks() || [], pendingWidgets: live?.listPendingWidgets() || [],
       epoch: live?.epoch ?? null, seq: live?.seq ?? -1, phase: live?.phase ?? "idle", model: live?.turnModel ?? chosen ?? lastModelEvent(events),
       modelChoice: live?.model ?? chosen ?? null, plan: live?.plan ?? null,
-      planChoice: usablePlan(live?.planChoice ?? planChoices[id] ?? readPlan()),
+      planChoice: chatPlan(chatProvider(id), live?.planChoice ?? planChoices[id]),
     }, ctx, req);
   }
 
@@ -1172,8 +1231,14 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     if (!conv) return jsonRes({ error: "no live conversation for id (start or resume it first)" }, ctx, req, 409);
     const rawText = String(b.text ?? "").trim();
     if (!rawText) return jsonRes({ error: "empty message" }, ctx, req, 400);
-    // A connected plan never draws on the shared ration. Shared: the weekly track, and the Fable track for a Fable model.
-    const tracks = usablePlan(conv.planChoice) !== "shared" ? null : readRation()?.tracks;
+    // A connected plan never draws on a shared ration. Shared Claude: the weekly track, and the Fable
+    // track for a Fable model. Another provider's shared plan: its own weekly window (provider-ration.ts).
+    const other = conv.providerId();
+    if (other !== "claude" && chatPlan(other, conv.planChoice) === "shared") {
+      const refusal = providerRationRefusal(other, conv.model ?? "");
+      if (refusal) return jsonRes({ error: refusal }, ctx, req, 429);
+    }
+    const tracks = drawsOnRation(conv.providerId(), conv.planChoice) ? readRation()?.tracks : null;
     if (tracks?.weekly?.active && tracks.weekly.spent) return jsonRes({ error: rationLine(tracks.weekly) }, ctx, req, 429);
     if (/fable/i.test(conv.model ?? "") && tracks?.fable?.active && tracks.fable.spent) return jsonRes({ error: rationLine(tracks.fable, "Fable ration") }, ctx, req, 429);
     if (dedupSeen(b.cid)) { tlog("dedup", { route: "send", conv: conv.id, cid: shortCid(b.cid) }); return jsonRes({ ok: true, id: conv.id, deduped: true }, ctx, req); } // redelivery -> ack, don't re-send
@@ -1195,6 +1260,8 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const rawText = String(b.text ?? "").trim();
     if (!id || !uuid || !rawText) return jsonRes({ error: "id, uuid and text required" }, ctx, req, 400);
     if (dedupSeen(b.cid)) return jsonRes({ ok: true, id, deduped: true }, ctx, req);
+    // A provider session cannot be cut at a message: its own history would keep the removed turns.
+    if (noRewind(id)) return jsonRes({ error: "Edit not supported for this model" }, ctx, req, 400);
     const found = findTranscript(ctx, id);
     if (!found) return jsonRes({ error: "no transcript for id" }, ctx, req, 404);
     const points = await resolveEditPoints(found.path, uuid);
@@ -1224,6 +1291,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const id = String(b.id || "");
     const uuid = String(b.uuid || "");
     if (!id || !uuid) return jsonRes({ error: "id and uuid required" }, ctx, req, 400);
+    if (noRewind(id)) return jsonRes({ error: "Delete not supported for this model" }, ctx, req, 400);
     const found = findTranscript(ctx, id);
     if (!found) return jsonRes({ error: "no transcript for id" }, ctx, req, 404);
     const points = await resolveEditPoints(found.path, uuid);
@@ -1260,9 +1328,10 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   if (req.method === "POST" && path === "/app/api/model") {
     let b: any = {}; try { b = await req.json(); } catch {}
     const conv = b.id ? get(String(b.id)) : undefined;
-    if (!conv) return jsonRes({ error: "no live conversation" }, ctx, req, 409);
     if (typeof b.model !== "string" || !b.model) return jsonRes({ error: "model required" }, ctx, req, 400);
-    if ((providerForModel(b.model)?.spec.id ?? "claude") !== conv.providerId()) return jsonRes({ error: "Model from another provider: new chat needed", code: "provider" }, ctx, req, 409);
+    // Refused for a chat that is not live too: its next send would only fail then.
+    if (b.id && (providerForModel(b.model)?.spec.id ?? "claude") !== chatProvider(String(b.id))) return jsonRes({ error: "Model from another provider: new chat needed", code: "provider" }, ctx, req, 409);
+    if (!conv) return jsonRes({ error: "no live conversation" }, ctx, req, 409);
     await conv.setModel(b.model);
     return jsonRes({ ok: true, model: b.model }, ctx, req);
   }

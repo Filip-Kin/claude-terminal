@@ -1,0 +1,7 @@
+{
+  "id": "gemini",
+  "name": "Gemini",
+  "version": "1.0.0",
+  "api": 1,
+  "guests": true
+}
