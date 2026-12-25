@@ -15,6 +15,7 @@ import { z } from "zod";
 import { armResume, cancelResume } from "./subscription-resume.ts";
 import { mcpServersForQuery } from "./app-mcp.ts";
 import { copyHandoff, pendingContext, setDelivered } from "./provider-handoff.ts";
+import { providerInstructions, type MemoryAccess } from "./provider-instructions.ts";
 import { classifyUserRow, HIDDEN_STRIP, noticeText, RESUME_PROMPT_RE, skillLoadName, textOfContent, type RowState } from "./user-rows.ts";
 import { sessionHolders, heldMessage } from "./session-lock.ts";
 import { transcriptLines } from "./transcript-lines.ts";
@@ -755,6 +756,7 @@ export class Conversation {
     this.plan = this.planChoice = this.usable(opts.plan ?? readPlan(homedir(), this.providerId()));
   }
   providerId(): string { return this.provider?.spec.id ?? "claude"; }
+  private memory?: MemoryAccess; // a provider chat's memory folder and instruction files
   // A chat carried over from another provider: the earlier turns go in front of the first message
   // that reaches the engine, and again after a turn that failed.
   private carried = false;
@@ -1151,7 +1153,7 @@ export class Conversation {
       const denial = await preToolDenial(hooks, call, this.cwd);
       if (denial !== null) return { allow: false, reason: denial };
       if (this.closed) return { allow: false };
-      if (!needsApproval(call, this.cwd)) return { allow: true };
+      if (!needsApproval(call, this.cwd, this.memory)) return { allow: true };
       return { allow: await this.askApproval(call.name, approvalTarget(call)) };
     } catch (e) {
       console.error("[approval]", call.name, e);
@@ -1422,7 +1424,10 @@ export class Conversation {
     if (this.provider) {
       // A plug-in provider: same message loop, its own engine. No Claude preset, token or skills.
       // Its CLI cannot call into this process, so the in-process servers go behind a loopback bridge.
-      const sys = APP_UI_SYSTEM_APPEND + pluginPrompt();
+      // read at each launch, so an edit applies to the next chat or reopen
+      const own = providerInstructions(this.provider.spec.id, this.cwd);
+      this.memory = own.access;
+      const sys = APP_UI_SYSTEM_APPEND + pluginPrompt() + own.text;
       bridge = await bridgeMcp({ ...BUILTIN_MCP, ...this.pluginServers, ...stored, "app-ui": this.askServer! });
       const home = planHome(this.plan);
       this.q = this.provider.spec.query({

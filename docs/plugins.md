@@ -181,6 +181,34 @@ chat's first turn. A turn that fails sends it again with the next message. The o
 (`/app/api/model`, `/app/api/start` on an existing chat) still answer "Model from another provider:
 new chat needed".
 
+### Instructions and memory
+
+A plug-in implements nothing for this: it is all in `options.systemPrompt` and `approve`
+(`provider-instructions.ts`). `<config>` is `CLAUDE_CONFIG_DIR`, else `~/.claude` (a guest's own).
+A provider chat's instructions, in order:
+
+1. the app's chat-UI block and the plug-ins' lines,
+2. `<config>/AGENTS.md`, shared by all providers, if present,
+3. `<config>/<PROVIDER ID IN CAPITALS>.md` (`GEMINI.md`, `CODEX.md`), if present,
+4. the memory block.
+
+In 2 and 3 a line that is only `@path.md` (relative to that file, absolute or `~/`) is replaced by that
+file: 3 levels deep, each file once; a missing one is skipped and logged. In all 200,000 characters,
+logged when cut. They are read when a chat's process starts, so an edit applies to a new or reopened chat.
+
+Memory is the folder Claude Code uses for the same working folder:
+`<config>/projects/<root>/memory/`, `<root>` being the repository root (the main one for a worktree),
+else the working folder, every character but letters and digits replaced by `-`
+(`autoMemoryDirectory` in `<config>/settings.json` overrides it). The block gives the folder, the text of
+`MEMORY.md`, the note format and the index line. Reading and writing files in that folder, and reading
+the two instruction files, shows no card; a link that leads out of the folder does. Claude Code's rules
+folder and hooks are not carried over.
+
+Claude chats are unchanged, but note what Claude Code does itself: with no project `CLAUDE.md` in the
+working folder or above, it reads every `.claude/AGENTS.md` up the tree, so a chat under the home folder
+reads `<config>/AGENTS.md` (seen on Haiku; https://code.claude.com/docs/en/memory). Where a project
+`CLAUDE.md` exists, add `@AGENTS.md` to `<config>/CLAUDE.md` to have Claude read it too.
+
 ### Permissions
 
 A provider chat never runs tools unasked. Before every tool, subagents' tools included, call

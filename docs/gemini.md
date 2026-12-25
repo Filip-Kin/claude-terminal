@@ -34,6 +34,12 @@ No binary or no login: no Gemini models in the selector.
 | Usage | each turn's transcript line holds `input_tokens` (without cache), `output_tokens` (with thinking), `cache_read_input_tokens` |
 | Errors | agy's model API error is shown as one line; a 401 offers the plan's sign-in card |
 
+## Instructions and memory
+
+A Gemini chat gets `<config>/AGENTS.md`, `<config>/GEMINI.md` and the working folder's Claude Code memory
+([plugins.md](plugins.md), Instructions and memory), appended to agy's system prompt through
+`_meta.antigravity.systemPrompt.append`. Notes are read and written with agy's own file tools, with no card.
+
 ## Plan logins
 
 A login is two files in `<home>/.gemini/antigravity-cli/`: `antigravity-oauth-token-unified` and the

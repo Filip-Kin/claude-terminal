@@ -163,9 +163,13 @@ test("the app's in-process tools reach the chat through the bridge, under their 
 
 test("interrupt cancels the turn; close leaves no process, a detached tool included", async () => {
   rmSync(TRACE, { force: true });
-  const c = chat();
+  let allowed!: () => void;
+  const answered = new Promise<void>((r) => { allowed = r; });
+  const c = chat({ approve: async () => { allowed(); return { allow: true }; } });
   c.send("hang");
   await c.until((m) => m.type === "assistant");
+  await answered; // a cancel that overtakes the permission answer reads as a refusal, not a cancel
+  await Bun.sleep(200);
   await c.q.interrupt!();
   const ms = await c.until((m) => m.type === "result");
   expect(ms.at(-1)).toMatchObject({ subtype: "success" });

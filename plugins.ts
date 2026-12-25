@@ -15,6 +15,7 @@
 // live in any folder without node_modules. Types for authors: `import type { PluginCtx } from "<repo>/plugins"`
 // (erased at run time). Front-end types: app/plugin-api.ts.
 
+import type { MemoryAccess } from "./provider-instructions.ts";
 import { basename, dirname, join, resolve } from "path";
 import { existsSync, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync, renameSync, rmSync, realpathSync } from "fs";
 import { createSdkMcpServer, tool, type McpServerConfig, type HookCallbackMatcher, type HookEvent, type HookJSONOutput, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
@@ -624,8 +625,20 @@ function riskyRead(call: GateCall, cwd: string): boolean {
   // both the name asked for and where it leads: a link can hide either one
   return sensitive(real.slice(realFolder.length)) || (under(folder, named) ? sensitive(named.slice(folder.length)) : SECRET_NAME.test(basename(named)));
 }
-export const needsApproval = (call: GateCall, cwd: string): boolean =>
-  call.name.startsWith("mcp__") ? !OWN_TOOLS.has(call.name) : !NO_APPROVAL_KINDS.has(call.kind) || riskyRead(call, cwd);
+// The one exception: notes in the chat's memory folder are read and written, and the instruction files
+// read, with no card. Only a plain path that really leads there (no link out of the folder).
+function ownMemory(call: GateCall, cwd: string, memory: MemoryAccess): boolean {
+  const reads = call.kind === "read" || call.kind === "search", writes = call.kind === "edit" && (call.name === "Write" || call.name === "Edit");
+  const given = call.input.file_path ?? call.input.path;
+  if ((!reads && !writes) || typeof given !== "string" || !given) return false;
+  const path = given.startsWith("file:///") && !given.includes("%") ? given.slice("file://".length) : given;
+  if (path.startsWith("~") || path.includes("://") || path.split("/").includes("..")) return false;
+  const file = realOf(resolve(cwd, path));
+  return file.startsWith(realOf(resolve(memory.dir)) + "/") || (reads && (file === realOf(resolve(memory.dir)) || memory.readOnly.some((f) => file === realOf(f))));
+}
+export const needsApproval = (call: GateCall, cwd: string, memory?: MemoryAccess): boolean =>
+  call.name.startsWith("mcp__") ? !OWN_TOOLS.has(call.name)
+    : !(memory && ownMemory(call, cwd, memory)) && (!NO_APPROVAL_KINDS.has(call.kind) || riskyRead(call, cwd));
 
 // Claude Code's matcher rule: plain names (with |) match exactly, anything else is a regex.
 const matches = (matcher: string | undefined, name: string): boolean =>
