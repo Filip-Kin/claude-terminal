@@ -182,7 +182,7 @@ function pressedExtras(target: Element | null): { link?: string; code?: string }
 }
 
 // #region types
-type Model = { id: string; label: string; description?: string; provider?: string; providerLabel?: string; icon?: string; providerIcon?: string; rewind?: boolean }; // provider: the plug-in provider that runs it; rewind: it can edit and delete messages
+type Model = { id: string; label: string; description?: string; provider?: string; providerLabel?: string; icon?: string; providerIcon?: string; rewind?: boolean; efforts?: { id: string; label: string; model: string }[]; effort?: string }; // efforts: reasoning levels, each with the model id that runs it // provider: the plug-in provider that runs it; rewind: it can edit and delete messages
 // A model maker's mark, painted in the text colour: the SVG is only a mask, so no markup from it runs.
 // Without one the empty box keeps the rows aligned.
 const ModelIcon = ({ svg }: { svg?: string }) => {
@@ -190,6 +190,26 @@ const ModelIcon = ({ svg }: { svg?: string }) => {
   return <i className={"model-icon" + (url ? "" : " none")} aria-hidden="true" style={url ? { maskImage: url, WebkitMaskImage: url } : undefined} />;
 };
 const iconOf = (m: Model): string | undefined => (m.provider ? m.icon : CLAUDE_ICON);
+// A row runs under its own id, or one of its effort levels' ids.
+const runsModel = (m: Model, id: string): boolean => m.id === id || !!m.efforts?.some((e) => e.model === id);
+// The id a pick of this row means: the current level where the row has it, else its default.
+const modelAt = (m: Model, effort?: string): string => (m.efforts?.find((e) => e.id === effort) ?? m.efforts?.find((e) => e.id === m.effort) ?? m.efforts?.[0])?.model ?? m.id;
+
+// A pill with no room for its label turns into a round button (data-squeezed, styles.css).
+function watchSqueeze(foot: HTMLDivElement | null) {
+  if (!foot) return;
+  const fit = () => {
+    const pills = [...foot.querySelectorAll<HTMLElement>("[data-squeeze]")];
+    for (const b of pills) b.removeAttribute("data-squeezed");
+    const cut = pills.filter((b) => { const s = b.querySelector("span"); return !!s && s.clientWidth < Math.min(24, s.scrollWidth); });
+    for (const b of cut) b.setAttribute("data-squeezed", "");
+  };
+  const size = new ResizeObserver(fit), text = new MutationObserver(fit);
+  size.observe(foot);
+  text.observe(foot, { childList: true, subtree: true, characterData: true });
+  fit();
+  return () => { size.disconnect(); text.disconnect(); };
+}
 type Conv = { sessionId: string; title: string; cwd: string | null; mtime: number; pending?: boolean; queuedText?: string };
 type AppEvent =
   | { t: "init"; sessionId: string; model: string; plan?: string; cwd: string; _seq?: number }
@@ -357,6 +377,7 @@ async function disablePush(): Promise<void> {
 
 const api = {
   models: () => withTimeout(fetch("/app/api/models").then(J)),
+  unlistedModel: (id: string) => withTimeout(fetch("/app/api/models?model=" + encodeURIComponent(id)).then(J)),
   convs: (offset = 0) => withTimeout(fetch(`/app/api/conversations?offset=${offset}`).then(J)),
   // `since` = the caller's transcript-event cursor; the server replies delta:true with only the events
   // after it. Reopening a long chat costs a few KB instead of the whole transcript.
@@ -1946,7 +1967,13 @@ function App() {
   const isRealConv = !!activeStore && !activeStore.id.startsWith("new-") && !activeStore.id.startsWith("pending-");
   const rawModel = isRealConv && activeStore!.model ? activeStore!.model : defaultModel;
   const model = canonicalModelId(rawModel, [...models, ...moreModels]);
-  const modelEntry = [...models, ...moreModels].find((m) => m.id === model);
+  // A provider's saved chat can run a model the menu does not offer: still that provider's chat.
+  const [unlisted, setUnlisted] = useState<Model | null>(null);
+  const modelEntry = [...models, ...moreModels].find((m) => runsModel(m, model)) ?? (unlisted?.id === model ? unlisted : undefined);
+  useEffect(() => {
+    if (model && models.length && !modelEntry) api.unlistedModel(model).then((d) => { if (d.unlisted) setUnlisted(d.unlisted); }).catch((e) => console.error("[models] unlisted", e));
+  }, [model, models, !!modelEntry]);
+  const effortNow = modelEntry?.efforts?.find((e) => e.model === model) ?? modelEntry?.efforts?.find((e) => e.id === modelEntry.effort);
   const roleLabel = modelEntry?.providerLabel; // the name over replies: "Claude" unless a plug-in provider runs this chat
   const modelProvider = modelEntry?.provider; // unset: Claude
   const canRewind = !modelProvider || !!modelEntry?.rewind; // Edit and Delete in the message menu
@@ -2028,6 +2055,7 @@ function App() {
   }, [wrapPrompt, wrapShow]);
   const [menuOpen, setMenuOpen] = useState(false);
   const [planMenuOpen, setPlanMenuOpen] = useState(false);
+  const [effortMenuOpen, setEffortMenuOpen] = useState(false);
   // A press outside the model/plan picker, or Escape, closes whichever menu is open (no mouse on a phone).
   useEffect(() => {
     if (!menuOpen && !planMenuOpen) return;
@@ -2036,11 +2064,13 @@ function App() {
       if (t instanceof Element && t.closest(".model-picker")) return;
       setMenuOpen(false);
       setPlanMenuOpen(false);
+      setEffortMenuOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       setMenuOpen(false);
       setPlanMenuOpen(false);
+      setEffortMenuOpen(false);
     };
     document.addEventListener("pointerdown", onDown);
     document.addEventListener("keydown", onKey);
@@ -2048,7 +2078,7 @@ function App() {
       document.removeEventListener("pointerdown", onDown);
       document.removeEventListener("keydown", onKey);
     };
-  }, [menuOpen, planMenuOpen]);
+  }, [menuOpen, planMenuOpen, effortMenuOpen]);
   useEffect(() => {
     const pull = () => api.plan().then((d) => { if (d?.plans) setPlanInfo(d); }).catch(() => {});
     pull();
@@ -3530,7 +3560,7 @@ function App() {
   const onKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => { if (e.key === "Enter" && !e.shiftKey && !IS_TOUCH) { e.preventDefault(); void doSend(); } };
   const onInput = (e: React.ChangeEvent<HTMLTextAreaElement>) => { setInput(e.target.value); const ta = e.target; ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 220) + "px"; };
 
-  const modelLabel = [...models, ...moreModels].find((m) => m.id === model)?.label || prettyModel(model);
+  const modelLabel = modelEntry?.label || prettyModel(model);
   // Collapsed pill: drop any "(…)" qualifier so it stays short and single-line (e.g. "Default
   // (recommended)" -> "Default"). The dropdown row keeps the full name + description.
   // A provider's "(High)" is the effort, so it stays.
@@ -3543,7 +3573,12 @@ function App() {
   }, [models]);
   // The line under a held message (what it waits for and what it will run on, from the picks as they
   // are now) and under one that was held (what it ran on). The plan is named only to a person with one.
-  const shortModel = (id: string) => { const all = [...models, ...moreModels]; const l = all.find((m) => m.id === canonicalModelId(id, all))?.label || prettyModel(id); return l.replace(/\s*\([^)]*\)\s*$/, "").trim() || l; };
+  const shortModel = (id: string) => {
+    const all = [...models, ...moreModels], entry = all.find((m) => runsModel(m, canonicalModelId(id, all)));
+    if (entry?.provider) return [entry.label, entry.efforts?.find((e) => e.model === id)?.label].filter(Boolean).join(" ");
+    const l = entry?.label || prettyModel(id);
+    return l.replace(/\s*\([^)]*\)\s*$/, "").trim() || l;
+  };
   const everyPlan: PlanEntry[] = [...(planInfo?.plans ?? []), ...(planInfo?.providers ?? []).flatMap((p) => p.plans)];
   const planLabelOf = (id: string) => (id === "shared" ? "Shared" : everyPlan.find((p) => p.id === id)?.label || "Plan");
   const hasPlans = !!planInfo && (planInfo.plans.length > 1 || !!planInfo.providers?.some((p) => p.plans.length > 1));
@@ -3988,9 +4023,9 @@ function App() {
               </button>
             </div>
           </div>
-          <div className="composer-foot">
+          <div className="composer-foot" ref={watchSqueeze}>
             <div className="model-picker up">
-              <button className={"model-btn" + (modelPending ? " pending" : "")} title={modelPending ? PENDING_TIP : undefined} onClick={() => { if (!models.length) loadModelsRef.current(); setPlanMenuOpen(false); setMenuOpen((o) => !o); }}>
+              <button className={"model-btn" + (modelPending ? " pending" : "")} title={modelPending ? PENDING_TIP : modelLabel} aria-label={modelBtnLabel} data-squeeze={modelEntry && iconOf(modelEntry) ? "" : undefined} onClick={() => { if (!models.length) loadModelsRef.current(); setPlanMenuOpen(false); setEffortMenuOpen(false); setMenuOpen((o) => !o); }}>
                 {modelEntry && iconOf(modelEntry) && <ModelIcon svg={iconOf(modelEntry)} />}
                 <span>{modelBtnLabel}</span>
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none"><path d="M6 9l6 6 6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
@@ -4001,8 +4036,8 @@ function App() {
                     <React.Fragment key={group}>
                       {(modelGroups.length > 1 || modelErrors.length > 0) && <div className="model-group"><ModelIcon svg={list[0].provider ? list[0].providerIcon : CLAUDE_ICON} />{group}</div>}
                       {list.map((m) => (
-                        <button key={m.id} className="model-row" onClick={() => onPickModel(m.id)}>
-                          <span className="model-line"><ModelIcon svg={iconOf(m)} /><span className="model-name">{m.label}</span>{m.id === model && <span className="dot">●</span>}</span>
+                        <button key={m.id} className="model-row" onClick={() => onPickModel(modelAt(m, effortNow?.id))}>
+                          <span className="model-line"><ModelIcon svg={iconOf(m)} /><span className="model-name">{m.label}</span>{runsModel(m, model) && <span className="dot">●</span>}</span>
                           {m.description && <span className="model-desc">{m.description}</span>}
                         </button>
                       ))}
@@ -4013,9 +4048,27 @@ function App() {
                 </div>
               )}
             </div>
+            {effortNow && (
+              <div className="model-picker up effort-picker">
+                <button className={"model-btn" + (modelPending ? " pending" : "")} title={modelPending ? PENDING_TIP : effortNow.label} aria-label={`Effort: ${effortNow.label}`} data-squeeze="" onClick={() => { setMenuOpen(false); setPlanMenuOpen(false); setEffortMenuOpen((o) => !o); }}>
+                  <span>{effortNow.label}</span>
+                  <b className="effort-short" aria-hidden="true">{effortNow.label.slice(0, 1)}</b>
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none"><path d="M6 9l6 6 6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
+                </button>
+                {effortMenuOpen && (
+                  <div className="model-menu" aria-label="Effort" onMouseLeave={() => setEffortMenuOpen(false)}>
+                    {modelEntry!.efforts!.map((e) => (
+                      <button key={e.id} onClick={() => { setEffortMenuOpen(false); if (e.model !== model) void onPickModel(e.model); }}>
+                        <span>{e.label}</span>{e.id === effortNow.id && <span className="dot">●</span>}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
             {planList.length > 1 && (
-              <div className="model-picker up">
-                <button className={"model-btn" + (planPending ? " pending" : "")} title={planPending ? PENDING_TIP : undefined} onClick={() => { setMenuOpen(false); setPlanMenuOpen((o) => !o); }}>
+              <div className="model-picker up plan-picker">
+                <button className={"model-btn" + (planPending ? " pending" : "")} title={planPending ? PENDING_TIP : undefined} onClick={() => { setMenuOpen(false); setEffortMenuOpen(false); setPlanMenuOpen((o) => !o); }}>
                   <span>{planList.find((p) => p.id === activePlan)?.label || activePlan}</span>
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none"><path d="M6 9l6 6 6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
                 </button>

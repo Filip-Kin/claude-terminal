@@ -183,6 +183,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
   // #endregion
 
   let client: AcpClient | undefined;
+  let launched = "";           // the folder's startup commands the process was launched with (their key)
   let gid = "";                 // agy's session id
   let model = o.model;          // the chat's pick
   let liveModel = "";           // what the session runs
@@ -403,11 +404,20 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
       deps.log(failure);
     };
     try {
+      let refused = false;
       try {
-        await ensureSession();
-        await applyModel();
+        // Before every turn, not only a launch: the folder's files can change under a live process.
+        const key = await o.startup();
+        refused = key === null;
+        if (refused || key !== launched) stop();
+        if (key !== null && !cancelled) {
+          launched = key;
+          await ensureSession();
+          await applyModel();
+        }
       } finally { logUser(); } // after ensureSession: the recap must not hold this turn
-      if (!cancelled) {
+      if (refused) failure = "Folder hooks denied";
+      if (!cancelled && !refused) {
         const extra: Json[] = recap ? [{ type: "text", text: `<earlier-conversation>\n${recap}\n</earlier-conversation>\n` }] : [];
         prompting = true;
         res = await (client as AcpClient).request("session/prompt", { sessionId: gid, prompt: [...extra, ...promptBlocks(content)] });
@@ -417,7 +427,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
       if (ungated) throw new Error(ungated);
       const reason = str(res.stopReason);
       if (reason === "cancelled") cancelled = true;
-      if (cancelled) { /* nothing to report */ }
+      if (cancelled || refused) { /* nothing more to report */ }
       else if (agentError) fail(new Error(agentError));
       else if (reason === "max_tokens") fail("token limit reached");
       else if (reason === "max_turn_requests") fail("turn limit or tool loop reached");

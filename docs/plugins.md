@@ -123,16 +123,26 @@ ctx.hooks.preToolUse("^mcp__google__gmail_send$", async (ev, call) => {
 
 `ctx.provider({ id, label, models, owns, query, plans? })`: another model family. Example:
 `plugins/gemini` (see [gemini.md](gemini.md)). `id` cannot be `claude`, and it must equal the plug-in's
-folder id: the usage collector keys the provider's pot by that folder name.
+folder id: the usage collector keys the provider's pot by that folder name. So a plug-in has one
+provider. A call with another id, or a second call, fails that plug-in's load with one line in its status.
 
 | Member | What it does |
 |---|---|
-| `models(home?)` | `[{id, label}]` that plan can use; `[]` when not signed in. Ids must not start with `claude-` (usage pages read that as Claude). No page waits on it: the core keeps the last answer and the client asks again. Time out the CLI yourself and log why |
-| `owns(model)` | true for every id this provider runs |
+| `models(home?)` | `[{id, label, icon?, description?, efforts?, effort?}]` (below) that plan can use; `[]` when not signed in. Ids must not start with `claude-` (usage pages read that as Claude). No page waits on it: the core keeps the last answer and the client asks again. Time out the CLI yourself and log why |
+| `owns(model)` | true for every id this provider runs, the ones `models()` no longer lists included: a saved chat opens by it |
+| `startupCommands(cwd)` | optional; the commands the engine would run by itself for a chat in `cwd` (folder hooks, folder MCP servers), as `{hash, commands}`, or null. See Permissions |
 | `query({ prompt, options })` | one chat, as below |
-| `icon` | optional; the provider's mark for its group heading in the model menu. A model's own `icon` (in `models()`) is its maker's mark; without one it takes the provider's. Inline SVG, one colour, `viewBox` set and `xmlns="http://www.w3.org/2000/svg"`: the page uses it as a mask and paints it in the text colour, so its own colours and scripts do nothing. `ctx.claudeIcon` is the Claude mark, for Claude models served on another plan |
+| `icon` | optional; the provider's mark for its group heading in the model menu. A model's own `icon` (in `models()`) is its maker's mark; without one it takes the provider's. Inline SVG, one colour, `viewBox` set and `xmlns="http://www.w3.org/2000/svg"`: the page uses it as a mask and paints it in the text colour, so its own colours and scripts do nothing. |
 | `plans` | optional; absent means one login and no plan selector |
 | `rewind` | optional; the history can be cut at a message (`options.resumeSessionAt`, `forkSession`). Without it Edit and Delete are hidden and refused |
+
+One row of the model menu is one `models()` entry. A model with reasoning levels carries
+`efforts: [{id, label, model}]` and `effort` (the default level's id); the menu shows one row and an
+Effort box beside it. `model` is the id that runs that level: it is the chat's choice, what `query`
+and `setModel` get, and what the transcript records. An engine that takes the level as a separate
+argument encodes it in that id (say `codex-x@high`), splits it in `query`, and writes the plain model
+id to the transcript; `owns` accepts both forms. A change of level applies from the next turn, so
+`setModel` must switch a live session or the query must restart it.
 
 `query` returns an async iterable of Agent SDK messages plus `close()` (and optional `interrupt()`,
 `setModel()`):
@@ -168,10 +178,19 @@ the ACP tool kind.
 
 The core runs the plug-in `preToolUse` hooks first (a deny, a throwing `failClosed` hook or an input
 rewrite refuses), then allows `read`, `search`, `fetch`, `think` and the app's ask_user and
-show_widget. A `read` or `search` whose `file_path` or `path` leads outside the chat's folder (and
-`readRoots`, the provider's own files for the chat; a plain `file:///` URI counts as its path) asks too, as does a `Read` that names no file.
+show_widget. A `read` or `search` whose `file_path` or `path` asks too when it leads outside the chat's
+folder, or inside it names something with a hidden part (any name starting with `.`) or a secret-looking
+file name (`*.pem`, `*.key`, `*.p12`, `*.kdbx`, `id_rsa*`, `id_ed25519*`, `*token*`, `*secret*`,
+`*credential*`, `*.env`, `.netrc`); symlinks are followed. `readRoots` (the provider's own files for the
+chat) do not ask; a plain `file:///` URI counts as its path. A `Read` that names no file asks.
 Everything else, every other MCP tool included, waits on an Allow / Deny card; an
 interrupt, a closed chat or 10 minutes without an answer (`CT_APPROVAL_TIMEOUT_MS`) is Deny.
+
+Commands an engine runs without a tool call cannot pass `approve`. A provider names them in
+`startupCommands(cwd)` and calls `options.startup()` before it launches its engine, every turn. The
+core shows the "Folder hooks" card and answers with a key (`""` when there is nothing to run) or null
+for Deny. Null: launch nothing and end the turn with one line. A key other than the one the running
+engine was launched with: restart it. Allow is remembered per chat and `hash`.
 
 ### Plans
 

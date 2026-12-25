@@ -1,11 +1,13 @@
 // Gemini on a Google AI plan through the Antigravity CLI (`agy acp`), with its web search.
-import { existsSync, mkdirSync, rmSync } from "fs";
+import { existsSync, rmSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
 import type { PluginCtx, ProviderModel } from "../../plugins";
 import { AcpClient, arr, obj, str } from "./acp";
 import { geminiDirOf, planEnv, prepare, publishShared, sharedProblem, signedIn, signinFlow, usage, type AuthDeps } from "./auth";
-import { GEMINI_ICON, OPENAI_ICON } from "./icons";
+import { GEMINI_ICON } from "./icons";
+import { modelRows } from "./models";
+import { quietDir, startupCommands } from "./startup";
 import { INIT, acpArgs, appId, childEnv, geminiQuery, type ChatDeps } from "./chat";
 
 const MODELS_TTL = 10 * 60_000, EMPTY_TTL = 60_000, PUBLISH_MS = 5 * 60_000;
@@ -40,18 +42,15 @@ export default async function (ctx: PluginCtx) {
   const cache = new Map<string, Cache>();
   const loading = new Map<string, Promise<ProviderModel[]>>();
 
-  // The plan serves other makers' models too: each row shows its maker's mark (Gemini's is the provider's).
-  const maker = (id: string): { icon?: string } => (id.startsWith("claude-") ? { icon: ctx.claudeIcon } : id.startsWith("gpt-") ? { icon: OPENAI_ICON } : {});
   const remember = (home: string | null, available: unknown): ProviderModel[] => {
-    const list = arr(available).map(obj).filter((m) => str(m.modelId)).map((m) => ({ id: appId(str(m.modelId)), label: str(m.name) || str(m.modelId), ...maker(str(m.modelId)) }));
+    const list = modelRows(arr(available).map(obj).filter((m) => str(m.modelId)).map((m) => ({ id: appId(str(m.modelId)), name: str(m.name) || str(m.modelId) })));
     if (list.length) cache.set(home ?? "", { at: Date.now(), list });
     return list;
   };
 
   // ACP reports the models a login can use, with a new session.
   const fromAcp = async (path: string, home: string | null): Promise<ProviderModel[]> => {
-    const cwd = join(ctx.stateDir, "probe");
-    mkdirSync(cwd, { recursive: true });
+    const cwd = quietDir(ctx.stateDir);
     const dir = prepare(home, auth);
     const c = new AcpClient({ bin: path, cwd, env: childEnv({ ...process.env, ...planEnv() }, modelRetries), args: acpArgs(geminiDirOf(dir)), log: ctx.log });
     let sid = "";
@@ -99,10 +98,10 @@ export default async function (ctx: PluginCtx) {
       signin: signinFlow(auth),
       env: () => planEnv(),
       problem: () => sharedProblem(shareDir, auth),
-      limitGroup: (model) => (model.startsWith("agy-") ? "other" : "gemini"),
-      limits: (home, model) => usage(home, !model?.startsWith("agy-"), auth),
+      limits: (home) => usage(home, auth),
     },
     models,
+    startupCommands,
     owns: (m) => m.startsWith("gemini-") || m.startsWith("agy-"),
     query: (args) => geminiQuery(args, deps),
   });

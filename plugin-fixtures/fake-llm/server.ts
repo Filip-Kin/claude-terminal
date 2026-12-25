@@ -5,9 +5,10 @@ import { join } from "path";
 
 export default function (ctx: PluginCtx) {
   ctx.provider({
-    id: "fake",
+    id: "fake-llm",
     label: "Fake",
-    models: () => [{ id: "fake-1", label: "Fake 1" }],
+    ...(ctx.config.icons ? { icon: "<svg id='provider'/>" } : {}),
+    models: () => [{ id: "fake-1", label: "Fake 1" }, ...(ctx.config.icons ? [{ id: "fake-2", label: "Fake 2", icon: "<svg id='model'/>" }] : [])],
     owns: (m) => m.startsWith("fake-"),
     query: (args: ProviderQueryArgs) => {
       const o = args.options;

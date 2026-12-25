@@ -11,6 +11,7 @@ import { homedir } from "os";
 import { join } from "path";
 import type { ProviderLimits } from "../../plugins";
 import { arr, obj, str } from "./acp";
+import { quietDir } from "./startup";
 
 export type Env = Record<string, string | undefined>;
 export type AuthDeps = {
@@ -52,7 +53,7 @@ const agyEnv = (home: string, extra: Record<string, string>): Record<string, str
 async function run(d: AuthDeps, args: string[], env: Record<string, string>, ms: number): Promise<{ code: number; out: string; err: string }> {
   const bin = d.bin();
   if (!bin) return { code: -1, out: "", err: "Antigravity CLI not found" };
-  const p = Bun.spawn(argv(bin, args), { cwd: env.HOME, env, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+  const p = Bun.spawn(argv(bin, args), { cwd: quietDir(d.stateDir), env, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
   const kill = setTimeout(() => p.kill(), ms);
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   clearTimeout(kill);
@@ -199,7 +200,7 @@ export function signinFlow(d: AuthDeps) {
       prepare(home, d);
       const r: Running = { proc: undefined as never, out: "", home };
       r.proc = Bun.spawn(argv(bin, ["login", "--no-browser"]), {
-        cwd: home, env: agyEnv(home, { ...FILE_LOGIN, TERM: "xterm-256color" }),
+        cwd: quietDir(d.stateDir), env: agyEnv(home, { ...FILE_LOGIN, TERM: "xterm-256color" }),
         terminal: { cols: 2000, rows: 50, data(_t, data) { r.out = (r.out + new TextDecoder().decode(data)).slice(-16_000); } },
       });
       running = r;
@@ -230,11 +231,10 @@ export function signinFlow(d: AuthDeps) {
 
 // #region quota
 // `agy usage --json`: command.data.groups[] of { name, buckets[] { window: "weekly" | "5h",
-// remaining_fraction, reset_time? } }. The models of a group share its two limits: the Gemini group,
-// and one for the Claude and GPT models the same plan serves.
-export function parseUsage(reply: unknown, gemini = true): ProviderLimits | null {
+// remaining_fraction, reset_time? } }. Only the Gemini group is read: its models are the ones offered.
+export function parseUsage(reply: unknown): ProviderLimits | null {
   const groups = arr(obj(obj(obj(reply).command).data).groups).map(obj);
-  const group = groups.find((g) => /gemini/i.test(str(g.name)) === gemini);
+  const group = groups.find((g) => /gemini/i.test(str(g.name)));
   const out: ProviderLimits = {};
   for (const b of arr(group?.buckets).map(obj)) {
     const key = b.window === "5h" ? "fiveHour" : b.window === "weekly" ? "sevenDay" : undefined;
@@ -244,7 +244,7 @@ export function parseUsage(reply: unknown, gemini = true): ProviderLimits | null
   return out.fiveHour || out.sevenDay ? out : null;
 }
 
-// One reply covers both model groups: it is kept for a minute so asking for each costs one call.
+// A reply is kept for a minute: the bar and the ration ask often.
 const replies = new Map<string, { at: number; out: Promise<string> }>();
 async function usageReply(home: string | null, d: AuthDeps): Promise<string> {
   const dir = prepare(home, d), have = replies.get(dir);
@@ -258,10 +258,10 @@ async function usageReply(home: string | null, d: AuthDeps): Promise<string> {
   return out;
 }
 
-export async function usage(home: string | null, gemini: boolean, d: AuthDeps): Promise<ProviderLimits | null> {
+export async function usage(home: string | null, d: AuthDeps): Promise<ProviderLimits | null> {
   if (!signedIn(home, d)) return null;
   const out = await usageReply(home, d);
-  const limits = parseUsage(JSON.parse(out), gemini);
+  const limits = parseUsage(JSON.parse(out));
   if (!limits) d.log("agy usage: no quota window recognised:", out.slice(0, 600));
   return limits;
 }

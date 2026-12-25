@@ -152,8 +152,8 @@ export default function (ctx) {
     await sampleProviderRation();
     const rationFile = join(HOME, "provider-gemini.json");
     const state = JSON.parse(readFileSync(rationFile, "utf8"));
-    expect(Object.keys(state.groups).sort()).toEqual(["gemini", "other"]);
-    state.groups.gemini = { utilization: 99, resetsAt: new Date(Date.now() + 4 * 86_400_000).toISOString() };
+    expect(Object.keys(state.groups).sort()).toEqual([""]); // one group: the Gemini one
+    state.groups[""] = { utilization: 99, resetsAt: new Date(Date.now() + 4 * 86_400_000).toISOString() };
     writeFileSync(rationFile, JSON.stringify(state));
     expect(await call("POST", "/app/api/send", { id: conv.id, text: "over", cid: "r1" })).toMatchObject({ status: 429, body: { error: expect.stringContaining("Ration spent") } });
     // a new chat's first message is refused the same way (a provider CLI has no prompt hook)

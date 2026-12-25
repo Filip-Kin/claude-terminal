@@ -8,7 +8,7 @@ import { tmpTracker } from "./tmpdirs";
 
 const tmp = tmpTracker();
 afterAll(tmp.clean);
-const DIR = tmp.dir("ct-pration-"), repo = tmp.dir("ct-pration-repo-"), plug = join(repo, "plugins", "metered");
+const DIR = tmp.dir("ct-pration-"), repo = tmp.dir("ct-pration-repo-"), plug = join(repo, "plugins", "metered"), plug2 = join(repo, "plugins", "unmetered");
 const NOW = Date.parse("2026-12-10T12:00:00Z"), RESET = "2026-12-14T00:00:00Z"; // about halfway: the line is near 50%
 
 test("a provider's shared plan is rationed on its weekly window, per model group", async () => {
@@ -23,6 +23,11 @@ test("a provider's shared plan is rationed on its weekly window, per model group
     plans: { signedIn: () => true, signin: { start: async () => ({ error: "no" }), finish: async () => ({ error: "no" }), cancel: () => {} },
       limitGroup: (m) => (m === "metered-b" ? "b" : "a"),
       limits: async (_home, model) => ({ sevenDay: { utilization: used[model === "metered-b" ? "b" : "a"], resetsAt: "${RESET}" } }) } });
+}
+`);
+    mkdirSync(plug2, { recursive: true });
+    writeFileSync(join(plug2, "plugin.json"), JSON.stringify({ api: 1, id: "unmetered", name: "Unmetered", version: "1.0.0", server: "server.ts" }));
+    writeFileSync(join(plug2, "server.ts"), `export default function (ctx) {
   ctx.provider({ id: "unmetered", label: "Unmetered", owns: () => false, models: async () => [], query: () => { throw new Error("unused"); },
     plans: { signedIn: () => true, signin: { start: async () => ({ error: "no" }), finish: async () => ({ error: "no" }), cancel: () => {} }, limits: async () => ({ fiveHour: { utilization: 100, resetsAt: "${RESET}" } }) } });
 }

@@ -21,12 +21,12 @@ applyPlanEnv(); // new Claude children inherit the active plan's token
 // A login plan's token is refreshed by the CLI during its usage query; poll every 5 min, then re-read the token for new children.
 setInterval(() => { void refreshLoginPlans().then(() => applyPlanEnv()).catch(() => {}); }, 5 * 60_000);
 import { cursorOf, eventsAfter } from "./chat-cursor";
-import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, onPlanChoice, startedChats, hookBlockedPrompt, onAppSession, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier } from "./app-runner";
+import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, onPlanChoice, startedChats, hookBlockedPrompt, onAppSession, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier } from "./app-runner";
 import { sessionHolders, heldMessage } from "./session-lock";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { MAX_UPLOAD_BYTES, FILE_TOO_LARGE } from "./app/limits";
 import { streamToFile, safeUploadName, UploadTooLarge } from "./upload-stream";
-import { pluginInfos, pluginRoute, pluginAsset, installPlugin, updatePlugin, removePlugin, setPluginEnabled, WIDGET_DATA_MAX, providerTranscriptRoots, providerModels, providerForModel, providerForSession, providerList, providerById, type LoadedProvider } from "./plugins";
+import { pluginInfos, pluginRoute, pluginAsset, installPlugin, updatePlugin, removePlugin, setPluginEnabled, WIDGET_DATA_MAX, providerTranscriptRoots, providerModels, providerForModel, providerForSession, providerList, providerById, type LoadedProvider, type ModelEffort } from "./plugins";
 
 // Curated Kokoro voices (validated against the local TTS sidecar). Default af_heart matches the
 // sidecar's own default. The picker in Settings lets the user switch male/female/accent.
@@ -159,6 +159,10 @@ function ensureModelChoices(ctx: AppCtx) {
   planChoicesFile = join(dirname(ctx.mcpFile), "claude-app-plans.json");
   try { const o = JSON.parse(readFileSync(planChoicesFile, "utf8")); if (o && typeof o === "object") planChoices = o; } catch { /* none yet */ }
   onPlanChoice(savePlanChoice);
+  const startupFile = join(dirname(ctx.mcpFile), "claude-app-folder-hooks.json");
+  let startup: Record<string, string> = {};
+  try { const o = JSON.parse(readFileSync(startupFile, "utf8")); if (o && typeof o === "object") startup = o; } catch { /* none yet */ }
+  setStartupStore({ allowed: (id) => startup[id], allow: (id, hash) => { startup[id] = hash; void Bun.write(startupFile, JSON.stringify(startup)).catch((e) => console.error("[approval] folder hooks not saved:", e)); } });
   onModelChoice((id, model) => {
     void loadModelChoices(file).then((m) => {
       if (m[id] === model) return;
@@ -662,11 +666,17 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     return err ? planErr(err) : jsonRes(planBody(), ctx, req);
   }
   if (req.method === "GET" && path === "/app/api/models") {
+    // ?model=<id>: who runs a saved chat's model that a provider no longer lists. Only that answer.
+    const asked = new URL(req.url).searchParams.get("model");
+    if (asked) {
+      const p = providerForModel(asked)?.spec;
+      return jsonRes({ unlisted: p ? { id: asked, label: asked, provider: p.id, providerLabel: p.label, ...(p.icon ? { icon: p.icon, providerIcon: p.icon } : {}), ...(p.rewind ? { rewind: true } : {}) } : null }, ctx, req);
+    }
     // Quick-picks come from the CLI's live supported-models probe (falls back to config if it fails).
     // The "Other models" dialog ALWAYS carries the full config list, minus anything already a quick-
     // pick, so every model (Fable, Opus 4.8, ...) stays selectable even when a box's probe reports a
     // short menu. A dialog id is passed straight to --model, so a probe-omitted model still works.
-    let models: { id: string; label: string; provider?: string; providerLabel?: string; icon?: string; providerIcon?: string; rewind?: boolean }[] = ctx.models;
+    let models: { id: string; label: string; provider?: string; providerLabel?: string; icon?: string; providerIcon?: string; rewind?: boolean; description?: string; efforts?: ModelEffort[]; effort?: string }[] = ctx.models;
     try { const dyn = await getSupportedModels(); if (dyn.length) models = dyn; } catch { /* keep config quick-picks */ }
     const quick = new Set(models.map((m) => m.id.replace(/\[[^\]]*\]$/, "")));
     const moreModels = ctx.moreModels.filter((m) => !quick.has(m.id.replace(/\[[^\]]*\]$/, "")));
@@ -683,7 +693,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       return [...new Set([first, "shared", ...plansOf(id).map((p) => p.id)])].map((p) => planHome(p));
     };
     const provided = await providerModels(homes);
-    for (const pm of provided.models) if (!models.some((m) => m.id === pm.id)) models = [...models, { id: pm.id, label: pm.label, provider: pm.provider, providerLabel: pm.providerLabel, icon: pm.icon, providerIcon: pm.providerIcon, rewind: pm.rewind }];
+    for (const pm of provided.models) if (!models.some((m) => m.id === pm.id)) models = [...models, { id: pm.id, label: pm.label, provider: pm.provider, providerLabel: pm.providerLabel, icon: pm.icon, providerIcon: pm.providerIcon, rewind: pm.rewind, description: pm.description, efforts: pm.efforts, effort: pm.effort }];
     return jsonRes({ models, ...(provided.pending ? { modelsPending: true } : {}), ...(provided.errors.length ? { modelErrors: provided.errors } : {}), moreModels, defaultModel, defaultCwd: ctx.defaultCwd, voice: !!(ctx.sttUrl && ctx.ttsUrl), voices: ctx.ttsUrl ? TTS_VOICES : [], defaultVoice: "af_heart" }, ctx, req);
   }
 

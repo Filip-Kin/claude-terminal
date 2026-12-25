@@ -16,7 +16,7 @@ import plugin from "./server";
 const dir = mkdtempSync(join(tmpdir(), "gemini-live-"));
 let spec: ProviderSpec | undefined;
 const ctx: PluginCtx = {
-  id: "gemini", dir: import.meta.dir, config: { guestShareDir: join(dir, "no-share") }, stateDir: dir, z, claudeIcon: "", log: (...a) => console.log("[log]", ...a),
+  id: "gemini", dir: import.meta.dir, config: { guestShareDir: join(dir, "no-share") }, stateDir: dir, z, log: (...a) => console.log("[log]", ...a),
   tool: () => {}, route: () => {}, prompt: () => {}, hooks: { preToolUse: () => {}, postToolUse: () => {} },
   provider: (s) => { spec = s; },
 };
@@ -49,6 +49,7 @@ async function turn(text: string, resume: boolean, tools = false, refuse = false
         return { allow };
       },
       done: async (call) => { console.log("[done]", call.name); },
+      startup: async () => "",
     },
   });
   console.log(`--- turn (${resume ? "resume" : "new"}): ${text}`);

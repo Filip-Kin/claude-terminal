@@ -19,7 +19,6 @@ import { basename, dirname, join, resolve } from "path";
 import { existsSync, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync, renameSync, rmSync, realpathSync } from "fs";
 import { createSdkMcpServer, tool, type McpServerConfig, type HookCallbackMatcher, type HookEvent, type HookJSONOutput, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
-import { CLAUDE_ICON } from "./model-icons.ts";
 
 export const PLUGIN_API = 1; // bump on a breaking change to PluginCtx or the app plug-in shape
 export const PLUGIN_API_MIN = 1; // oldest api a manifest may declare and still load
@@ -83,8 +82,15 @@ export type ProviderQueryArgs = {
     // it calls done() after an allowed tool finished. Missing or failed answers count as a refusal.
     approve: (call: GateCall) => Promise<{ allow: boolean; reason?: string }>;
     done: (call: GateCall, result: string) => Promise<void>;
+    // Call before starting an engine process and before each turn. It shows the person what
+    // startupCommands() found. The answer is a key for that set ("" nothing to run), which a live
+    // process must have been started under, or null: refused, so no process and no turn.
+    startup: () => Promise<string | null>;
   };
 };
+// Commands an engine would run by itself in a folder (hooks, servers its files name), without asking
+// through approve(). hash changes whenever the files behind them do.
+export type StartupCommands = { hash: string; commands: string[] };
 // name and input as Claude Code names them ("Bash", "Write", "mcp__server__tool"); kind is the ACP
 // tool kind: read, search, fetch, think, execute, edit, delete, move or other. readRoots: folders of
 // the provider's own files for this chat (tool output, tool schemas), read with no card like the chat's.
@@ -92,7 +98,11 @@ export type GateCall = { id: string; name: string; input: Record<string, unknown
 export type ProviderQuery = AsyncIterable<unknown> & { close: () => void; interrupt?: () => Promise<void>; setModel?: (model: string) => Promise<void> };
 // icon: the maker's mark as inline SVG (one colour; the page paints it in the text colour). A model
 // without one takes its provider's.
-export type ProviderModel = { id: string; label: string; icon?: string };
+// efforts: the reasoning levels of one row, lowest first, each with the id that runs the model at
+// that level: that id is the chat's choice, what query() and setModel() get and what transcripts hold.
+// effort: the level a new pick starts on. description: one short line under the name.
+export type ModelEffort = { id: string; label: string; model: string };
+export type ProviderModel = { id: string; label: string; icon?: string; description?: string; efforts?: ModelEffort[]; effort?: string };
 // Plans. The core owns the plan records, their names, the selection and each chat's choice; the
 // provider only knows how to sign an account in to a directory and how to use one. A "home" is that
 // directory (the core makes one per connected plan); null is the shared plan, the provider's default
@@ -122,11 +132,12 @@ export type ProviderPlans = {
   limits?: (home: string | null, model?: string) => Promise<ProviderLimits | null>; // model: limits differ by model group
 };
 export type ProviderSpec = {
-  id: string; // short name, e.g. "codex"; "claude" is taken. Must equal the plug-in's folder id.
+  id: string; // short name, e.g. "codex"; "claude" is taken. Must equal the plug-in's id: one provider per plug-in.
   label: string;
   icon?: string; // the provider's mark as inline SVG, for its group heading and its models
   plans?: ProviderPlans; // absent: one login, no plan selector
   models: (home?: string | null) => Promise<ProviderModel[]> | ProviderModel[]; // what that plan can use
+  startupCommands?: (cwd: string) => StartupCommands | null; // null: nothing runs by itself there
   owns: (model: string) => boolean; // true when this provider runs that model id
   query: (args: ProviderQueryArgs) => ProviderQuery;
   // Its history can be cut at a message: options.resumeSessionAt and forkSession are honoured. Without
@@ -140,7 +151,6 @@ export interface PluginCtx {
   dir: string;
   config: Record<string, unknown>; // config.json plugins.<id>
   stateDir: string; // writable folder for this plug-in's state, created on load
-  claudeIcon: string; // the Claude mark (SVG), for a provider that serves Claude models
   z: typeof z;
   log: (...a: unknown[]) => void;
   tool: (name: string, description: string, shape: Record<string, z.ZodTypeAny>, fn: ToolHandler) => void;
@@ -290,7 +300,7 @@ export async function loadPlugins(cfg: PluginConfig, repoDir: string, stateRoot:
       const pendingProviders: LoadedProvider[] = []; // registered only when the whole init succeeds
       if (m.server) {
         const ctx: PluginCtx = {
-          id: m.id, dir, config: cfg.plugins?.[m.id] || {}, stateDir, z, claudeIcon: CLAUDE_ICON,
+          id: m.id, dir, config: cfg.plugins?.[m.id] || {}, stateDir, z,
           log: (...a) => console.log(`[plugin ${m.id}]`, ...a),
           tool: (name, description, shape, fn) => {
             if (!NAME_RE.test(name)) throw new Error(`bad tool name ${name}`);
@@ -305,6 +315,9 @@ export async function loadPlugins(cfg: PluginConfig, repoDir: string, stateRoot:
           },
           provider: (spec) => {
             if (!ID_RE.test(spec.id) || spec.id === "claude") throw new Error(`bad provider id ${spec.id}`);
+            // plans, pots and transcripts are keyed by the plug-in folder, so a provider is its plug-in
+            if (spec.id !== m.id) throw new Error(`provider id ${spec.id} must be the plug-in id ${m.id}`);
+            if (pendingProviders.length) throw new Error("one provider per plug-in");
             if (providers.has(spec.id)) throw new Error(`provider ${spec.id} already registered`);
             pendingProviders.push({ plugin: m.id, spec, transcriptDir: join(stateDir, "transcripts") });
           },
@@ -582,28 +595,37 @@ export async function runPluginCollectors(cfg: PluginConfig, repoDir: string, st
 
 // #region tool gate
 // What the app asks of a provider's tool call: plug-in hooks first, then a card for anything that can
-// change something or reads outside the chat's folder. Claude chats get the same hooks from the SDK itself.
+// change something, or reads outside the chat's folder or a sensitive file in it. Claude chats get the same hooks from the SDK itself.
 const NO_APPROVAL_KINDS = new Set(["read", "search", "fetch", "think"]);
 const OWN_TOOLS = new Set(["mcp__app-ui__ask_user", "mcp__app-ui__show_widget"]);
 // Symlinks followed, for a file that does not exist too.
 function realOf(path: string): string {
   try { return realpathSync(path); } catch { return dirname(path) === path ? path : join(realOf(dirname(path)), basename(path)); }
 }
-// Whether a read or a file search reaches outside the chat's folder. Anything that is not a plain
+// Inside the chat's folder (often the home folder) these still ask: anything hidden, and names that
+// hold keys or passwords.
+const SECRET_NAME = /\.(pem|key|p12|kdbx|env)$|^id_(rsa|ed25519)|token|secret|credential|^\.netrc$/i;
+const sensitive = (path: string): boolean => path.split("/").some((part) => part.startsWith(".")) || SECRET_NAME.test(basename(path));
+// Whether a read or a file search needs a card for its path: outside the chat's folder, or sensitive. Anything that is not a plain
 // path or a plain file:/// URI, which agy names its saved tool output by, (another URL, "~", "..", which a symlink can turn into another folder) counts as outside, and so does
 // a Read that names no file.
-function readsOutside(call: GateCall, cwd: string): boolean {
+function riskyRead(call: GateCall, cwd: string): boolean {
   if (call.kind !== "read" && call.kind !== "search") return false;
   const given = call.input.file_path ?? call.input.path;
   if (typeof given !== "string" || !given) return given !== undefined || call.name === "Read";
   // an escaped URI stays a URI: "%2e%2e" must not get past the ".." check
   const path = given.startsWith("file:///") && !given.includes("%") ? given.slice("file://".length) : given;
   if (path.startsWith("~") || path.includes("://") || path.split("/").includes("..")) return true;
-  const real = realOf(resolve(cwd, path));
-  return ![cwd, ...(call.readRoots ?? [])].some((root) => { const r = realOf(resolve(root)); return real === r || real.startsWith(r.endsWith("/") ? r : r + "/"); });
+  const named = resolve(cwd, path), real = realOf(named);
+  const under = (root: string, file: string) => file === root || file.startsWith(root.endsWith("/") ? root : root + "/");
+  if ((call.readRoots ?? []).some((root) => under(realOf(resolve(root)), real))) return false; // the provider's own files
+  const folder = resolve(cwd), realFolder = realOf(folder);
+  if (!under(realFolder, real)) return true;
+  // both the name asked for and where it leads: a link can hide either one
+  return sensitive(real.slice(realFolder.length)) || (under(folder, named) ? sensitive(named.slice(folder.length)) : SECRET_NAME.test(basename(named)));
 }
 export const needsApproval = (call: GateCall, cwd: string): boolean =>
-  call.name.startsWith("mcp__") ? !OWN_TOOLS.has(call.name) : !NO_APPROVAL_KINDS.has(call.kind) || readsOutside(call, cwd);
+  call.name.startsWith("mcp__") ? !OWN_TOOLS.has(call.name) : !NO_APPROVAL_KINDS.has(call.kind) || riskyRead(call, cwd);
 
 // Claude Code's matcher rule: plain names (with |) match exactly, anything else is a regex.
 const matches = (matcher: string | undefined, name: string): boolean =>

@@ -586,6 +586,10 @@ export const BUILTIN_MCP_NAMES = Object.keys(BUILTIN_MCP);
 // the concrete model every turn ran on, so without this a reopened chat could only show that.
 let modelChoiceHook: ((id: string, model: string) => void) | null = null;
 export function onModelChoice(fn: (id: string, model: string) => void) { modelChoiceHook = fn; }
+// The startup commands a person allowed, per chat (app-server owns the file).
+type StartupStore = { allowed: (id: string) => string | undefined; allow: (id: string, hash: string) => void };
+let startupStore: StartupStore | null = null;
+export function setStartupStore(store: StartupStore) { startupStore = store; }
 let planChoiceHook: ((id: string, plan: PlanId) => void) | null = null;
 export function onPlanChoice(fn: (id: string, plan: PlanId) => void) { planChoiceHook = fn; }
 // Every session id this runner starts or forks into (the init message). The chat list shows only
@@ -1095,6 +1099,41 @@ export class Conversation {
     try { await (this.q as any)?.interrupt?.(); } catch {}
   }
 
+  // An Allow / Deny card. An interrupt, a closed chat or no answer in time is Deny.
+  private async askApproval(question: string, code: string): Promise<boolean> {
+    if (this.closed) return false;
+    const askId = `${this.id}-ask-${this.askCounter++}`;
+    const meta: PendingAsk = { askId, question, code, approval: true, options: [{ label: "Allow" }, { label: "Deny" }] };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const answer = await new Promise<string>((resolve) => {
+      this.pendingAsks.set(askId, resolve);
+      this.pendingAskMeta.set(askId, meta);
+      this.approvals.add(askId);
+      timer = setTimeout(() => this.answerAsk(askId, "Deny"), APPROVAL_TIMEOUT_MS);
+      this.emit({ t: "ask", ...meta });
+      if (!this.hasSubscribers()) { try { this.notifier?.({ sessionId: this.id, question: `${question}: ${code}`.slice(0, 200) }); } catch (e) { console.error("[approval] notify failed", e); } }
+    });
+    clearTimeout(timer);
+    this.approvals.delete(askId);
+    return answer === "Allow" && !this.closed;
+  }
+
+  // ProviderQueryArgs.startup: what the provider's engine would run by itself in this folder. An
+  // Allow holds for this chat and these exact files.
+  async startupGate(): Promise<string | null> {
+    try {
+      const found = this.provider?.spec.startupCommands?.(this.cwd);
+      if (!found?.commands.length) return "";
+      if (startupStore?.allowed(this.id) === found.hash) return found.hash;
+      if (!(await this.askApproval("Folder hooks", found.commands.join("\n")))) return null;
+      startupStore?.allow(this.id, found.hash);
+      return found.hash;
+    } catch (e) {
+      console.error("[approval] folder hooks", e);
+      return null;
+    }
+  }
+
   // The gate for a provider's tools (ProviderQueryArgs.approve): hooks, then the Allow / Deny card.
   // Anything that goes wrong is a refusal.
   async approveTool(call: GateCall, hooks: ReturnType<typeof pluginHooks>): Promise<{ allow: boolean; reason?: string }> {
@@ -1103,20 +1142,7 @@ export class Conversation {
       if (denial !== null) return { allow: false, reason: denial };
       if (this.closed) return { allow: false };
       if (!needsApproval(call, this.cwd)) return { allow: true };
-      const askId = `${this.id}-ask-${this.askCounter++}`;
-      const meta: PendingAsk = { askId, question: call.name, code: approvalTarget(call), approval: true, options: [{ label: "Allow" }, { label: "Deny" }] };
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const answer = await new Promise<string>((resolve) => {
-        this.pendingAsks.set(askId, resolve);
-        this.pendingAskMeta.set(askId, meta);
-        this.approvals.add(askId);
-        timer = setTimeout(() => this.answerAsk(askId, "Deny"), APPROVAL_TIMEOUT_MS);
-        this.emit({ t: "ask", ...meta });
-        if (!this.hasSubscribers()) { try { this.notifier?.({ sessionId: this.id, question: `${call.name}: ${meta.code}`.slice(0, 200) }); } catch (e) { console.error("[approval] notify failed", e); } }
-      });
-      clearTimeout(timer);
-      this.approvals.delete(askId);
-      return { allow: answer === "Allow" && !this.closed };
+      return { allow: await this.askApproval(call.name, approvalTarget(call)) };
     } catch (e) {
       console.error("[approval]", call.name, e);
       return { allow: false };
@@ -1398,6 +1424,7 @@ export class Conversation {
           env: { ...process.env, ...spawn.env, ...this.provider.spec.plans?.env?.(home), CT_PROVIDER_PLAN: this.plan }, transcriptDir: this.provider.transcriptDir,
           planHome: home, ...forkOpts,
           approve: (call) => this.approveTool(call, hooks),
+          startup: () => this.startupGate(),
           done: (call, result) => postToolHooks(hooks, call, result, this.cwd),
         },
       }) as unknown as Query;

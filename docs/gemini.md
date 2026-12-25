@@ -27,8 +27,10 @@ No binary or no login: no Gemini models in the selector.
 | Resume | `session/resume`; app id to agy id in `<stateDir>/sessions/`. If it fails, the transcript is sent as context |
 | Plan change | same agy session: each plan's gemini dir links `conversations/` and `brain/` of the default one |
 | Web search results | ACP sends none: read from agy's log (`brain/<id>/.system_generated/logs/transcript_full.jsonl`) |
-| Models | from `session/new`, cached 10 minutes. The plan also serves Claude and GPT models: their ids get an `agy-` prefix |
-| Limits | `agy usage --json`; the Gemini group, or the Claude and GPT group for an `agy-` model. The shared plan is rationed on the weekly window |
+| Models | from `session/new`, cached 10 minutes. One row per Gemini model (Neon, Carbon, Helium, Hydrogen); agy's one id per level (`gemini-4-neon-high`) is what the Effort box picks and what the transcript records |
+| Effort | a change applies to the next turn of the same chat (`session/set_model`) |
+| Not offered | the Orchestrators, and the Claude and GPT models the plan serves (`plugins/gemini/models.ts`). The plug-in still owns their ids (`agy-` prefix for non-Gemini ones), so an old chat opens |
+| Limits | `agy usage --json`, the "Gemini Models" group only. The shared plan is rationed on its weekly window |
 | Usage | each turn's transcript line holds `input_tokens` (without cache), `output_tokens` (with thinking), `cache_read_input_tokens` |
 | Errors | agy's model API error is shown as one line; a 401 offers the plan's sign-in card |
 
@@ -44,28 +46,42 @@ in the chat's dir; the refresh token does not change, so the source login stays 
 
 | Tool | ACP kind | Card |
 |---|---|---|
-| `read_file` | read | only outside the chat's folder |
+| `read_file` | read | outside the chat's folder, and hidden or secret files in it |
 | `search_web` | search | no |
 | `run_command` | execute | yes |
 | `write_file`, `edit_file` | edit | yes |
 | `call_mcp_tool` | execute | yes, except ask_user and show_widget |
 | `invoke_subagent`, `define_subagent`, `run_workflow`, `manage_task`, `schedule`, `send_message`, `swarm` | other | yes |
 
-agy has no URL fetch tool: a page is read by search or a shell command. A `read_file` outside the
-chat's folder asks first (symlinks followed). agy's own files for the chat (MCP tool schemas, bundled
-skills, saved tool output) do not. A chat whose folder is the home folder reads all of it without a
-card.
+agy has no URL fetch tool: a page is read by search or a shell command. A `read_file` asks first when
+the file is outside the chat's folder, has a hidden part in its path there (`.ssh`, `.env`,
+`.git/config`) or a secret-looking name (`*.pem`, `*.key`, `*.p12`, `*.kdbx`, `id_rsa*`,
+`id_ed25519*`, `*token*`, `*secret*`, `*credential*`, `*.env`, `.netrc`), symlinks followed. agy's
+own files for the chat (MCP tool schemas, bundled skills, saved tool output) do not ask.
 
-## Repository customizations run unasked
+## Folder hooks
 
-agy 1.6.4 runs a repository's own `.agents/hooks.json` commands (and `.agent/`, `_agents/`, `_agent/`,
-from the chat's folder up to the repository root) and starts the servers in `.agents/mcp_config.json`
-when a chat starts in it. No card and no trust prompt comes first: the permission hook gates the
-model's tools, not these. Checked 2026-12-25 against agy 1.6.4: `agy acp` takes no `--settings`,
-`enableJsonHooks` and `enabledHooks` in `settings.json` change nothing, no environment variable
-exists, and https://antigravity.google/docs/hooks/ names no switch. A workspace hook answering
-`allow`, or reusing the name `app-permissions` with `enabled: false`, did not remove the card.
-Open a chat only in a repository whose code you would run.
+agy runs some commands of a folder by itself: its hooks and its MCP servers. The permission hook gates
+the model's tools, not these, and agy has no switch or trust prompt (checked 2026-12-25 on 1.6.4:
+`agy acp` takes no `--settings`, `enableJsonHooks` and `enabledHooks` change nothing, no environment
+variable; https://antigravity.google/docs/hooks/ names none). So before the app starts agy in such a
+folder, the chat shows a "Folder hooks" card with each command. Deny: no process, the turn ends. Allow
+is kept for that chat and that content of the files; a change asks again
+(`plugins/gemini/startup.ts`).
+
+Where agy 1.6.4 reads them (tested with marker files and a fake model API):
+
+| Item | Rule |
+|---|---|
+| Folders | `.agents`, `.agent`, `_agents`, `_agent`; not `.gemini`, not the folder itself |
+| Files | `hooks.json`, `mcp_config.json`, `plugins/<name>/{hooks.json,mcp_config.json,mcp.json}` (a plug-in needs `plugin.json`, `.antigravity-plugin` or `.gemini-plugin`); `agents/*.md` inline servers and hooks, when the agent is invoked |
+| Where | the chat's folder and each parent up to the repository root (`.git` directory or file, `.jj`); without a repository, the chat's folder only |
+| Home folder | read only when it is the chat's folder or the repository root |
+| Redirects | `.gemini/config.json` `personal_customization_dir` and `plugins.json` / `agents.json` entries, inside the repository |
+
+The card lists a superset. The key covers these files, not the scripts they call. A server given only
+as a URL runs no command and is not listed. Runs that are not chats (model list, limits, sign-in) use an
+empty folder of their own.
 
 ## Guests
 

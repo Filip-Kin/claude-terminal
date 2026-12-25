@@ -1,9 +1,10 @@
 // Plug-in loader and widget round trip (plugins.ts, app-runner show_widget). Fixtures: plugin-fixtures/.
 import { test, expect, beforeAll, afterAll } from "bun:test";
 import { join } from "path";
-import { mkdirSync, writeFileSync, readFileSync } from "fs";
+import { mkdirSync, writeFileSync, readFileSync, mkdtempSync, rmSync } from "fs";
+import { tmpdir } from "os";
 
-import { discoverPlugins, loadPlugins, pluginInfos, pluginMcpServers, pluginPrompt, pluginRoute, pluginOverlayJs, widgetSpec, pluginHooks, runPluginCollectors, providerForModel, providerForSession, providerModels, providerTranscriptRoots, pluginAsset, installPlugin, updatePlugin, removePlugin, setPluginEnabled } from "./plugins";
+import { discoverPlugins, loadPlugins, pluginInfos, pluginMcpServers, pluginPrompt, pluginRoute, pluginOverlayJs, widgetSpec, pluginHooks, runPluginCollectors, providerForModel, providerForSession, providerModels, providerTranscriptRoots, pluginAsset, installPlugin, updatePlugin, removePlugin, setPluginEnabled, providerList } from "./plugins";
 import { Conversation, widgetResultOf, replayTranscript } from "./app-runner";
 import { tmpTracker } from "./tmpdirs";
 const tmp = tmpTracker();
@@ -131,12 +132,12 @@ test("plug-in collectors run with the db and their own state dir", async () => {
 });
 
 test("a provider model runs through the plug-in's engine and its transcript is found again", async () => {
-  expect(providerForModel("fake-1")?.spec.id).toBe("fake");
+  expect(providerForModel("fake-1")?.spec.id).toBe("fake-llm");
   expect(providerForModel("claude-opus-5-5")).toBeUndefined();
   expect((await providerModels()).models.map((m) => m.id)).toEqual(["fake-1"]);
   const id = crypto.randomUUID();
   const c = new Conversation(id, { cwd: "/tmp/ct-fake", model: "fake-1" });
-  expect(c.providerId()).toBe("fake");
+  expect(c.providerId()).toBe("fake-llm");
   const events: { t: string; text?: string }[] = [];
   c.subscribe((e) => events.push(e as { t: string; text?: string }));
   const done = new Promise<void>((res) => c.subscribe((e) => { if ((e as { t: string }).t === "result") res(); }));
@@ -144,7 +145,7 @@ test("a provider model runs through the plug-in's engine and its transcript is f
   await done;
   const text = events.filter((e) => e.t === "text_delta" || e.t === "text").map((e) => e.text).join("");
   expect(text).toContain("echo: hello");
-  expect(providerForSession(id)?.spec.id).toBe("fake");
+  expect(providerForSession(id)?.spec.id).toBe("fake-llm");
   const tdir = providerTranscriptRoots()[0];
   const replay = await replayTranscript(join(tdir, "-tmp-ct-fake", `${id}.jsonl`));
   expect(replay.some((e) => e.t === "text" && String(e.text).startsWith("echo: hello"))).toBe(true);
@@ -197,4 +198,19 @@ test("install from git, update, switch off and on, remove: all without a restart
   expect((await installPlugin(`file://${src}`)).status).toBe("loaded");
   await removePlugin("gitplug");
   expect(pluginInfos().find((p) => p.id === "echo")?.status).toBe("loaded");
+});
+
+test("a provider is its plug-in: another id, or a second provider, fails that plug-in's load", async () => {
+  const repo = mkdtempSync(join(tmpdir(), "ct-provid-"));
+  const one = (id: string, body: string) => {
+    mkdirSync(join(repo, "plugins", id), { recursive: true });
+    writeFileSync(join(repo, "plugins", id, "plugin.json"), JSON.stringify({ api: 1, id, name: id, version: "1.0.0", server: "server.ts" }));
+    writeFileSync(join(repo, "plugins", id, "server.ts"), `export default function (ctx) { const p = (id) => ctx.provider({ id, label: id, owns: () => false, models: () => [], query: () => {} }); ${body} }`);
+  };
+  one("mismatch", 'p("other");');
+  one("twice", 'p("twice"); p("twice");');
+  const infos = await loadPlugins({}, repo, mkdtempSync(join(tmpdir(), "ct-provid-state-")));
+  expect(infos.map((i) => [i.id, i.status, i.error])).toEqual([["mismatch", "failed", "provider id other must be the plug-in id mismatch"], ["twice", "failed", "one provider per plug-in"]]);
+  expect(providerList()).toEqual([]);
+  rmSync(repo, { recursive: true, force: true });
 });

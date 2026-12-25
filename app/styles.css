@@ -218,7 +218,15 @@ a { color: var(--accent-2); }
 .model-picker.up .model-btn { padding: 5px 10px; font-size: 12.5px; }
 /* A long model or plan name is cut, so the usage chips and context ring stay on a phone screen. */
 .composer-foot .model-picker { min-width: 0; }
-.composer-foot .model-picker + .model-picker { flex-shrink: 0; max-width: 34%; }
+.composer-foot .plan-picker { flex-shrink: 0; max-width: 34%; }
+.composer-foot .effort-picker { flex: 0 1 auto; }
+.effort-short { display: none; font-weight: 600; }
+/* No room for the label (main.tsx watchSqueeze): a round button with the maker's mark, or the level's letter. */
+.composer-foot .model-picker:has(> [data-squeezed]) { flex: 0 0 28px; min-width: 28px; }
+.composer-foot .model-btn[data-squeezed] { width: 28px; height: 28px; padding: 0; gap: 0; justify-content: center; border-radius: 50%; }
+.composer-foot .model-btn[data-squeezed] > span, .composer-foot .model-btn[data-squeezed] > svg { display: none; }
+.composer-foot .model-btn[data-squeezed] > .effort-short { display: block; }
+.composer-foot:has([data-squeezed]) .plan-picker { flex-shrink: 1; max-width: none; }
 .composer-foot .model-btn { max-width: 100%; overflow: hidden; } /* squeezed by the chips, nothing spills onto the next pill */
 .composer-foot .model-btn span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* Same width and centering as .composer (its sibling in .composer-wrap), so the model pill and
