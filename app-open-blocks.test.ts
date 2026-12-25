@@ -39,3 +39,16 @@ test("result clears every open block", () => {
   h({ type: "result", subtype: "success", usage: {}, modelUsage: {} });
   expect(c.openBlocks()).toEqual([]);
 });
+
+test("a title written after the first tool call is still taken out of the stream", () => {
+  const c = new Conversation("t-title", { cwd: "/tmp" } as any);
+  (c as any).titleScan = true; // a new chat's first turn
+  const h = (m: unknown) => (c as any).handle(m);
+  h(se({ type: "message_start", message: { id: "msg_1" } }));
+  h(se({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "t1", name: "WebSearch" } }));
+  h(se({ type: "message_start", message: { id: "msg_2" } }));
+  h(se({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "<title>Bun Release</title>\nIt is **1.5**." } }));
+  const log = (c as any).log as any[];
+  expect(log.filter((e) => e.t === "title").map((e) => e.title)).toEqual(["Bun Release"]);
+  expect(log.filter((e) => e.t === "text_delta").map((e) => e.text)).toEqual(["It is **1.5**."]);
+});

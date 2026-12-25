@@ -1623,7 +1623,8 @@ export class Conversation {
         if (ev?.type === "content_block_start") {
           const cb = ev.content_block;
           // A tool_use block opening = the text just before it was narration, not the final answer.
-          if (cb?.type === "tool_use") { if (this.titleScan) this.flushTitle(bid); this.emit({ t: "tool_start", id: cb.id, name: cb.name }); this.setPhase("tool", cb.name); }
+          // A reply may open with a tool call (Gemini does): with nothing buffered, keep looking for the title.
+          if (cb?.type === "tool_use") { if (this.titleBuf) this.flushTitle(bid); this.emit({ t: "tool_start", id: cb.id, name: cb.name }); this.setPhase("tool", cb.name); }
           else if (cb?.type === "thinking") this.setPhase("thinking");
           else if (cb?.type === "text") this.setPhase("writing");
         }
