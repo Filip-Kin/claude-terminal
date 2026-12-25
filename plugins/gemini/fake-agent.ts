@@ -86,7 +86,19 @@ async function prompt(id: unknown, sid: string, text: string) {
     if (!ok) tool(_id, name, args, "failed", `permission check failed: user denied permission for ${name}`);
     return ok;
   };
-  if (text.includes("die")) {
+  // `<<call TOOL {json}>>`: a tool of the app's `chats` server. `<<slow MS>>`: a turn that takes that long.
+  const call = /<<call (\w+) (\{.*?\})>>/.exec(text), slow = /<<slow (\d+)>>/.exec(text);
+  if (call) {
+    await mcp("chats", "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake", version: "1" } });
+    note({ chatTools: ((await mcp("chats", "tools/list", {})).tools as Json[]).map((t) => t.name) });
+    const r = await mcp("chats", "tools/call", { name: call[1], arguments: JSON.parse(call[2]) });
+    chunk(sid, `tool said: ${(r.content as { text: string }[])[0].text}`);
+    end();
+  } else if (slow) {
+    await Bun.sleep(Number(slow[1]));
+    chunk(sid, "slow answer");
+    end();
+  } else if (text.includes("die")) {
     chunk(sid, "partial");
     process.stderr.write("fatal error: out of fake memory\n");
     setTimeout(() => process.exit(3), 30);

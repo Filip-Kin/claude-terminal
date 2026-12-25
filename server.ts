@@ -19,7 +19,7 @@ import { Connections } from "./connections.ts";
 import { readRation } from "./ration.ts";
 import { currentModel } from "./tab-model.ts";
 import { createUsageBoard } from "./usage-board.ts";
-import { appRoutes, startSpawned, type AppCtx } from "./app-server.ts";
+import { appRoutes, runnableModel, spawnRefusal, startSpawned, type AppCtx } from "./app-server.ts";
 import { MAX_UPLOAD_BYTES, MAX_UPLOAD_LABEL } from "./app/limits.ts";
 import { bodyGuard } from "./upload-stream.ts";
 import { initSubscriptionResume } from "./subscription-resume.ts";
@@ -831,7 +831,11 @@ const server = Bun.serve({
       // Model alias or full id (opus, fable, claude-fable-5-1). Same charset the CLI accepts.
       const model = body.model ? String(body.model).replace(/[^A-Za-z0-9._-]/g, "").slice(0, 64) : undefined;
       if (!existsSync(cwd) || !statSync(cwd).isDirectory()) return new Response(`cwd is not a directory: ${cwd}`, { status: 400 });
-      const res = startSpawned(appCtx, { prompt, cwd, name, model: model || undefined });
+      const runs = model ? await runnableModel(model) : undefined;
+      if (runs === null) return new Response(`Unknown model: ${model}`, { status: 400 });
+      const refused = spawnRefusal(runs);
+      if (refused) return new Response(refused.error, { status: refused.status });
+      const res = startSpawned(appCtx, { prompt, cwd, name, model: runs });
       // id = the spawn name (what claude-spawn prints and the parent's spawn card links by).
       return Response.json({ id: res.name, sessionId: res.id }, { headers: cors(req) });
     }

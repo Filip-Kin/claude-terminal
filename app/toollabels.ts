@@ -18,6 +18,10 @@ const LABELS: Record<string, string> = {
   "shop:price_check": "Price check",
   // app-ui
   "app-ui:ask_user": "Question",
+  // chats
+  "chats:list_chats": "Chat list",
+  "chats:spawn_chat": "New chat",
+  "chats:ask_chat": "Chat question",
   // google
   "google:google_accounts": "Google · Accounts",
   "google:calendar_list_calendars": "Calendar · Calendars",
@@ -80,7 +84,7 @@ const LABELS: Record<string, string> = {
 
 // Input fields worth showing next to the label, in priority order.
 const SUMMARY_KEYS = [
-  "query", "q", "text", "question", "title", "summary", "subject", "to", "name",
+  "query", "q", "message", "prompt", "text", "question", "title", "summary", "subject", "to", "name",
   "asin", "itemId", "item_id", "range", "find", "documentId", "spreadsheetId", "presentationId", "formId", "path", "fileId", "eventId", "timeMin",
 ];
 

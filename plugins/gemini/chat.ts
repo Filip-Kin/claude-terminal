@@ -81,7 +81,7 @@ export function mcpForAcp(servers: Record<string, unknown>): Json[] {
 
 // The app's bridged servers (http, from the core) go into the chat's mcp_config.json (auth.chatDir);
 // the rest go over ACP.
-const isApp = (name: string) => name === "app-ui" || name.startsWith("plugin-");
+const isApp = (name: string) => name === "app-ui" || name === "chats" || name.startsWith("plugin-");
 export function splitServers(servers: Record<string, unknown>): { app: HttpServer[]; acp: Record<string, unknown> } {
   const app: HttpServer[] = [], acp: Record<string, unknown> = {};
   for (const [name, raw] of Object.entries(servers)) {

@@ -21,6 +21,7 @@ import { sessionHolders, heldMessage } from "./session-lock.ts";
 import { transcriptLines } from "./transcript-lines.ts";
 import { chatPlanEnv, recordSessionPlan, refreshExpiringPlans, isLoginPlan, loginDir, planName, planHome, planToken, planTokenStale, planTokenExpiry, readPlan, readPlans, setPlan, usablePlan, usableProviderPlan, type PlanId } from "./plan.ts";
 import { bridgeMcp, type McpBridge } from "./mcp-bridge.ts";
+import { CHATS_PROMPT, chatsServer } from "./chats.ts";
 import { makeUsageCache } from "./usage-cache.ts";
 import { loginExpiresSoon, renewLogin } from "./login-renew.ts";
 import { fetchSharedUsage, readSharedToken, usageSource } from "./shared-usage-token.ts";
@@ -429,7 +430,7 @@ const APP_UI_SYSTEM_APPEND = [
   "  for real, current listings instead of answering from memory. Finish a shopping answer with",
   "  present_results so the user gets product cards. Nothing here can buy anything.",
   "- mcp__google__*: the user's own Calendar, Gmail, Drive (incl. uploading and downloading any file), Sheets, Docs, Slides, Forms, Tasks and Contacts.",
-].join("\n");
+].join("\n") + CHATS_PROMPT;
 const TITLE_TAG = /<title>[\s\S]*?<\/title>\s*/i; // the conversation-title tag the first reply opens with
 // #endregion
 
@@ -536,9 +537,10 @@ const WAKE_TEXT_RE = /^The service hosting this conversation restarted/;
 const WAKE_NOTICE = "Resumed after a service restart.";
 const machineNotice = (t: string) => (WAKE_TEXT_RE.test(t.trim()) ? WAKE_NOTICE : "Automated: " + noticeText(t));
 // A person's turn carries origin {kind:"human"} into the transcript row, which is what replay trusts.
-const userMsg = (content: string, human: boolean, uuid?: string): SDKUserMessage => ({
+// Another chat's message (chats.ts) is stamped too, so it reopens as a notice, never as typed.
+const userMsg = (content: string, human: boolean, uuid?: string, fromChat?: boolean): SDKUserMessage => ({
   type: "user", ...(uuid ? { uuid: uuid as any } : {}), message: { role: "user", content }, parent_tool_use_id: null,
-  ...(human ? { origin: { kind: "human" as const } } : {}),
+  ...(human ? { origin: { kind: "human" as const } } : fromChat ? { origin: { kind: "channel" as const, server: "chats" } } : {}),
 });
 
 // An exhausted subscription does NOT always arrive as a rate_limit_event. The CLI also injects a
@@ -603,7 +605,7 @@ const BUILTIN_MCP: Record<string, McpServerConfig> = {
   },
 };
 
-export const BUILTIN_MCP_NAMES = Object.keys(BUILTIN_MCP);
+export const BUILTIN_MCP_NAMES = [...Object.keys(BUILTIN_MCP), "chats"]; // chats: in process, one per chat (chats.ts)
 
 // Persists each conversation's chosen model (app-server owns the file). The transcript only records
 // the concrete model every turn ran on, so without this a reopened chat could only show that.
@@ -703,7 +705,10 @@ export class Conversation {
   private ctxMax = 0;    // context window for this model, fetched once after init
   lastActivity = Date.now();
   private resume?: string;
-  private spawnName?: string;
+  readonly spawnName?: string;
+  brief?: string; // a spawned chat's first message: its title until the transcript has one
+  private chatsServer?: McpServerConfig; // list_chats / spawn_chat / ask_chat, bound to this chat
+  private currentTurnFromChat = false;
   private notifier?: AskNotifier;
   private mcpFile?: string;
   private skills?: string[] | "all";
@@ -972,7 +977,8 @@ export class Conversation {
   heldEvents(): AppEvent[] { return this.held.map(({ text, cid, uuid }) => ({ t: "user", text, uuid, ...(cid ? { cid } : {}), held: true })); }
 
   // `release` is the uuid of a held message being run now: it is never held again.
-  send(text: string, cid?: string, human = false, release?: string) {
+  // `fromChat`: another chat's message (chats.ts).
+  send(text: string, cid?: string, human = false, release?: string, fromChat = false) {
     if (human && !release && !this.closed && this.running && this.phase !== "idle" && this.pickWaiting()) {
       const uuid = messageId(cid);
       this.held.push({ text, cid, uuid });
@@ -1015,16 +1021,18 @@ export class Conversation {
     this.lastActivity = Date.now();
     this.currentTurnText = text; // remember it so a subscription-limit rejection can re-run this turn
     this.currentTurnHuman = human;
+    this.currentTurnFromChat = fromChat;
     // The user is actively driving this conversation, so any auto-resume we had queued for it is
     // no longer wanted (this counts as the "easy cancel" for the default-on behaviour).
-    try { cancelResume(this.id); } catch { /* */ }
+    // Another chat's message is not that: a turn the limit cut off still resumes.
+    if (!fromChat) try { cancelResume(this.id); } catch { /* */ }
     const midTurn = this.running; // folded into the running turn by the SDK, not a turn of its own
     this.runStart = this.log.length; // a new turn begins here (replay boundary for late subscribers)
     const uuid = release ?? messageId(cid);
-    if (!human) this.emit({ t: "notice", kind: "info", text: machineNotice(text) });
+    if (!human) this.emit({ t: "notice", kind: "info", text: fromChat ? noticeText(text) : machineNotice(text) });
     else this.emit({ t: "user", text, uuid, ...(cid ? { cid } : {}), ...(midTurn ? { midTurn } : {}), ...(release ? { ranOn: { model: this.turnModel || "default", plan: this.plan } } : {}) });
     this.setPhase(this.inited ? "waiting" : "starting");
-    const msg = userMsg(this.carry(text) + text + "\n\n" + this.turnContext(), human, uuid);
+    const msg = userMsg(this.carry(text) + text + "\n\n" + this.turnContext(), human, uuid, fromChat);
     // Arm the hung-query watchdog before dispatching. A dead subprocess answers neither a live waiter
     // nor the queue, and its dead inputGen is parked exactly at the waiter below, so the healthy-path
     // early return must be covered too. handle() clears this the instant any real message arrives.
@@ -1073,7 +1081,7 @@ export class Conversation {
     // The hung query usually swallowed the turn into its dead waiter, leaving the queue empty; only
     // re-inject when nothing is queued, so a turn still sitting in the queue is never double-sent.
     if (pending && this.queue.length === 0) {
-      this.queue.push(userMsg(this.carry(pending) + pending + "\n\n" + this.turnContext(), this.currentTurnHuman));
+      this.queue.push(userMsg(this.carry(pending) + pending + "\n\n" + this.turnContext(), this.currentTurnHuman, undefined, this.currentTurnFromChat));
     }
     void this.run();
     this.armHungWatch();           // the fresh query must answer too, or recycle again (now rate-limited)
@@ -1243,7 +1251,7 @@ export class Conversation {
   // Returns which servers were added/removed and any connection errors (or null if not running).
   async applyMcpServers(stored: Record<string, McpServerConfig>) {
     if (!this.q?.setMcpServers) return null;
-    const payload = { ...BUILTIN_MCP, ...this.pluginServers, ...stored, ...(this.askServer ? { "app-ui": this.askServer } : {}) };
+    const payload = { ...BUILTIN_MCP, ...this.pluginServers, ...stored, ...(this.askServer ? { "app-ui": this.askServer } : {}), ...(this.chatsServer ? { chats: this.chatsServer } : {}) };
     try { return await this.q.setMcpServers(payload); }
     catch (e: any) { this.emit({ t: "error", message: "setMcpServers: " + (e?.message || e) }); return null; }
   }
@@ -1414,17 +1422,18 @@ export class Conversation {
     this.emit({ t: "closed" });
   }
 
-  private async *inputGen(first?: string, cid?: string, human = false): AsyncGenerator<SDKUserMessage> {
+  private async *inputGen(first?: string, cid?: string, human = false, fromChat = false): AsyncGenerator<SDKUserMessage> {
     if (first !== undefined) {
       this.currentTurnText = first; // re-sent if the subscription limit cuts this opening turn off
       this.currentTurnHuman = human;
+      this.currentTurnFromChat = fromChat;
       this.runStart = this.log.length; // first turn's replay boundary
       const uuid = messageId(cid);
-      if (!human) this.emit({ t: "notice", kind: "info", text: machineNotice(first) });
+      if (!human) this.emit({ t: "notice", kind: "info", text: fromChat ? noticeText(first) : machineNotice(first) });
       else this.emit({ t: "user", text: first, uuid, ...(cid ? { cid } : {}) });
       this.setPhase("starting");
       this.titleScan = true; this.titleBuf = ""; // this is the conversation's first turn -> ask for a title
-      const msg = userMsg(this.carry(first) + first + "\n\n" + TITLE_DIRECTIVE + "\n\n" + this.turnContext(), human, uuid);
+      const msg = userMsg(this.carry(first) + first + "\n\n" + TITLE_DIRECTIVE + "\n\n" + this.turnContext(), human, uuid, fromChat);
       // A setup chat's built-in message is stamped as the app's, so it reopens as a notice, not as typed.
       yield !human && setupChatOf(this.id) ? { ...msg, origin: { kind: "channel" as const, server: "setup" } } : msg;
     }
@@ -1437,7 +1446,7 @@ export class Conversation {
 
   // Start the SDK query. `first` is the opening user turn for a brand-new chat;
   // omit it when resuming (the client sends the next turn via send()).
-  async run(first?: string, cid?: string, human = false) {
+  async run(first?: string, cid?: string, human = false, fromChat = false) {
     // One process per session id (session-lock.ts). A plain resume of an id that a terminal tab or
     // another process runs is refused here, whichever path asked: start, reopen, requery, recycle,
     // restart-wake, auto-resume. A fork is let through: it only reads the transcript and runs under a new id.
@@ -1460,6 +1469,7 @@ export class Conversation {
     const forkOpts = this.forkNext ? { ...(this.forkAt ? { resumeSessionAt: this.forkAt } : {}), forkSession: true } : {};
     this.forkNext = false; this.forkAt = undefined;
     this.askServer = this.makeAskServer(); // cache so a live setMcpServers can re-include it
+    this.chatsServer = chatsServer(this);
     const pluginBind = { conversationId: this.id, cwd: this.cwd, requestWidget: (p: string, w: string, props: Record<string, unknown>, title?: string) => this.requestWidget(p, w, props, title) };
     this.pluginServers = pluginMcpServers(pluginBind);
     const hooks = pluginHooks(pluginBind); // plug-in pre/post tool hooks (an approval gate shows a widget and waits)
@@ -1489,10 +1499,10 @@ export class Conversation {
       const own = providerInstructions(this.provider.spec.id, this.cwd);
       this.memory = setupChatOf(this.id) === this.provider.spec.id ? { ...own.access, writable: instructionFiles(this.provider.spec.id) } : own.access;
       const sys = APP_UI_SYSTEM_APPEND + pluginPrompt() + own.text;
-      bridge = await bridgeMcp({ ...BUILTIN_MCP, ...this.pluginServers, ...stored, "app-ui": this.askServer! });
+      bridge = await bridgeMcp({ ...BUILTIN_MCP, ...this.pluginServers, ...stored, "app-ui": this.askServer!, chats: this.chatsServer });
       const home = planHome(this.plan);
       this.q = this.provider.spec.query({
-        prompt: this.inputGen(first, cid, human),
+        prompt: this.inputGen(first, cid, human, fromChat),
         options: {
           cwd: this.cwd, ...(this.model ? { model: this.model } : {}), ...(this.resume ? { resume: this.resume } : {}),
           ...(!this.resume && !this.inited && UUID_RE.test(this.id) ? { sessionId: this.id } : {}),
@@ -1505,7 +1515,7 @@ export class Conversation {
         },
       }) as unknown as Query;
     } else this.q = query({
-      prompt: this.inputGen(first, cid, human),
+      prompt: this.inputGen(first, cid, human, fromChat),
       options: {
         cwd: this.cwd,
         // Replace Claude Code's bare "Continue from where you left off." with a prompt that says a
@@ -1532,7 +1542,7 @@ export class Conversation {
         enableFileCheckpointing: true, // back up files before edits so an edit-and-rerun can roll them back (Query.rewindFiles)
         systemPrompt: { type: "preset", preset: "claude_code", append: APP_UI_SYSTEM_APPEND + pluginPrompt() }, // keep Claude Code's prompt + teach it the chat UI's inline images/artifacts
         ...(Object.keys(hooks).length ? { hooks } : {}),
-        mcpServers: { ...BUILTIN_MCP, ...this.pluginServers, ...stored, "app-ui": this.askServer }, // built-ins + plug-ins + ask_user/show_widget + any managed servers
+        mcpServers: { ...BUILTIN_MCP, ...this.pluginServers, ...stored, "app-ui": this.askServer, chats: this.chatsServer }, // built-ins + plug-ins + ask_user/show_widget + chats + any managed servers
       },
     });
     if (first === undefined && !this.inited) this.setPhase("starting"); // a resume: the subprocess is coming up before any turn is queued
@@ -1891,6 +1901,8 @@ export function getOrCreate(key: string | null, opts: ConvOpts): Conversation {
 }
 
 export function get(key: string): Conversation | undefined { return conversations.get(key); }
+// Every chat that is open here, oldest first (the chat registry, chats.ts).
+export function openChats(): Conversation[] { return [...new Set(conversations.values())].filter((c) => !c.isClosed()); }
 // Chats started here whose first message is known: the list shows one from the moment it is sent,
 // before its transcript exists or has a title.
 export function startedChats(): { id: string; text: string; cwd: string; at: number }[] {

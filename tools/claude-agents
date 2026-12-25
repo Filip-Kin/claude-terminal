@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""claude-agents: who is every running Claude session on this box, and what is it working on.
+
+Session names (filip-5c, filip-90) are derived and say nothing, so peers could not tell which one to
+SendMessage. This builds the answer from what already exists, nothing self-reported is required:
+
+  ~/.claude/sessions/<pid>.json   name, pid, session id, cwd, status (written by every Claude Code)
+  /app/api/conversations          the chat title the app shows (claude-terminal, loopback)
+  /app/api/chats                  chats open on a model provider (Gemini): no session file of their own
+  the session's transcript        first prompt, latest prompt, files it edited or read lately
+  /proc                           processes running under the session's pid
+  ~/.claude/state/agent-topics/   an optional line an agent sets about itself (set-topic)
+
+Usage:
+  claude-agents                 table of every live session (yours marked *)
+  claude-agents --find WORD     only sessions whose name/topic/folders/files/processes match WORD
+  claude-agents --json          the same data as JSON
+  claude-agents set-topic TEXT  record what THIS session is doing (shown first in its row)
+  claude-agents --brief         compact form, for the SessionStart hook
+"""
+import json, os, re, sys, time, glob, urllib.request
+from collections import Counter
+
+HOME = os.path.expanduser("~")
+SESS_DIR = os.path.join(HOME, ".claude/sessions")
+PROJ_DIR = os.path.join(HOME, ".claude/projects")
+TOPIC_DIR = os.path.join(HOME, ".claude/state/agent-topics")
+TAIL_BYTES = 3_000_000
+# Children every session has (MCP servers, the CLI's own helpers): not "what it is running".
+NOISE = re.compile(r"(mcp|modelcontextprotocol|google-mcp|shop-mcp|komoot|/claude-agent-sdk|node_modules/\.bin|"
+                   r"^/bin/(ba)?sh -c .*snapshot|ripgrep|/rg |claude-agents|^ps |^sleep \d+$)", re.I)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def sessions():
+    out = []
+    for f in glob.glob(os.path.join(SESS_DIR, "*.json")):
+        try:
+            s = json.load(open(f))
+        except Exception:
+            continue
+        pid = s.get("pid")
+        if not (isinstance(pid, int) and alive(pid)):
+            continue
+        # A session file outlives its process; after a restart (a container's pid namespace starts
+        # over) the pid belongs to something else. Its recorded start time must match.
+        ps = str(s.get("procStart") or "")
+        if ps:
+            try:
+                if open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[19] != ps:
+                    continue
+            except Exception:
+                continue
+        if (s.get("cwd") or "").startswith("/tmp/ct-usage"):
+            continue  # claude-terminal's limit reader, not an agent
+        out.append(s)
+    return out
+
+
+APP = os.environ.get("CT_APP_URL", "http://127.0.0.1:7682").rstrip("/")
+
+
+def app_get(path, timeout):
+    req = urllib.request.Request(APP + path, headers={"Remote-User": os.environ.get("GUEST_USER") or os.environ.get("USER", "filip")})
+    return json.load(urllib.request.urlopen(req, timeout=timeout))
+
+
+def provider_chats(known):
+    """Chats open in the app on another provider. Silent when the server is down or slow (--line runs on every prompt)."""
+    try:
+        rows = app_get("/app/api/chats", 0.3)["chats"]
+        return [{"name": c.get("name") or f"{c['provider']}-{c['id'][:8]}", "sessionId": c["id"], "provider": c["provider"],
+                 "model": c.get("model"), "title": c.get("title"), "cwd": c.get("cwd"), "status": "busy" if c.get("busy") else "idle"}
+                for c in rows if c.get("provider") != "claude" and c.get("id") not in known]
+    except Exception:
+        return []
+
+
+def app_titles():
+    try:
+        d = app_get("/app/api/conversations", 3)
+        rows = d.get("conversations", d) if isinstance(d, dict) else d
+        return {r["sessionId"]: r.get("title") for r in rows if isinstance(r, dict) and r.get("sessionId")}
+    except Exception:
+        return {}
+
+
+def transcript(sid, cwd=None):
+    if cwd:  # the CLI's own project slug: every non-alphanumeric character becomes "-"
+        p = os.path.join(PROJ_DIR, re.sub(r"[^A-Za-z0-9]", "-", cwd), sid + ".jsonl")
+        if os.path.exists(p):
+            return p
+    hits = glob.glob(os.path.join(PROJ_DIR, "*", sid + ".jsonl"))
+    return max(hits, key=os.path.getmtime) if hits else None
+
+
+def user_text(o):
+    if o.get("type") != "user" or o.get("isMeta") or o.get("isSidechain"):
+        return None
+    c = (o.get("message") or {}).get("content")
+    if isinstance(c, list):
+        c = " ".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
+    if not isinstance(c, str):
+        return None
+    c = re.sub(r"<(title-request|system-reminder|turn-context|task-notification)>[\s\S]*?</\1>", " ", c)
+    c = re.sub(r"<([\w-]+)[^>]*>[\s\S]*?</\1>", " ", c)  # system-reminder, turn-context, command wrappers
+    c = re.sub(r"\s+", " ", c).strip()
+    if not c or c.startswith(("This session is being continued", "Caveat:", "<", "Another Claude session sent")):
+        return None
+    return c
+
+
+def short(t, n):
+    t = (t or "").strip()
+    return t if len(t) <= n else t[: n - 1].rstrip() + "…"
+
+
+def read_first(path):
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as fh:
+            for i, raw in enumerate(fh):
+                if i > 400:
+                    break
+                try:
+                    t = user_text(json.loads(raw))
+                except Exception:
+                    continue
+                if t:
+                    return t
+    except Exception:
+        pass
+    return None
+
+
+def read_transcript(path):
+    first = last = None
+    edited, read = Counter(), Counter()
+    if not path:
+        return first, last, edited, read
+    try:
+        with open(path, "rb") as fh:
+            for raw in fh:  # first real prompt, from the top
+                try:
+                    o = json.loads(raw)
+                except Exception:
+                    continue
+                t = user_text(o)
+                if t:
+                    first = t
+                    break
+            size = os.path.getsize(path)
+            fh.seek(max(0, size - TAIL_BYTES))
+            if size > TAIL_BYTES:
+                fh.readline()  # partial line
+            for raw in fh:
+                try:
+                    o = json.loads(raw)
+                except Exception:
+                    continue
+                t = user_text(o)
+                if t:
+                    last = t
+                if o.get("type") != "assistant":
+                    continue
+                for b in (o.get("message") or {}).get("content") or []:
+                    if not isinstance(b, dict) or b.get("type") != "tool_use":
+                        continue
+                    inp = b.get("input") or {}
+                    p = inp.get("file_path") or inp.get("notebook_path")
+                    if isinstance(p, str) and p.startswith("/"):
+                        (edited if b.get("name") in ("Edit", "Write", "NotebookEdit") else read)[p] += 1
+                    cmd = inp.get("command") if b.get("name") == "Bash" else None
+                    if isinstance(cmd, str):  # absolute paths a shell command works in
+                        for m in re.findall(r"(?:^|[\s'\"=(])((?:/media/nas|/home/filip|/data|/opt|/etc|/srv|/var/lib|/workspace|/shared|/config)/[\w.@+-]+(?:/[\w.@+-]+)*)", cmd):
+                            read[m.rstrip(".")] += 1
+    except Exception:
+        pass
+    return first, last, edited, read
+
+
+def folders(paths):
+    """The few directories that cover most of the touched files, shortest useful prefix first."""
+    c = Counter()
+    for p, n in paths.items():
+        d = os.path.dirname(p)
+        if d.startswith((os.path.join(HOME, ".claude/projects"), "/tmp", os.path.join(HOME, "uploads"), "/proc")) or d in ("/", HOME):
+            continue
+        c[d] += n
+    # Collapse into the project root: the deepest dir under a known projects tree, else the dir.
+    roots = Counter()
+    for d, n in c.items():
+        m = re.match(r"(/media/nas/filip/ncdata/filip/files/(?:Projects|Robots)/[^/]+)", d) or \
+            re.match(r"(/(?:workspace|shared)/[^/]+)", d) or \
+            re.match(r"(" + re.escape(HOME) + r"/[^/]+(?:/[^/]+)?)", d)
+        roots[m.group(1) if m else d] += n
+    BARE = {"/media/nas/filip/ncdata/filip", "/media/nas/filip/ncdata", "/data", "/data/home", "/media/nas/filip/ncdata/filip/files/Projects", "/media/nas/filip/ncdata/filip/files/Robots", "/media/nas/filip", "/media/nas", "/media/nas/filip/ncdata/filip/files", "/workspace", "/shared", "/config"}
+    keep = []
+    for r, _ in roots.most_common():
+        if r in BARE or any(r.startswith(k + "/") or k.startswith(r + "/") for k in keep):
+            continue
+        keep.append(r)
+        if len(keep) == 4:
+            break
+    def pretty(r):
+        if r.startswith("/media/nas/filip/ncdata/filip/files/"):
+            return "ncdata:" + r[len("/media/nas/filip/ncdata/filip/files/"):]
+        return "~" + r[len(HOME):] if r == HOME or r.startswith(HOME + "/") else r
+    return [pretty(r) for r in keep]
+
+
+def children(pid):
+    kids = {}
+    for p in os.listdir("/proc"):
+        if not p.isdigit():
+            continue
+        try:
+            st = open(f"/proc/{p}/stat").read()
+            ppid = int(st.rsplit(")", 1)[1].split()[1])
+            kids.setdefault(ppid, []).append(int(p))
+        except Exception:
+            pass
+    out, stack = [], list(kids.get(pid, []))
+    while stack:
+        q = stack.pop()
+        stack.extend(kids.get(q, []))
+        try:
+            cmd = open(f"/proc/{q}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace").strip()
+        except Exception:
+            continue
+        if cmd and not NOISE.search(cmd):
+            out.append(short(re.sub(r"^/bin/(ba)?sh -c ", "", cmd), 70))
+    return out
+
+
+def own_topic(sid):
+    try:
+        return json.load(open(os.path.join(TOPIC_DIR, sid + ".json"))).get("topic")
+    except Exception:
+        return None
+
+
+def collect():
+    titles = app_titles()
+    me = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    rows = []
+    for s in sessions():
+        sid = s.get("sessionId") or ""
+        first, last, edited, read = read_transcript(transcript(sid, s.get("cwd")))
+        touched = Counter(edited)
+        for p, n in read.items():
+            touched[p] += 0.2 * n  # reads count, edits count more
+        rows.append({
+            "name": s.get("name"), "me": sid == me, "status": s.get("status"), "kind": s.get("kind"),
+            "pid": s.get("pid"), "sessionId": sid, "cwd": s.get("cwd"),
+            "startedAt": s.get("startedAt"),
+            "topic": own_topic(sid), "title": titles.get(sid),
+            "firstPrompt": short(first, 160), "lastPrompt": short(last, 160),
+            "folders": folders(touched), "edited": [p for p, _ in edited.most_common(6)],
+            "processes": children(s.get("pid")),
+        })
+    rows.sort(key=lambda r: -(r["startedAt"] or 0))
+    for c in provider_chats({r["sessionId"] for r in rows}):
+        rows.append({
+            **c, "me": c["sessionId"] == me, "kind": "app", "pid": None, "startedAt": None,
+            "topic": own_topic(c["sessionId"]), "firstPrompt": "", "lastPrompt": "", "folders": folders(Counter({os.path.join(c["cwd"] or HOME, "x"): 1})),
+            "edited": [], "processes": [],
+        })
+    return rows
+
+
+def ago(ms):
+    if not ms:
+        return "?"
+    s = time.time() - ms / 1000
+    return f"{int(s // 60)}m" if s < 3600 else f"{int(s // 3600)}h" if s < 86400 else f"{int(s // 86400)}d"
+
+
+def render(rows, brief=False):
+    lines = []
+    for r in rows:
+        if r.get("provider"):  # no process or age of its own: the app server runs it
+            head = f"{'*' if r['me'] else ' '} {r['name']}  [{r['status']}]  {r['provider']} {r['model']}  chat {r['sessionId']}"
+        else:
+            head = f"{'*' if r['me'] else ' '} {r['name']}  [{r['status'] or '?'}, {ago(r['startedAt'])}]  pid {r['pid']}  session {r['sessionId'][:8]}"
+        lines.append(head)
+        title = r["title"] if r["title"] and not r["title"].startswith(("Another Claude session", "<")) else None
+        about = r["topic"] or title or r["firstPrompt"]
+        if about:
+            lines.append(f"    topic: {short(about, 110)}")
+        if r["lastPrompt"] and len(r["lastPrompt"]) >= 20 and not (about or "").startswith(r["lastPrompt"][:60]) and not brief:
+            lines.append(f"    latest: {short(r['lastPrompt'], 110)}")
+        if r["folders"]:
+            lines.append(f"    folders: {', '.join(r['folders'])}")
+        if r["processes"]:
+            lines.append(f"    running: {'; '.join(r['processes'][:3 if brief else 8])}")
+    return "\n".join(lines)
+
+
+def main(argv):
+    if argv[:1] == ["set-topic"]:
+        sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
+        text = " ".join(argv[1:]).strip()
+        if not sid or not text:
+            sys.exit("set-topic needs CLAUDE_CODE_SESSION_ID (run it from a Claude session) and some text")
+        os.makedirs(TOPIC_DIR, exist_ok=True)
+        json.dump({"topic": text, "at": int(time.time() * 1000)}, open(os.path.join(TOPIC_DIR, sid + ".json"), "w"))
+        print(f"topic set for {sid[:8]}: {text}")
+        return
+    if "--line" in argv:
+        # UserPromptSubmit: one line per prompt so no session thinks it is alone on the box. Topics only
+        # (no transcript tails, no process walk), so it stays fast and short.
+        me = os.environ.get("CLAUDE_CODE_SESSION_ID")
+        titles = app_titles()
+        peers, workers = [], Counter()
+        for x in sorted(sessions(), key=lambda x: -(x.get("startedAt") or 0)):
+            sid = x.get("sessionId") or ""
+            if sid == me:
+                continue
+            if x.get("entrypoint") == "sdk-cli" and (x.get("cwd") or "").startswith("/tmp/"):
+                workers[os.path.basename(x["cwd"])] += 1  # a program's one-shot LLM calls (coc-bot-llm)
+                continue
+            t = titles.get(sid)
+            t = t if t and not t.startswith(("Another Claude session", "<")) else None
+            about = own_topic(sid) or t or read_first(transcript(sid, x.get("cwd")))
+            peers.append(f"{x.get('name')}" + (f" ({short(about, 45)})" if about else "") + ("" if x.get("status") != "busy" else " busy"))
+        peers += [f"{n}x {w} worker" for w, n in workers.items()]
+        others = [f"{c['name']} ({c['provider']}: {short(c['title'], 45)})" + (" busy" if c["status"] == "busy" else "")
+                  for c in provider_chats({x.get("sessionId") for x in sessions()}) if c["sessionId"] != me]
+        if peers or others:
+            shown = peers[:8]
+            more = f", +{len(peers) - 8} more" if len(peers) > 8 else ""
+            where = 'in this container' if os.environ.get('GUEST_USER') else 'on this box'
+            parts = [f"{len(peers)} other Claude session(s)/groups {where}: {'; '.join(shown)}{more}."] if peers else []
+            if others:  # not SendMessage peers: reached with the chats tools
+                parts.append(f"{len(others)} chat(s) on other models (mcp__chats__ask_chat): {'; '.join(others[:5])}{f', +{len(others) - 5} more' if len(others) > 5 else ''}.")
+            print(" ".join(parts) + " Details and owners of folders/processes: `claude-agents` (or `--find <word>`).")
+        return
+    rows = collect()
+    if "--hook" in argv:
+        # SessionStart: stdout lands in the new session's context. Peers only; a fresh session's own
+        # row has nothing in it yet.
+        rows = [r for r in rows if not r["me"]]
+        if rows:
+            print("Other Claude sessions on this box, from `claude-agents` (re-run it, or `claude-agents --find <word>`, "
+                  "before messaging; SendMessage takes the name in the first column; `claude-agents set-topic \"...\"` "
+                  "records what this session is doing):")
+            print(render(rows, brief=True))
+        return
+    if "--find" in argv:
+        i = argv.index("--find")
+        words = [w.lower() for w in argv[i + 1:] if not w.startswith("--")]
+        def hay(r):
+            return " ".join(str(v) for k, v in r.items() if k not in ("pid",)).lower()
+        rows = [r for r in rows if all(w in hay(r) for w in words)]
+    if "--json" in argv:
+        print(json.dumps(rows, indent=1))
+    else:
+        print(render(rows, brief="--brief" in argv) or "no matching sessions")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

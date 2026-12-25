@@ -24,7 +24,8 @@ applyPlanEnv(); // new Claude children inherit the active plan's token
 setInterval(() => { void refreshLoginPlans().then(() => applyPlanEnv()).catch(() => {}); }, 5 * 60_000);
 import { cursorOf, eventsAfter } from "./chat-cursor";
 import { setupMessage, setupNeeded, setupStore } from "./provider-setup";
-import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, hookBlockedPrompt, onAppSession, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier } from "./app-runner";
+import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, hookBlockedPrompt, onAppSession, openChats, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier, type Conversation } from "./app-runner";
+import { setChatsHost, type ChatModel, type ChatRow, type SpawnRequest } from "./chats";
 import { sessionHolders, heldMessage } from "./session-lock";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { MAX_UPLOAD_BYTES, FILE_TOO_LARGE } from "./app/limits";
@@ -136,6 +137,19 @@ const providerRefusal = (provider: string, model: string, choice: string | undef
   provider !== "claude" && chatPlan(provider, choice) === "shared" ? providerRationRefusal(provider, model) : null;
 // The 429 body of a provider's ration refusal. `bypass`: this server may switch the ration off.
 const rationBody = (provider: string, model: string, error: string) => ({ error, code: "ration", provider, model, bypass: canBypass() });
+// Why a message on this provider, model and plan would not run, or null. A connected plan never draws
+// on a shared ration. Shared Claude: the weekly track, and the Fable track for a Fable model. Another
+// provider's shared plan: its own weekly window (provider-ration.ts).
+function messageRefusal(provider: string, model: string, choice: string | undefined): { body: { error: string; [k: string]: unknown }; status: number } | null {
+  const refusal = providerRefusal(provider, model, choice);
+  if (refusal) return { body: rationBody(provider, model, refusal), status: 429 };
+  const connect = noPlan(provider, choice);
+  if (connect) return { body: { error: connect, code: "plan", provider }, status: 409 };
+  const tracks = drawsOnRation(provider, choice) ? readRation()?.tracks : null;
+  if (tracks?.weekly?.active && tracks.weekly.spent) return { body: { error: rationLine(tracks.weekly) }, status: 429 };
+  if (/fable/i.test(model) && tracks?.fable?.active && tracks.fable.spent) return { body: { error: rationLine(tracks.fable, "Fable ration") }, status: 429 };
+  return null;
+}
 // A provider's plans as the client lists them. Shared is listed only when the provider's own login exists.
 function providerPlanBody(p: LoadedProvider) {
   const id = p.spec.id, shared = sharedPlan(p), error = p.spec.plans!.problem?.();
@@ -258,17 +272,98 @@ function loadSpawned(ctx: AppCtx): Record<string, string> {
   catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") console.error("[app-spawned] read failed:", e); }
   return spawned;
 }
-export function startSpawned(ctx: AppCtx, o: { prompt: string; cwd: string; name?: unknown; model?: string }): { id: string; name: string } {
+export function startSpawned(ctx: AppCtx, o: { prompt: string; cwd: string; name?: unknown; model?: string; fromChat?: boolean; onCreated?: (conv: Conversation) => void }): { id: string; name: string } {
   loadAppSessions(ctx); // registers the hook that lists this chat
   ensureModelChoices(ctx);
+  registerChats(ctx); // a spawned chat can be the first one after a restart
   const name = spawnName(o.name);
   const conv = getOrCreate(null, { cwd: o.cwd, model: o.model, spawnName: name, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile });
   const m = loadSpawned(ctx);
   m[conv.id] = name;
   try { writeFileSync(spawnedFile(ctx), JSON.stringify(m)); } catch (e) { console.error("[app-spawned] write failed:", e); }
   tlog("accept", { route: "spawn", conv: conv.id, name, chars: o.prompt.length, cwd: o.cwd });
-  void conv.run(o.prompt, undefined, false); // a brief is not a person typing: it renders as a notice
+  conv.brief = o.prompt;
+  o.onCreated?.(conv);
+  void conv.run(o.prompt, undefined, false, o.fromChat); // a brief is not a person typing: it renders as a notice
+  notifyListChanged();
   return { id: conv.id, name };
+}
+// A provider's first message is refused here as /app/api/start refuses it (its CLI has no prompt hook).
+export function spawnRefusal(model: string | undefined): { error: string; status: number } | null {
+  const provider = providerForModel(model)?.spec.id;
+  if (!provider) return null;
+  const refusal = providerRefusal(provider, model ?? "", undefined);
+  if (refusal) return { error: refusal, status: 429 };
+  const connect = noPlan(provider, undefined);
+  return connect ? { error: connect, status: 409 } : null;
+}
+// #endregion
+
+// #region chat registry (chats.ts): every chat open on this server, on any provider. Each server, the
+// owner's and each guest's, holds only its own.
+// Asked on the selected plan first, then the person's other plans of that provider.
+const planHomes = (id: string): (string | null)[] => {
+  const shared = hasShared(id), first = usableProviderPlan(readPlan(undefined, id), id, shared);
+  return [...new Set([first, "shared", ...plansOf(id).map((p) => p.id)])].filter((p) => shared || p !== "shared").map((p) => planHome(p));
+};
+async function chatTitle(ctx: AppCtx, c: Conversation): Promise<string> {
+  const found = findTranscript(ctx, c.id);
+  const meta: ConvMeta = found ? await convMeta(found.path) : { title: null, cwd: null };
+  const title = pickTitle(c.id, meta, await loadTitles(ctx.titlesFile), await loadAutoTitles(ctx.autoTitlesFile)) ?? c.firstText ?? c.brief ?? c.spawnName ?? "Chat";
+  return title.replace(HIDDEN_TAG, "").replace(/\s+/g, " ").replace(/^(?:From chat "[^"]*": )+/, "").trim().slice(0, 120);
+}
+export async function chatRows(ctx: AppCtx): Promise<ChatRow[]> {
+  return Promise.all(openChats().reverse().map(async (c) => {
+    const s = c.statusInfo();
+    return { id: c.id, title: await chatTitle(ctx, c), provider: c.providerId(), model: c.model || "default", busy: s.busy, waiting: s.waiting, cwd: c.cwd, name: c.spawnName ?? null };
+  }));
+}
+async function chatModels(ctx: AppCtx): Promise<ChatModel[]> {
+  let claude: { id: string; label: string }[] = await getSupportedModels();
+  if (!claude.length) claude = ctx.models;
+  const out: ChatModel[] = [...claude, ...ctx.moreModels].map((m) => ({ id: m.id, label: m.label, provider: "claude" }));
+  for (const m of (await providerModels(planHomes)).models) {
+    if (m.efforts?.length) for (const e of m.efforts) out.push({ id: e.model, label: `${m.label} (${e.label})`, provider: m.provider });
+    else out.push({ id: m.id, label: m.label, provider: m.provider });
+  }
+  return out.filter((m, i) => out.findIndex((x) => x.id === m.id) === i);
+}
+// The id that runs a model: a provider's row id ("gemini-helium") stands for its default effort level.
+export async function runnableModel(id: string): Promise<string | null> {
+  const provider = providerForModel(id)?.spec.id;
+  if (!provider) return id;
+  const rows = (await providerModels(planHomes, 10_000)).models.filter((m) => m.provider === provider);
+  if (!rows.length) return id; // no login to ask: the plan check answers
+  for (const m of rows) {
+    if (m.efforts?.some((e) => e.model === id)) return id;
+    if (m.id === id) return (m.efforts?.find((e) => e.id === m.effort) ?? m.efforts?.[0])?.model ?? id;
+  }
+  return null;
+}
+async function spawnForChat(ctx: AppCtx, o: SpawnRequest): Promise<{ id: string; name: string } | { error: string }> {
+  let model: string | null = o.model.trim();
+  if (providerForModel(model)) model = await runnableModel(model);
+  else if (![...ctx.models, ...ctx.moreModels].some((m) => m.id === model)) {
+    await getSupportedModels();
+    if (!probedModel(model)) model = null;
+  }
+  if (!model) return { error: `Unknown model: ${o.model}` };
+  try { if (!statSync(o.cwd).isDirectory()) return { error: `Not a directory: ${o.cwd}` }; }
+  catch (e) { console.error(`[chats] cwd ${o.cwd}:`, (e as Error).message); return { error: `Not a directory: ${o.cwd}` }; }
+  const provider = providerForModel(model)?.spec.id ?? "claude";
+  const refused = messageRefusal(provider, model, undefined);
+  if (refused) return { error: refused.body.error };
+  return startSpawned(ctx, { prompt: o.prompt, cwd: o.cwd, name: o.name, model, fromChat: true, onCreated: o.onCreated });
+}
+function registerChats(ctx: AppCtx) {
+  setChatsHost({
+    list: () => chatRows(ctx),
+    open: openChats,
+    title: (c) => chatTitle(ctx, c),
+    models: () => chatModels(ctx),
+    spawn: (o) => spawnForChat(ctx, o),
+    refusal: (c) => messageRefusal(c.providerId(), c.model ?? "", c.planChoice)?.body.error ?? null,
+  });
 }
 // #endregion
 
@@ -602,6 +697,7 @@ const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js
 export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promise<Response | null> {
   ensureModelChoices(ctx);
   loadAppSessions(ctx); // registers the init hook before any chat can start
+  registerChats(ctx);
   // normalize: allow both /app* (router, no strip) and a stray /_ct/app* (prefix strip)
   if (path.startsWith("/_ct/app")) path = path.slice(4);
   if (path !== "/app" && !path.startsWith("/app/")) return null;
@@ -784,12 +880,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     let defaultModel: string | undefined;
     try { const st = JSON.parse(await Bun.file(join(ctx.claudeDir, "settings.json")).text()); if (typeof st?.model === "string" && st.model) defaultModel = st.model; } catch { /* no settings */ }
     // Plug-in providers (Codex and the like) add their models to the quick picks.
-    // Asked on the selected plan first, then the person's other plans of that provider.
-    const homes = (id: string) => {
-      const shared = hasShared(id), first = usableProviderPlan(readPlan(undefined, id), id, shared);
-      return [...new Set([first, "shared", ...plansOf(id).map((p) => p.id)])].filter((p) => shared || p !== "shared").map((p) => planHome(p));
-    };
-    const provided = await providerModels(homes);
+    const provided = await providerModels(planHomes);
     for (const pm of provided.models) if (!models.some((m) => m.id === pm.id)) models = [...models, { id: pm.id, label: pm.label, provider: pm.provider, providerLabel: pm.providerLabel, icon: pm.icon, providerIcon: pm.providerIcon, rewind: pm.rewind, description: pm.description, efforts: pm.efforts, effort: pm.effort }];
     return jsonRes({ models, ...(provided.pending ? { modelsPending: true } : {}), ...(provided.errors.length ? { modelErrors: provided.errors } : {}), moreModels, defaultModel, defaultCwd: ctx.defaultCwd, voice: !!(ctx.sttUrl && ctx.ttsUrl), voices: ctx.ttsUrl ? TTS_VOICES : [], defaultVoice: "af_heart" }, ctx, req);
   }
@@ -1083,6 +1174,8 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     return jsonRes({ ok: true }, ctx, req);
   }
   // Live per-conversation status (thinking / waiting-for-input) for the sidebar indicators.
+  // The chat registry: the chats open on this server, on every provider (claude-agents reads it).
+  if (req.method === "GET" && path === "/app/api/chats") return jsonRes({ chats: await chatRows(ctx) }, ctx, req);
   if (req.method === "GET" && path === "/app/api/statuses") {
     return jsonRes({ statuses: liveStatuses() }, ctx, req);
   }
@@ -1368,15 +1461,8 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     if (!conv) return jsonRes({ error: "no live conversation for id (start or resume it first)" }, ctx, req, 409);
     const rawText = String(b.text ?? "").trim();
     if (!rawText) return jsonRes({ error: "empty message" }, ctx, req, 400);
-    // A connected plan never draws on a shared ration. Shared Claude: the weekly track, and the Fable
-    // track for a Fable model. Another provider's shared plan: its own weekly window (provider-ration.ts).
-    const refusal = providerRefusal(conv.providerId(), conv.model ?? "", conv.planChoice);
-    if (refusal) return jsonRes(rationBody(conv.providerId(), conv.model ?? "", refusal), ctx, req, 429);
-    const connect = noPlan(conv.providerId(), conv.planChoice);
-    if (connect) return jsonRes({ error: connect, code: "plan", provider: conv.providerId() }, ctx, req, 409);
-    const tracks = drawsOnRation(conv.providerId(), conv.planChoice) ? readRation()?.tracks : null;
-    if (tracks?.weekly?.active && tracks.weekly.spent) return jsonRes({ error: rationLine(tracks.weekly) }, ctx, req, 429);
-    if (/fable/i.test(conv.model ?? "") && tracks?.fable?.active && tracks.fable.spent) return jsonRes({ error: rationLine(tracks.fable, "Fable ration") }, ctx, req, 429);
+    const refused = messageRefusal(conv.providerId(), conv.model ?? "", conv.planChoice);
+    if (refused) return jsonRes(refused.body, ctx, req, refused.status);
     if (dedupSeen(b.cid)) { tlog("dedup", { route: "send", conv: conv.id, cid: shortCid(b.cid) }); return jsonRes({ ok: true, id: conv.id, deduped: true }, ctx, req); } // redelivery -> ack, don't re-send
     tlog("accept", { route: "send", conv: conv.id, cid: shortCid(b.cid), chars: rawText.length });
     conv.setClientTz(b.tz);
