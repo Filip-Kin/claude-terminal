@@ -30,6 +30,8 @@ const HOOK_HOLD_TEXT = "Operation stopped by hook";
 // Legacy rows only: machine turns this server sent before stamping existed.
 const LEGACY_MACHINE_RE = /^(The service hosting this conversation restarted|\[auto\])/;
 
+export const FROM_CHAT_RE = /^From chat "/;
+
 export function noticeText(raw: string): string {
   const line = raw.trim().split("\n").find((l) => l.trim()) ?? "";
   const t = line.trim();
@@ -61,6 +63,9 @@ export function classifyUserRow(txt: string, origin: Origin, isMeta: boolean, st
   }
   // No origin, not meta.
   if (t.startsWith("<")) return { kind: "skip" }; // CLI wrappers: task notifications, slash-command echoes
+  // Another chat's message (chats.ts). The Claude CLI drops the stamp it is sent with, and in a chat
+  // another chat started no row is human-stamped. A typed row never gets here: it has origin "human".
+  if (FROM_CHAT_RE.test(t)) return { kind: "notice", text: noticeText(t) };
   if (state.stamped) return { kind: "notice", text: noticeText(t) };
   // Legacy transcript: nothing on disk says who wrote it. Keep the old rendering for history.
   if (LEGACY_MACHINE_RE.test(t)) return { kind: "notice", text: "Resumed after a service restart." };

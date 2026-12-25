@@ -537,7 +537,8 @@ const WAKE_TEXT_RE = /^The service hosting this conversation restarted/;
 const WAKE_NOTICE = "Resumed after a service restart.";
 const machineNotice = (t: string) => (WAKE_TEXT_RE.test(t.trim()) ? WAKE_NOTICE : "Automated: " + noticeText(t));
 // A person's turn carries origin {kind:"human"} into the transcript row, which is what replay trusts.
-// Another chat's message (chats.ts) is stamped too, so it reopens as a notice, never as typed.
+// Another chat's message (chats.ts) is stamped too. A provider's transcript keeps that stamp; the Claude
+// CLI drops it, so user-rows.ts also knows the message by its first line.
 const userMsg = (content: string, human: boolean, uuid?: string, fromChat?: boolean): SDKUserMessage => ({
   type: "user", ...(uuid ? { uuid: uuid as any } : {}), message: { role: "user", content }, parent_tool_use_id: null,
   ...(human ? { origin: { kind: "human" as const } } : fromChat ? { origin: { kind: "channel" as const, server: "chats" } } : {}),

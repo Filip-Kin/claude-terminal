@@ -5,6 +5,7 @@
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import type { AppEvent, Conversation } from "./app-runner.ts";
+import { FROM_CHAT_RE } from "./user-rows.ts";
 
 export type ChatRow = { id: string; title: string; provider: string; model: string; busy: boolean; waiting: boolean; cwd: string; name: string | null };
 export type ChatModel = { id: string; label: string; provider: string };
@@ -22,7 +23,6 @@ export function setChatsHost(h: ChatsHost): void { host = h; }
 
 // The first line of a message one chat sends another. It is what the target's notice shows.
 export const fromChat = (title: string, message: string): string => `From chat "${title}": ${message}`;
-const FROM_RE = /^From chat "/;
 const DEFAULT_TIMEOUT_S = 600, MAX_TIMEOUT_S = 3600, KEPT_REPLIES = 5;
 
 export type Reply = { ok: boolean; text: string };
@@ -40,7 +40,7 @@ export function turnReply(target: Conversation): Promise<Reply> {
       if (e.t === "text_delta") blocks.set(e.bid ?? "", (blocks.get(e.bid ?? "") ?? "") + e.text);
       else if (e.t === "tool_start") { earlier = joined() || earlier; blocks.clear(); }
       else if (e.t === "error") { note = e.message; failed = true; }
-      else if (e.t === "notice" && (e.kind === "info" || e.kind === "error") && !FROM_RE.test(e.text)) note = e.text;
+      else if (e.t === "notice" && (e.kind === "info" || e.kind === "error") && !FROM_CHAT_RE.test(e.text)) note = e.text;
       else if (e.t === "plan_reauth") { note = `${e.name}: sign-in needed`; failed = true; }
       else if (e.t === "result") failed ||= e.subtype !== "success";
       // idle comes just before the turn's result event, in the same tick

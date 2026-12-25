@@ -8,6 +8,7 @@ import { writeFileSync, readdirSync, statSync, readFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
 import { replayTranscript } from "./app-runner";
+import { classifyUserRow } from "./user-rows";
 import { tmpTracker } from "./tmpdirs";
 const tmp = tmpTracker();
 afterAll(tmp.clean);
@@ -105,3 +106,9 @@ test("real transcripts: no automated row renders as a bubble", async () => {
   }
   expect(checked).toBeGreaterThan(0);
 }, 120_000);
+
+test("another chat's message is a notice without a stamp, also as the first row; typed text stays a bubble", () => {
+  const from = 'From chat "Alpha": do it';
+  expect(classifyUserRow(from, undefined, false, { stamped: false })).toEqual({ kind: "notice", text: from });
+  expect(classifyUserRow(from, { kind: "human" }, false, { stamped: false })).toEqual({ kind: "user" });
+});
