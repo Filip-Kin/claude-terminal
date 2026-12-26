@@ -19,6 +19,9 @@ const LABELS: Record<string, string> = {
   // app-ui
   "app-ui:ask_user": "Question",
   // chats
+  "terminal:run": "Terminal",
+  "terminal:read": "Terminal · Read",
+  "terminal:send": "Terminal · Keys",
   "chats:list_chats": "Chat list",
   "chats:spawn_chat": "New chat",
   "chats:message_chat": "Chat message",
@@ -88,7 +91,7 @@ const LABELS: Record<string, string> = {
 
 // Input fields worth showing next to the label, in priority order.
 const SUMMARY_KEYS = [
-  "url", "element", "query", "q", "message", "prompt", "text", "question", "title", "summary", "subject", "to", "name",
+  "command", "keys", "url", "element", "query", "q", "message", "prompt", "text", "question", "title", "summary", "subject", "to", "name",
   "asin", "itemId", "item_id", "range", "find", "documentId", "spreadsheetId", "presentationId", "formId", "path", "fileId", "eventId", "timeMin",
 ];
 

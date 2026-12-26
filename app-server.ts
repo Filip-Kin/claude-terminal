@@ -6,6 +6,7 @@
 // or null to let server.ts keep matching its own routes.
 
 import { browserRoute } from "./browser.ts";
+import { terminalRoute } from "./terminal.ts";
 import { dirname, join, resolve } from "path";
 import { homedir } from "os";
 import { readdirSync, statSync, unlinkSync, rmSync, readFileSync, writeFileSync, mkdirSync, truncateSync } from "fs";
@@ -1277,6 +1278,13 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
 
   if (path === "/app/api/browser" && (req.method === "GET" || req.method === "POST")) {
     const a = await browserRoute(req);
+    return jsonRes(a.body, ctx, req, a.status);
+  }
+
+  if (path === "/app/api/terminal" && (req.method === "GET" || req.method === "POST")) {
+    // a chat's shell starts in the chat's folder
+    const cwdOf = async (id: string) => { const t = get(id)?.cwd; if (t) return t; const f = findTranscript(ctx, id); return f ? (await convMeta(f.path)).cwd || undefined : undefined; };
+    const a = await terminalRoute(req, cwdOf);
     return jsonRes(a.body, ctx, req, a.status);
   }
 

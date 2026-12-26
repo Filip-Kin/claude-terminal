@@ -304,6 +304,7 @@ export const terminalSocket = {
     const d = ws.data;
     d.queue = d.queue.then(async () => {
       const s = d.shell, b = JSON.parse(String(m)) as { t?: string; d?: string; c?: number; r?: number };
+      if (b.t === "ping") return void ws.send("pong");
       if (!s || s.closed) return;
       if (b.t === "in" && typeof b.d === "string") s.input(b.d);
       else if (b.t === "paste" && typeof b.d === "string" && b.d) await s.paste(b.d);

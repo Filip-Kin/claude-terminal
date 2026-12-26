@@ -23,6 +23,7 @@ import { WrappedAnnounce } from "./wrapped-announce";
 import { UpdateDialog } from "./update-dialog";
 import { usePopout, usePopoutContent, popoutKind } from "./popout";
 import { BrowserCard, BrowserPanel, GlobeIcon, isBrowserTool, useBrowserReady, type BrowserView } from "./browser-panel";
+import { TerminalCard, TerminalIcon, TerminalPanel, isTerminalTool, useTerminalReady, type TerminalView } from "./terminal-panel";
 import { unseenUpdate } from "./updates";
 import updates from "../public/updates.json";
 import { UploadStore, xhrTransport, failLine, blocksReload, type Upload, type HeldSend } from "./uploads";
@@ -2357,9 +2358,11 @@ function App() {
   const netMiss = useRef(0);
   const seenConvIds = useRef<Set<string>>(new Set()); // conv ids the status poll has already reacted to, so an unknown one triggers ONE list refresh (new chat from another device) // consecutive failed status polls; the banner needs 2, so a lone blip does not flash "unstable"
   const [queued, setQueued] = useState(0);
-  // The side panel: an artifact or the browser, one at a time.
-  const [side, setSide] = useState<{ artifact: Artifact } | { browser: BrowserView } | null>(null);
+  // The side panel: an artifact, the browser or the terminal, one at a time.
+  const [side, setSide] = useState<{ artifact: Artifact } | { browser: BrowserView } | { terminal: TerminalView } | null>(null);
   const artifact = side && "artifact" in side ? side.artifact : null, browserView = side && "browser" in side ? side.browser : null;
+  const terminalView = side && "terminal" in side ? side.terminal : null;
+  const terminalReady = useTerminalReady();
   const setArtifact = useCallback((a: Artifact | null) => setSide(a && { artifact: a }), []);
   const browserReady = useBrowserReady();
   const [artifactW, setArtifactW] = useState<number>(() => { const v = Number(localStorage.getItem("ct-artifact-w")); return v >= 360 && v <= 1400 ? v : 560; }); // desktop split panel width (px), draggable + persisted
@@ -2367,6 +2370,7 @@ function App() {
   // Sent back: it takes the panel. Its window was closed: only a free panel.
   const popOutArtifact = usePopout<Artifact>("artifact", (a, asked) => { if (asked || !sideRef.current) setArtifact(a); });
   const popOutBrowser = usePopout<BrowserView>("browser", (b, asked) => { if (asked || !sideRef.current) setSide({ browser: b }); });
+  const popOutTerminal = usePopout<TerminalView>("terminal", (t, asked) => { if (asked || !sideRef.current) setSide({ terminal: t }); });
   const artifactDrag = useRef<{ startX: number; startW: number } | null>(null);
   const onArtifactResizeDown = (e: React.PointerEvent) => { e.preventDefault(); try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* */ } artifactDrag.current = { startX: e.clientX, startW: artifactW }; };
   const onArtifactResizeMove = (e: React.PointerEvent) => { if (!artifactDrag.current) return; const dx = artifactDrag.current.startX - e.clientX; setArtifactW(Math.max(360, Math.min(window.innerWidth - 320, artifactDrag.current.startW + dx))); }; // drag left = wider right panel
@@ -4032,6 +4036,12 @@ function App() {
       const url = used.map((x) => (x.input as { url?: unknown } | null)?.url).filter((u) => typeof u === "string").at(-1) as string | undefined;
       nodes.push(<BrowserCard key={"br" + key} page={(url ?? "").replace(/^https?:\/\/(www\.)?/, "").slice(0, 80)} onOpen={() => setSide({ browser: { chat: activeId } })} />);
     };
+    const terminalCard = (run: Item[], key: number) => {
+      const used = run.flatMap((x) => (x.kind === "tool" && isTerminalTool(x.name) ? [x] : []));
+      if (!used.length || !terminalReady) return;
+      const command = used.map((x) => (x.input as { command?: unknown } | null)?.command).filter((u) => typeof u === "string").at(-1) as string | undefined;
+      nodes.push(<TerminalCard key={"te" + key} command={(command ?? "").split("\n")[0].slice(0, 80)} onOpen={() => setSide({ terminal: { chat: activeId } })} />);
+    };
     for (let i = start; i < view.length; i++) {
       const cur = view[i];
       if (cur.kind === "tool" && isTodoTool((cur as Extract<Item, { kind: "tool" }>).name)) continue; // pinned checklist replaces the inline card
@@ -4049,6 +4059,7 @@ function App() {
           const render = (k: number) => <MessageBlock items={view} i={k} busy={busy} role={roleLabel} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={setArtifact} />;
           nodes.push(<ToolGroup key={"tg" + i} entries={run} live={live} render={render} />);
           browserCard(run.map((x) => x.it), i);
+          terminalCard(run.map((x) => x.it), i);
           i = j - 1; continue;
         }
       }
@@ -4057,9 +4068,10 @@ function App() {
       if (cur.kind === "user" && cur.copied && !view.slice(0, i).some((x) => x.kind === "user" && x.copied)) nodes.push(<div key="copied" className="copied-label">Copied</div>);
       nodes.push(<MessageBlock key={i} items={view} i={i} busy={busy} role={roleLabel} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={setArtifact} sendStatus={i === lastUserIdx ? sendState : null} reading={reading?.i === i ? reading.phase : undefined} note={cur.kind !== "user" ? undefined : cur.held ? heldNote : cur.ranOn ? ranNoteAt[i] : undefined} onSendNow={sendHeldNow} />);
       browserCard([cur], i);
+      terminalCard([cur], i);
     }
     return nodes;
-  }, [items, visible, busy, activeId, sendState, reading, answerAsk, onMsgMenu, setArtifact, heldNote, ranNotes, sendHeldNow, browserReady]);
+  }, [items, visible, busy, activeId, sendState, reading, answerAsk, onMsgMenu, setArtifact, heldNote, ranNotes, sendHeldNow, browserReady, terminalReady]);
 
   const ui = (
     <div className={"app" + (drawer ? " drawer-open" : "")} onTouchStart={onAppTouchStart} onTouchMove={onAppTouchMove} onTouchEnd={onAppTouchEnd}>
@@ -4297,6 +4309,7 @@ function App() {
             </div>
           )}
           {browserReady && <button className="icon-btn browser-btn" aria-label="Browser" title="Browser" aria-pressed={!!browserView} onClick={() => setSide(browserView ? null : { browser: { chat: activeId } })}><GlobeIcon size={20} /></button>}
+          {terminalReady && <button className={"icon-btn terminal-btn" + (browserReady ? "" : " first")} aria-label="Terminal" title="Terminal" aria-pressed={!!terminalView} onClick={() => setSide(terminalView ? null : { terminal: { chat: activeId } })}><TerminalIcon size={20} /></button>}
         </div>
         {loadingConv && <div className="load-bar" aria-label="Loading conversation" />}
 
@@ -4492,7 +4505,8 @@ function App() {
         const phone = window.matchMedia("(max-width: 820px)").matches, close = () => setSide(null), popped = (ok: boolean) => { if (ok) close(); };
         const content = (mode: "sheet" | "panel") => artifact
           ? <ArtifactViewer artifact={artifact} mode={mode} onClose={close} onOpen={setArtifact} onPopOut={phone ? undefined : () => popped(popOutArtifact(artifact, artifactW))} />
-          : browserView && <BrowserPanel view={{ chat: activeId }} mode={mode} onClose={close} onPopOut={phone ? undefined : () => popped(popOutBrowser({ chat: activeId }, artifactW))} />;
+          : browserView ? <BrowserPanel view={{ chat: activeId }} mode={mode} onClose={close} onPopOut={phone ? undefined : () => popped(popOutBrowser({ chat: activeId }, artifactW))} />
+          : terminalView && <TerminalPanel view={{ chat: activeId }} mode={mode} titleOf={(id) => convs.find((c) => c.sessionId === id)?.title} onClose={close} onPopOut={phone ? undefined : () => popped(popOutTerminal({ chat: activeId }, artifactW))} />;
         if (phone) return content("sheet");
         return (
           <div className="artifact-panel" style={{ flex: `0 0 ${artifactW}px` }}>
@@ -4547,7 +4561,7 @@ function App() {
 
 // A panel popped out to its own window (popout.tsx).
 function PopoutWindow({ kind }: { kind: string }) {
-  return kind === "browser" ? <BrowserWindow /> : <ArtifactWindow />;
+  return kind === "browser" ? <BrowserWindow /> : kind === "terminal" ? <TerminalWindow /> : <ArtifactWindow />;
 }
 function ArtifactWindow() {
   const { data, set, back } = usePopoutContent<Artifact>("artifact");
@@ -4559,6 +4573,11 @@ function BrowserWindow() {
   const { data, back } = usePopoutContent<BrowserView>("browser");
   useEffect(() => { document.title = "Browser"; }, []);
   return <BrowserPanel view={data ?? { chat: null }} mode="window" onBack={back} />;
+}
+function TerminalWindow() {
+  const { data, back } = usePopoutContent<TerminalView>("terminal");
+  useEffect(() => { document.title = "Terminal"; }, []);
+  return <TerminalPanel view={data ?? { chat: null }} mode="window" onBack={back} />;
 }
 
 initPlugins();

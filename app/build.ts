@@ -49,7 +49,7 @@ const mainFile = basename(jsOut.path); // main-<hash>.js
 const buildId = mainFile.replace(/^main-/, "").replace(/\.js$/, ""); // the content hash
 
 // hash + emit the stylesheet the same way (it isn't part of the JS graph)
-const css = readFileSync(join(APP, "styles.css"));
+const css = Buffer.concat([readFileSync(join(APP, "..", "node_modules", "@xterm", "xterm", "css", "xterm.css")), readFileSync(join(APP, "styles.css"))]);
 const cssHash = Bun.hash(css).toString(16).slice(0, 10);
 const cssFile = `styles-${cssHash}.css`;
 writeFileSync(join(ASSETS, cssFile), css);

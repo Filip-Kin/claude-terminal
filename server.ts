@@ -7,6 +7,7 @@
 // transcripts itself. HOME-relative for the per-instance terminal bits (tab-registry, settings,
 // tmux), so the same binary runs for the host owner and inside each guest container.
 import { browserSocket, browserUpgrade, setupBrowser } from "./browser.ts";
+import { setupTerminal, terminalSocket, terminalUpgrade, type TermSock } from "./terminal.ts";
 import { isWorkUser } from "./transcripts.ts";
 import { setHostUser } from "./plan.ts";
 import { mkdir, rename, chmod } from "node:fs/promises";
@@ -519,6 +520,20 @@ if (cfg.statusPush !== false) {
 // The browser that all chats and the person share (browser.ts). Before the first request: a chat gets its tools when it starts.
 try { await setupBrowser({ config: cfg.browser, stateDir: STATE_DIR, port: PORT, downloads: join(SPAWN_CWD, "Downloads") }); } catch (e) { console.error("[browser] not set up:", e); }
 
+// The shells a person and the chats share (terminal.ts).
+try { await setupTerminal({ stateDir: STATE_DIR, cwd: SPAWN_CWD }); } catch (e) { console.error("[terminal] not set up:", e); }
+
+// One handler for all sockets of the server: the terminal's, and the browser's.
+type AnyWs = Parameters<typeof browserSocket.open>[0];
+const term = (ws: AnyWs) => ((ws.data as { kind: string }).kind === "term" ? (ws as unknown as Parameters<typeof terminalSocket.open>[0]) : null);
+const sockets: typeof browserSocket = {
+  ...browserSocket,
+  open(ws) { const t = term(ws); if (t) terminalSocket.open(t); else browserSocket.open(ws); },
+  message(ws, m) { const t = term(ws); if (t) terminalSocket.message(t, m); else browserSocket.message(ws, m); },
+  drain(ws) { if (!term(ws)) browserSocket.drain(ws); },
+  close(ws) { const t = term(ws); if (t) terminalSocket.close(t); else browserSocket.close(ws); },
+};
+
 const server = Bun.serve({
   hostname: HOST,
   port: PORT,
@@ -531,7 +546,7 @@ const server = Bun.serve({
   // Raised for the upload route only (1 GB + 1 MiB so a file of exactly the limit passes). That route
   // streams to disk; bodyGuard keeps every other route at Bun's old 128 MiB default.
   maxRequestBodySize: MAX_UPLOAD_BYTES + 1024 * 1024,
-  websocket: browserSocket,
+  websocket: sockets,
   async fetch(req, server): Promise<Response | undefined> {
     const url = new URL(req.url);
     const path = url.pathname;
@@ -542,6 +557,8 @@ const server = Bun.serve({
 
     const socket = browserUpgrade(req, server);
     if (socket !== null) return socket;
+    const shell = terminalUpgrade(req, server as unknown as { upgrade(r: Request, o: { data: TermSock }): boolean });
+    if (shell !== null) return shell;
 
     // Chat-app front-end (/app*). Returns null for non-app paths so the rest still matches.
     const appRes = await appRoutes(req, path, appCtx);
