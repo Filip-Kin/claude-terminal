@@ -95,6 +95,12 @@ export class Subagents {
 
   open(geminiDir: string, session: string): void { this.geminiDir = geminiDir; this.session = session; }
 
+  // What the app calls a subagent; its type once its card is linked to it.
+  known(id: string): { id: string; type: string; transcript: string } {
+    this.poll();
+    return { id: agentIdOf(id), type: this.agents.find((a) => a.id === id)?.type ?? "subagent", transcript: this.file(id, "jsonl") };
+  }
+
   // The call that starts one was accepted. The answer is the launch ack the card knows.
   launched(toolId: string, args: Json): string {
     const a: Agent = { toolId, role: str(args.Role) || "Subagent", type: str(args.TypeName) || "subagent", prompt: str(args.Prompt), started: Date.now(), id: "", stamp: "", running: true, doneAt: -1 };

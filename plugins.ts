@@ -18,6 +18,7 @@
 import { inGuest } from "./plan.ts";
 import type { MemoryAccess } from "./provider-instructions.ts";
 import type { ProviderSkill } from "./provider-claude-config.ts";
+import { matches } from "./provider-hooks.ts";
 import { basename, dirname, join, resolve } from "path";
 import { existsSync, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync, renameSync, rmSync, realpathSync } from "fs";
 import { createSdkMcpServer, tool, type McpServerConfig, type HookCallbackMatcher, type HookEvent, type HookJSONOutput, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
@@ -74,8 +75,11 @@ export type CollectorCtx = { db: import("bun:sqlite").Database; config: Record<s
 // An engine that names its conversations may also send {type:"system", subtype:"title", title} during a
 // new chat's first turn: the list shows it unless the person set a title. Without one the list cuts a
 // title from the first message.
+// A prompt message may carry `context`: text for the model with this turn (what hooks added). It is not
+// the person's, so it stays out of the transcript's user row.
+export type ProviderPrompt = SDKUserMessage & { context?: string };
 export type ProviderQueryArgs = {
-  prompt: AsyncIterable<SDKUserMessage>;
+  prompt: AsyncIterable<ProviderPrompt>;
   options: {
     cwd: string; model?: string; resume?: string; sessionId?: string;
     systemPrompt: string; // the app's chat instructions and plug-in lines (the claude_code preset is Claude's own)
@@ -93,8 +97,18 @@ export type ProviderQueryArgs = {
     resumeSessionAt?: string; forkSession?: boolean;
     // The permission gate. A provider asks approve() before every tool runs and runs it only on allow;
     // it calls done() after an allowed tool finished. Missing or failed answers count as a refusal.
-    approve: (call: GateCall) => Promise<{ allow: boolean; reason?: string }>;
-    done: (call: GateCall, result: string) => Promise<void>;
+    // The hooks of the person's Claude settings run in here (provider-hooks.ts), so a provider adds only
+    // what its engine can take: `reason` goes to the model with a refusal; `input` replaces the call's
+    // input (Claude's names, as in GateCall; an engine that cannot change a call refuses it); `context` is
+    // text for the model before it goes on. Rows the call follows from are in the transcript by then.
+    approve: (call: GateCall) => Promise<{ allow: boolean; reason?: string; input?: Record<string, unknown>; context?: string }>;
+    done: (call: GateCall, result: string, failed?: boolean) => Promise<{ context?: string } | void>;
+    // Call when the model ends its turn (or a subagent ends: `agent`), before the result is sent, with its
+    // last words. A string back: write it as a user row with isMeta and hand it to the model, which goes on.
+    // `again`: the model is working because of such a string.
+    stop: (ev: { text: string; again: boolean; agent?: GateAgent }) => Promise<string | null>;
+    // A subagent starts. The answer is text for it.
+    agentStart: (agent: GateAgent) => Promise<string | null>;
     // Call before starting an engine process and before each turn. It shows the person what
     // startupCommands() found. The answer is a key for that set ("" nothing to run), which a live
     // process must have been started under, or null: refused, so no process and no turn.
@@ -108,7 +122,9 @@ export type StartupCommands = { hash: string; commands: string[] };
 // name and input as Claude Code names them ("Bash", "Write", "mcp__server__tool"); kind is the ACP
 // tool kind: read, search, fetch, think, execute, edit, delete, move or other. readRoots: folders of
 // the provider's own files for this chat (tool output, tool schemas), read with no card like the chat's.
-export type GateCall = { id: string; name: string; input: Record<string, unknown>; kind: string; readRoots?: string[] };
+// agent: the subagent that makes the call, absent for the chat's own model.
+export type GateAgent = { id: string; type: string; transcript?: string };
+export type GateCall = { id: string; name: string; input: Record<string, unknown>; kind: string; readRoots?: string[]; agent?: GateAgent };
 export type ProviderQuery = AsyncIterable<unknown> & { close: () => void; interrupt?: () => Promise<void>; setModel?: (model: string) => Promise<void> };
 // icon: the maker's mark as inline SVG (one colour; the page paints it in the text colour). A model
 // without one takes its provider's.
@@ -667,10 +683,6 @@ export const needsApproval = (call: GateCall, cwd: string, memory?: MemoryAccess
   call.name.startsWith("mcp__") ? !OWN_TOOLS.has(call.name)
     : !(memory && ownMemory(call, cwd, memory)) && (!NO_APPROVAL_KINDS.has(call.kind) || riskyRead(call, cwd));
 
-// Claude Code's matcher rule: plain names (with |) match exactly, anything else is a regex.
-const matches = (matcher: string | undefined, name: string): boolean =>
-  !matcher || matcher === "*" || (/^[\w|]+$/.test(matcher) ? matcher.split("|").includes(name) : new RegExp(matcher).test(name));
-
 type Hooks = Partial<Record<HookEvent, HookCallbackMatcher[]>>;
 async function runHook(m: HookCallbackMatcher, input: Record<string, unknown>, toolUseId: string): Promise<HookJSONOutput[]> {
   const abort = new AbortController();
@@ -683,23 +695,23 @@ async function runHook(m: HookCallbackMatcher, input: Record<string, unknown>, t
   } finally { clearTimeout(timer); }
 }
 
-// The PreToolUse hooks of one call: a reason when one of them refuses it, else null. An input
-// rewrite cannot reach a provider's tool, so it refuses too.
-export async function preToolDenial(hooks: Hooks, call: GateCall, cwd: string): Promise<string | null> {
+// The plug-ins' PreToolUse hooks of one call: a reason when one of them refuses it, and a changed input.
+export async function preToolHooks(hooks: Hooks, call: GateCall, cwd: string): Promise<{ denial?: string; input?: Record<string, unknown> }> {
+  let input: Record<string, unknown> | undefined;
   for (const m of hooks.PreToolUse ?? []) {
     if (!matches(m.matcher, call.name)) continue;
     try {
       for (const r of await runHook(m, { hook_event_name: "PreToolUse", tool_name: call.name, tool_input: call.input, tool_use_id: call.id, cwd }, call.id)) {
         const out = (r as { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string; updatedInput?: unknown } }).hookSpecificOutput;
-        if (out?.permissionDecision === "deny") return out.permissionDecisionReason || "Refused by a plug-in hook";
-        if (out?.updatedInput) return "A plug-in hook changes this input; not supported for this model";
+        if (out?.permissionDecision === "deny") return { denial: out.permissionDecisionReason || "Refused by a plug-in hook" };
+        if (out?.updatedInput) input = out.updatedInput as Record<string, unknown>;
       }
     } catch (e) {
       console.error("[plugins] preToolUse", call.name, errText(e));
-      if ((m as { onFailure?: string }).onFailure === "block") return errText(e);
+      if ((m as { onFailure?: string }).onFailure === "block") return { denial: errText(e) };
     }
   }
-  return null;
+  return { input };
 }
 
 export async function postToolHooks(hooks: Hooks, call: GateCall, result: string, cwd: string): Promise<void> {
