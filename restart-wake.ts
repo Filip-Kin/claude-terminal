@@ -17,13 +17,13 @@
 // Every restart that cut work off also sends a push (the /notify route -> every subscribed device),
 // naming each chat and what it was running, and whether the restart was a deliberate stop (SIGTERM
 // recorded in the file) or a crash / OOM kill (no signal recorded). And while running, an OOM kill
-// inside the service cgroup (memory.events oom_kill going up, e.g. a chat's build killed at the
-// MemoryMax cap) pushes too, naming the busy chats. 2026-11-12: four OOM kills in an hour killed
+// inside the service cgroup pushes too, naming the busy chats, and the chats are told (memory.ts). 2026-11-12: four OOM kills in an hour killed
 // chats and their subagents and nobody knew until a chat came back saying it had restarted.
 
 import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { wakeSnapshot, wakeText } from "./app-runner";
+import { get, wakeSnapshot, wakeText } from "./app-runner";
+import { crashNote, killCount, memoryWatch, readMemory, readProcs, yieldFirst } from "./memory";
 import { sessionHolders } from "./session-lock";
 import { armedNote } from "./self-usage";
 
@@ -66,8 +66,8 @@ function writeAtomic(file: string, body: string) {
   renameSync(tmp, file);
 }
 
-export function installRestartWake(opts: { file: string; port: number; owner: string; titleFor: (convId: string) => Promise<string | null> }): void {
-  const { file, port, owner, titleFor } = opts;
+export function installRestartWake(opts: { file: string; port: number; owner: string; titleFor: (convId: string) => Promise<string | null>; tell: (convId: string, text: string) => Promise<string | null> }): void {
+  const { file, port, owner, titleFor, tell } = opts;
   const notify = async (title: string, body: string, url: string, tag: string) => {
     try {
       const res = await fetch(`http://127.0.0.1:${port}/notify`, {
@@ -128,7 +128,7 @@ export function installRestartWake(opts: { file: string; port: number; owner: st
         const res = await fetch(`http://127.0.0.1:${port}/app/api/start`, {
           method: "POST",
           headers: { "Content-Type": "application/json", "Remote-User": owner },
-          body: JSON.stringify({ resume: e.convId, text: wakeText(e) + armedNote(e.convId), cid: `restart-wake-${e.convId}-${e.at}` }),
+          body: JSON.stringify({ resume: e.convId, text: wakeText(e) + (!e.sig && "work" in e ? crashNote() : "") + armedNote(e.convId), cid: `restart-wake-${e.convId}-${e.at}` }),
           signal: AbortSignal.timeout(30_000),
         });
         // Another process runs it (session-lock.ts). A terminal tab: leave it. Anything else can be this
@@ -206,29 +206,27 @@ export function installRestartWake(opts: { file: string; port: number; owner: st
     } catch (e) { console.error("[restart-wake] final snapshot failed", e); }
     process.exit(0);
   };
-  // --- OOM kills inside this service's cgroup while it keeps running ---
-  // With OOMPolicy=continue the kernel kills the biggest offender (a chat's build: every Bash-tool
-  // command runs at oom_score_adj 800 via ct-tool-oom) and the service stays up. The chat sees its
-  // command exit 137; this push makes sure a person hears about it too.
+  // --- memory (memory.ts): the chats near the limit or killed at it are told, and a person hears about a kill ---
   try {
-    const cg = readFileSync("/proc/self/cgroup", "utf8").trim().split("\n").find((l) => l.startsWith("0::"))?.slice(3);
-    const ev = cg ? `/sys/fs/cgroup${cg}/memory.events` : "";
-    const kills = () => { try { return Number(/^oom_kill (\d+)/m.exec(readFileSync(ev, "utf8"))?.[1] || 0); } catch { return -1; } };
-    let seen = ev ? kills() : -1;
-    if (seen >= 0) {
-      setInterval(() => {
-        const n = kills();
-        if (n <= seen) return;
-        const killed = n - seen; seen = n;
+    const say = (what: string, id: string, p: Promise<unknown>) => void p.catch((e) => console.error(`[memory] ${what} ${id}:`, e));
+    const check = memoryWatch({
+      now: Date.now, mem: readMemory, procs: readProcs, kills: killCount, self: process.pid, yieldFirst,
+      chatId: (id) => get(id)?.id ?? id,
+      running: () => new Set(current().filter((x) => x.interrupted).map((x) => x.convId)),
+      holding: () => new Set(current().filter((x) => !x.interrupted && x.holds).map((x) => x.convId)),
+      tell: (id, text) => { log(`memory: told ${id.slice(0, 8)}`); say("not told", id, get(id)?.inject(text) ?? Promise.resolve()); },
+      revive: (id, text) => { log(`memory: ${id.slice(0, 8)} was killed, starting it again`); say("not started again", id, tell(id, text).then((why) => { if (why) throw new Error(why); })); },
+      killed: (n, what) => {
         const busy = current().filter((x) => x.interrupted || x.holds);
-        log(`OOM: ${killed} process(es) killed in ${cg}; busy: ${busy.map((b) => b.convId.slice(0, 8)).join(" ") || "none"}`);
+        log(`OOM: ${n} process(es) killed. ${what}; busy: ${busy.map((b) => b.convId.slice(0, 8)).join(" ") || "none"}`);
         void (async () => {
           const lines = busy.length ? await describe(busy) : "No chat was busy.";
-          await notify(`claude-terminal: ${killed} process(es) killed, out of memory`, lines, busy.length === 1 ? "/app?c=" + encodeURIComponent(busy[0].convId) : "/app", "ct-oom");
+          await notify(`claude-terminal: ${n} process(es) killed, out of memory`, `${what}\n${lines}`, busy.length === 1 ? "/app?c=" + encodeURIComponent(busy[0].convId) : "/app", "ct-oom");
         })();
-      }, TICK_MS);
-    }
-  } catch (e) { console.error("[restart-wake] OOM watch not started", e); }
+      },
+    });
+    setInterval(() => { try { check(); } catch (e) { console.error("[memory] check failed", e); } }, TICK_MS);
+  } catch (e) { console.error("[memory] watch not started", e); }
 
   process.on("SIGTERM", () => onSignal("SIGTERM"));
   process.on("SIGINT", () => onSignal("SIGINT"));

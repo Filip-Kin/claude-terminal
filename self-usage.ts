@@ -4,6 +4,7 @@
 // (limit-rate.ts, a provider's plans.share), a plan's totals from readings the app already has. Checking
 // a trigger costs no model tokens. Triggers live in a file beside the other claude-app-* state, so they
 // outlast a restart of the server and a new guest container.
+import { memoryLine } from "./memory";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname } from "node:path";
@@ -236,6 +237,8 @@ export async function myUsage(c: Conversation): Promise<Answer> {
     out.push(`${head}, read ${span(now - l.at)} ago. ${parts.join(". ")}.`);
   }
   if (b) out.push(`Setup chat: this turn is stopped after ${b.maxCalls} tool calls (${b.calls} used) or at ${clock(b.endsAt, tz, now)}, in ${span(b.endsAt - now)}.`);
+  const memory = memoryLine(c.id);
+  if (memory) out.push(memory);
   const armed = triggerLines(c.id, tz);
   out.push(armed.length ? `Triggers: ${armed.join("; ")}.` : "Triggers: none.");
   return say(out.join("\n"));

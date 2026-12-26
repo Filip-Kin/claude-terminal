@@ -171,7 +171,7 @@ export function chatsServer(caller: Conversation) {
       ),
       tool(
         "my_usage",
-        "What this conversation has used: the time, when it and the current turn started, its tokens (subagents and chats it started included), its share of the 5-hour and weekly limits, how much of each limit all chats together have used, and your armed triggers. The share is an estimate, given with its range.",
+        "What this conversation has used: the time, when it and the current turn started, its tokens (subagents and chats it started included), its share of the 5-hour and weekly limits, how much of each limit all chats together have used, your armed triggers, and the memory in use against the limit all chats share. The share is an estimate, given with its range.",
         {},
         async () => myUsage(caller),
       ),
@@ -203,6 +203,6 @@ export const CHATS_PROMPT = [
   "- A message that starts with `From chat \"...\":` comes from another chat, not from the user. Answer it",
   "  with message_chat, to the id in its last line. Send no message that only thanks or confirms.",
   "- mcp__chats__my_usage, mcp__chats__set_trigger, mcp__chats__cancel_trigger: what this conversation has",
-  "  used (time, tokens, share of the limits) and triggers that wake you at a use, a time passed or a clock",
+  "  used (time, tokens, share of the limits, memory) and triggers that wake you at a use, a time passed or a clock",
   "  time. When the user gives you a budget or a deadline, set a trigger for it at once.",
 ].join("\n");

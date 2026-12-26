@@ -7,6 +7,7 @@
 // Auth: inherits the box's Claude login (claude.ai subscription, apiKeySource "none") —
 // no ANTHROPIC_API_KEY needed. Verified live 2026-08-26.
 
+import { CHAT_ENV, memoryPrompt } from "./memory";
 import { query, createSdkMcpServer, tool, type SDKMessage, type SDKUserMessage, type Query, type McpServerConfig, type McpServerStatus, type EffortLevel } from "@anthropic-ai/claude-agent-sdk";
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -1697,10 +1698,10 @@ export class Conversation {
       const own = providerInstructions(this.provider.spec.id, this.cwd);
       const digest = setupDigestOf(this.id);
       this.memory = setupChatOf(this.id) === this.provider.spec.id ? { ...own.access, readOnly: [...own.access.readOnly, ...(digest ? [digest] : [])], writable: instructionFiles(this.provider.spec.id) } : own.access;
-      const sys = APP_UI_SYSTEM_APPEND + pluginPrompt() + own.text;
+      const sys = APP_UI_SYSTEM_APPEND + memoryPrompt() + pluginPrompt() + own.text;
       bridge = await bridgeMcp({ ...BUILTIN_MCP, ...this.pluginServers, ...stored, "app-ui": this.askServer!, chats: this.chatsServer });
       const home = planHome(this.plan), known = !this.resume && !this.inited && UUID_RE.test(this.id);
-      const env = { ...process.env, ...spawn.env, ...this.provider.spec.plans?.env?.(home), CT_PROVIDER_PLAN: this.plan, CT_CHAT: this.id };
+      const env = { ...process.env, ...spawn.env, ...this.provider.spec.plans?.env?.(home), CT_PROVIDER_PLAN: this.plan, CT_CHAT: this.id, [CHAT_ENV]: this.id };
       this.claudeHooks?.close();
       // as Claude Code's own; the ration hook must not take this chat for one on the shared Claude plan
       // the setup chat is the app's own job, on a budget
@@ -1733,7 +1734,7 @@ export class Conversation {
         cwd: this.cwd,
         // Replace Claude Code's bare "Continue from where you left off." with a prompt that says a
         // restart interrupted the turn and to pick the work back up (see RESUME_PROMPT).
-        env: { ...process.env, ...chatPlanEnv(this.plan), CLAUDE_CODE_RESUME_PROMPT: RESUME_PROMPT, ...spawn.env },
+        env: { ...process.env, ...chatPlanEnv(this.plan), CLAUDE_CODE_RESUME_PROMPT: RESUME_PROMPT, ...spawn.env, [CHAT_ENV]: this.id },
         ...(spawn.extraArgs ? { extraArgs: spawn.extraArgs } : {}),
         ...(this.model ? { model: this.model } : {}),
         ...(effort ? { effort } : {}),
@@ -1753,7 +1754,7 @@ export class Conversation {
         thinking: { type: "adaptive", display: "summarized" }, // let Claude think; we render it streaming
         autoCompactEnabled: true, // compact automatically before the context window fills (default, set explicit)
         enableFileCheckpointing: true, // back up files before edits so an edit-and-rerun can roll them back (Query.rewindFiles)
-        systemPrompt: { type: "preset", preset: "claude_code", append: APP_UI_SYSTEM_APPEND + pluginPrompt() }, // keep Claude Code's prompt + teach it the chat UI's inline images/artifacts
+        systemPrompt: { type: "preset", preset: "claude_code", append: APP_UI_SYSTEM_APPEND + memoryPrompt() + pluginPrompt() }, // keep Claude Code's prompt + teach it the chat UI's inline images/artifacts
         ...(Object.keys(hooks).length ? { hooks } : {}),
         mcpServers: { ...BUILTIN_MCP, ...this.pluginServers, ...stored, "app-ui": this.askServer, chats: this.chatsServer }, // built-ins + plug-ins + ask_user/show_widget + chats + any managed servers
       },

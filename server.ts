@@ -957,6 +957,7 @@ try {
 try {
   installRestartWake({
     file: join(STATE_DIR, "claude-app-restart-wake.json"), port: PORT, owner: OWNER,
+    tell: (id, text) => tellChat(appCtx, id, text),
     // An /app chat's title, from its transcript wherever its project folder is.
     titleFor: async (id) => {
       const root = join(process.env.HOME || "/home/filip", ".claude", "projects");
