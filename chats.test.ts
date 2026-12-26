@@ -239,8 +239,14 @@ if (!process.env.CT_CHATS_CHILD) {
       expect((await spawn(owner, "mine", "gemini-fake-pro")).status).toBe(200);
       expect((await spawn(guest, "theirs", "gemini-fake-flash")).status).toBe(200);
       expect((await spawn(guest, "bad", "gemini-nope")).status).toBe(400);
+      // the chat whose command it was gets the new one's use; an id this server does not hold is ignored
+      const from = async (parent: string) => ((await (await s_(owner, parent)).json()) as { sessionId: string }).sessionId;
+      const s_ = (s: typeof owner, parent: string) => s.call("/sessions/spawn", { method: "POST", body: JSON.stringify({ prompt: "child", model: "gemini-fake-pro", cwd: s.home, parent }) });
+      const mine = ((await (await owner.call("/app/api/chats")).json()) as { chats: { id: string }[] }).chats[0].id, child = await from(mine);
+      await from(crypto.randomUUID());
+      expect((JSON.parse(readFileSync(join(owner.home, ".claude", "claude-app-triggers.json"), "utf8")) as { parents: unknown }).parents).toEqual({ [child]: mine });
       const names = async (s: typeof owner) => ((await (await s.call("/app/api/chats")).json()) as { chats: import("./chats").ChatRow[] }).chats.map((c) => `${c.name}:${c.provider}:${c.model}`);
-      expect(await names(owner)).toEqual(["mine:gemini:gemini-fake-pro"]);
+      expect(await names(owner)).toContain("mine:gemini:gemini-fake-pro");
       expect(await names(guest)).toEqual(["theirs:gemini:gemini-fake-flash"]);
     } finally { owner.stop(); guest.stop(); }
   }, 60_000);

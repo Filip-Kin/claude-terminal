@@ -64,7 +64,8 @@ else the one the chat chose with `as` in its first message (kept in `claude-app-
 | `minutes` | Time passed since the turn (default), the chat, or now. |
 | `clock` | `HH:MM` in the person's zone, or an ISO time with its offset. |
 
-- A chat's use includes its subagents and the chats it started with `spawn_chat`.
+- A chat's use includes its subagents and the chats it started with `spawn_chat` or `claude-spawn` (which sends its chat's id as `parent`).
+- A setup chat also sees its budget for the turn: tool calls used and the time it is stopped.
 - Tokens come from the chat's own transcripts (`chat-ledger.ts`), a reply counted once. No usage database.
 - **Share on Claude's shared plan** (`limit-rate.ts`): the tokens at list price, over the dollars one percent
   of the limit cost in the last 48 h. The owner's server measures that from its samples and writes

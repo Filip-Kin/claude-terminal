@@ -71,11 +71,12 @@ url="${CT_SPAWN_URL:-http://127.0.0.1:7682/sessions/spawn}"
 owner="${CT_OWNER:-${GUEST_USER:-$(id -un)}}"   # a guest container's server expects the guest's name
 
 # The prompt goes through the environment into json.dumps: no argv limit worth the name, no quoting.
-payload="$(CS_PROMPT="$prompt" CS_NAME="$name" CS_CWD="$cwd" CS_MODEL="$model" python3 -c '
+payload="$(CS_PROMPT="$prompt" CS_NAME="$name" CS_CWD="$cwd" CS_MODEL="$model" CS_PARENT="${CT_CHAT:-${CLAUDE_CODE_SESSION_ID:-}}" python3 -c '
 import json, os
 b = {"prompt": os.environ["CS_PROMPT"], "cwd": os.environ["CS_CWD"]}
 if os.environ["CS_NAME"]: b["name"] = os.environ["CS_NAME"]
 if os.environ["CS_MODEL"]: b["model"] = os.environ["CS_MODEL"]
+if os.environ["CS_PARENT"]: b["parent"] = os.environ["CS_PARENT"]  # the chat this runs in
 print(json.dumps(b))')" || die "could not build the request"
 
 out="$(mktemp)"; trap 'rm -f "$out"' EXIT

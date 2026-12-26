@@ -197,12 +197,17 @@ Verdict for each rule
     // a model that keeps calling tools is stopped by the server, with one line
     fake.loopTools = 100;
     runner.setupLimits.calls = 5;
+    // the chat can see that budget itself (self-usage.ts)
+    const self = await import("./self-usage"), seen: Promise<string>[] = [];
+    self.startSelfUsage({ file: join(process.env.HOME!, "triggers.json"), transcript: () => null, chat: runner.get, planUsage: () => null, tell: async () => null });
     const second = (await call("POST", "/app/api/setup", { provider: "fake-llm", answer: "start" })).body;
     const conv = runner.get(second.id)!, events: any[] = [];
-    conv.onEvent((e) => events.push(e));
+    conv.onEvent((e) => { events.push(e); if (e.t === "tool_use" && !seen.length) seen.push(self.myUsage(conv).then((r) => r.content[0].text)); });
     for (let i = 0; i < 300 && !events.some((e) => e.t === "result"); i++) await Bun.sleep(25);
     expect(events.filter((e) => e.t === "notice" && e.text === SETUP_OVER).length).toBe(1);
     expect(events.filter((e) => e.t === "tool_use").length).toBeLessThanOrEqual(6);
     expect(conv.midTurn).toBe(false);
+    expect(await seen[0]).toMatch(/Setup chat: this turn is stopped after 5 tool calls \(\d used\) or at \d\d:\d\d, in /);
+    self.stopSelfUsage();
   }, 30_000);
 }
