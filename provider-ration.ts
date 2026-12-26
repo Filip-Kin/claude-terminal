@@ -67,12 +67,13 @@ export async function sampleProviderRation(now = Date.now()): Promise<void> {
     // one model stands for each group
     const groups = new Map<string, string>([[groupOf(p, ""), ""]]);
     for (const m of known) if (m.provider === p.spec.id && !groups.has(groupOf(p, m.id))) groups.set(groupOf(p, m.id), m.id);
-    const state: State = { computedAt: new Date(now).toISOString(), groups: {} };
+    const state: State = { computedAt: new Date(now).toISOString(), groups: {}, fiveHour: {} };
     const history: LimitSample[] = [];
     for (const [group, model] of groups) {
       const e = cachedLimits(p, "shared", null, model);
       await e.running;
       if (e.value?.sevenDay) state.groups[group] = e.value.sevenDay;
+      if (e.value?.fiveHour) state.fiveHour![group] = e.value.fiveHour;
       for (const [limit_window, w] of [["weekly", e.value?.sevenDay], ["5h", e.value?.fiveHour]] as const) {
         if (w) history.push({ ts_utc: state.computedAt, provider: p.spec.id, plan: "shared", limit_group: group, limit_window, utilization: w.utilization, resets_at: w.resetsAt });
       }

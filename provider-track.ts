@@ -3,7 +3,9 @@
 import { computeTrack } from "./ration";
 import type { LimitWindow } from "./plugins";
 
-export type ProviderState = { computedAt: string; groups: Record<string, LimitWindow> };
+// groups: the weekly window of each limit group. fiveHour: the 5-hour one, which only the shared plan
+// proxy holds guests to.
+export type ProviderState = { computedAt: string; groups: Record<string, LimitWindow>; fiveHour?: Record<string, LimitWindow> };
 export const STALE_MS = 15 * 60_000;
 
 // The track of one group, or null when it has no window to ration.

@@ -1,50 +1,31 @@
 // The guest side of a shared plan proxy (plugins.ts SharedProxy): two loopback listeners in the
-// guest's own server. One forwards the engine's API calls to the host's proxy (shared-proxy.ts) over
-// TLS pinned to the host's certificate, each request signed with this guest's secret (which never
-// travels); the engine holds nothing. The other is an HTTPS forward proxy for the engine that refuses
-// the plug-in's blockHosts and passes everything else on, through the guest's own proxy when it has one.
+// guest's own server. One hands the engine's API calls to this guest's filter on the host
+// (shared-proxy.ts) through the Unix socket the container was given; the engine holds nothing, and no
+// network carries it, so neither a VPN nor a proxy of the guest's changes it. The other is an HTTPS
+// forward proxy for the engine that refuses it the plug-in's blockHosts and passes everything else on,
+// through the guest's own proxy when it has one.
 import { connect, createServer, type Server, type Socket } from "node:net";
-import https from "node:https";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import http from "node:http";
+import { existsSync, readFileSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
+import { basename, join } from "node:path";
 import type { SharedProxy, SharedProxyLink } from "./plugins.ts";
-import { PROXY_NAME, sign } from "./shared-proxy-sign.ts";
 
-// add-guest.sh mounts both, read-only: this guest's secret, and the host's public folder
-const secretFile = () => process.env.CT_SHARED_PROXY_SECRET || "/run/shared-proxy/secret";
-const publicDir = () => process.env.CT_SHARED_PROXY_PUBLIC || "/run/shared-proxy-public";
+// add-guest.sh mounts this guest's folder of the host's proxy here, read-only
+const socketDir = () => process.env.CT_SHARED_PROXY_SOCKETS || "/run/shared-proxy";
+const socketPath = () => join(socketDir(), "api.sock");
 export const UNREACHABLE = "Shared plan not reachable from this container";
 
 let api: ReturnType<typeof Bun.serve> | undefined;
 let tunnel: Server | undefined;
 let tunnelPort = 0;
-let working: string | undefined; // the address that answered last
-const blocked = new Set<string>();
+const blocked = new Map<string, Set<string>>(); // host -> the engines it is refused to ("" any program)
 const passed = new Set(["user-agent", "accept"]);
 
-type Target = { urls: string[]; user: string; secret: string };
-const text = (file: string): string => { try { return readFileSync(file, "utf8").trim(); } catch { return ""; } };
-// What the host gave this container, or null: then there is no shared plan here. The proxy's addresses
-// are read per request: they change when its container is replaced. CT_SHARED_PROXY names one more.
-export function guestTarget(): Target | null {
-  const user = process.env.GUEST_USER;
-  if (!user || !existsSync(join(publicDir(), "cert.pem"))) return null;
-  const secret = text(secretFile());
-  if (!secret) return null;
-  const more = text(join(publicDir(), "addresses")).split("\n").filter(Boolean);
-  const urls = [process.env.CT_SHARED_PROXY ?? "", ...more].map((u) => u.replace(/\/+$/, "")).filter(Boolean);
-  return { urls: [...new Set(urls)], user, secret };
-}
-
 // #region API forwarder
-type Answer = { status: number; headers: Record<string, string>; body: ReadableStream<Uint8Array> };
-// node:https, not fetch: fetch obeys HTTPS_PROXY from the environment, and the guest's own proxy must
-// not carry this. Only the host's certificate is trusted.
-function send(base: string, method: string, path: string, headers: Record<string, string>, body: Uint8Array, signal?: AbortSignal): Promise<Answer> {
-  const u = new URL(base), ca = readFileSync(join(publicDir(), "cert.pem"), "utf8");
+// node:http, not fetch: fetch obeys HTTP_PROXY from the environment.
+function send(method: string, path: string, headers: Record<string, string>, body: Uint8Array, signal: AbortSignal): Promise<Response> {
   return new Promise((resolve, reject) => {
-    const req = https.request({ host: u.hostname, port: u.port, path, method, ca, servername: PROXY_NAME, headers: { ...headers, host: PROXY_NAME, "content-length": String(body.byteLength) }, agent: false }, (res) => {
-      clearTimeout(timer);
+    const req = http.request({ socketPath: socketPath(), path, method, headers: { ...headers, host: "shared-proxy", "content-length": String(body.byteLength) }, agent: false }, (res) => {
       const out: Record<string, string> = {};
       for (const name of ["content-type", "retry-after"]) { const v = res.headers[name]; if (typeof v === "string") out[name] = v; }
       const stream = new ReadableStream<Uint8Array>({
@@ -55,38 +36,57 @@ function send(base: string, method: string, path: string, headers: Record<string
         },
         cancel() { res.destroy(); },
       });
-      resolve({ status: res.statusCode ?? 502, headers: out, body: stream });
+      resolve(new Response(stream, { status: res.statusCode ?? 502, headers: out }));
     });
-    const timer = setTimeout(() => req.destroy(new Error("no connection")), 8_000);
-    let connected = false;
-    req.on("socket", (s) => s.once("secureConnect", () => { connected = true; clearTimeout(timer); }));
-    req.on("error", (e) => { clearTimeout(timer); reject(Object.assign(e, { connected })); });
-    signal?.addEventListener("abort", () => req.destroy(new Error("cancelled")));
+    req.on("error", reject);
+    signal.addEventListener("abort", () => req.destroy(new Error("cancelled")));
     req.end(body);
   });
 }
 
-const error = (status: number, message: string) => Response.json({ error: { code: status, message } }, { status });
 async function forward(req: Request): Promise<Response> {
-  const t = guestTarget(), u = new URL(req.url);
-  if (!t) return error(503, UNREACHABLE);
-  const body = new Uint8Array(await req.arrayBuffer());
-  const headers: Record<string, string> = { "content-type": req.headers.get("content-type") ?? "application/json", "accept-encoding": "identity" };
+  const u = new URL(req.url), body = new Uint8Array(await req.arrayBuffer());
+  const headers: Record<string, string> = { "content-type": req.headers.get("content-type") ?? "application/json" };
   for (const name of passed) { const v = req.headers.get(name); if (v) headers[name] = v; }
-  const order = working && t.urls.includes(working) ? [working, ...t.urls.filter((x) => x !== working)] : t.urls;
-  const path = u.pathname + u.search;
-  for (const base of order) {
-    try {
-      const res = await send(base, req.method, path, { ...headers, ...sign(t.user, t.secret, { method: req.method, path, body }) }, body, req.signal);
-      working = base;
-      return new Response(res.body, { status: res.status, headers: res.headers });
-    } catch (e) {
-      console.error(`[shared-proxy] ${base} failed:`, (e as Error).message);
-      // once connected the call may have run: another address would run it twice
-      if (req.signal.aborted || (e as { connected?: boolean }).connected) break;
-    }
+  try { return await send(req.method, u.pathname + u.search, headers, body, req.signal); }
+  catch (e) {
+    console.error("[shared-proxy] not reached:", (e as Error).message);
+    return Response.json({ error: { code: 503, message: UNREACHABLE } }, { status: 503 });
   }
-  return error(503, UNREACHABLE);
+}
+// #endregion
+
+// #region who is asking
+// The program behind a loopback connection to `to`, from /proc: its binary's path, or null.
+export function programOf(port: number, to: number): string | null {
+  const hex = (n: number) => n.toString(16).toUpperCase().padStart(4, "0");
+  let inode = "";
+  try {
+    for (const line of readFileSync("/proc/net/tcp", "utf8").split("\n").slice(1)) {
+      const f = line.trim().split(/\s+/);
+      if (f[1] === `0100007F:${hex(port)}` && f[2] === `0100007F:${hex(to)}`) { inode = f[9]; break; }
+    }
+  } catch { return null; }
+  if (!inode || inode === "0") return null;
+  for (const pid of readdirSync("/proc")) {
+    if (!/^\d+$/.test(pid)) continue;
+    try {
+      for (const fd of readdirSync(`/proc/${pid}/fd`)) {
+        try { if (readlinkSync(`/proc/${pid}/fd/${fd}`) === `socket:[${inode}]`) return readlinkSync(`/proc/${pid}/exe`).replace(/ \(deleted\)$/, ""); } catch { /* closed meanwhile */ }
+      }
+    } catch { /* another user's process, or gone */ }
+  }
+  return null;
+}
+const real = (bin: string): string => { const at = Bun.which(bin) ?? bin; try { return realpathSync(at); } catch { return at; } };
+// Refused to the engine alone: the commands and connectors it runs may use these hosts with a login of
+// their own. A program that cannot be named counts as the engine.
+function refusedTo(host: string, client: Socket): boolean {
+  const engines = blocked.get(host);
+  if (!engines) return false;
+  if (engines.has("")) return true;
+  const program = programOf(client.remotePort ?? 0, tunnelPort);
+  return !program || engines.has(program) || [...engines].some((e) => basename(e) === basename(program));
 }
 // #endregion
 
@@ -161,7 +161,7 @@ function onTunnel(client: Socket): void {
     const m = /^CONNECT (\[[^\]]+\]|[^:\s]+):(\d+) HTTP\/1\.[01]\r\n/.exec(head.toString("latin1", 0, end + 2));
     const host = m?.[1].replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
     const no = (status: string) => client.end(`HTTP/1.1 ${status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n`);
-    if (!m || !host || blocked.has(host)) { no("403 Forbidden"); return; }
+    if (!m || !host || refusedTo(host, client)) { no("403 Forbidden"); return; }
     dial(host, Number(m[2])).then((up) => {
       client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
       if (head.length > end + 4) up.write(head.subarray(end + 4));
@@ -177,10 +177,11 @@ function onTunnel(client: Socket): void {
 }
 // #endregion
 
-// The link a plug-in runs its engine against for the shared plan, or null outside a linked guest.
+// The link a plug-in runs its engine against for the shared plan, or null outside a guest that has one.
 export function guestLink(provider: string, spec: SharedProxy): SharedProxyLink | null {
-  if (!guestTarget()) return null;
-  for (const h of spec.blockHosts ?? []) blocked.add(h.toLowerCase());
+  if (!process.env.GUEST_USER || !existsSync(socketDir())) return null;
+  const engine = spec.engine?.();
+  for (const h of spec.blockHosts ?? []) blocked.set(h.toLowerCase(), (blocked.get(h.toLowerCase()) ?? new Set<string>()).add(engine ? real(engine) : ""));
   for (const h of spec.headers ?? []) passed.add(h.toLowerCase());
   api ??= Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 0, maxRequestBodySize: 64 << 20, fetch: forward });
   if (!tunnel) {
@@ -198,5 +199,5 @@ export function guestLink(provider: string, spec: SharedProxy): SharedProxyLink 
 }
 export function stopGuestLink(): void {
   api?.stop(true); tunnel?.close();
-  api = undefined; tunnel = undefined; working = undefined; blocked.clear();
+  api = undefined; tunnel = undefined; blocked.clear();
 }

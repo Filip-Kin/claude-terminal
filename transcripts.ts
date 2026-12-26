@@ -239,6 +239,10 @@ function connectedPlan(m: Mirror, file: string, t: number, provider: Provider): 
   return of === undefined || of === provider ? id : "shared";
 }
 
+// The proxy's own count of a guest's shared-plan calls. It is shared use whatever the guest's plan mirror
+// says: the guest writes that mirror itself.
+const byProxy = (user: string, file: string, provider: Provider): boolean => provider !== "claude" && file === sharedUsageFile(user, provider);
+
 // user -> the row a record belongs to. Before the first recorded period everything is billed. `at`
 // is the time to judge by (the record's turn start, see turn clock); it defaults to the record's own.
 // The box login is a Claude account, so it routes Claude records only.
@@ -249,6 +253,7 @@ export function accountRouter(cfg: CollectorConfig, db: Db, planDir = HOST_PLAN_
   // and leaves the shared sums.
   const cache = new Map<string, Mirror>();
   return (user, file, iso, at, provider = "claude") => {
+    if (byProxy(user, file, provider)) return user;
     const r = provider === "claude" ? base(user, file, iso, at) : user;
     if (isWorkUser(r)) return r;
     let m = cache.get(user);
@@ -265,7 +270,7 @@ export function planRouter(cfg: CollectorConfig, db: Db, planDir = HOST_PLAN_DIR
   const route = accountRouter(cfg, db, planDir);
   const cache = new Map<string, Mirror>();
   return (user, file, iso, at, provider = "claude") => {
-    if (!isWorkUser(route(user, file, iso, at, provider))) return "shared";
+    if (byProxy(user, file, provider) || !isWorkUser(route(user, file, iso, at, provider))) return "shared";
     let m = cache.get(user);
     if (!m) { m = hostMirror(user, planDir); cache.set(user, m); }
     let t = at ?? Date.parse(iso);

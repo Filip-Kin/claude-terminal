@@ -1,4 +1,4 @@
-// The proxy half of the Gemini shared plan for guests: it runs in the shared plan proxy's container
+// The proxy half of the Gemini shared plan for guests: it runs in the shared plan proxy's containers
 // (core: shared-proxy.ts) and imports nothing from the server. The token it sends has the
 // cloud-platform scope, so both directions are allow-lists of what agy 1.6.4 sends and needs: every key
 // at every level of a request, and every field of an answer. The body that goes upstream is written
@@ -63,6 +63,28 @@ const model = obj({
   requiresLeadInGeneration: bool, requiresNoXmlToolExamples: bool, tabJumpPrintLineRange: bool, addCursorToFindReplaceTarget: bool,
   quotaInfo: obj({ remainingFraction: num, resetTime: str }),
 });
+// What a model says. Everything else an answer holds (metadata, credits) is left out.
+const modality = arr(obj({ modality: str, tokenCount: num }));
+const generated = obj({
+  candidates: arr(obj({
+    index: num, finishReason: str, finishMessage: str, tokenCount: num, avgLogprobs: num,
+    content: obj({ role: str, parts: arr(obj({ text: str, thought: bool, thoughtSignature: str, inlineData: obj({ mimeType: str, data: str }), functionCall: obj({ id: str, name: str, args: anyObject }) })) }),
+    safetyRatings: arr(obj({ category: str, probability: str, blocked: bool })),
+    citationMetadata: obj({ citations: arr(obj({ startIndex: num, endIndex: num, uri: str, title: str, license: str })) }),
+    groundingMetadata: obj({
+      webSearchQueries: arr(str), imageSearchQueries: arr(str), searchEntryPoint: obj({ renderedContent: str }),
+      groundingChunks: arr(obj({ web: obj({ uri: str, title: str, domain: str }), image: obj({ sourceUri: str, imageUri: str, title: str, domain: str }) })),
+      groundingSupports: arr(obj({ segment: obj({ partIndex: num, startIndex: num, endIndex: num, text: str }), groundingChunkIndices: arr(num), confidenceScores: arr(num) })),
+    }),
+  })),
+  promptFeedback: obj({ blockReason: str, blockReasonMessage: str }),
+  usageMetadata: obj({
+    promptTokenCount: num, candidatesTokenCount: num, thoughtsTokenCount: num, cachedContentTokenCount: num, toolUsePromptTokenCount: num, totalTokenCount: num, trafficType: str,
+    promptTokensDetails: modality, candidatesTokensDetails: modality, cacheTokensDetails: modality,
+  }),
+  modelVersion: str, responseId: str, createTime: str,
+});
+const answer = obj({ response: generated, traceId: str });
 const ids = arr(str);
 const flagValue: Record<string, Schema> = { name: str, boolValue: bool, stringValue: str, intValue: str, floatValue: num, doubleValue: num, int32ListValue: obj({ values: arr(num) }), stringListValue: obj({ values: arr(str) }) };
 const ANSWERS: Record<string, Schema> = {
@@ -97,28 +119,41 @@ export function cleanAnswer(path: string, status: number, text: string, facts: R
     return JSON.stringify({ error: { code: status, message: scrub(typeof message === "string" ? message : "Request failed", facts.project ?? "").replace(/https?:\/\/\S+/g, "[link]").slice(0, 300) } });
   }
   const method = path.split(":").at(-1) ?? "";
+  if (Object.hasOwn(INFERENCE, method)) return JSON.stringify(keep(body, answer) ?? {});
   const schema = Object.hasOwn(ANSWERS, method) ? ANSWERS[method] : undefined;
-  return scrub(JSON.stringify((schema ? pick(body, schema) : undefined) ?? {}), facts.project ?? "");
+  return scrub(JSON.stringify((schema ? keep(body, schema) : undefined) ?? {}), facts.project ?? "");
+}
+// The name of a field that was left out is logged once: after an agy or API update it can be one agy needs.
+const told = new Set<string>();
+function keep(value: unknown, schema: Schema): unknown {
+  const dropped = new Set<string>(), kept = pick(value, schema, dropped);
+  for (const k of dropped) if (!told.has(k) && told.size < 500) { told.add(k); console.log(`[shared-proxy] gemini answer field left out: ${JSON.stringify(k)}`); }
+  return kept;
+}
+// One event of a streamed answer. An error in it keeps its line only.
+export function cleanEvent(path: string, event: unknown, facts: Record<string, string>): unknown {
+  const e = event as { error?: { code?: unknown } } | null;
+  if (e && typeof e === "object" && e.error) return JSON.parse(cleanAnswer(path, typeof e.error.code === "number" && e.error.code >= 400 ? e.error.code : 500, JSON.stringify(e), facts));
+  return keep(event, answer);
 }
 
-// The token counts of one answer: the last usageMetadata it holds (each SSE event repeats it).
-export function usageOf(answer: string): ProxyUsage | null {
-  const chunks = answer.startsWith("data:") ? answer.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5)) : [answer];
-  let meta: Record<string, unknown> | undefined;
-  for (const chunk of chunks) {
-    try {
-      const d = JSON.parse(chunk) as { response?: { usageMetadata?: Record<string, unknown> }; usageMetadata?: Record<string, unknown> };
-      const m = (d.response ?? d).usageMetadata;
-      if (m && Object.keys(m).length) meta = m;
-    } catch { /* a cut last event */ }
-  }
-  if (!meta) return null;
-  const n = (v: unknown) => Number(v) || 0;
+// The token counts of one answer or event (each event repeats what was counted so far).
+export function usageOf(answer: unknown): ProxyUsage | null {
+  const d = answer as { response?: { usageMetadata?: Record<string, unknown> } } | null;
+  const meta = d?.response?.usageMetadata;
+  if (!meta || !Object.keys(meta).length) return null;
+  const n = (v: unknown) => Math.max(0, Number(v) || 0);
   const cacheRead = n(meta.cachedContentTokenCount);
-  return { input: Math.max(0, n(meta.promptTokenCount) - cacheRead), output: n(meta.candidatesTokenCount) + n(meta.thoughtsTokenCount), cacheRead };
+  return { input: Math.max(0, n(meta.promptTokenCount) - cacheRead) + n(meta.toolUsePromptTokenCount), output: n(meta.candidatesTokenCount) + n(meta.thoughtsTokenCount), cacheRead };
 }
+
+// Estimated points of the weekly limit. Google publishes no rate, so this is two measured Carbon tasks
+// (2026-12-25: 13 and 15.2 points) over their list price of $4 in, $20 out, $0.20 cached per million:
+// $0.31 and $0.43 a point. Every model is counted at Carbon's rate and the lower of the two prices.
+export const pointsOf = (_model: string, u: ProxyUsage): number => (u.input * 4 + u.output * 20 + u.cacheRead * 0.2) / 1e6 / 0.31;
 
 const INFERENCE: Record<string, string> = { streamGenerateContent: "?alt=sse", generateContent: "" };
+const PATHS = [...Object.entries(INFERENCE), ...Object.keys(ANSWERS).map((m) => [m, ""])].map(([m, q]) => `/v1internal:${m}${q}`);
 const no = (refuse: string, status = 403): ProxyAdmit => ({ refuse, status });
 
 export function admit(req: ProxyRequest, facts: Record<string, string>): ProxyAdmit {
@@ -136,7 +171,7 @@ export function admit(req: ProxyRequest, facts: Record<string, string>): ProxyAd
   // loadCodeAssist is where agy learns the project; every other call names it
   if (method !== "loadCodeAssist" || b.project !== undefined) b.project = facts.project;
   if (b.cloudaicompanionProject !== undefined) b.cloudaicompanionProject = facts.project;
-  return infers ? { body: JSON.stringify(b), model: b.model as string } : { body: JSON.stringify(b), clean: true };
+  return infers ? { body: JSON.stringify(b), model: b.model as string, stream: method === "streamGenerateContent" } : { body: JSON.stringify(b) };
 }
 
-export default { upstream: UPSTREAM, headers: HEADERS, admit, clean: cleanAnswer, usage: usageOf } satisfies ProxySide;
+export default { upstream: UPSTREAM, paths: PATHS, headers: HEADERS, admit, clean: cleanAnswer, event: cleanEvent, usage: usageOf, points: pointsOf, fiveHour: true } satisfies ProxySide;

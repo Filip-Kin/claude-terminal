@@ -53,5 +53,6 @@ export function hostSide(auth: AuthDeps, deps: HostDeps = {}): Omit<SharedProxy,
     credential,
     headers: HEADERS,
     blockHosts: BLOCK_HOSTS,
+    engine: auth.bin,
   };
 }

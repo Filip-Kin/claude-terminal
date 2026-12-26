@@ -1,27 +1,30 @@
-// The owner's side of the shared plan proxy: makes its folders and certificate, keeps the current
-// access token of every shared login in them (the login itself stays with the plug-in's host half),
-// builds its image, and starts, checks and replaces its container.
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+// The owner's side of the shared plan proxy: makes its folders, keeps the current access token of every
+// shared login in one of them (the login itself stays with the plug-in's host half), builds the image,
+// and starts, checks and replaces its containers: one sender (shared-proxy-send.ts: token and network)
+// and one filter per guest (shared-proxy.ts: neither).
+import { chmodSync, copyFileSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import https from "node:https";
+import http from "node:http";
 import { basename, dirname, join } from "node:path";
 import type { SharedProxy } from "./plugins.ts";
 import { sharedProxyDir } from "./providers.ts";
 import { RATION_DIR } from "./ration.ts";
-import { PROXY_NAME } from "./shared-proxy-sign.ts";
+import { USER_RE, revokedIn } from "./shared-proxy.ts";
 
+export const PROXY_NAME = "ct-shared-proxy";
+export const GUEST_POINTS = 5, FIVE_HOUR_STOP = 50;
 export type HostConfig = {
-  name?: string; // container and image name
-  bridge?: string; // the docker network guests are on
+  name?: string; // image and sender name; a filter is <name>-<guest>
   baseImage?: string; // bun, without a shell
+  guestPoints?: number; // estimated points of the weekly limit each guest may use in 24 hours
+  fiveHourStop?: number; // percent of the 5-hour limit at which guests stop
 };
 export type HostProvider = { id: string; proxy: SharedProxy };
 export type Docker = (args: string[]) => Promise<{ code: number; out: string; err: string }>;
-export const SHARED_PROXY_PORT = 7810; // inside the container only: nothing is published on the host
 const BASE_IMAGE = "oven/bun:1-distroless";
-const PUBLISH_MS = 60_000, CHECK_MS = 30_000, CERT_DAYS = 3650;
+const PUBLISH_MS = 60_000, CHECK_MS = 10_000;
 // the whole image beside the providers: shared-proxy-main.ts and what it imports
-export const IMAGE_FILES = ["shared-proxy-main.ts", "shared-proxy.ts", "shared-proxy-sign.ts", "shared-proxy-schema.ts", "provider-track.ts", "providers.ts", "ration.ts", "model-weights.ts"];
+export const IMAGE_FILES = ["shared-proxy-main.ts", "shared-proxy.ts", "shared-proxy-send.ts", "shared-proxy-schema.ts", "provider-track.ts", "providers.ts", "ration.ts", "model-weights.ts"];
 
 export const docker: Docker = async (args) => {
   const p = Bun.spawn(["docker", ...args], { stdout: "pipe", stderr: "pipe", stdin: "ignore" });
@@ -40,29 +43,31 @@ const put = (file: string, text: string, mode: number): void => {
   renameSync(`${file}.tmp`, file);
 };
 
-// #region folders, certificate, tokens
-export async function prepareDir(dir = sharedProxyDir()): Promise<void> {
-  for (const [sub, mode] of [["", 0o755], ["secrets", 0o700], ["control", 0o755], ["token", 0o700], ["tls", 0o700], ["public", 0o755], ["usage", 0o755]] as const) {
+// #region folders and tokens
+// guests/<user>  the socket a guest's container has (mounted read-only there), made by add-guest.sh
+// send/<user>    the socket between that guest's filter and the sender
+// token/         the access tokens: the sender's alone      facts/  what the filters may know of a login
+// usage/<user>   what each guest used                       control/revoked  shut-out guests, by hand
+export function prepareDir(dir = sharedProxyDir()): void {
+  for (const [sub, mode] of [["", 0o755], ["guests", 0o755], ["send", 0o700], ["token", 0o700], ["facts", 0o700], ["control", 0o755], ["usage", 0o755]] as const) {
     mkdirSync(join(dir, sub), { recursive: true });
     chmodSync(join(dir, sub), mode);
   }
-  const key = join(dir, "tls", "key.pem"), cert = join(dir, "tls", "cert.pem");
-  if (!existsSync(key) || !existsSync(cert)) {
-    const p = Bun.spawn(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", String(CERT_DAYS), "-subj", `/CN=${PROXY_NAME}`, "-addext", `subjectAltName=DNS:${PROXY_NAME}`, "-keyout", key, "-out", cert], { stdout: "ignore", stderr: "pipe" });
-    const err = await new Response(p.stderr).text();
-    if ((await p.exited) !== 0) throw new Error(`certificate not made: ${err.trim().split("\n").at(-1)}`);
-    chmodSync(key, 0o600);
-  }
-  put(join(dir, "public", "cert.pem"), readFileSync(cert, "utf8"), 0o644);
+}
+// The guests that get a filter: those with a folder, less the shut-out ones.
+export function proxiedGuests(dir = sharedProxyDir()): string[] {
+  const out = revokedIn(join(dir, "control"));
+  return readdirSync(join(dir, "guests"), { withFileTypes: true }).filter((e) => e.isDirectory() && USER_RE.test(e.name) && !out.includes(e.name)).map((e) => e.name).sort();
 }
 
-// The current access token of each shared login, for the container to read. A login that gives none
-// keeps its last file until that token ends.
+// The current access token of each shared login, for the sender to read. A login that gives none keeps
+// its last file until that token ends.
 export async function publishTokens(providers: HostProvider[], dir = sharedProxyDir(), log = console.error): Promise<void> {
   for (const p of providers) {
     try {
       const c = await p.proxy.credential();
-      put(join(dir, "token", `${p.id}.json`), JSON.stringify({ authorization: c.authorization, expiresAt: c.expiresAt, facts: c.facts }), 0o600);
+      put(join(dir, "token", `${p.id}.json`), JSON.stringify({ authorization: c.authorization, expiresAt: c.expiresAt }), 0o600);
+      put(join(dir, "facts", `${p.id}.json`), JSON.stringify(c.facts), 0o600);
     } catch (e) { log(`[shared-proxy] no token for ${p.id}:`, (e as Error).message); }
   }
 }
@@ -103,64 +108,65 @@ ENTRYPOINT ["bun", "--no-install", "/app/shared-proxy-main.ts"]
   return hash.update(dockerfile).digest("hex").slice(0, 16);
 }
 
-export type RunSpec = { name: string; image: string; network: string; uid: number; gid: number; dir: string; rationDir: string; env?: Record<string, string> };
-// Everything the container gets. No login, no docker socket, nothing of the host but these folders.
-export function runArgs(s: RunSpec): string[] {
-  const ro = (from: string, to: string) => ["--mount", `type=bind,source=${from},target=${to},readonly`];
-  return [
-    "run", "-d", "--name", s.name, "--restart", "unless-stopped", "--label", `ct.image=${s.image}`,
+export type RunSpec = { name: string; image: string; uid: number; gid: number; dir: string; rationDir: string; guestPoints: number; fiveHourStop: number; env?: Record<string, string> };
+const bind = (from: string, to: string, write = false) => ["--mount", `type=bind,source=${from},target=${to}${write ? "" : ",readonly"}`];
+// What both kinds share: no login, no docker socket, no port, nothing of the host but the folders named.
+const common = (s: RunSpec, name: string, memory: string, more: string[]): string[] => {
+  const args = [
+    "--name", name, "--restart", "unless-stopped", "--label", `ct.shared-proxy=${s.name}`,
     "--read-only", "--user", `${s.uid}:${s.gid}`, "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-    "--memory", "512m", "--pids-limit", "128", "--network", s.network,
-    ...ro(join(s.dir, "secrets"), "/data/secrets"), ...ro(join(s.dir, "control"), "/data/control"),
-    ...ro(join(s.dir, "token"), "/data/token"), ...ro(join(s.dir, "tls"), "/data/tls"), ...ro(s.rationDir, "/ration"),
-    "--mount", `type=bind,source=${join(s.dir, "usage")},target=/data/usage`,
-    ...Object.entries(s.env ?? {}).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
-    s.image,
+    "--memory", memory, "--memory-swap", memory, "--cpus", "2", "--pids-limit", "128", "--log-opt", "max-size=10m", "--log-opt", "max-file=3",
+    ...more, ...Object.entries(s.env ?? {}).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
   ];
-}
+  // the settings a container was started with, so a change of any of them replaces it
+  const spec = createHash("sha256").update(JSON.stringify([args, s.image])).digest("hex").slice(0, 16);
+  return ["run", "-d", "--label", `ct.spec=${spec}`, ...args, s.image];
+};
+// The only container with the token, and the only one with a network. No guest is on that network.
+export const senderArgs = (s: RunSpec): string[] => common(s, s.name, "768m", ["--network", `${s.name}-net`, ...bind(join(s.dir, "token"), "/data/token"), ...bind(join(s.dir, "send"), "/data/send", true)]);
+export const filterArgs = (s: RunSpec, user: string): string[] => common(s, `${s.name}-${user}`, "512m", [
+  "--network", "none",
+  ...bind(join(s.dir, "guests", user), "/data/guest", true), ...bind(join(s.dir, "send", user), "/data/send"),
+  ...bind(join(s.dir, "control"), "/data/control"), ...bind(join(s.dir, "facts"), "/data/facts"), ...bind(s.rationDir, "/ration"),
+  ...bind(join(s.dir, "usage", user), `/data/usage/${user}`, true),
+  "-e", `CT_SHARED_PROXY_USER=${user}`, "-e", `CT_GUEST_POINTS=${s.guestPoints}`, "-e", `CT_FIVE_HOUR_STOP=${s.fiveHourStop}`,
+]);
+const specOf = (args: string[]): string => args[args.indexOf("--label") + 1].slice("ct.spec=".length);
+const nameOf = (args: string[]): string => args[args.indexOf("--name") + 1];
 
-// The container sits on the guests' own network and publishes no port. A published port would be
-// reached through NAT from there, which hides who is calling, and would be one more open door.
-export async function ensureContainer(providers: HostProvider[], cfg: HostConfig, work: string, d: Docker = docker): Promise<void> {
-  const name = cfg.name ?? PROXY_NAME;
-  const hash = buildContext(providers, work, cfg.baseImage), image = `${name}:${hash}`;
+export async function buildImage(providers: HostProvider[], cfg: HostConfig, work: string, d: Docker = docker): Promise<string> {
+  const image = `${cfg.name ?? PROXY_NAME}:${buildContext(providers, work, cfg.baseImage)}`;
   if ((await d(["image", "inspect", image])).code !== 0) await must(d, ["build", "-t", image, work]);
-  const have = await d(["inspect", name, "-f", '{{index .Config.Labels "ct.image"}} {{.State.Running}}']);
-  if (have.out !== `${image} true`) {
-    await d(["rm", "-f", name]);
-    await must(d, runArgs({ name, image, network: cfg.bridge ?? "bridge", uid: process.getuid!(), gid: process.getgid!(), dir: sharedProxyDir(), rationDir: process.env.CT_RATION_DIR || RATION_DIR }));
+  return image;
+}
+const listed = async (name: string, d: Docker) => new Map((await must(d, ["ps", "-a", "--filter", `label=ct.shared-proxy=${name}`, "--format", '{{.Names}}\t{{.Label "ct.spec"}}\t{{.State}}'])).split("\n").filter(Boolean).map((l) => { const [n, spec, state] = l.split("\t"); return [n, { spec, state }] as const; }));
+
+// Brings the running containers to what they should be: a sender, and a filter for each guest. Returns
+// the names it started. A container of ours that should not be there is removed.
+export async function reconcile(image: string, cfg: HostConfig, dir = sharedProxyDir(), d: Docker = docker, env?: Record<string, string>): Promise<string[]> {
+  const name = cfg.name ?? PROXY_NAME, users = proxiedGuests(dir);
+  const spec: RunSpec = { name, image, uid: process.getuid!(), gid: process.getgid!(), dir, rationDir: process.env.CT_RATION_DIR || RATION_DIR, guestPoints: cfg.guestPoints ?? GUEST_POINTS, fiveHourStop: cfg.fiveHourStop ?? FIVE_HOUR_STOP };
+  for (const u of users) for (const sub of ["send", "usage"]) mkdirSync(join(dir, sub, u), { recursive: true });
+  const want = [senderArgs({ ...spec, env }), ...users.map((u) => filterArgs(spec, u))], have = await listed(name, d), started: string[] = [];
+  for (const n of have.keys()) if (!want.some((a) => nameOf(a) === n)) await must(d, ["rm", "-f", n]);
+  if ((await d(["network", "inspect", `${name}-net`])).code !== 0) await must(d, ["network", "create", "-o", "com.docker.network.bridge.enable_icc=false", `${name}-net`]);
+  for (const args of want) {
+    const is = have.get(nameOf(args));
+    if (is && is.spec === specOf(args) && (is.state === "running" || is.state === "restarting")) continue;
+    if (is) await must(d, ["rm", "-f", nameOf(args)]);
+    await must(d, args);
+    started.push(nameOf(args));
   }
+  return started;
+}
+// Off in config.json: nothing of it keeps running.
+export async function removeAll(cfg: HostConfig = {}, d: Docker = docker): Promise<void> {
+  for (const n of (await listed(cfg.name ?? PROXY_NAME, d)).keys()) await must(d, ["rm", "-f", n]);
 }
 
-// Guests on a network hub (External Networks) sit on a network of their own, and the proxy joins each.
-// On every one, and on the bridge, it is a neighbour: reachable whatever a guest's VPN does with the
-// default route. Its addresses go to the guests, and those networks are the only allowed sources.
-export async function syncNetworks(cfg: HostConfig, dir = sharedProxyDir(), d: Docker = docker): Promise<string[]> {
-  const name = cfg.name ?? PROXY_NAME, bridge = cfg.bridge ?? "bridge";
-  const subnet = async (net: string) => (await must(d, ["network", "inspect", net, "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"])).split(/\s+/).filter((s) => /^[\d.]+\/\d+$/.test(s));
-  const joined = async () => JSON.parse(await must(d, ["inspect", name, "-f", "{{json .NetworkSettings.Networks}}"])) as Record<string, { IPAddress?: string }>;
-  const hubs = (await must(d, ["network", "ls", "--filter", "name=nethub-", "--format", "{{.Name}}"])).split("\n").filter((n) => /^nethub-.+-net$/.test(n));
-  let on = await joined();
-  for (const hub of hubs) {
-    if (on[hub]) continue;
-    await must(d, ["network", "connect", hub, name]);
-    on = await joined();
-  }
-  const allow: string[] = [], ips: string[] = [];
-  for (const net of [bridge, ...hubs]) {
-    allow.push(...await subnet(net));
-    const ip = on[net]?.IPAddress;
-    if (ip) ips.push(ip);
-  }
-  put(join(dir, "control", "allow"), JSON.stringify(allow) + "\n", 0o644);
-  put(join(dir, "public", "addresses"), ips.map((ip) => `https://${ip}:${SHARED_PROXY_PORT}\n`).join(""), 0o644);
-  return ips;
-}
-
-// Any answer counts: a missing token is the login's fault, and a new container would not mend it.
-export function healthy(host: string, port: number, dir = sharedProxyDir()): Promise<boolean> {
+export function healthy(socketPath: string): Promise<boolean> {
   return new Promise((resolve) => {
-    const req = https.request({ host, port, path: "/healthz", ca: readFileSync(join(dir, "tls", "cert.pem"), "utf8"), servername: PROXY_NAME, agent: false, timeout: 5_000 }, (res) => { res.resume(); resolve(res.statusCode === 200 || res.statusCode === 503); });
+    const req = http.request({ socketPath, path: "/healthz", agent: false, timeout: 5_000 }, (res) => { res.resume(); resolve(res.statusCode === 200); });
     req.on("timeout", () => req.destroy(new Error("timeout")));
     req.on("error", () => resolve(false));
     req.end();
@@ -168,29 +174,34 @@ export function healthy(host: string, port: number, dir = sharedProxyDir()): Pro
 }
 // #endregion
 
-// Keeps the proxy running for as long as this server does; the container outlives a restart of it.
+// Keeps the proxy running for as long as this server does; the containers outlive a restart of it.
 export function startSharedProxyHost(providers: HostProvider[], cfg: HostConfig, work: string, d: Docker = docker): { stop: () => void } {
-  let up = false, failures = 0, busy = false;
+  const name = cfg.name ?? PROXY_NAME, failures = new Map<string, number>();
+  let image = "", busy = false;
   const publish = () => publishTokens(providers).catch((e) => console.error("[shared-proxy] publish:", (e as Error).message));
   const check = async () => {
     if (busy) return;
     busy = true;
     try {
-      if (!up) { await ensureContainer(providers, cfg, work, d); up = true; }
-      const [ip] = await syncNetworks(cfg, sharedProxyDir(), d);
-      failures = ip && (await healthy(ip, SHARED_PROXY_PORT)) ? 0 : failures + 1;
-      if (failures >= 3) {
-        console.error("[shared-proxy] container not healthy, replacing it");
-        await d(["rm", "-f", cfg.name ?? PROXY_NAME]);
-        up = false; failures = 0;
+      image ||= await buildImage(providers, cfg, work, d);
+      const fresh = await reconcile(image, cfg, sharedProxyDir(), d);
+      if (fresh.length) console.log(`[shared-proxy] started ${fresh.join(", ")}`);
+      const users = proxiedGuests(), dir = sharedProxyDir();
+      const sockets: [string, string][] = users.flatMap((u) => [[`${name}-${u}`, join(dir, "guests", u, "api.sock")]] as [string, string][]);
+      if (users[0]) sockets.push([name, join(dir, "send", users[0], "send.sock")]);
+      for (const [container, socket] of sockets) {
+        const n = fresh.includes(container) || (await healthy(socket)) ? 0 : (failures.get(container) ?? 0) + 1;
+        failures.set(container, n);
+        if (n < 3) continue;
+        console.error(`[shared-proxy] ${container} does not answer, replacing it`);
+        await d(["rm", "-f", container]);
+        failures.delete(container);
       }
-    } catch (e) {
-      console.error("[shared-proxy] container:", (e as Error).message);
-      up = false;
-    } finally { busy = false; }
+    } catch (e) { console.error("[shared-proxy] containers:", (e as Error).message); }
+    finally { busy = false; }
   };
   const timers = [setInterval(publish, PUBLISH_MS), setInterval(check, CHECK_MS)];
   for (const t of timers) t.unref?.();
-  void prepareDir().then(publish).then(check).catch((e) => console.error("[shared-proxy] not started:", (e as Error).message));
+  try { prepareDir(); void publish().then(check); } catch (e) { console.error("[shared-proxy] not started:", (e as Error).message); }
   return { stop: () => timers.forEach(clearInterval) };
 }

@@ -58,22 +58,24 @@ export function check(value: unknown, schema: Schema, at = "body", depth = 0): s
   }
 }
 
-// The same value with only what the schema names; a value of another type is dropped.
-export function pick(value: unknown, schema: Schema, depth = 0): unknown {
+// The same value with only what the schema names; a value of another type is dropped. `dropped` collects
+// the names of what was left out (never the values).
+export function pick(value: unknown, schema: Schema, dropped?: Set<string>, depth = 0): unknown {
   if (depth > MAX_DEPTH) return undefined;
   switch (schema.kind) {
     case "string": case "number": case "boolean": return typeof value === schema.kind ? value : undefined;
     case "one": return schema.of.includes(value as string) ? value : undefined;
     case "anyObject": return isObject(value) ? value : undefined;
-    case "lazy": return pick(value, schema.get(), depth);
-    case "array": return Array.isArray(value) ? value.map((v) => pick(v, schema.of, depth + 1)).filter((v) => v !== undefined) : undefined;
+    case "lazy": return pick(value, schema.get(), dropped, depth);
+    case "array": return Array.isArray(value) ? value.map((v) => pick(v, schema.of, dropped, depth + 1)).filter((v) => v !== undefined) : undefined;
     case "object":
     case "map": {
       if (!isObject(value)) return undefined;
       const out: [string, unknown][] = [];
       for (const [k, v] of Object.entries(value)) {
         const next = schema.kind === "map" ? schema.of : listed(schema.keys, k);
-        const kept = next ? pick(v, next, depth + 1) : undefined;
+        const kept = next ? pick(v, next, dropped, depth + 1) : undefined;
+        if (!next) dropped?.add(k.slice(0, 60));
         if (kept !== undefined) out.push([k, kept]);
       }
       return Object.fromEntries(out);

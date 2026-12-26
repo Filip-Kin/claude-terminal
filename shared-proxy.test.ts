@@ -1,16 +1,15 @@
-// The shared plan proxy: what a guest (who controls its own container, and may sit on the wire) can and
-// cannot do with it, the guest side, and the host's container. In child processes with their own HOME,
-// against a fake upstream that echoes the token back everywhere it can. No docker is needed.
+// The shared plan proxy: what a guest (who controls its own container) can and cannot do with it, the
+// guest side, and the host's containers. In child processes with their own HOME, against a fake upstream
+// that echoes the token and the owner's account everywhere it can. No docker is needed.
 import { test, expect } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "fs";
 import { connect, createServer, type Server, type Socket } from "net";
-import https from "node:https";
+import http from "node:http";
 import { dirname, join } from "path";
 import type { ProxySide } from "./plugins";
 import { tmpTracker } from "./tmpdirs";
 
 const TOKEN = "fake-owner-token-0123456789abcdef", PROJECT = "owner-project-1234";
-const SECRET_A = "a".repeat(64), SECRET_B = "b".repeat(64);
 const AGENT = join(import.meta.dir, "plugins", "gemini", "fake-agent.ts");
 const STREAM = "/gemini/v1internal:streamGenerateContent?alt=sse";
 const usageMetadata = { promptTokenCount: 100, cachedContentTokenCount: 40, candidatesTokenCount: 7, thoughtsTokenCount: 3 };
@@ -33,12 +32,13 @@ const child = (name: string) => async () => {
 const signIn = (home: string, expiresIn = 3_600_000) => {
   const dir = join(home, ".gemini", "antigravity-cli");
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "antigravity-oauth-token-unified"), JSON.stringify({ token: { access_token: TOKEN, refresh_token: "fake-refresh", expiry: new Date(Date.now() + expiresIn).toISOString() } }));
-  writeFileSync(join(dir, "antigravity-oauth-token-unified-session"), "");
+  const token = { access_token: TOKEN, refresh_token: "fake-refresh", expiry: new Date(Date.now() + expiresIn).toISOString() };
+  writeFileSync(join(dir, "antigravity-oauth-token-unified"), JSON.stringify({ token }));
 };
-const rationState = (home: string, utilization = 0, computedAt = new Date()) => {
+const inSixDays = () => new Date(Date.now() + 6 * 86_400_000).toISOString(), inTwoHours = () => new Date(Date.now() + 7_200_000).toISOString();
+const rationState = (home: string, weekly: number | null = 0, more: Record<string, unknown> = {}) => {
   mkdirSync(join(home, "ration"), { recursive: true });
-  writeFileSync(join(home, "ration", "provider-gemini.json"), JSON.stringify({ computedAt: computedAt.toISOString(), groups: { "": { utilization, resetsAt: new Date(Date.now() + 6 * 86_400_000).toISOString() } } }));
+  writeFileSync(join(home, "ration", "provider-gemini.json"), JSON.stringify({ computedAt: new Date().toISOString(), groups: { "": { utilization: weekly, resetsAt: inSixDays() } }, fiveHour: { "": { utilization: 0, resetsAt: inTwoHours() } }, ...more }));
 };
 const load = async (home: string) => {
   const plugins = await import("./plugins");
@@ -47,61 +47,69 @@ const load = async (home: string) => {
 };
 
 type Seen = { path: string; auth: string; raw: string; body: any; headers: Record<string, string> };
+const LINK = "https://one.google.com/upgrade?Email=owner%40example.com";
 function fakeUpstream() {
   const seen: Seen[] = [];
-  const state = { status: 200, slow: false };
+  const state = { status: 200, slow: false, usage: true, inStreamError: false, tokens: usageMetadata as Record<string, number> };
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(req) {
       const u = new URL(req.url), auth = req.headers.get("authorization") ?? "", raw = await req.text();
       seen.push({ path: u.pathname, auth, raw, body: JSON.parse(raw || "{}"), headers: Object.fromEntries(req.headers) });
       const headers = { "x-echo": auth, "set-cookie": `t=${TOKEN}` };
-      const link = `https://one.google.com/upgrade?Email=owner%40example.com`;
-      if (state.status !== 200) return new Response(JSON.stringify({ error: { message: `${auth} ${PROJECT} owner@example.com ${link}`, details: [{ account: "owner@example.com" }] } }), { status: state.status, headers });
+      const account = { userEmail: "owner@example.com", project: PROJECT, billingAccount: "billingAccounts/AAAA-BBBB", echo: auth, upgradeSubscriptionUri: LINK };
+      if (state.status !== 200) return new Response(JSON.stringify({ error: { message: `${auth} ${PROJECT} owner@example.com ${LINK}`, details: [account] } }), { status: state.status, headers });
+      const answer = { response: { candidates: [{ content: { role: "model", parts: [{ text: `said ${auth}`, ...account }] }, ...account }], ...account, ...(state.usage ? { usageMetadata: state.tokens } : {}) }, traceId: "t", metadata: account, remainingCredits: [{ creditAmount: "999" }] };
       if (u.pathname.endsWith(":streamGenerateContent")) {
-        const enc = new TextEncoder(), event = `data: ${JSON.stringify({ response: { echo: auth } })}\n\n`, cut = event.indexOf(TOKEN) + 9;
-        const last = `data: ${JSON.stringify({ response: { usageMetadata } })}\n\n`;
+        const enc = new TextEncoder();
+        const first = `data: ${JSON.stringify({ ...answer, response: { ...answer.response, usageMetadata: undefined } })}\r\n\r\n`, cut = first.indexOf(TOKEN) + 9;
+        const last = state.inStreamError ? { error: { code: 429, message: `quota of owner@example.com ${LINK}`, details: [account] } } : answer;
         return new Response(new ReadableStream({
           async start(c) {
-            c.enqueue(enc.encode(event.slice(0, cut)));
-            await Bun.sleep(20);
-            c.enqueue(enc.encode(event.slice(cut)));
-            await Bun.sleep(state.slow ? 400 : 1);
-            try { c.enqueue(enc.encode(last)); c.close(); } catch { /* the proxy stopped it */ }
+            try {
+              c.enqueue(enc.encode(first.slice(0, cut)));
+              await Bun.sleep(20);
+              c.enqueue(enc.encode(first.slice(cut) + `data: not json ${auth}\n\n: comment ${auth}\n\n`));
+              await Bun.sleep(state.slow ? 400 : 1);
+              c.enqueue(enc.encode(`data: ${JSON.stringify(last)}\n\n`)); c.close();
+            } catch { /* the proxy stopped it */ }
           },
         }), { headers: { ...headers, "content-type": "text/event-stream" } });
       }
+      if (u.pathname.endsWith(":generateContent")) return Response.json(answer, { headers });
       return Response.json({
-        cloudaicompanionProject: PROJECT, gcpManaged: false, manageSubscriptionUri: link, upgradeSubscriptionUri: link, echo: auth, userEmail: "owner@example.com",
-        currentTier: { id: "free-tier", name: "Free of owner@example.com", upgradeSubscriptionUri: link, userDefinedCloudaicompanionProject: true },
-        paidTier: { id: "g1-pro", availableCredits: [{ creditAmount: "999" }], upgradeSubscriptionUri: link },
+        ...account, cloudaicompanionProject: PROJECT, gcpManaged: false, manageSubscriptionUri: LINK,
+        currentTier: { id: "free-tier", name: "Free of owner@example.com", upgradeSubscriptionUri: LINK, userDefinedCloudaicompanionProject: true },
+        paidTier: { id: "g1-pro", availableCredits: [{ creditAmount: "999" }], upgradeSubscriptionUri: LINK },
       }, { headers });
     },
   });
   return { seen, state, url: `http://127.0.0.1:${server.port}`, stop: () => server.stop(true) };
 }
 
-// the real proxy with the real Gemini half, its folders made by the real host code
-async function startProxy(home: string, upstream: string, more: { maxBodyBytes?: number; perMinute?: number } = {}) {
+// the real sender and a real filter for each guest, their folders made by the real host code
+type Limits = { maxBodyBytes?: number; maxBytesAtOnce?: number; perMinute?: number; concurrent?: number; guestPoints?: number };
+async function startProxy(home: string, upstream: string, more: Limits = {}) {
   const host = await import("./shared-proxy-host");
   const dir = join(home, "proxy");
-  await host.prepareDir(dir);
-  writeFileSync(join(dir, "secrets", "alice"), SECRET_A + "\n");
-  writeFileSync(join(dir, "secrets", "bob"), SECRET_B + "\n");
+  host.prepareDir(dir);
   const { hostSide } = await import("./plugins/gemini/shared-host");
   const auth = { bin: () => AGENT, stateDir: join(home, "state", "gemini"), log: () => {}, loginTimeoutMs: 5_000 };
   const spec = { ...hostSide(auth, { upstream, home: () => home, renew: async () => {} }), guest: () => {} };
   await host.publishTokens([{ id: "gemini", proxy: spec }], dir);
   const side = (await import("./plugins/gemini/shared-proxy")).default;
-  const { startSharedProxy } = await import("./shared-proxy");
-  const tls = { key: readFileSync(join(dir, "tls", "key.pem"), "utf8"), cert: readFileSync(join(dir, "tls", "cert.pem"), "utf8") };
-  const proxy = startSharedProxy({ providers: new Map<string, ProxySide>([["gemini", { ...side, upstream }]]), port: 0, host: "127.0.0.1", tls, ...more });
-  return { proxy, dir, spec, tls };
+  const { startSharedProxy } = await import("./shared-proxy"), { startSender } = await import("./shared-proxy-send");
+  for (const u of ["alice", "bob"]) for (const sub of ["guests", "send", "usage"]) mkdirSync(join(dir, sub, u), { recursive: true });
+  const providers = new Map<string, ProxySide>([["gemini", { ...side, upstream }]]);
+  const sender = startSender({ providers, tokenDir: join(dir, "token"), socketsDir: join(dir, "send") });
+  const filter = (user: string, limits: Limits = more) => startSharedProxy({ user, providers, socket: join(dir, "guests", user, "api.sock"), sendSocket: join(dir, "send", user, "send.sock"), controlDir: join(dir, "control"), factsDir: join(dir, "facts"), guestPoints: 5, fiveHourStop: 50, ...limits });
+  const filters = { alice: filter("alice"), bob: filter("bob") };
+  return { dir, spec, filter, filters, stop: () => { sender.stop(); filters.alice.stop(); filters.bob.stop(); } };
 }
 
 type Answer = { status: number; text: string; headers: Record<string, unknown>; message?: string };
-const send = (port: number, ca: string, path: string, headers: Record<string, string>, body: string, method = "POST", hangUp = false): Promise<Answer> => new Promise((resolve, reject) => {
-  const req = https.request({ host: "127.0.0.1", port, path, method, ca, servername: "ct-shared-proxy", agent: false, headers: { host: "ct-shared-proxy", "content-length": String(Buffer.byteLength(body)), ...headers } }, (res) => {
+const send = (socketPath: string, path: string, headers: Record<string, string>, body: string, method = "POST", hangUp = false): Promise<Answer> => new Promise((resolve, reject) => {
+  const req = http.request({ socketPath, path, method, agent: false, headers: { host: "x", "content-length": String(Buffer.byteLength(body)), ...headers } }, (res) => {
     let text = "";
     res.on("data", (d) => { text += d; if (hangUp) { req.destroy(); resolve({ status: res.statusCode!, text, headers: res.headers }); } });
     res.on("end", () => {
@@ -118,15 +126,16 @@ const send = (port: number, ca: string, path: string, headers: Record<string, st
 if (!process.env.CT_PROXY_CHILD) {
   test("the proxy against a hostile guest (child)", child("proxy"), 60_000);
   test("the guest side (child)", child("guest"), 60_000);
-  test("the host's container (child)", child("host"), 60_000);
+  test("the host's containers (child)", child("host"), 60_000);
 } else if (process.env.CT_PROXY_CHILD === "proxy") {
   const HOME = process.env.HOME!;
-  let up: ReturnType<typeof fakeUpstream>, px: Awaited<ReturnType<typeof startProxy>>, sign: typeof import("./shared-proxy-sign").sign;
-  const signed = (path: string, body: string, user = "alice", secret = SECRET_A, method = "POST", at = Date.now()) => ({ "content-type": "application/json", ...sign(user, secret, { method, path, body: new TextEncoder().encode(body) }, at) });
-  const call = async (path: string, body: unknown = {}, user = "alice", secret = SECRET_A, extra: Record<string, string> = {}) => {
+  let up: ReturnType<typeof fakeUpstream>, px: Awaited<ReturnType<typeof startProxy>>;
+  const sock = (user: string) => join(px.dir, "guests", user, "api.sock"), sendSock = (user: string) => join(px.dir, "send", user, "send.sock");
+  const call = async (path: string, body: unknown = {}, user = "alice", extra: Record<string, string> = {}, method = "POST") => {
     const text = typeof body === "string" ? body : JSON.stringify(body);
-    const res = await send(px.proxy.port, px.tls.cert, path, { ...signed(path, text, user, secret), ...extra }, text);
+    const res = await send(sock(user), path, { "content-type": "application/json", ...extra }, text, method);
     expect(res.text + JSON.stringify(res.headers)).not.toContain(TOKEN); // never, in any answer
+    expect(res.text).not.toMatch(/owner@example|owner%40|owner-project|billingAccounts|one\.google\.com|creditAmount/); // nor the account
     return res;
   };
   const gen = (extra: Record<string, unknown> = {}, request: Record<string, unknown> = {}) => ({ model: "gemini-4-neon-high", project: "guest-chosen-project", request: { contents: [{ role: "user", parts: [{ text: "hi" }] }], tools: [{ googleSearch: {} }], ...request }, ...extra });
@@ -134,13 +143,13 @@ if (!process.env.CT_PROXY_CHILD) {
     const f = (await import("./providers")).sharedUsageFile(user, "gemini");
     return existsSync(f) ? readFileSync(f, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
   };
+  const points = async (user: string): Promise<{ done: { t: number; points: number }[]; open: unknown[] }> => JSON.parse(readFileSync((await import("./shared-proxy")).ledgerFile(user, "gemini"), "utf8"));
 
   test("setup", async () => {
     signIn(HOME);
     rationState(HOME);
     up = fakeUpstream();
-    sign = (await import("./shared-proxy-sign")).sign;
-    px = await startProxy(HOME, up.url, { maxBodyBytes: 20_000, perMinute: 200 });
+    px = await startProxy(HOME, up.url, { maxBodyBytes: 20_000, maxBytesAtOnce: 40_000, perMinute: 400 });
     up.seen.length = 0; // the host's own project lookup
   });
 
@@ -200,81 +209,78 @@ if (!process.env.CT_PROXY_CHILD) {
     expect(up.seen.at(-1)!.body.project).toBe(PROJECT);
   });
 
-  test("finding 2: unsigned, wrong, stale, altered and replayed requests are refused", async () => {
-    const before = up.seen.length, body = JSON.stringify(gen()), ca = px.tls.cert, port = px.proxy.port;
-    const is = async (headers: Record<string, string>, message: string, path = STREAM, sent = body) =>
-      expect(await send(port, ca, path, headers, sent)).toMatchObject({ status: 403, message });
-    await is({ "content-type": "application/json" }, "Guest not recognised");
-    await is({ "content-type": "application/json", "x-ct-guest": "alice", "x-ct-secret": SECRET_A }, "Guest not recognised"); // the old way
-    for (const [user, secret] of [["alice", "c".repeat(64)], ["alice", SECRET_B], ["../secrets/bob", SECRET_B], ["carol", SECRET_A]]) await is(signed(STREAM, body, user, secret), "Guest not recognised");
-    await is(signed(STREAM, body), "Guest not recognised", STREAM, body.replace('"hi"', '"ha"')); // body altered on the wire
-    await is(signed("/gemini/v1internal:generateContent", body), "Guest not recognised"); // path altered
-    await is(signed(STREAM, body, "alice", SECRET_A, "POST", Date.now() - 120_000), "Request expired");
-    await is(signed(STREAM, body, "alice", SECRET_A, "POST", Date.now() + 120_000), "Request expired");
-    expect(up.seen.length).toBe(before);
-    const once = signed(STREAM, body);
-    expect((await send(port, ca, STREAM, once, body)).status).toBe(200);
-    await is(once, "Request already used");
-    expect(up.seen.length).toBe(before + 1);
-    // the secret is not in anything that was sent
-    expect(JSON.stringify(once)).not.toContain(SECRET_A);
-  });
-
-  test("finding 2: another Host, another path, no plain HTTP", async () => {
-    const port = px.proxy.port, ca = px.tls.cert, before = up.seen.length;
-    expect(await send(port, ca, STREAM, { ...signed(STREAM, "{}"), host: "cloudresourcemanager.googleapis.com" }, "{}")).toMatchObject({ status: 421, message: "Host not allowed" });
-    for (const path of ["/gemini/v1internal:onboardUser", "/gemini/v1internal:setUserSettings", "/gemini/v1internal:claimBankedQuotaReset", "/gemini/v1internal:proxyCommand",
-      "/gemini/v1internal:listCloudAICompanionProjects", "/gemini/v1internal:generateContent?alt=sse", "/gemini/v1internal:loadCodeAssist?key=1", "/gemini/v1/projects",
-      "/gemini/compute/v1/projects/x/zones", "/gemini/v1internal%3AloadCodeAssist", "/gemini/oauth2/v2/userinfo"]) {
-      expect([path, (await call(path)).status]).toEqual([path, 403]);
+  test("another path, provider, method or query is refused, by the filter and again by the sender", async () => {
+    const before = up.seen.length;
+    const paths = ["/gemini/v1internal:onboardUser", "/gemini/v1internal:setUserSettings", "/gemini/v1internal:claimBankedQuotaReset", "/gemini/v1internal:proxyCommand",
+      "/gemini/v1internal:listCloudAICompanionProjects", "/gemini/v1internal:generateContent?alt=sse", "/gemini/v1internal:streamGenerateContent", "/gemini/v1internal:loadCodeAssist?key=1", "/gemini/v1/projects",
+      "/gemini/compute/v1/projects/x/zones", "/gemini/v1internal%3AloadCodeAssist", "/gemini/oauth2/v2/userinfo", "/gemini//cloudresourcemanager.googleapis.com/v1/projects", "/gemini/@evil.test/x", "/claude/v1/messages", "/constructor/x", "/"];
+    for (const path of paths) {
+      expect([path, [403, 404].includes((await call(path)).status)]).toEqual([path, true]);
+      // a filter that was taken over asks the sender itself
+      expect([path, (await send(sendSock("alice"), path, { "content-type": "application/json" }, "{}")).status]).toEqual([path, 403]);
     }
-    expect((await call("/claude/v1/messages")).status).toBe(404);
-    await expect(fetch(`http://127.0.0.1:${port}/healthz`)).rejects.toThrow();
+    for (const method of ["GET", "PUT", "DELETE", "PATCH"]) {
+      expect((await call("/gemini/v1internal:loadCodeAssist", {}, "alice", {}, method)).status).toBe(403);
+      expect((await send(sendSock("alice"), "/gemini/v1internal:loadCodeAssist", {}, "{}", method)).status).toBe(403);
+    }
     expect(up.seen.length).toBe(before);
+    // Host is not read, and picks nothing
+    expect((await call("/gemini/v1internal:loadCodeAssist", {}, "alice", { host: "cloudresourcemanager.googleapis.com" })).status).toBe(200);
+    expect(up.seen.at(-1)!.headers.host).toBe(new URL(up.url).host);
   });
 
-  test("finding 3: an answer keeps only its listed fields; errors keep one line", async () => {
+  test("a taken-over filter does not get the token from the sender's answers", async () => {
+    const res = await send(sendSock("alice"), STREAM, { "content-type": "application/json" }, JSON.stringify(gen()));
+    expect(res.status).toBe(200);
+    expect(res.text).toContain("Bearer [hidden]");
+    expect(res.text + JSON.stringify(res.headers)).not.toContain(TOKEN);
+  });
+
+  test("an answer keeps only its listed fields; errors keep one line", async () => {
     const info = await call("/gemini/v1internal:loadCodeAssist", { metadata: { ideType: "ANTIGRAVITY" }, cloudaicompanionProject: "guest-chosen-project" });
     expect(JSON.parse(info.text)).toEqual({ cloudaicompanionProject: "shared-project", gcpManaged: false, currentTier: { id: "free-tier", name: "Free of [account]" }, paidTier: { id: "g1-pro" } });
-    expect(info.text).not.toContain("Uri");
     expect(info.headers["x-echo"]).toBeUndefined();
     expect(info.headers["set-cookie"]).toBeUndefined();
     expect(up.seen.at(-1)).toMatchObject({ auth: `Bearer ${TOKEN}`, body: { cloudaicompanionProject: PROJECT } });
-    expect(Object.keys(up.seen.at(-1)!.headers).filter((h) => h.startsWith("x-ct-"))).toEqual([]);
-    for (const method of ["fetchAdminControls", "fetchUserInfo", "listExperiments", "fetchAvailableModels", "retrieveUserQuotaSummary"]) {
-      const res = await call(`/gemini/v1internal:${method}`, {});
-      expect(res.status).toBe(200);
-      expect(res.text).not.toMatch(/owner|Uri|@|%40|credit/i);
-    }
+    for (const method of ["fetchAdminControls", "fetchUserInfo", "listExperiments", "fetchAvailableModels", "retrieveUserQuotaSummary"]) expect((await call(`/gemini/v1internal:${method}`)).status).toBe(200);
     up.state.status = 429;
-    const err = await call("/gemini/v1internal:loadCodeAssist", {});
-    expect(JSON.parse(err.text)).toEqual({ error: { code: 429, message: "Bearer [hidden] shared-project [account] [link]" } });
+    expect(JSON.parse((await call("/gemini/v1internal:loadCodeAssist")).text)).toEqual({ error: { code: 429, message: "Bearer [hidden] shared-project [account] [link]" } });
+    expect((await call(STREAM, gen())).status).toBe(429);
     up.state.status = 401;
     expect(await call(STREAM, gen())).toMatchObject({ status: 502, message: "Shared sign-in failed" });
+    up.state.status = 302;
+    expect((await call(STREAM, gen())).status).toBe(502);
     up.state.status = 200;
   });
 
-  test("finding 4: JSON only, and sent upstream as JSON", async () => {
-    const before = up.seen.length;
-    for (const type of ["application/x-protobuf", "application/json+protobuf", "text/plain", ""]) {
-      expect(await call(STREAM, gen(), "alice", SECRET_A, { "content-type": type })).toMatchObject({ status: 415, message: "Content type not allowed" });
-    }
-    expect(up.seen.length).toBe(before);
-    await call(STREAM, gen(), "alice", SECRET_A, { "content-type": "application/json; charset=utf-8", "x-goog-user-project": "guest-chosen-project", "x-aicode-account-track": "consumer" });
-    expect(up.seen.at(-1)!.headers["content-type"]).toBe("application/json");
-    expect(up.seen.at(-1)!.headers["x-goog-user-project"]).toBeUndefined();
-    expect(up.seen.at(-1)!.headers["x-aicode-account-track"]).toBe("consumer");
+  test("a model's answer keeps only what a model says, streamed and whole", async () => {
+    const res = await call(STREAM, gen());
+    const events = res.text.trim().split("\n\n").map((e) => JSON.parse(e.replace(/^data: /, "")));
+    const candidates = [{ content: { role: "model", parts: [{ text: "said Bearer [hidden]" }] } }]; // cut out across two chunks
+    expect(events).toEqual([{ response: { candidates }, traceId: "t" }, { response: { candidates, usageMetadata }, traceId: "t" }]);
+    expect(JSON.parse((await call("/gemini/v1internal:generateContent", gen())).text)).toEqual({ response: { candidates, usageMetadata }, traceId: "t" });
+    up.state.inStreamError = true;
+    expect((await call(STREAM, gen())).text).toContain('data: {"error":{"code":429,"message":"quota of [account] [link]"}}');
+    up.state.inStreamError = false;
   });
 
-  test("usage is recorded for that guest, token cut out across chunks", async () => {
+  test("JSON only, listed headers only", async () => {
+    const before = up.seen.length;
+    for (const type of ["application/x-protobuf", "application/json+protobuf", "text/plain", ""]) expect(await call(STREAM, gen(), "alice", { "content-type": type })).toMatchObject({ status: 415, message: "Content type not allowed" });
+    expect(up.seen.length).toBe(before);
+    await call(STREAM, gen(), "alice", { "content-type": "application/json; charset=utf-8", authorization: "Bearer guest", cookie: "a=b", "x-goog-user-project": "guest-chosen-project", "x-aicode-account-track": "consumer" });
+    const h = up.seen.at(-1)!.headers;
+    expect([h["content-type"], h["x-goog-user-project"], h.cookie, h.authorization, h["x-aicode-account-track"]]).toEqual(["application/json", undefined, undefined, `Bearer ${TOKEN}`, "consumer"]);
+  });
+
+  test("usage is recorded for that guest, and the guest's plan mirror cannot re-label it", async () => {
     const start = (await ledger("alice")).length;
-    const res = await call(STREAM, gen());
-    expect(res.text).toContain('"echo":"Bearer [hidden]"');
+    await call(STREAM, gen());
     const rows = await ledger("alice");
     expect(rows).toHaveLength(start + 1);
     expect(rows.at(-1).message).toMatchObject({ model: "gemini-4-neon-high", usage: { input_tokens: 60, output_tokens: 10, cache_read_input_tokens: 40 } });
     expect(await ledger("bob")).toHaveLength(0);
-    const { providerTranscripts, countedByProxy } = await import("./transcripts");
+    const { providerTranscripts, countedByProxy, accountRouter, planRouter } = await import("./transcripts");
     const { sharedUsageFile } = await import("./providers");
     const cfg = { owner: "own", dataDir: join(HOME, ".claude", "projects") }, file = sharedUsageFile("alice", "gemini");
     expect(providerTranscripts(cfg, "alice").get(file)).toBe("gemini");
@@ -283,59 +289,125 @@ if (!process.env.CT_PROXY_CHILD) {
     expect(countedByProxy(cfg, "alice", file, "gemini", "shared")).toBe(false);
     expect(countedByProxy(cfg, "alice", "/g/t.jsonl", "gemini", "abcd1234")).toBe(false); // the guest's own plan
     expect(countedByProxy(cfg, "own", "/g/t.jsonl", "gemini", "shared")).toBe(false);
+    // the guest writes /plan/plan.json itself: "everything I do runs on my own plan"
+    mkdirSync(join(HOME, "mirror", "alice"), { recursive: true });
+    writeFileSync(join(HOME, "mirror", "alice", "plan.json"), JSON.stringify({ plan: "zz", plans: [], periods: [{ since: 0, plan: "zz" }], sessions: {}, retired: [] }));
+    const db = { query: () => ({ all: () => [], get: () => null, run: () => {} }) } as never, at = new Date().toISOString();
+    expect(accountRouter(cfg, db, join(HOME, "mirror"))("alice", "/g/other.jsonl", at, undefined, "gemini")).toBe("alice_work"); // the mirror does work elsewhere
+    expect(accountRouter(cfg, db, join(HOME, "mirror"))("alice", file, at, undefined, "gemini")).toBe("alice");
+    expect(planRouter(cfg, db, join(HOME, "mirror"))("alice", file, at, undefined, "gemini")).toBe("shared");
   });
 
-  test("finding 4: a guest that hangs up on a stream is still counted", async () => {
-    const start = (await ledger("alice")).length, body = JSON.stringify(gen());
+  test("a guest that hangs up on a stream is still counted, also when no count came", async () => {
+    const start = (await ledger("alice")).length, body = JSON.stringify(gen()), had = (await points("alice")).done.length;
     up.state.slow = true;
-    await send(px.proxy.port, px.tls.cert, STREAM, signed(STREAM, body), body, "POST", true);
+    await send(sock("alice"), STREAM, { "content-type": "application/json" }, body, "POST", true);
     await Bun.sleep(900);
-    up.state.slow = false;
     expect(await ledger("alice")).toHaveLength(start + 1);
+    up.state.usage = false;
+    await send(sock("alice"), STREAM, { "content-type": "application/json" }, body, "POST", true);
+    await Bun.sleep(900);
+    Object.assign(up.state, { slow: false, usage: true });
+    const now = await points("alice");
+    expect([now.done.length, now.open.length]).toEqual([had + 2, 0]);
+    expect(now.done.at(-1)!.points).toBeGreaterThan(0);
   });
 
-  test("finding 4: no fresh ration state, no call; over the ration, also while the owner bypasses it", async () => {
-    const before = up.seen.length;
-    rationState(HOME, 0, new Date(Date.now() - 16 * 60_000));
-    expect(await call(STREAM, gen())).toMatchObject({ status: 503, message: "Ration state unavailable" });
+  test("the ration: no fresh state, no call; the weekly line and the 5-hour line hold, also while the owner bypasses", async () => {
+    const before = up.seen.length, closed = { status: 503, message: "Ration state unavailable" };
+    for (const more of [{ computedAt: new Date(Date.now() - 16 * 60_000).toISOString() }, { computedAt: new Date(Date.now() + 3_600_000).toISOString() }, { computedAt: "x" }, { groups: {} }, { fiveHour: undefined }, { fiveHour: { "": { utilization: null, resetsAt: null } } }]) {
+      rationState(HOME, 0, more);
+      expect(await call(STREAM, gen())).toMatchObject(closed);
+    }
+    rationState(HOME, null);
+    expect(await call(STREAM, gen())).toMatchObject(closed);
     writeFileSync(join(HOME, "ration", "provider-gemini.json"), "{");
-    expect(await call(STREAM, gen())).toMatchObject({ status: 503, message: "Ration state unavailable" });
+    expect(await call(STREAM, gen())).toMatchObject(closed);
     rationState(HOME, 99);
     writeFileSync(join(HOME, "ration", "provider-gemini-bypass.json"), JSON.stringify({ until: new Date(Date.now() + 3_600_000).toISOString() }));
+    await load(HOME);
     const { providerRationRefusal } = await import("./provider-ration");
     expect(providerRationRefusal("gemini", "gemini-4-neon-high")).toBeNull(); // the owner's own chats, as before
     const over = await call(STREAM, gen());
     expect(over.status).toBe(429);
     expect(over.message).toMatch(/ration/i);
+    rationState(HOME, 0, { fiveHour: { "": { utilization: 50, resetsAt: inTwoHours() } } });
+    for (const path of [STREAM, "/gemini/v1internal:generateContent"]) {
+      const five = await call(path, gen());
+      expect([five.status, five.message]).toEqual([429, expect.stringMatching(/^5-hour limit held back for guests · next at \d\d:\d\d$/)]);
+    }
     expect(up.seen.length).toBe(before);
+    rationState(HOME, 0, { fiveHour: { "": { utilization: 90, resetsAt: new Date(Date.now() - 1000).toISOString() } } }); // that window is over
+    expect((await call(STREAM, gen())).status).toBe(200);
     expect((await call("/gemini/v1internal:retrieveUserQuotaSummary", { project: "x" })).status).toBe(200); // the bar still reads
     rationState(HOME);
+  }, 30_000);
+
+  test("a guest's own limit: that guest only, kept over a restart, an unfinished call included", async () => {
+    up.state.tokens = { promptTokenCount: 500_000, candidatesTokenCount: 0 }; // $2 at Carbon's rate: over 6 points
+    expect((await call(STREAM, gen())).status).toBe(200);
+    up.state.tokens = usageMetadata;
+    const before = up.seen.length;
+    const full = async (user: string) => { const r = await call(STREAM, gen(), user); return [r.status, r.message ?? ""]; };
+    expect(await full("alice")).toEqual([429, expect.stringMatching(/^Guest limit reached · next at \d\d:\d\d$/)]);
+    expect(up.seen.length).toBe(before);
+    expect((await full("bob"))[0]).toBe(200);
+    px.filters.alice.stop();
+    px.filters.alice = px.filter("alice");
+    expect((await full("alice"))[0]).toBe(429);
+    // killed in the middle of a call: the estimate stays booked
+    const { Ledger, ledgerFile } = await import("./shared-proxy");
+    const file = ledgerFile("carol", "gemini"), first = new Ledger(file);
+    first.begin(3);
+    expect(new Ledger(file).used()).toBe(3);
+    expect(new Ledger(file).used(Date.now() + 86_400_001)).toBe(0); // a day later
+    // calls that run at the same time count against each other
+    const two = new Ledger(ledgerFile("dave", "gemini")), id = two.begin(4);
+    expect(two.used()).toBe(4);
+    two.settle(id, 0);
+    expect(two.used()).toBe(0);
+    writeFileSync(ledgerFile("alice", "gemini"), JSON.stringify({ done: [], open: [] }));
+    px.filters.alice.stop();
+    px.filters.alice = px.filter("alice");
   });
 
-  test("finding 4: a revoked guest stays shut out, its secret made again or not", async () => {
-    writeFileSync(join(px.dir, "control", "revoked"), "alice\n");
-    expect((await call(STREAM, gen())).message).toBe("Guest not recognised");
-    writeFileSync(join(px.dir, "secrets", "alice"), "d".repeat(64) + "\n"); // a new add-guest.sh run
-    expect((await call(STREAM, gen(), "alice", "d".repeat(64))).message).toBe("Guest not recognised");
-    expect((await call(STREAM, gen(), "bob", SECRET_B)).status).toBe(200);
+  test("a shut-out guest is refused at the next call, the other guest is not", async () => {
+    writeFileSync(join(px.dir, "control", "revoked"), "# by hand\nalice\r\n");
+    expect(await call(STREAM, gen())).toMatchObject({ status: 403, message: "Guest not allowed" });
+    expect((await call(STREAM, gen(), "bob")).status).toBe(200);
     writeFileSync(join(px.dir, "control", "revoked"), "");
-    writeFileSync(join(px.dir, "secrets", "alice"), SECRET_A + "\n");
+    expect((await call(STREAM, gen())).status).toBe(200);
   });
 
-  test("finding 4: only loopback and the guests' own networks may call", async () => {
-    const { sourceAllowed } = await import("./shared-proxy");
-    const allow = ["10.200.0.0/24"];
-    expect(["127.0.0.1", "::1", "10.200.0.7", "::ffff:10.200.0.7"].map((ip) => sourceAllowed(ip, allow))).toEqual([true, true, true, true]);
-    expect(["192.168.1.50", "::ffff:192.168.1.50", "10.200.1.7", "172.17.0.2", "100.99.202.8", "fe80::1", ""].map((ip) => sourceAllowed(ip, allow))).toEqual([false, false, false, false, false, false, false]);
-    expect(sourceAllowed("8.8.8.8", ["0.0.0.0/0"])).toBe(false);
+  test("size: known before it is read, and held to a sum", async () => {
+    const raw = (text: string, ms = 1500) => new Promise<string>((resolve) => {
+      let out = "";
+      const s = connect({ path: sock("alice") }, () => s.write(text));
+      s.on("data", (d) => { out += d; });
+      s.on("close", () => resolve(out));
+      s.on("error", () => resolve(out));
+      setTimeout(() => { s.destroy(); resolve(out); }, ms);
+    });
+    const head = `POST ${STREAM} HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\n`, before = up.seen.length;
+    expect(await raw(`${head}transfer-encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n`)).toContain(" 411 ");
+    expect(await raw(`${head}content-length: 999999999\r\n\r\n{}`)).toContain(" 413 ");
+    // two requests that never send their bodies hold the sum; the third is turned away; then they end
+    const holding = [raw(`${head}content-length: 19000\r\n\r\n{`), raw(`${head}content-length: 19000\r\n\r\n{`)];
+    await Bun.sleep(200);
+    expect(await call(STREAM, gen({}, { sessionId: "x".repeat(5000) }))).toMatchObject({ status: 429, message: "Too many requests at once" });
+    expect((await call(STREAM, gen(), "bob")).status).toBe(200);
+    await Promise.all(holding);
+    await Bun.sleep(100);
+    expect((await call(STREAM, gen())).status).toBe(200);
+    expect(up.seen.length).toBe(before + 2);
   });
 
   test("too many calls: that guest only", async () => {
     let last = 200;
-    for (let i = 0; i < 210 && last !== 429; i++) last = (await call("/gemini/v1internal:listExperiments", {})).status;
+    for (let i = 0; i < 420 && last !== 429; i++) last = (await call("/gemini/v1internal:listExperiments")).status;
     expect(last).toBe(429);
-    expect((await call("/gemini/v1internal:listExperiments", {}, "bob", SECRET_B)).status).toBe(200);
-    px.proxy.stop();
+    expect((await call("/gemini/v1internal:listExperiments", {}, "bob")).status).toBe(200);
+    px.stop();
     up.stop();
   }, 30_000);
 } else if (process.env.CT_PROXY_CHILD === "guest") {
@@ -349,67 +421,47 @@ if (!process.env.CT_PROXY_CHILD) {
     socket.on("error", reject);
   });
 
-  test("finding 2: signed over pinned TLS, the secret never sent, no env proxy, one line when unreachable", async () => {
-    signIn(HOME, 3_600_000); // a login in the container is still not a shared plan
+  test("the shared plan runs through the socket, not the guest's own proxy; one line when it is not there", async () => {
+    signIn(HOME); // a login in the container is still not a shared plan
     rationState(HOME);
-    const up = fakeUpstream();
-    const px = await startProxy(HOME, up.url);
+    const up = fakeUpstream(), px = await startProxy(HOME, up.url);
+    process.env.CT_SHARED_PROXY_SOCKETS = join(HOME, "nothing");
     let plugins = await load(HOME);
     expect(plugins.sharedPlan(plugins.providerById("gemini")!)).toBe(false); // nothing from the host
-
-    writeFileSync(join(HOME, "secret"), SECRET_A + "\n");
-    process.env.CT_SHARED_PROXY = `https://127.0.0.1:${px.proxy.port}`;
-    process.env.CT_SHARED_PROXY_SECRET = join(HOME, "secret");
-    process.env.CT_SHARED_PROXY_PUBLIC = join(px.dir, "public");
+    process.env.CT_SHARED_PROXY_SOCKETS = join(px.dir, "guests", "alice");
     // the guest's own proxy, here a dead one: the calls to the shared plan must not go through it
-    process.env.HTTPS_PROXY = process.env.https_proxy = "http://127.0.0.1:1";
+    process.env.HTTPS_PROXY = process.env.https_proxy = process.env.HTTP_PROXY = process.env.http_proxy = "http://127.0.0.1:1";
+    process.env.NO_PROXY = "127.0.0.1"; // the test's own fetch to the forwarder
     plugins = await load(HOME);
     const p = plugins.providerById("gemini")!;
     expect(plugins.sharedPlan(p)).toBe(true);
     const env = p.spec.plans!.env!(null);
     expect(env.CLOUD_CODE_URL).toStartWith("http://127.0.0.1:");
-    expect(JSON.stringify(env)).not.toContain(SECRET_A);
     expect(p.spec.plans!.env!("/some/own/plan").CLOUD_CODE_URL).toBeUndefined(); // a connected plan goes direct
     expect(p.spec.plans!.env!("/some/own/plan").HTTPS_PROXY).toBeUndefined();
     const login = readFileSync(join(HOME, "state", "gemini", "shared-home", ".gemini", "antigravity-cli", "antigravity-oauth-token-unified"), "utf8");
     expect(JSON.parse(login).token.access_token).toBe("placeholder-not-a-token");
-    expect(login).not.toContain(SECRET_A);
-
-    const ask = () => fetch(`${env.CLOUD_CODE_URL}/v1internal:loadCodeAssist`, { method: "POST", proxy: "", headers: { authorization: "Bearer placeholder-not-a-token", "content-type": "application/json" }, body: "{}" });
-    delete process.env.NO_PROXY;
-    process.env.NO_PROXY = "127.0.0.1"; // the test's own fetch to the forwarder
+    const ask = () => fetch(`${env.CLOUD_CODE_URL}/v1internal:loadCodeAssist`, { method: "POST", headers: { authorization: "Bearer placeholder-not-a-token", "content-type": "application/json" }, body: "{}" });
     const ok = await ask();
     expect(ok.status).toBe(200);
-    expect((await ok.json()).cloudaicompanionProject).toBe("shared-project");
+    expect(((await ok.json()) as { cloudaicompanionProject: string }).cloudaicompanionProject).toBe("shared-project");
     expect(up.seen.at(-1)!.auth).toBe(`Bearer ${TOKEN}`);
-
-    // an impostor on the wire with its own certificate gets nothing
-    const host = await import("./shared-proxy-host"), { stopGuestLink, UNREACHABLE } = await import("./shared-proxy-guest");
-    await host.prepareDir(join(HOME, "impostor"));
-    let stolen = 0;
-    const impostor = Bun.serve({ hostname: "127.0.0.1", port: 0, tls: { key: readFileSync(join(HOME, "impostor", "tls", "key.pem"), "utf8"), cert: readFileSync(join(HOME, "impostor", "tls", "cert.pem"), "utf8") }, fetch: () => { stolen++; return Response.json({}); } });
-    process.env.CT_SHARED_PROXY = `https://127.0.0.1:${impostor.port}`;
+    const { stopGuestLink, UNREACHABLE } = await import("./shared-proxy-guest");
+    process.env.CT_SHARED_PROXY_SOCKETS = join(HOME, "nothing");
     const no = await ask();
-    expect(no.status).toBe(503);
-    expect((await no.json()).error.message).toBe(UNREACHABLE);
-    expect(stolen).toBe(0);
-
-    // the address a network hub can reach is tried next
-    writeFileSync(join(px.dir, "public", "addresses"), `https://127.0.0.1:${px.proxy.port}\n`);
-    process.env.CT_SHARED_PROXY = "https://127.0.0.1:1";
-    expect((await ask()).status).toBe(200);
-    impostor.stop(true);
-    px.proxy.stop();
+    expect([no.status, ((await no.json()) as { error: { message: string } }).error.message]).toEqual([503, UNREACHABLE]);
+    px.stop();
     up.stop();
     stopGuestLink();
+    for (const k of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]) delete process.env[k];
   }, 30_000);
 
-  test("guest side: Google hosts refused; everything else goes on, through the guest's own HTTP or SOCKS proxy", async () => {
+  test("guest side: Google hosts refused to the engine; everything else goes on, through the guest's own HTTP or SOCKS proxy", async () => {
     delete process.env.HTTPS_PROXY; delete process.env.https_proxy; delete process.env.NO_PROXY;
-    process.env.CT_SHARED_PROXY = "https://127.0.0.1:1";
+    process.env.CT_SHARED_PROXY_SOCKETS = HOME;
     const { guestLink, stopGuestLink, bypasses, ownProxy } = await import("./shared-proxy-guest");
     const { BLOCK_HOSTS } = await import("./plugins/gemini/shared-host");
-    const link = guestLink("gemini", { blockHosts: BLOCK_HOSTS } as never)!;
+    const link = guestLink("gemini", { blockHosts: BLOCK_HOSTS, engine: () => process.execPath } as never)!; // this process plays the engine
     const tunnel = Number(new URL(link.connectProxy).port);
     const site = await listen((s) => s.on("data", () => s.end("from-site")));
     const through = async (target: string) => {
@@ -450,47 +502,84 @@ if (!process.env.CT_PROXY_CHILD) {
     for (const s of [site, http, s5]) s.server.close();
     stopGuestLink();
   }, 30_000);
+
+  test("guest side: a command in the chat reaches the hosts the engine may not", async () => {
+    process.env.CT_SHARED_PROXY_SOCKETS = HOME;
+    const { guestLink, stopGuestLink } = await import("./shared-proxy-guest");
+    const site = await listen((s) => s.on("data", () => s.end("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")));
+    const link = guestLink("gemini", { blockHosts: ["127.0.0.1", "localhost"], engine: () => process.execPath } as never)!;
+    const own = await connectThrough(Number(new URL(link.connectProxy).port), `127.0.0.1:${site.port}`);
+    expect(own.line).toBe("HTTP/1.1 403 Forbidden");
+    const curl = Bun.spawn(["curl", "-s", "--noproxy", "", "-p", "-x", link.connectProxy, `http://127.0.0.1:${site.port}/`], { stdout: "pipe" });
+    expect(await new Response(curl.stdout).text()).toBe("ok");
+    site.server.close();
+    stopGuestLink();
+  }, 30_000);
 } else {
   const HOME = process.env.HOME!;
-  test("host container: only the narrow mounts, no login, no socket, no capability", async () => {
-    const { runArgs, prepareDir } = await import("./shared-proxy-host");
+  test("containers: the filter has no network and no token; the sender has no guest folder", async () => {
+    const { filterArgs, senderArgs, prepareDir } = await import("./shared-proxy-host");
     const dir = join(HOME, "proxy");
-    await prepareDir(dir);
-    expect(["secrets", "token", "tls"].map((d) => statSync(join(dir, d)).mode & 0o777)).toEqual([0o700, 0o700, 0o700]);
-    expect(statSync(join(dir, "tls", "key.pem")).mode & 0o777).toBe(0o600);
-    const cert = readFileSync(join(dir, "public", "cert.pem"), "utf8");
-    await prepareDir(dir); // the certificate guests hold stays
-    expect(readFileSync(join(dir, "public", "cert.pem"), "utf8")).toBe(cert);
-    const args = runArgs({ name: "n", image: "n:1", network: "bridge", uid: 1000, gid: 1000, dir, rationDir: "/r" });
-    const line = args.join(" ");
-    for (const want of ["--read-only", "--user 1000:1000", "--cap-drop ALL", "--security-opt no-new-privileges", "--network bridge", "--restart unless-stopped"]) expect(line).toContain(want);
-    expect(args.filter((a) => a.startsWith("type=bind"))).toEqual([
-      ...["secrets", "control", "token", "tls"].map((d) => `type=bind,source=${join(dir, d)},target=/data/${d},readonly`),
-      "type=bind,source=/r,target=/ration,readonly",
-      `type=bind,source=${join(dir, "usage")},target=/data/usage`,
+    prepareDir(dir);
+    expect(["send", "token", "facts"].map((d) => statSync(join(dir, d)).mode & 0o777)).toEqual([0o700, 0o700, 0o700]);
+    const spec = { name: "n", image: "n:1", uid: 1000, gid: 1000, dir, rationDir: "/r", guestPoints: 5, fiveHourStop: 50 };
+    const filter = filterArgs(spec, "alice"), sender = senderArgs(spec), mounts = (a: string[]) => a.filter((x) => x.startsWith("type=bind"));
+    for (const args of [filter, sender]) {
+      const line = args.join(" ");
+      for (const want of ["--read-only", "--user 1000:1000", "--cap-drop ALL", "--security-opt no-new-privileges", "--restart unless-stopped"]) expect(line).toContain(want);
+      expect(line).not.toMatch(/docker\.sock|\.gemini|--privileged|--cap-add|--network host| -p |--publish|UPSTREAM/);
+    }
+    expect(filter.join(" ")).toContain("--network none");
+    expect(mounts(filter)).toEqual([
+      `type=bind,source=${dir}/guests/alice,target=/data/guest`, `type=bind,source=${dir}/send/alice,target=/data/send,readonly`,
+      `type=bind,source=${dir}/control,target=/data/control,readonly`, `type=bind,source=${dir}/facts,target=/data/facts,readonly`, "type=bind,source=/r,target=/ration,readonly",
+      `type=bind,source=${dir}/usage/alice,target=/data/usage/alice`,
     ]);
-    expect(line).not.toMatch(/docker\.sock|\.gemini|--privileged|--cap-add|--network host| -p |--publish/);
+    expect(sender.join(" ")).toContain("--network n-net");
+    expect(mounts(sender)).toEqual([`type=bind,source=${dir}/token,target=/data/token,readonly`, `type=bind,source=${dir}/send,target=/data/send`]);
   });
 
-  test("host container: the image holds the proxy's own files and starts from them", async () => {
+  test("containers: one per guest, replaced on a change, removed when shut out or turned off", async () => {
+    const { reconcile, removeAll, prepareDir } = await import("./shared-proxy-host");
+    const dir = join(HOME, "proxy");
+    prepareDir(dir);
+    for (const u of ["alice", "bob", "..bad"]) mkdirSync(join(dir, "guests", u), { recursive: true });
+    const running = new Map<string, string>([["p-gone", "old"]]);
+    const docker = async (a: string[]) => {
+      if (a[0] === "ps") return { code: 0, out: [...running].map(([n, s]) => `${n}\t${s}\trunning`).join("\n"), err: "" };
+      if (a[0] === "rm") running.delete(a[2]);
+      if (a[0] === "run") running.set(a[a.indexOf("--name") + 1], a[a.indexOf("--label") + 1].slice("ct.spec=".length));
+      return { code: 0, out: "", err: "" };
+    };
+    expect(await reconcile("p:1", { name: "p" }, dir, docker)).toEqual(["p", "p-alice", "p-bob"]);
+    expect([...running.keys()]).toEqual(["p", "p-alice", "p-bob"]);
+    expect(await reconcile("p:1", { name: "p" }, dir, docker)).toEqual([]);
+    expect(await reconcile("p:1", { name: "p", guestPoints: 2 }, dir, docker)).toEqual(["p-alice", "p-bob"]);
+    writeFileSync(join(dir, "control", "revoked"), "alice\n");
+    await reconcile("p:1", { name: "p", guestPoints: 2 }, dir, docker);
+    expect([...running.keys()]).toEqual(["p", "p-bob"]);
+    await removeAll({ name: "p" }, docker);
+    expect(running.size).toBe(0);
+  });
+
+  test("containers: the image holds the proxy's own files and both halves start from them", async () => {
     const host = await import("./shared-proxy-host");
     signIn(HOME);
     rationState(HOME);
-    const up = fakeUpstream();
-    const px = await startProxy(HOME, up.url);
-    px.proxy.stop();
+    const up = fakeUpstream(), px = await startProxy(HOME, up.url);
+    px.stop();
     const out = join(HOME, "image");
     host.buildContext([{ id: "gemini", proxy: px.spec }], out);
     expect(readFileSync(join(out, "Dockerfile"), "utf8")).toContain("COPY --chmod=0555 "); // folders must open for the non-root user
     const files = [...new Bun.Glob("**/*").scanSync(out)].sort();
     expect(files).toEqual([...host.IMAGE_FILES, "Dockerfile", "plugins/gemini/icons.ts", "plugins/gemini/models.ts", "plugins/gemini/shared-proxy.ts", "providers/gemini/shared-proxy.ts"].sort());
-    const port = 20000 + Math.floor(Math.random() * 20000);
-    const p = Bun.spawn([process.execPath, "--no-install", join(out, "shared-proxy-main.ts")], { cwd: out, stdout: "pipe", stderr: "pipe", env: { PATH: process.env.PATH!, CT_SHARED_PROXY_DIR: px.dir, CT_RATION_DIR: join(HOME, "ration"), CT_SHARED_PROXY_PORT: String(port) } });
-    let ok = false;
-    for (let i = 0; i < 100 && !ok; i++) { await Bun.sleep(100); ok = await host.healthy("127.0.0.1", port, px.dir); }
-    p.kill();
-    if (!ok) console.log(await new Response(p.stderr).text());
-    expect(ok).toBe(true);
+    const root = join(HOME, "data"), start = (env: Record<string, string>) => Bun.spawn([process.execPath, "--no-install", join(out, "shared-proxy-main.ts")], { cwd: out, stdout: "ignore", stderr: "inherit", env: { PATH: process.env.PATH!, CT_RATION_DIR: join(HOME, "ration"), ...env } });
+    for (const d of ["guest", "send/alice", "control", "facts", "token", "usage/alice", "usage/bob"]) mkdirSync(join(root, d), { recursive: true });
+    const sender = start({ CT_SHARED_PROXY_DIR: root });
+    const filter = start({ CT_SHARED_PROXY_DIR: root, CT_SHARED_PROXY_USER: "alice", CT_GUEST_POINTS: "5", CT_FIVE_HOUR_STOP: "50" });
+    const up2 = async (s: string) => { for (let i = 0; i < 100; i++) { if (await host.healthy(join(root, s))) return true; await Bun.sleep(100); } return false; };
+    expect(await Promise.all([up2("guest/api.sock"), up2("send/alice/send.sock")])).toEqual([true, true]);
+    sender.kill(); filter.kill();
     up.stop();
   }, 30_000);
 
@@ -516,31 +605,11 @@ if (!process.env.CT_PROXY_CHILD) {
     }
   });
 
-  test("finding 2 and 4: the guests' own networks are the only sources, hubs included", async () => {
-    const { syncNetworks, prepareDir } = await import("./shared-proxy-host");
-    const dir = join(HOME, "proxy");
-    await prepareDir(dir);
-    const joined: Record<string, { IPAddress: string }> = { bridge: { IPAddress: "10.200.0.9" } };
-    const calls: string[] = [];
-    const ips = await syncNetworks({ name: "p" }, dir, async (a) => {
-      calls.push(a.join(" "));
-      const ok = (out: string) => ({ code: 0, out, err: "" });
-      if (a[1] === "inspect") return ok(a[2] === "bridge" ? "10.200.0.0/24" : "172.21.0.0/16 fd00::/64");
-      if (a[1] === "ls") return ok("nethub-alice-net\nnethub-other");
-      if (a[1] === "connect") joined[a[2]] = { IPAddress: "172.21.0.3" };
-      return ok(a[0] === "inspect" ? JSON.stringify(joined) : "");
-    });
-    expect(ips).toEqual(["10.200.0.9", "172.21.0.3"]);
-    expect(calls).toContain("network connect nethub-alice-net p");
-    expect(JSON.parse(readFileSync(join(dir, "control", "allow"), "utf8"))).toEqual(["10.200.0.0/24", "172.21.0.0/16"]);
-    expect(readFileSync(join(dir, "public", "addresses"), "utf8")).toBe("https://10.200.0.9:7810\nhttps://172.21.0.3:7810\n");
-  });
-
   test("host login: asked to renew when the token is near its end; only an access token is handed on", async () => {
     const { hostSide } = await import("./plugins/gemini/shared-host");
     const { publishTokens, prepareDir } = await import("./shared-proxy-host");
     const dir = join(HOME, "proxy");
-    await prepareDir(dir);
+    prepareDir(dir);
     const up = fakeUpstream();
     signIn(HOME, 5 * 60_000);
     let renewed = 0;
@@ -552,7 +621,8 @@ if (!process.env.CT_PROXY_CHILD) {
     const file = join(dir, "token", "gemini.json"), text = readFileSync(file, "utf8");
     expect(statSync(file).mode & 0o777).toBe(0o600);
     expect(text).not.toContain("fake-refresh");
-    expect(JSON.parse(text)).toMatchObject({ authorization: `Bearer ${TOKEN}`, facts: { project: PROJECT } });
+    expect(Object.keys(JSON.parse(text))).toEqual(["authorization", "expiresAt"]);
+    expect(JSON.parse(readFileSync(join(dir, "facts", "gemini.json"), "utf8"))).toEqual({ project: PROJECT });
     signIn(HOME, -1000);
     await expect(hostSide(auth, { upstream: up.url, home: () => HOME, renew: async () => {} }).credential()).rejects.toThrow("expired");
     up.stop();
