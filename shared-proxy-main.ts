@@ -22,6 +22,6 @@ if (user) {
   // a test run of the image against a fake upstream; the host never sets it
   const upstream = process.env.CT_SHARED_PROXY_UPSTREAM;
   if (upstream) console.log(`[shared-send] TEST upstream: ${upstream}`);
-  startSender({ providers: upstream ? new Map([...providers].map(([id, s]) => [id, { ...s, upstream }])) : providers, tokenDir: join(data, "token"), socketsDir: join(data, "send") });
+  startSender({ providers: upstream ? new Map([...providers].map(([id, s]) => [id, { ...s, upstream }])) : providers, tokenDir: join(data, "token"), factsDir: join(data, "facts"), socketsDir: join(data, "send") });
 }
 process.on("SIGTERM", () => process.exit(0));

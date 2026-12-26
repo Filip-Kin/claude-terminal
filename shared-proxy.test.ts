@@ -2,7 +2,7 @@
 // guest side, and the host's containers. In child processes with their own HOME, against a fake upstream
 // that echoes the token and the owner's account everywhere it can. No docker is needed.
 import { test, expect } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, rmdirSync, statSync, writeFileSync } from "fs";
 import { connect, createServer, type Server, type Socket } from "net";
 import http from "node:http";
 import { dirname, join } from "path";
@@ -101,7 +101,7 @@ async function startProxy(home: string, upstream: string, more: Limits = {}) {
   const { startSharedProxy } = await import("./shared-proxy"), { startSender } = await import("./shared-proxy-send");
   for (const u of ["alice", "bob"]) for (const sub of ["guests", "send", "usage"]) mkdirSync(join(dir, sub, u), { recursive: true });
   const providers = new Map<string, ProxySide>([["gemini", { ...side, upstream }]]);
-  const sender = startSender({ providers, tokenDir: join(dir, "token", "d"), socketsDir: join(dir, "send") });
+  const sender = startSender({ providers, tokenDir: join(dir, "token", "d"), factsDir: join(dir, "facts", "d"), socketsDir: join(dir, "send") });
   const filter = (user: string, limits: Limits = more) => startSharedProxy({ user, providers, socket: join(dir, "guests", user, "api.sock"), sendSocket: join(dir, "send", user, "send.sock"), controlDir: join(dir, "control"), factsDir: join(dir, "facts", "d"), guestPoints: 5, fiveHourStop: 50, ...limits });
   const filters = { alice: filter("alice"), bob: filter("bob") };
   return { dir, spec, filter, filters, stop: () => { sender.stop(); filters.alice.stop(); filters.bob.stop(); } };
@@ -234,6 +234,12 @@ if (!process.env.CT_PROXY_CHILD) {
     expect(res.status).toBe(200);
     expect(res.text).toContain("Bearer [hidden]");
     expect(res.text + JSON.stringify(res.headers)).not.toContain(TOKEN);
+    // nor what the filter would have refused
+    const before = up.seen.length, bad = { fileData: { fileUri: "gs://b/o" } };
+    for (const body of [gen({}, { contents: [{ role: "user", parts: [bad] }] }), gen({ enabledCreditTypes: ["GOOGLE_ONE_AI"] }), gen({ model: "claude-x" }), `[${"{},".repeat(400_000)}{}]`]) {
+      expect((await send(sendSock("alice"), STREAM, { "content-type": "application/json" }, typeof body === "string" ? body : JSON.stringify(body))).status).toBeGreaterThanOrEqual(400);
+    }
+    expect(up.seen.length).toBe(before);
   });
 
   test("an answer keeps only its listed fields; errors keep one line", async () => {
@@ -310,7 +316,16 @@ if (!process.env.CT_PROXY_CHILD) {
     Object.assign(up.state, { slow: false, usage: true });
     const now = await points("alice");
     expect([now.done.length, now.open.length]).toEqual([had + 2, 0]);
-    expect(now.done.at(-1)!.points).toBeGreaterThan(0);
+    // each is booked at no less than was set aside for it, whatever count had come
+    for (const d of now.done.slice(-2)) expect(d.points).toBeGreaterThan(1);
+    up.state.tokens = { promptTokenCount: 10 }; // a first count with no output in it, and the guest is gone
+    await send(sock("alice"), STREAM, { "content-type": "application/json" }, body, "POST", true);
+    await Bun.sleep(300);
+    up.state.tokens = usageMetadata;
+    expect((await points("alice")).done.at(-1)!.points).toBeGreaterThan(1);
+    writeFileSync((await import("./shared-proxy")).ledgerFile("alice", "gemini"), JSON.stringify({ done: [], open: [] }));
+    px.filters.alice.stop();
+    px.filters.alice = px.filter("alice");
   });
 
   test("the ration: no fresh state, no call; the weekly line and the 5-hour line hold, also while the owner bypasses", async () => {
@@ -395,6 +410,7 @@ if (!process.env.CT_PROXY_CHILD) {
     const of = (part: unknown) => (admit({ method: "POST", path: "/v1internal:generateContent", query: "", body: new TextEncoder().encode(JSON.stringify(gen({}, { contents: [{ role: "user", parts: [part] }] }))) }, { project: "p" }) as { input: number }).input;
     expect(of({ inlineData: { mimeType: "image/png", data: "A".repeat(1_400_000) } })).toBeLessThan(6000);
     expect(of({ text: "A".repeat(1_400_000) })).toBeGreaterThan(350_000);
+    expect(of({ inlineData: { mimeType: "text/plain", data: "A".repeat(1_400_000) } })).toBeGreaterThan(250_000);
   });
 
   test("a request that is small but huge once parsed is refused before it is parsed", async () => {
@@ -412,7 +428,10 @@ if (!process.env.CT_PROXY_CHILD) {
     writeFileSync(join(px.dir, "control", "revoked"), "# by hand\nalice\r\n");
     expect(await call(STREAM, gen())).toMatchObject({ status: 403, message: "Guest not allowed" });
     expect((await call(STREAM, gen(), "bob")).status).toBe(200);
-    writeFileSync(join(px.dir, "control", "revoked"), "");
+    rmSync(join(px.dir, "control", "revoked"));
+    mkdirSync(join(px.dir, "control", "revoked")); // there, but not readable
+    expect((await call(STREAM, gen(), "bob")).status).toBe(403);
+    rmdirSync(join(px.dir, "control", "revoked"));
     expect((await call(STREAM, gen())).status).toBe(200);
   });
 
@@ -575,7 +594,7 @@ if (!process.env.CT_PROXY_CHILD) {
       `type=bind,source=${dir}/usage/alice,target=/data/usage/alice`,
     ]);
     expect(sender.join(" ")).toContain("--network n-net");
-    expect(mounts(sender)).toEqual([`type=bind,source=${dir}/token/d,target=/data/token,readonly`, `type=bind,source=${dir}/send/d,target=/data/send`]);
+    expect(mounts(sender)).toEqual([`type=bind,source=${dir}/token/d,target=/data/token,readonly`, `type=bind,source=${dir}/facts/d,target=/data/facts,readonly`, `type=bind,source=${dir}/send/d,target=/data/send`]);
   });
 
   test("containers: one per guest, replaced on a change, removed when shut out or turned off", async () => {

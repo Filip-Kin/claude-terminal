@@ -152,6 +152,12 @@ export function usageOf(answer: unknown): ProxyUsage | null {
   return { input: Math.max(0, n(meta.promptTokenCount) - cacheRead) + n(meta.toolUsePromptTokenCount), output: n(meta.candidatesTokenCount) + n(meta.thoughtsTokenCount), cacheRead };
 }
 
+// What the model wrote in one event, in characters: text, thoughts and calls.
+export function writtenIn(event: unknown): number {
+  const parts = (event as { response?: { candidates?: { content?: { parts?: { text?: string; functionCall?: unknown }[] } }[] } } | null)?.response?.candidates?.[0]?.content?.parts;
+  return Array.isArray(parts) ? parts.reduce((n, p) => n + (typeof p?.text === "string" ? p.text.length : 0) + (p?.functionCall ? JSON.stringify(p.functionCall).length : 0), 0) : 0;
+}
+
 // Estimated points of the weekly limit. Google publishes no rate, so this is two measured Carbon tasks
 // (2026-12-25: 13 and 15.2 points) over their list price of $4 in, $20 out, $0.20 cached per million:
 // $0.31 and $0.43 a point. Every model is counted at Carbon's rate and the lower of the two prices.
@@ -190,11 +196,12 @@ export function admit(req: ProxyRequest, facts: Record<string, string>): ProxyAd
 // image or a page, not at its size in base64.
 function tokensOf(request: Record<string, unknown>, length: number): number {
   let files = 0, data = 0;
-  for (const c of (request.contents ?? []) as { parts?: { inlineData?: { data?: string } }[] }[]) for (const p of c.parts ?? []) {
+  for (const c of (request.contents ?? []) as { parts?: { inlineData?: { mimeType?: string; data?: string } }[] }[]) for (const p of c.parts ?? []) {
     const n = p.inlineData?.data?.length ?? 0;
-    if (n) { files += 1_500 + n / 400; data += n; }
+    // anything but a picture, sound, film or PDF is read as text
+    if (n) { files += /^(image|audio|video)\/|^application\/pdf$/i.test(p.inlineData?.mimeType ?? "") ? 1_500 + n / 400 : (n * 3) / 16; data += n; }
   }
   return Math.ceil((length - data) / 4 + files);
 }
 
-export default { upstream: UPSTREAM, paths: PATHS, small: PATHS.filter((p) => !/[gG]enerateContent/.test(p)), headers: HEADERS, admit, clean: cleanAnswer, event: cleanEvent, usage: usageOf, points: pointsOf, fiveHour: true } satisfies ProxySide;
+export default { upstream: UPSTREAM, paths: PATHS, small: PATHS.filter((p) => !/[gG]enerateContent/.test(p)), headers: HEADERS, admit, clean: cleanAnswer, event: cleanEvent, usage: usageOf, written: writtenIn, points: pointsOf, fiveHour: true } satisfies ProxySide;

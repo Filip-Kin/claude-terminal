@@ -150,6 +150,7 @@ export type ProxySide = {
   clean: (path: string, status: number, answer: string, facts: ProxyFacts) => string; // allow-list of an answer, errors included
   event: (path: string, event: unknown, facts: ProxyFacts) => unknown; // the same for one event of a stream; undefined drops it
   usage: (answer: unknown) => ProxyUsage | null; // of one event or one whole answer; the last one of a stream counts
+  written?: (event: unknown) => number; // characters the model wrote in one event: a floor for the count while it runs
   points: (model: string, usage: ProxyUsage) => number; // estimated points (percent) of the plan's weekly limit
   fiveHour?: boolean; // the plan has a 5-hour limit: guests stop before it is used up
   limitGroup?: (model: string) => string;

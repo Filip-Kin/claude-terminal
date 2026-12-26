@@ -126,7 +126,7 @@ const common = (s: RunSpec, name: string, uid: number, memory: string, more: str
   return ["run", "-d", "--label", `ct.spec=${spec}`, ...args, s.image];
 };
 // The only container with the token, and the only one with a network. No guest is on that network.
-export const senderArgs = (s: RunSpec): string[] => common(s, s.name, SENDER_UID, "768m", ["--network", `${s.name}-net`, ...bind(join(s.dir, "token", "d"), "/data/token"), ...bind(join(s.dir, "send", "d"), "/data/send", true)]);
+export const senderArgs = (s: RunSpec): string[] => common(s, s.name, SENDER_UID, "1g", ["--network", `${s.name}-net`, ...bind(join(s.dir, "token", "d"), "/data/token"), ...bind(join(s.dir, "facts", "d"), "/data/facts"), ...bind(join(s.dir, "send", "d"), "/data/send", true)]);
 export const filterArgs = (s: RunSpec, user: string): string[] => common(s, `${s.name}-${user}`, FILTER_UID, "512m", [
   "--network", "none",
   ...bind(join(s.dir, "guests", user), "/data/guest", true), ...bind(join(s.dir, "send", "d", user), "/data/send"),

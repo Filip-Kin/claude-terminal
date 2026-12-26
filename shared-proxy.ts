@@ -16,7 +16,7 @@ import { RATION_DIR, hhmmDetroit, rationLine } from "./ration.ts";
 
 export const USER_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 export const MAX_BODY = 16 << 20;
-const SMALL_BODY = 64 << 10, MAX_VALUES = 300_000;
+export const SMALL_BODY = 64 << 10, MAX_VALUES = 300_000;
 const DAY_MS = 86_400_000;
 const STREAM_IDLE_MS = 5 * 60_000, BODY_MS = 60_000;
 const RESERVED_OUTPUT = 16_000; // tokens a call is booked for before its answer says what it wrote
@@ -46,8 +46,14 @@ const read = (file: string): string | null => {
     return null;
   }
 };
-export const revokedIn = (controlDir: string): string[] => (read(join(controlDir, "revoked")) ?? "").split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
-function factsOf(dir: string, provider: string): Record<string, string> | null {
+// Throws when the file is there and cannot be read: then nobody gets in.
+export function revokedIn(controlDir: string): string[] {
+  const file = join(controlDir, "revoked");
+  let text = "";
+  try { text = readFileSync(file, "utf8"); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+  return text.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+}
+export function factsOf(dir: string, provider: string): Record<string, string> | null {
   const text = read(join(dir, `${provider}.json`));
   if (!text) return null;
   try { return JSON.parse(text) as Record<string, string>; }
@@ -234,31 +240,35 @@ export function startSharedProxy(o: ProxyOptions): SharedProxyServer {
       return { res: new Response(side.clean(path, res.status, text, facts), { status: res.status, headers: { ...out, "content-type": "application/json" } }) };
     }
 
-    // The answer is read here, not by the guest's pace: a guest that hangs up is still counted. After a
-    // hang-up the model is stopped as soon as the answer has said what it cost.
+    // The answer is read here, not by the guest's pace. A guest that hangs up stops the model and is
+    // counted all the same.
     let gone = false;
     let sink: ReadableStreamDefaultController<Uint8Array> | undefined;
     const client = new ReadableStream<Uint8Array>({ start(c) { sink = c; }, cancel() { gone = true; } }, new ByteLengthQueuingStrategy({ highWaterMark: 1 << 20 }));
     req.signal.addEventListener("abort", () => { gone = true; });
     const reader = res.body.getReader(), events = new EventReader(), enc = new TextEncoder();
     void (async () => {
-      let usage: ProxyUsage | null = null;
+      let usage: ProxyUsage | null = null, written = 0, ended = false;
+      // Only an answer that came to its end has a final count. Of any other: the most of what was booked,
+      // counted and written, so a hang-up just before the end hides nothing the guest has read.
+      const sofar = (least: ProxyUsage): ProxyUsage => ({ input: Math.max(usage ? usage.input : least.input, 0), output: Math.max(usage?.output ?? 0, Math.ceil(written / 4), least.output), cacheRead: usage?.cacheRead ?? 0 });
       let idle: ReturnType<typeof setTimeout> | undefined;
       const wait = () => { clearTimeout(idle); idle = setTimeout(() => upstream.abort(new Error("no data for 5 minutes")), STREAM_IDLE_MS); };
       try {
         for (;;) {
-          if (gone && usage) { upstream.abort(); break; }
+          if (gone) { upstream.abort(); break; }
           wait();
           const { done, value } = await reader.read();
           for (const e of events.push(done ? undefined : value)) {
             usage = side.usage(e.data) ?? usage;
-            if (model && entry && usage) ledgers.get(id)!.raise(entry, side.points(model, usage), usage);
+            written += side.written?.(e.data) ?? 0;
+            if (model && entry) { const now = sofar({ input: estimate.input, output: 0, cacheRead: 0 }); ledgers.get(id)!.raise(entry, side.points(model, now), now); }
             const kept = gone ? undefined : side.event(path, e.data, facts);
             if (kept === undefined) continue;
             try { sink!.enqueue(enc.encode(`${e.name ? `event: ${e.name}\n` : ""}data: ${JSON.stringify(kept)}\n\n`)); } catch { gone = true; }
             if ((sink!.desiredSize ?? 0) < -MAX_EVENT) { gone = true; sink!.error(new Error("not read")); }
           }
-          if (done) break;
+          if (done) { ended = true; break; }
           // an answer that runs far past the limit is stopped, not only the next one
           if (model && ledgers.get(id)!.used() >= o.guestPoints * OVER) {
             log(`${id} stopped at the guest limit`);
@@ -274,7 +284,7 @@ export function startSharedProxy(o: ProxyOptions): SharedProxyServer {
         if (!gone) sink!.error(e);
       } finally {
         clearTimeout(idle);
-        book(usage);
+        book(ended && usage ? usage : sofar(estimate));
         release();
       }
     })();
@@ -286,7 +296,8 @@ export function startSharedProxy(o: ProxyOptions): SharedProxyServer {
     if (req.method === "GET" && url.pathname === "/healthz") return new Response("ok");
     // the connection ends with a refusal, so a body that was not read is not read later either
     const turnAway = (status: number, message: string) => { log(`refused: ${message}`); return refuse(status, message, { connection: "close" }); };
-    if (revokedIn(o.controlDir).includes(user)) return turnAway(403, "Guest not allowed");
+    try { if (revokedIn(o.controlDir).includes(user)) return turnAway(403, "Guest not allowed"); }
+    catch (e) { console.error("[shared-proxy] revoked:", (e as Error).message); return turnAway(403, "Guest list not readable"); }
     const now = Date.now();
     recent = recent.filter((t) => now - t < 60_000);
     if (recent.length >= perMinute) return turnAway(429, "Too many requests");
