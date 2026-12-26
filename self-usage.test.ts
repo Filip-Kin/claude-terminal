@@ -205,7 +205,7 @@ if (!process.env.CT_SELF_CHILD) {
     for (let i = 0; i < 100 && !seen.join("").includes("got: Trigger"); i++) { await self.checkTriggers(Date.now(), true); await Bun.sleep(100); }
     expect(seen.join("")).toContain("got: Trigger"); expect(seen.join("")).not.toContain("WRONG CONVERSATION");
     expect(c.midTurn).toBe(true);
-    await idle(c); await until(() => saved() === 0);
+    await until(() => !c.midTurn, 45_000); await until(() => saved() === 0); // each step of the slow turn starts a hook process
     const said = text(await self.myUsage(c));
     expect(said).toContain("Gemini (plan Shared)"); expect(said).toMatch(/week: 25% used by all chats, this chat /); expect(said).toMatch(/5 hours: 50% used by all chats, this chat /);
     expect(c.liveUsage).toEqual([]);
