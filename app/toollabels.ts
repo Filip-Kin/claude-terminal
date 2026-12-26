@@ -21,7 +21,8 @@ const LABELS: Record<string, string> = {
   // chats
   "chats:list_chats": "Chat list",
   "chats:spawn_chat": "New chat",
-  "chats:ask_chat": "Chat question",
+  "chats:message_chat": "Chat message",
+  "chats:ask_chat": "Chat question", // chats up to 2026-12-25
   // google
   "google:google_accounts": "Google · Accounts",
   "google:calendar_list_calendars": "Calendar · Calendars",

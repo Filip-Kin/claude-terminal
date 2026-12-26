@@ -38,7 +38,7 @@ export function dropLimits(plan: string): void {
 }
 // #endregion
 
-type State = { computedAt: string; groups: Record<string, LimitWindow> };
+type State = { computedAt: string; groups: Record<string, LimitWindow>; fiveHour?: Record<string, LimitWindow> }; // groups: the weekly window
 
 // #region sample history
 let sampleDb: string | undefined; // the server's usage database; unset: no history is kept
@@ -66,12 +66,13 @@ export async function sampleProviderRation(now = Date.now()): Promise<void> {
     // one model stands for each group
     const groups = new Map<string, string>([[groupOf(p, ""), ""]]);
     for (const m of known) if (m.provider === p.spec.id && !groups.has(groupOf(p, m.id))) groups.set(groupOf(p, m.id), m.id);
-    const state: State = { computedAt: new Date(now).toISOString(), groups: {} };
+    const state: State = { computedAt: new Date(now).toISOString(), groups: {}, fiveHour: {} };
     const history: LimitSample[] = [];
     for (const [group, model] of groups) {
       const e = cachedLimits(p, "shared", null, model);
       await e.running;
       if (e.value?.sevenDay) state.groups[group] = e.value.sevenDay;
+      if (e.value?.fiveHour) state.fiveHour![group] = e.value.fiveHour;
       for (const [limit_window, w] of [["weekly", e.value?.sevenDay], ["5h", e.value?.fiveHour]] as const) {
         if (w) history.push({ ts_utc: state.computedAt, provider: p.spec.id, plan: "shared", limit_group: group, limit_window, utilization: w.utilization, resets_at: w.resetsAt });
       }
@@ -92,6 +93,17 @@ function readState(provider: string, now: number): State | null {
     const state = JSON.parse(readFileSync(fileOf(provider), "utf8")) as State;
     return now - Date.parse(state.computedAt) <= STALE_MS ? state : null;
   } catch (e) { console.error(`[ration] ${fileOf(provider)}:`, (e as Error).message); return null; }
+}
+// A plan's limit windows with the time they were read. The shared plan falls back to the state file: the
+// only source in a guest, where the login is not.
+export async function planLimits(p: LoadedProvider, plan: string, home: string | null, model: string, now = Date.now()): Promise<{ limits: ProviderLimits; at: number } | null> {
+  if (plan !== "shared" || p.spec.plans?.signedIn(null)) {
+    const e = cachedLimits(p, plan, home, model);
+    if (e.value === undefined && e.running) await Promise.race([e.running, Bun.sleep(15_000)]);
+    if (e.value) return { limits: e.value, at: e.at };
+  }
+  const s = plan === "shared" ? readState(p.spec.id, now) : null, group = groupOf(p, model);
+  return s ? { limits: { sevenDay: s.groups[group] ?? null, fiveHour: s.fiveHour?.[group] ?? null }, at: Date.parse(s.computedAt) } : null;
 }
 // The track of one group's weekly window, or null when it has none to ration.
 function trackOf(state: State, group: string, now: number) {

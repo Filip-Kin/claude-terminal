@@ -88,6 +88,10 @@ export const TOOL_TIMEOUT_S = 86_400; // a question card waits for the person
 // of its own with those servers in that file; login, settings and conversations are linked in.
 // agy asks on its own only for some tools: a file write runs unprompted. The hooks (hook-bridge.ts) make
 // every tool, subagents' included, ask the app first.
+// Another hook runs before every model call: a message the app left for this conversation (inbox-<id>.json,
+// chat.ts inject) goes in front of it. The id is checked, so a subagent does not take its parent's.
+const INBOX_HOOK = `id=$(sed -n 's/.*"conversationId": *"\\([A-Za-z0-9-]*\\)".*/\\1/p' | head -n 1); f="inbox-$id.json"; if [ -n "$id" ] && mv "$f" "$f.sent" 2>/dev/null; then cat "$f.sent"; else echo '{}'; fi`;
+const INBOX = { "app-inbox": { PreInvocation: [{ type: "command", command: INBOX_HOOK, timeout: 10 }] } };
 
 export const skillsDir = (geminiDir: string): string => join(geminiDir, "config", "skills"); // where agy finds a person's skills
 export function chatDir(home: string | null, id: string, servers: HttpServer[], d: AuthDeps, skills: ProviderSkill[] = [], hookUrl: string | null = null): string {
@@ -118,7 +122,7 @@ export function chatDir(home: string | null, id: string, servers: HttpServer[], 
   let mine: Record<string, unknown> = {};
   try { mine = obj(obj(JSON.parse(readFileSync(join(shared, "config", "mcp_config.json"), "utf8"))).mcpServers); } catch { /* none set up */ }
   const app = Object.fromEntries(servers.map((s) => [s.name, { serverUrl: s.url, headers: s.headers, timeoutSeconds: TOOL_TIMEOUT_S }]));
-  writeFileSync(join(dir, "config", "hooks.json"), JSON.stringify(hooksJson(hookUrl)), { mode: 0o600 });
+  writeFileSync(join(dir, "config", "hooks.json"), JSON.stringify({ ...INBOX, ...hooksJson(hookUrl) }), { mode: 0o600 });
   writeFileSync(join(dir, "config", "mcp_config.json"), JSON.stringify({ mcpServers: { ...mine, ...app } }), { mode: 0o600 });
   return dir;
 }

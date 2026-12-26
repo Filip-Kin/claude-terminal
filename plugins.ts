@@ -125,7 +125,11 @@ export type StartupCommands = { hash: string; commands: string[] };
 // agent: the subagent that makes the call, absent for the chat's own model.
 export type GateAgent = { id: string; type: string; transcript?: string };
 export type GateCall = { id: string; name: string; input: Record<string, unknown>; kind: string; readRoots?: string[]; agent?: GateAgent };
-export type ProviderQuery = AsyncIterable<unknown> & { close: () => void; interrupt?: () => Promise<void>; setModel?: (model: string) => Promise<void> };
+// inject: puts a message in front of the running turn's next model call. Resolves true once the model has
+// it, false when the turn ended first. Absent: a message for a busy chat waits for the turn to end.
+// While a turn runs a provider may push { type: "system", subtype: "turn_usage", rows: { model, usage }[] },
+// the turn's tokens so far that are in no transcript yet; the turn's result ends their count.
+export type ProviderQuery = AsyncIterable<unknown> & { close: () => void; interrupt?: () => Promise<void>; setModel?: (model: string) => Promise<void>; inject?: (text: string) => Promise<boolean> };
 // icon: the maker's mark as inline SVG (one colour; the page paints it in the text colour). A model
 // without one takes its provider's.
 // efforts: the reasoning levels of one row, lowest first, each with the id that runs the model at
@@ -139,6 +143,9 @@ export type ProviderModel = { id: string; label: string; icon?: string; descript
 // login on this box.
 export type LimitWindow = { utilization: number | null; resetsAt: string | null }; // utilization in percent, resetsAt ISO
 export type ProviderLimits = { fiveHour?: LimitWindow | null; sevenDay?: LimitWindow | null }; // omit a window the provider lacks
+export type QuotaTokens = { input: number; output: number; cacheRead: number; cacheWrite: number };
+// margin: the true value lies between points / margin and points * margin.
+export type QuotaShare = { week: number | null; fiveHour: number | null; margin: number };
 // Two sign-in shapes. Both show the link `start` returns, with its `userCode` when there is one to
 // type there. Then either the person pastes a code back (`finish`), or nothing comes back and the
 // core polls `status` until it stops saying pending, or gives up (device-code flows).
@@ -162,6 +169,9 @@ export type ProviderPlans = {
   limitGroup?: (model: string) => string;
   env?: (home: string | null) => Record<string, string>; // added to a chat's env on that plan
   limits?: (home: string | null, model?: string) => Promise<ProviderLimits | null>; // model: limits differ by model group
+  // The points of the plan's limits these tokens took, for a chat's own share (self-usage.ts). null: not
+  // measured for this plan or model. Absent: never measured. The chat then sees its tokens only.
+  share?: (plan: string, model: string, tokens: QuotaTokens) => QuotaShare | null;
 };
 export type ProviderSpec = {
   id: string; // short name, e.g. "codex"; "claude" is taken. Must equal the plug-in's id: one provider per plug-in.
@@ -639,7 +649,7 @@ export async function runPluginCollectors(cfg: PluginConfig, repoDir: string, st
 // What the app asks of a provider's tool call: plug-in hooks first, then a card for anything that can
 // change something, or reads outside the chat's folder or a sensitive file in it. Claude chats get the same hooks from the SDK itself.
 const NO_APPROVAL_KINDS = new Set(["read", "search", "fetch", "think"]);
-const OWN_TOOLS = new Set(["mcp__app-ui__ask_user", "mcp__app-ui__show_widget", "mcp__chats__list_chats"]);
+const OWN_TOOLS = new Set(["mcp__app-ui__ask_user", "mcp__app-ui__show_widget", "mcp__chats__list_chats", "mcp__chats__my_usage", "mcp__chats__set_trigger", "mcp__chats__cancel_trigger"]);
 // Symlinks followed, for a file that does not exist too.
 function realOf(path: string): string {
   try { return realpathSync(path); } catch { return dirname(path) === path ? path : join(realOf(dirname(path)), basename(path)); }

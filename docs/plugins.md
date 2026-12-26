@@ -146,7 +146,7 @@ id to the transcript; `owns` accepts both forms. A change of level applies from 
 `setModel` must switch a live session or the query must restart it.
 
 `query` returns an async iterable of Agent SDK messages plus `close()` (and optional `interrupt()`,
-`setModel()`):
+`setModel()`, `inject(text)`: a message in front of the running turn's next model call, true once the model has it; without it a trigger waits for the turn to end):
 
 - `system` / `init` with `session_id` first
 - text as `stream_event` deltas (`message_start`, `content_block_start`, `content_block_delta`,
@@ -326,6 +326,7 @@ on this box.
 | `problem()` | one short line when the shared login cannot be used; else null. Log the reason |
 | `limitGroup(model)` | for a provider with several limits: the group a model draws on |
 | `limits(home, model)` | `{fiveHour?, sevenDay?}`, each `{utilization (percent), resetsAt (ISO or null)}`; omit a window the provider lacks |
+| `share(plan, model, tokens)` | the points of the plan's limits those tokens took, `{week, fiveHour, margin}` (the true value lies between `/ margin` and `* margin`), or null when not measured; a chat's own share (docs/chats.md). Absent: chats see tokens and totals |
 
 The shared plan of a provider whose `limits` report `sevenDay` is rationed like Claude's weekly track
 (`provider-ration.ts`): 0% at the window start to 100% at reset minus 12 h in 6 h blocks, plus the

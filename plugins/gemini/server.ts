@@ -7,6 +7,7 @@ import { AcpClient, arr, obj, str } from "./acp";
 import { geminiDirOf, planEnv, prepare, signedIn, signinFlow, usage, type AuthDeps } from "./auth";
 import { GEMINI_ICON } from "./icons";
 import { modelRows, OFFERED } from "./models";
+import { geminiShare } from "./share";
 import { quietDir, startupCommands } from "./startup";
 import { INIT, acpArgs, appId, childEnv, geminiQuery, sessionMapFile, type ChatDeps } from "./chat";
 
@@ -91,6 +92,7 @@ export default async function (ctx: PluginCtx) {
       env: () => planEnv(),
       sharedInGuests: false, // the box's Google login never goes into a guest's container
       limits: (home) => usage(home, auth),
+      share: geminiShare,
     },
     models,
     offlineModels: () => modelRows(OFFERED),
