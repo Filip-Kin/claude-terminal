@@ -17,6 +17,9 @@
 
 import { inGuest } from "./plan.ts";
 import { guestLink } from "./shared-proxy-guest.ts";
+// named here so a guest's copy of the server (built from server.ts's imports) holds what a plug-in's
+// proxy half imports
+export type { Schema } from "./shared-proxy-schema.ts";
 import type { MemoryAccess } from "./provider-instructions.ts";
 import { basename, dirname, join, resolve } from "path";
 import { existsSync, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync, renameSync, rmSync, realpathSync } from "fs";

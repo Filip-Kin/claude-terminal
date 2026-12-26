@@ -5,7 +5,7 @@ import { test, expect } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "fs";
 import { connect, createServer, type Server, type Socket } from "net";
 import https from "node:https";
-import { join } from "path";
+import { dirname, join } from "path";
 import type { ProxySide } from "./plugins";
 import { tmpTracker } from "./tmpdirs";
 
@@ -493,6 +493,28 @@ if (!process.env.CT_PROXY_CHILD) {
     expect(ok).toBe(true);
     up.stop();
   }, 30_000);
+
+  // a guest's copy is server.ts's import graph plus plugins/ (guest-claude ct-modules.py)
+  test("a guest's copy holds every core module a plug-in imports", () => {
+    const graph = new Set<string>();
+    const imports = (file: string) => [...readFileSync(file, "utf8").matchAll(/(?:from|import)\s*\(?\s*["'](\.[^"']+)["']/g)].map((m) => join(dirname(file), m[1]));
+    const resolve = (p: string) => ["", ".ts", ".tsx", ".js", "/index.ts"].map((e) => p + e).find((f) => existsSync(f) && statSync(f).isFile());
+    const walk = [join(import.meta.dir, "server.ts")];
+    while (walk.length) {
+      const f = walk.pop()!;
+      if (graph.has(f)) continue;
+      graph.add(f);
+      for (const i of imports(f)) { const r = resolve(i); if (r) walk.push(r); }
+    }
+    const plugins = join(import.meta.dir, "plugins");
+    for (const file of new Bun.Glob("**/*.ts").scanSync(plugins)) {
+      if (file.endsWith(".test.ts")) continue;
+      for (const i of imports(join(plugins, file))) {
+        const r = resolve(i);
+        if (r && !r.startsWith(plugins + "/")) expect([file, r, graph.has(r)]).toEqual([file, r, true]);
+      }
+    }
+  });
 
   test("finding 2 and 4: the guests' own networks are the only sources, hubs included", async () => {
     const { syncNetworks, prepareDir } = await import("./shared-proxy-host");
