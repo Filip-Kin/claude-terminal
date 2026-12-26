@@ -74,3 +74,14 @@ sudo ./test-integration.sh    # real OpenVPN tunnel end-to-end, ~30s
 - User `.ovpn` files are sanitised (`up`/`down`/`route-up`/`script-security`/
   `plugin`/… stripped) before openvpn ever sees them.
 - Connection secrets (`.ovpn`, creds) are stored `0600` in the terminal's state dir.
+
+## Keeping the image
+
+`docker-prune.service` on the NAS deletes images older than 7 days that no container uses. The tunnel image is
+unused while no guest has a tunnel on, so it was deleted once and no tunnel could start (found 2026-12-26). A
+stopped container holds it. After each build:
+
+```sh
+docker build -t net-sidecar:latest net-sidecar
+docker rm net-sidecar-keep; docker create --name net-sidecar-keep net-sidecar:latest
+```
