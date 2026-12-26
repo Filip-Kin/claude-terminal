@@ -221,7 +221,7 @@ export function browserPrompt(): string {
     "- mcp__browser__*: a real browser that is already set up. Use it for any page that needs a browser: do not",
     "  install or start one of your own. All chats share it, each with its own tabs, and it keeps the user's",
     "  logins. The user can watch and take over in the Browser panel: when a site needs a sign-in, a captcha or a",
-    `  payment, ask the user to do that step there. Downloads arrive in ${downloads}. Close your tabs when done.`,
+    `  payment, ask the user to do that step there.${paths ? ` Downloads arrive in ${downloads}.` : ""} Close your tabs when done.`,
   ].join("\n");
 }
 // #endregion
