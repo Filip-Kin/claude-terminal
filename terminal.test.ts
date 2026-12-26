@@ -111,3 +111,18 @@ test("a viewer gets what is there and then what comes", async () => {
   expect(got).toContain("after-viewer");
   s.leave(v);
 });
+
+test("a viewer of a full screen program gets the history under it", async () => {
+  await run("seq 1 100; echo under-it");
+  const s = await T.shellOf(chat.id, chat.cwd);
+  await run("tput smcup; echo ON-TOP; sleep 20", 1);
+  let got = "";
+  const v = { send: (b: Uint8Array) => { got += new TextDecoder().decode(b); }, end: () => {} };
+  await s.join(v);
+  const [below, top] = got.split("\x1b[?1049h");
+  expect(below).toContain("\r\n2\r\n");
+  expect(below).toContain("under-it");
+  expect(top).toContain("ON-TOP");
+  s.leave(v);
+  await T.sendTool(chat, { keys: ["C-c"] });
+});

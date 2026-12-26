@@ -150,8 +150,8 @@ async function prompt(id: unknown, sid: string, text: string) {
   };
   // the setup message is long prose that holds many of the words below
   if (text.startsWith("You are setting up")) { chunk(sid, "set up"); return end(); }
-  // `<<call TOOL {json}>>`: a tool of the app's `chats` server; `<<browser TOOL {json}>>`: one of the browser, with its card. `<<slow MS>>`: a turn that takes that long.
-  const call = /<<call (\w+) (\{.*?\})>>/.exec(text), slow = /<<slow (\d+)>>/.exec(text), browser = /<<browser (\w+) (\{.*?\})>>/.exec(text);
+  // `<<call TOOL {json}>>`: a tool of the app's `chats` server; `<<browser TOOL {json}>>`, `<<terminal TOOL {json}>>`: one of the browser or the terminal, with its card. `<<slow MS>>`: a turn that takes that long.
+  const call = /<<call (\w+) (\{.*?\})>>/.exec(text), slow = /<<slow (\d+)>>/.exec(text), own = /<<(browser|terminal) (\w+) (\{.*?\})>>/.exec(text);
   const daemon = /<<daemon (\d+)>>/.exec(text); // a command that outlives the turn; agy then calls the model by itself
   if (daemon) {
     await start("call_1", "run_command", { CommandLine: "serve", toolSummary: "x", WaitMsBeforeAsync: 500 });
@@ -188,15 +188,16 @@ async function prompt(id: unknown, sid: string, text: string) {
     const r = await mcp("chats", "tools/call", { name: call[1], arguments: JSON.parse(call[2]) });
     chunk(sid, `tool said: ${(r.content as { text: string }[])[0].text}`);
     end();
-  } else if (browser) {
-    if (!mcpSession.has("browser")) await mcp("browser", "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake", version: "1" } });
-    const args = JSON.parse(browser[2]) as Json;
-    const call = { ServerName: "browser", ToolName: browser[1], Arguments: args };
+  } else if (own) {
+    const [, server, toolName, json] = own;
+    if (!mcpSession.has(server)) await mcp(server, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake", version: "1" } });
+    const args = JSON.parse(json) as Json;
+    const call = { ServerName: server, ToolName: toolName, Arguments: args };
     await start("call_1", "call_mcp_tool", call);
-    const r = await mcp("browser", "tools/call", { name: browser[1], arguments: args });
+    const r = await mcp(server, "tools/call", { name: toolName, arguments: args });
     const said = ((r.content as { text?: string }[] | undefined) ?? []).map((x) => x.text ?? "").join("\n");
     tool("call_1", "call_mcp_tool", call, "completed", said);
-    chunk(sid, `browser said: ${said}`);
+    chunk(sid, `${server} said: ${said}`);
     end();
   } else if (slow) {
     // steps of half a second, each a model call: its usage first, then what the hooks added

@@ -207,25 +207,29 @@ export class Shell {
   // #region a viewer joins: what is there now, then everything after it
   async join(v: Viewer): Promise<void> {
     const p = this.pane;
-    const flags = "#{alternate_on} #{cursor_x} #{cursor_y} #{cursor_flag} #{keypad_cursor_flag} #{mouse_standard_flag} #{mouse_button_flag} #{mouse_all_flag} #{mouse_sgr_flag}";
-    let state: string[] = [], screen: Uint8Array[] = [], normal: Uint8Array[] = [];
+    const flags = "#{alternate_on} #{cursor_x} #{cursor_y} #{cursor_flag} #{keypad_cursor_flag} #{mouse_standard_flag} #{mouse_button_flag} #{mouse_all_flag} #{mouse_sgr_flag} #{history_size}";
+    let state: string[] = [], history: Uint8Array[] = [], screen: Uint8Array[] = [], normal: Uint8Array[] = [];
     await new Promise<void>((ok, no) => {
       // One line, so that the shell writes nothing between them. The viewer is added with the last reply:
       // what comes before that is in the copy, what comes after is sent to it.
       this.replies.push((l) => { state = dec.decode(l[0]).split(" "); });
+      this.replies.push((l) => { history = l; });
       this.replies.push((l) => { screen = l; });
       this.replies.push((l, failed) => {
         normal = failed ? [] : l;
-        const [alt, x, y, cursor, keypad, m1000, m1002, m1003, sgr] = state;
+        const [alt, x, y, cursor, keypad, m1000, m1002, m1003, sgr, past] = state;
         const lines = (a: Uint8Array[]) => a.map((b) => dec.decode(b)).join("\r\n");
         const on = (f: string, mode: string) => (f === "1" ? `\x1b[?${mode}h` : "");
-        v.send(enc.encode("\x1bc" + (alt === "1" ? `${lines(normal)}\x1b[?1049h\x1b[H\x1b[2J` : "") + lines(screen) + `\x1b[0m\x1b[${Number(y) + 1};${Number(x) + 1}H`
+        // A full screen program's screen goes on the second buffer, over what was there before it.
+        const before = Number(past) ? lines(history) + "\r\n" : "";
+        v.send(enc.encode("\x1bc" + before + (alt === "1" ? `${lines(normal)}\x1b[0m\x1b[?1049h\x1b[H` : "") + lines(screen) + `\x1b[0m\x1b[${Number(y) + 1};${Number(x) + 1}H`
           + (cursor === "0" ? "\x1b[?25l" : "") + on(keypad, "1") + on(m1000, "1000") + on(m1002, "1002") + on(m1003, "1003") + on(sgr, "1006")));
         this.viewers.add(v);
         ok();
       });
       if (this.closed) return no(new Error("The shell ended"));
-      this.write(`display-message -p -t ${p} "${flags}" ; capture-pane -t ${p} -p -e ${"-S -" + REPLAY} ; capture-pane -t ${p} -p -e -a -q -S -${REPLAY}\n`);
+      const copy = `capture-pane -t ${p} -p -e`;
+      this.write(`display-message -p -t ${p} "${flags}" ; ${copy} -S -${REPLAY} -E -1 ; ${copy} ; ${copy} -a -q\n`);
     });
   }
   leave(v: Viewer): void { this.viewers.delete(v); this.usedAt = Date.now(); }

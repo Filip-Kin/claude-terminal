@@ -197,7 +197,7 @@ export function TerminalPanel({ view, mode, titleOf, onClose, onPopOut, onBack }
     return `${name.slice(0, 40)} · ${s.command === "bash" ? folder(s.cwd) : s.command}`;
   };
   const close = async () => {
-    if (!current || !window.confirm("Close this session?")) return;
+    if (!current || !window.confirm("End session?")) return;
     const s = ws.current; ws.current = null; s?.close();
     await post({ op: "close", session: current });
     setPicked(null); onClose?.();
@@ -215,7 +215,7 @@ export function TerminalPanel({ view, mode, titleOf, onClose, onPopOut, onBack }
         </select>
         <div className="ct-av-title">Terminal</div>
         <div className="ct-av-actions">
-          <button className="ct-av-btn" onClick={() => void close()} disabled={state !== "on"}>End</button>
+          <button className="ct-av-btn" onClick={() => void close()} disabled={state !== "on"}>End session</button>
           {onPopOut && <PopOutButton onClick={onPopOut} />}
           {onBack && <BackToPanelButton onClick={onBack} />}
           {onClose && <button className="ct-av-close" onClick={onClose} title="Close" aria-label="Close"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg></button>}

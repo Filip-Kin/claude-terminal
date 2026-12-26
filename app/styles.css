@@ -1025,3 +1025,4 @@ body.theme-light .sc-deal-high { background: rgba(192, 57, 43, .12); color: var(
 .term-keys button { flex: 1 0 auto; min-width: 30px; min-height: 36px; padding: 0 6px; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: var(--text); font: inherit; font-size: 12px; }
 .term-keys button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
 .term-card-command { font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.term-view .xterm .xterm-viewport, .term-view .xterm .xterm-scrollable-element { background-color: var(--panel) !important; }
