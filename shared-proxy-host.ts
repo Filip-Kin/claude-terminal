@@ -157,9 +157,10 @@ export async function syncNetworks(cfg: HostConfig, dir = sharedProxyDir(), d: D
   return ips;
 }
 
+// Any answer counts: a missing token is the login's fault, and a new container would not mend it.
 export function healthy(host: string, port: number, dir = sharedProxyDir()): Promise<boolean> {
   return new Promise((resolve) => {
-    const req = https.request({ host, port, path: "/healthz", ca: readFileSync(join(dir, "tls", "cert.pem"), "utf8"), servername: PROXY_NAME, agent: false, timeout: 5_000 }, (res) => { res.resume(); resolve(res.statusCode === 200); });
+    const req = https.request({ host, port, path: "/healthz", ca: readFileSync(join(dir, "tls", "cert.pem"), "utf8"), servername: PROXY_NAME, agent: false, timeout: 5_000 }, (res) => { res.resume(); resolve(res.statusCode === 200 || res.statusCode === 503); });
     req.on("timeout", () => req.destroy(new Error("timeout")));
     req.on("error", () => resolve(false));
     req.end();
