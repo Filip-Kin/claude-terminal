@@ -129,6 +129,11 @@ async function prompt(id: unknown, sid: string, text: string) {
     ].map((r) => JSON.stringify(r)).join("\n") + "\n");
     chunk(sid, "Version 9.9, https://example.test/releases");
     end();
+  } else if (text.includes("nametitle")) {
+    chunk(sid, "named");
+    update(sid, { sessionUpdate: "session_info_update", title: "Fake agy title" });
+    end();
+    if (text.includes("latename")) update(sid, { sessionUpdate: "session_info_update", title: "A later name" });
   } else if (text.includes("ask")) {
     const args = { question: "Colour?", options: [{ label: "Blue" }] };
     await mcp("app-ui", "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake", version: "1" } });

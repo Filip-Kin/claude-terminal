@@ -70,6 +70,9 @@ export type CollectorCtx = { db: import("bun:sqlite").Database; config: Record<s
 // assistant, user tool_result, result), so streaming, asks, widgets and status all work unchanged.
 // Its transcript goes to options.transcriptDir/<project>/<sessionId>.jsonl in Claude Code's JSONL
 // format; the chat list, replay, search and delete read it from there, and so do the usage collectors.
+// An engine that names its conversations may also send {type:"system", subtype:"title", title} during a
+// new chat's first turn: the list shows it unless the person set a title. Without one the list cuts a
+// title from the first message.
 export type ProviderQueryArgs = {
   prompt: AsyncIterable<SDKUserMessage>;
   options: {

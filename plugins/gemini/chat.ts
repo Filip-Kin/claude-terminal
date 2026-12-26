@@ -321,7 +321,13 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     return true;
   };
   const onUpdate = (u: Json, session: string) => {
-    if (!prompting || session !== gid) return;
+    if (session !== gid) return;
+    // agy's own name for the conversation. It can arrive after the reply, so it is not tied to the prompt.
+    if (str(u.sessionUpdate) === "session_info_update") {
+      if (str(u.title)) push({ type: "system", subtype: "title", title: str(u.title), session_id: sid });
+      return;
+    }
+    if (!prompting) return;
     chain = chain.then(() => apply(u)).catch((e) => deps.log("update:", e instanceof Error ? e.stack : e));
   };
   // #endregion

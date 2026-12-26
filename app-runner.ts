@@ -330,11 +330,13 @@ const VOICE_DIRECTIVE = "The user is in hands-free voice mode while driving; you
 // The phone bridge (phone/bridge.ts) sends voice: "phone": same rules, but the caller may be anywhere.
 const PHONE_DIRECTIVE = "The user is on a phone call with you; your reply will be read aloud by text-to-speech. Where the user is and what they are doing is unknown. " + VOICE_RULES;
 export function decorateVoiceTurn(text: string, voice: unknown = true): string { return `${text}\n\n<voice-mode>${voice === "phone" ? PHONE_DIRECTIVE : VOICE_DIRECTIVE}</voice-mode>`; }
-// Appended to the FIRST turn of a new chat so the sidebar gets a real title without a second query.
+// Appended to the FIRST turn of a new Claude chat so the sidebar gets a real title without a second query.
 // The model opens its reply with <title>3-6 words</title>; the runner strips that off the live stream
 // and the client strips it on replay, so the user never sees it, and convMeta reads it back off the
 // transcript for the conversation list. Wrapped in a sentinel so HIDDEN_STRIP keeps it out of the
 // user's own displayed message too.
+// A provider chat gets no such request: a model may spend its thinking on it. Its plug-in names the chat
+// (ProviderQuery, plugins.ts), and until then the list cuts a title from the first message (shortTitle).
 const TITLE_DIRECTIVE = "<title-request>Before anything else in your reply, output a 3 to 6 word title for this conversation wrapped in <title></title> tags, on its own line, then continue normally. The title is hidden from the user; it labels the chat in a list. No quotes, no trailing punctuation.</title-request>";
 // #endregion
 
@@ -621,6 +623,8 @@ let setupChatOf: (id: string) => string | undefined = () => undefined;
 export function setSetupChats(fn: typeof setupChatOf) { setupChatOf = fn; }
 let planChoiceHook: ((id: string, plan: PlanId) => void) | null = null;
 export function onPlanChoice(fn: (id: string, plan: PlanId) => void) { planChoiceHook = fn; }
+let providerTitleHook: ((id: string, title: string) => void) | null = null;
+export function onProviderTitle(fn: (id: string, title: string) => void) { providerTitleHook = fn; }
 let effortChoiceHook: ((id: string, effort: EffortLevel | undefined) => void) | null = null;
 export function onEffortChoice(fn: (id: string, effort: EffortLevel | undefined) => void) { effortChoiceHook = fn; }
 // Every session id this runner starts or forks into (the init message). The chat list shows only
@@ -769,6 +773,7 @@ export class Conversation {
   private titleScan = false;   // true during a new chat's first turn: withhold a leading <title> from the stream
   private running = false;     // the run() query loop is alive; a send while false means the subprocess died and must be re-run
   private titleBuf = "";
+  private takeTitle = false;   // a provider chat that started here: the plug-in may name it
   // Hung-query watchdog. `running` true only means the for-await loop is parked; if the SDK
   // subprocess dies WITHOUT the iterator throwing, the loop hangs forever and sends pile up with no
   // reply (the "keeps loading, never reaches waiting-for-model" failure). We arm a timer on each
@@ -1433,8 +1438,10 @@ export class Conversation {
       if (!human) this.emit({ t: "notice", kind: "info", text: fromChat ? noticeText(first) : machineNotice(first) });
       else this.emit({ t: "user", text: first, uuid, ...(cid ? { cid } : {}) });
       this.setPhase("starting");
-      this.titleScan = true; this.titleBuf = ""; // this is the conversation's first turn -> ask for a title
-      const msg = userMsg(this.carry(first) + first + "\n\n" + TITLE_DIRECTIVE + "\n\n" + this.turnContext(), human, uuid, fromChat);
+      // the conversation's first turn: a Claude chat is asked for a title, a provider's plug-in supplies one
+      if (this.provider) this.takeTitle = true; else { this.titleScan = true; this.titleBuf = ""; }
+      const ask = this.provider ? "" : TITLE_DIRECTIVE + "\n\n";
+      const msg = userMsg(this.carry(first) + first + "\n\n" + ask + this.turnContext(), human, uuid, fromChat);
       // A setup chat's built-in message is stamped as the app's, so it reopens as a notice, not as typed.
       yield !human && setupChatOf(this.id) ? { ...msg, origin: { kind: "channel" as const, server: "setup" } } : msg;
     }
@@ -1624,6 +1631,10 @@ export class Conversation {
     if (anyM.session_id && anyM.session_id !== this.id) { copyHandoff(this.id, anyM.session_id); this.id = anyM.session_id; }
     switch (m.type) {
       case "system":
+        if (anyM.subtype === "title" && this.takeTitle) {
+          const title = String(anyM.title ?? "").replace(/<\/?title>/gi, "").replace(/\s+/g, " ").trim().slice(0, 80);
+          if (title) { providerTitleHook?.(this.id, title); this.emit({ t: "title", title }); }
+        }
         if (anyM.subtype === "init") {
           this.inited = true;
           this.bgTasks.clear(); // display only: a chat with a standing watcher reads idle again after its next turn

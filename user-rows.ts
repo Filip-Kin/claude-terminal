@@ -77,6 +77,14 @@ export function classifyUserRow(txt: string, origin: Origin, isMeta: boolean, st
 // or replayed, so the user only ever sees what they actually typed.
 export const HIDDEN_STRIP = /\s*<(voice-mode|turn-context|title-request|prior-conversation)(?: [^>]*)?>[\s\S]*?<\/\1>\s*/g;
 
+// A list title cut from a chat's first message, for a provider chat that nothing else has named: its
+// first line without the machine-added parts, up to six words.
+export function shortTitle(text: string): string {
+  const typed = text.replace(HIDDEN_STRIP, "").trim().replace(/^(?:From chat "[^"]*": )+/, "");
+  const line = typed.replace(/^Attached files:(?:\s+\/\S+)+/, "").trim().split("\n")[0] || typed.split("\n")[0];
+  return line.trim().split(/\s+/).slice(0, 6).join(" ").slice(0, 60).replace(/[\s.,:;!?-]+$/, "");
+}
+
 // When Claude loads a skill, its whole body is injected as a user message that starts with
 // "Base directory for this skill: <path>/<name>". We render a small "loaded skill" card instead of
 // the full text (which otherwise looks like the user pasted the entire skill file). Returns the

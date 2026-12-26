@@ -212,4 +212,64 @@ if (!process.env.CT_CHATS_CHILD) {
       expect(await names(guest)).toEqual(["theirs:gemini:gemini-fake-flash"]);
     } finally { owner.stop(); guest.stop(); }
   }, 60_000);
+
+  // #region list titles: a Claude chat is asked for one, a provider's plug-in supplies one
+  const listed = async (id: string) => ((await (await app.appRoutes(new Request("http://x/app/api/conversations?limit=100", { headers: { "remote-user": "tester" } }), "/app/api/conversations", ctx))!.json()) as { conversations: { sessionId: string; title: string }[] }).conversations.find((c) => c.sessionId === id)?.title;
+  const prompted = () => trace().filter((t) => t.method === "session/prompt").map((t) => (t.params as { prompt: { text: string }[] }).prompt.map((b) => b.text).join(""));
+  const rowTitle = async (id: string) => (await registry()).find((r) => r.id === id)?.title;
+  // the list leaves out projects under /tmp, so these chats run in another folder (nothing is written there)
+  const openListed = async (first: string) => {
+    const c = runner.getOrCreate(null, { cwd: "/usr", model: "gemini-fake-pro" });
+    const seen = events(c);
+    void c.run(first, undefined, true);
+    await until(() => seen.some((e) => e.t === "result"));
+    return { c, seen };
+  };
+  const titleIs = async (id: string, want: string) => { for (let i = 0; (await rowTitle(id)) !== want && i < 200; i++) await Bun.sleep(25); expect(await rowTitle(id)).toBe(want); };
+
+  test("a Claude chat's first prompt carries the title request, unchanged", async () => {
+    const at = claude.prompts.length;
+    await open("opus", "Claude title check");
+    expect(claude.prompts[at].message.content.split("\n\n<turn-context>")[0]).toBe(
+      "Claude title check\n\n<title-request>Before anything else in your reply, output a 3 to 6 word title for this conversation wrapped in <title></title> tags, on its own line, then continue normally. The title is hidden from the user; it labels the chat in a list. No quotes, no trailing punctuation.</title-request>");
+  }, 30_000);
+
+  test("a provider chat's first prompt asks for no title; the list cuts one from the first line", async () => {
+    const { c } = await openListed("one two three four five six seven eight\nsecond line");
+    const sent = prompted().at(-1)!;
+    expect(sent).toStartWith("one two three");
+    expect(sent).not.toMatch(/title/i);
+    expect(await rowTitle(c.id)).toBe("one two three four five six");
+    expect(await listed(c.id)).toBe("one two three four five six");
+  }, 30_000);
+
+  test("the provider's title names the chat, and the first one stays", async () => {
+    const { c, seen } = await openListed("nametitle latename please");
+    await titleIs(c.id, "Fake agy title");
+    expect(seen).toContainEqual(expect.objectContaining({ t: "title", title: "Fake agy title" }));
+    expect(await listed(c.id)).toBe("Fake agy title");
+  }, 30_000);
+
+  test("a title set by hand stays when the provider names the chat", async () => {
+    const c = runner.getOrCreate(null, { cwd: "/usr", model: "gemini-fake-pro" });
+    const seen = events(c);
+    await app.appRoutes(new Request("http://x/app/api/title", { method: "POST", headers: { "remote-user": "tester" }, body: JSON.stringify({ id: c.id, title: "Mine" }) }), "/app/api/title", ctx);
+    void c.run("nametitle again", undefined, true);
+    await until(() => seen.some((e) => e.t === "title") && seen.some((e) => e.t === "result"));
+    expect(await rowTitle(c.id)).toBe("Mine");
+    expect(await listed(c.id)).toBe("Mine");
+  }, 30_000);
+
+  test("an old provider transcript with a title tag keeps that title and reopens without the tag", async () => {
+    const dir = join((await import("./plugins")).providerById("gemini")!.transcriptDir, "old");
+    mkdirSync(dir, { recursive: true });
+    const id = crypto.randomUUID(), file = join(dir, `${id}.jsonl`);
+    writeFileSync(file, [
+      { type: "user", uuid: "u1", cwd: HOME, entrypoint: "cli", message: { role: "user", content: "an old question" } },
+      { type: "assistant", uuid: "a1", cwd: HOME, message: { id: "m1", role: "assistant", content: [{ type: "text", text: "<title>Old Tagged Chat</title>\nThe answer." }] } },
+    ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+    expect(await listed(id)).toBe("Old Tagged Chat");
+    expect((await runner.replayTranscript(file)).flatMap((e) => (e.t === "text" ? [e.text] : []))).toEqual(["The answer."]);
+  }, 30_000);
+  // #endregion
 }

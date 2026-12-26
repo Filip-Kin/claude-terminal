@@ -13,7 +13,7 @@ import { loadMcp, upsertServer, removeServer, mcpServersForQuery } from "./app-m
 import { listMemory, readMemory, writeMemory, listSkills, readSkill, writeSkill, setSkillEnabled, type MemSkillCtx } from "./app-mem-skills";
 import { listSpawned, getSpawnedTranscript, type SpawnedCtx } from "./spawned";
 import { wrappedApi } from "./wrapped";
-import { HIDDEN_STRIP } from "./user-rows";
+import { HIDDEN_STRIP, shortTitle } from "./user-rows";
 import { createHandoff, deleteHandoff, listHandoffs, readHandoff, setHandoffDir } from "./provider-handoff";
 import { readRation, rationLine } from "./ration";
 import { bypassUntil, cachedLimits, canBypass, dropLimits, providerRationRefusal, startBypass, startProviderRation } from "./provider-ration";
@@ -24,7 +24,7 @@ applyPlanEnv(); // new Claude children inherit the active plan's token
 setInterval(() => { void refreshLoginPlans().then(() => applyPlanEnv()).catch(() => {}); }, 5 * 60_000);
 import { cursorOf, eventsAfter } from "./chat-cursor";
 import { setupMessage, setupNeeded, setupStore } from "./provider-setup";
-import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, hookBlockedPrompt, onAppSession, openChats, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier, type Conversation } from "./app-runner";
+import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, hookBlockedPrompt, onAppSession, onProviderTitle, openChats, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier, type Conversation } from "./app-runner";
 import { setChatsHost, type ChatModel, type ChatRow, type SpawnRequest } from "./chats";
 import { sessionHolders, heldMessage } from "./session-lock";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
@@ -228,6 +228,14 @@ function ensureModelChoices(ctx: AppCtx) {
   let startup: Record<string, string> = {};
   try { const o = JSON.parse(readFileSync(startupFile, "utf8")); if (o && typeof o === "object") startup = o; } catch { /* none yet */ }
   setStartupStore({ allowed: (id) => startup[id], allow: (id, hash) => { startup[id] = hash; void Bun.write(startupFile, JSON.stringify(startup)).catch((e) => console.error("[approval] folder hooks not saved:", e)); } });
+  onProviderTitle((id, title) => {
+    void loadAutoTitles(ctx.autoTitlesFile).then(async (m) => {
+      if (m[id]) return; // the first name stays
+      m[id] = title;
+      await saveAutoTitles(ctx.autoTitlesFile);
+      notifyListChanged();
+    }).catch((e) => console.error("[title] provider title not saved:", e));
+  });
   onModelChoice((id, model) => {
     void loadModelChoices(file).then((m) => {
       if (m[id] === model) return;
@@ -309,6 +317,7 @@ const planHomes = (id: string): (string | null)[] => {
 async function chatTitle(ctx: AppCtx, c: Conversation): Promise<string> {
   const found = findTranscript(ctx, c.id);
   const meta: ConvMeta = found ? await convMeta(found.path) : { title: null, cwd: null };
+  if (c.providerId() !== "claude" && !meta.first) meta.first = c.firstText ?? c.brief; // its transcript has no user row yet
   const title = pickTitle(c.id, meta, await loadTitles(ctx.titlesFile), await loadAutoTitles(ctx.autoTitlesFile)) ?? c.firstText ?? c.brief ?? c.spawnName ?? "Chat";
   return title.replace(HIDDEN_TAG, "").replace(/\s+/g, " ").replace(/^(?:From chat "[^"]*": )+/, "").trim().slice(0, 120);
 }
@@ -412,8 +421,13 @@ async function saveAutoTitles(file: string) { if (autoTitleMap) await Bun.write(
 
 // Effective sidebar title: a user rename wins, then the cached AI title, then the CLI summary, then
 // the stripped first line. Never null for a conversation that has any user text.
-function pickTitle(id: string, meta: { title: string | null; first?: string | null; aiTitle?: string | null }, titles: Record<string, string>, autos: Record<string, string>): string | null {
-  return titles[id] || meta.aiTitle || autos[id] || meta.title || meta.first || null;
+// A provider chat: the plug-in's title (kept in the same cache) goes before a <title> found in a reply,
+// which is only old transcripts' own or one quoted in an answer; the last resort is a few first words.
+function pickTitle(id: string, meta: ConvMeta, titles: Record<string, string>, autos: Record<string, string>): string | null {
+  if (titles[id]) return titles[id];
+  if (chatProvider(id) === "claude") return meta.aiTitle || autos[id] || meta.title || meta.first || null;
+  const first = meta.short || meta.first;
+  return autos[id] || meta.aiTitle || meta.title || (first ? shortTitle(first) : null);
 }
 // #endregion (title generation now rides the first turn inline; see app-runner TITLE_DIRECTIVE)
 
@@ -523,12 +537,12 @@ async function listConversations(ctx: AppCtx): Promise<{ path: string; sessionId
 // for up to 40 files on every refresh and the conversation route on every delta fetch, and each
 // call read and JSON-parsed the whole file (see the replay cache note in app-runner.ts for what
 // that churn did to the process). One small object per file, so no bound is needed.
-type ConvMeta = { title: string | null; cwd: string | null; first?: string | null; aiTitle?: string | null; entry?: string | null };
+type ConvMeta = { title: string | null; cwd: string | null; first?: string | null; aiTitle?: string | null; entry?: string | null; short?: string | null }; // short: shortTitle of the first message, its lines still apart
 // Every field but `title` is set once, by the first line that has it, so what was read stays true and only appended lines are looked at
 // (transcript-lines.ts). A line is parsed only while a field it can set is open.
 interface MetaState { st: ReadState; size: number; mtimeMs: number; meta: Required<ConvMeta>; busy: Promise<unknown> }
 const metaCache = new Map<string, MetaState>();
-const noMeta = (): Required<ConvMeta> => ({ title: null, cwd: null, first: null, aiTitle: null, entry: null });
+const noMeta = (): Required<ConvMeta> => ({ title: null, cwd: null, first: null, aiTitle: null, entry: null, short: null });
 export async function convMeta(path: string): Promise<ConvMeta> {
   let k = metaCache.get(path);
   if (!k) metaCache.set(path, k = { st: newState(), size: -1, mtimeMs: -1, meta: noMeta(), busy: Promise.resolve() });
@@ -558,10 +572,10 @@ export function metaLine(m: Required<ConvMeta>, line: string): void {
     const c = o.message.content;
     let txt = typeof c === "string" ? c : Array.isArray(c) ? c.map((b: any) => (b?.type === "text" ? b.text : "")).join("") : "";
     txt = txt.replace(HIDDEN_TAG, "").trim(); // drop the appended <turn-context>/<voice-mode> block
-    if (txt && !txt.startsWith("<")) m.first = txt.replace(/\s+/g, " ").slice(0, 400);
+    if (txt && !txt.startsWith("<")) { m.first = txt.replace(/\s+/g, " ").slice(0, 400); m.short = shortTitle(txt); }
   }
   // A first message a hook blocked has no user row: its text is in the block record.
-  if (!m.first && o.type === "system") { const txt = hookBlockedPrompt(o); if (txt) m.first = txt.replace(/\s+/g, " ").slice(0, 400); }
+  if (!m.first && o.type === "system") { const txt = hookBlockedPrompt(o); if (txt) { m.first = txt.replace(/\s+/g, " ").slice(0, 400); m.short = shortTitle(txt); } }
   if (!m.aiTitle && o.type === "assistant" && o.message) {
     const c = o.message.content;
     const txt = Array.isArray(c) ? c.map((b: any) => (b?.type === "text" ? b.text : "")).join("") : (typeof c === "string" ? c : "");
@@ -1255,7 +1269,8 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
         if (present.has(c.id) || ctx.historyHide.some((h) => (c.cwd || "").startsWith(h))) continue;
         const t = findTranscript(ctx, c.id);
         if (t && pickTitle(c.id, await convMeta(t.path), titles, autoTitles)) continue; // listed from its transcript, on its own page
-        const title = c.text.replace(HIDDEN_TAG, "").replace(/\s+/g, " ").trim().slice(0, 400);
+        const title = chatProvider(c.id) === "claude" ? c.text.replace(HIDDEN_TAG, "").replace(/\s+/g, " ").trim().slice(0, 400)
+          : pickTitle(c.id, { title: null, cwd: c.cwd, first: c.text }, titles, autoTitles);
         if (title) out.push({ sessionId: c.id, title, cwd: c.cwd, mtime: c.at, project: "" });
       }
       for (const h of listHandoffs()) {
@@ -1336,7 +1351,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       if (!count) continue; // matched only in system/metadata lines
       const meta = await convMeta(r.path);
       if (ctx.historyHide.some((h) => (meta.cwd || "").startsWith(h))) continue;
-      results.push({ sessionId: r.sessionId, title: titles[r.sessionId] || meta.aiTitle || autoTitles[r.sessionId] || meta.title || meta.first || "(untitled)", cwd: meta.cwd, mtime: r.mtime, snippet, count });
+      results.push({ sessionId: r.sessionId, title: pickTitle(r.sessionId, meta, titles, autoTitles) ?? "(untitled)", cwd: meta.cwd, mtime: r.mtime, snippet, count });
       if (results.length >= 40) break;
     }
     return jsonRes({ results, q }, ctx, req);
