@@ -40,6 +40,11 @@ const isFable = (s: string) => s.toLowerCase().includes("fable");
 export function hhmmDetroit(d: Date): string {
   return new Intl.DateTimeFormat("en-GB", { timeZone: "America/Detroit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(d);
 }
+/** The clock time, with the weekday when it is not today: "15:00", "Sun 15:00". */
+export function whenDetroit(d: Date, nowMs: number): string {
+  const day = (ms: number) => new Intl.DateTimeFormat("en-GB", { timeZone: "America/Detroit", weekday: "short", day: "numeric", month: "numeric" }).format(ms);
+  return (day(d.getTime()) === day(nowMs) ? "" : `${day(d.getTime()).slice(0, 3)} `) + hhmmDetroit(d);
+}
 // #endregion
 
 // #region planned line and grid
@@ -196,7 +201,7 @@ export function computeTrack(r: Reading | null, tokensSinceTick: number, tokensP
       if (plannedPct(r.resetAt, Math.min(start + PERIOD_MS, end), planEnd, planStart) + EXTRA_POINTS > est) { next = new Date(start); break; }
     }
   }
-  return { active: true, spent, used: r2(est), allowance: r2(limit), remaining: r2(remaining), nextAt: next?.toISOString() ?? null, nextAtLabel: next ? hhmmDetroit(next) : null, util: r.util, planned: r2(planned), ahead: r2(est - planned), tokensPerPct };
+  return { active: true, spent, used: r2(est), allowance: r2(limit), remaining: r2(remaining), nextAt: next?.toISOString() ?? null, nextAtLabel: next ? whenDetroit(next, nowMs) : null, util: r.util, planned: r2(planned), ahead: r2(est - planned), tokensPerPct };
 }
 
 /** One tick: both tracks from the database. planStart moves both plan starts, weeklyPlanEnd the weekly plan end only. */

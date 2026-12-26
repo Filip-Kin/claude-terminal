@@ -20,6 +20,9 @@ import { extractShopCards, ShopGallery } from "./shopcards";
 import { isTodoTool, latestTodos, TodoChecklist } from "./todos";
 import { ConnectionsModal, useMcpNeedsAuth } from "./connections";
 import { WrappedAnnounce } from "./wrapped-announce";
+import { UpdateDialog } from "./update-dialog";
+import { unseenUpdate } from "./updates";
+import updates from "../public/updates.json";
 import { UploadStore, xhrTransport, failLine, blocksReload, type Upload, type HeldSend } from "./uploads";
 import { bgHandover } from "./bgfetch";
 import { pickRationTrack, type RationTrack, type RationTracks } from "./ration-pick";
@@ -2220,18 +2223,38 @@ function App() {
     void check();
     return () => { dead = true; if (timer) clearTimeout(timer); };
   }, []);
-  // Never ambush typing: the announcement waits until the composer (and any focused field) holds no text.
+  // #region update dialog (updates.ts): after the Wrapped announcement
+  const [update, setUpdate] = useState<ReturnType<typeof unseenUpdate>>(null);
+  const [updateShow, setUpdateShow] = useState(false);
   useEffect(() => {
-    if (!wrapPrompt || wrapShow) return;
+    const preview = Number(new URLSearchParams(location.search).get("update"));
+    if (preview) { setUpdate(unseenUpdate(updates, null, Date.now(), preview)); return; }
+    if (!unseenUpdate(updates, 0, Date.now())) return; // nothing published: nothing to ask
+    fetch("/app/api/updates").then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json() as Promise<{ seen: number | null }>; })
+      .then((d) => setUpdate(unseenUpdate(updates, d.seen, Date.now())))
+      .catch((e) => console.error("[updates] seen version not read:", e)); // not shown: it could not be recorded either
+  }, []);
+  const closeUpdate = useCallback(() => {
+    setUpdateShow(false); setUpdate(null);
+    if (!update || new URLSearchParams(location.search).get("update")) return; // a preview is not recorded
+    fetch("/app/api/updates", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ version: update.version }) })
+      .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); })
+      .catch((e) => console.error("[updates] seen not saved:", e));
+  }, [update]);
+  // #endregion
+  // Never ambush typing: an announcement waits until the composer (and any focused field) holds no text.
+  const announce = wrapPrompt ? (wrapShow ? null : setWrapShow) : update && !updateShow && !wrappedOpen ? setUpdateShow : null;
+  useEffect(() => {
+    if (!announce) return;
     const clear = () => {
       if (taRef.current?.value) return false;
       const a = document.activeElement;
       return !((a instanceof HTMLInputElement || a instanceof HTMLTextAreaElement) && a.value);
     };
-    if (clear()) { setWrapShow(true); return; }
-    const t = setInterval(() => { if (clear()) { clearInterval(t); setWrapShow(true); } }, 3000);
+    if (clear()) { announce(true); return; }
+    const t = setInterval(() => { if (clear()) { clearInterval(t); announce(true); } }, 3000);
     return () => clearInterval(t);
-  }, [wrapPrompt, wrapShow]);
+  }, [announce]);
   const [menuOpen, setMenuOpen] = useState(false);
   const [planMenuOpen, setPlanMenuOpen] = useState(false);
   const [effortMenuOpen, setEffortMenuOpen] = useState(false);
@@ -4032,6 +4055,7 @@ function App() {
       {wrapPrompt && wrapShow && !wrappedOpen && wrappedYear && (
         <WrappedAnnounce year={wrappedYear} onOpen={() => setWrappedOpen(true)} onDismiss={() => recordWrappedSeen("dismissed")} onLater={() => { wrapSeenHere.current = true; setWrapPrompt(false); setWrapShow(false); }} />
       )}
+      {update && updateShow && !wrapPrompt && !wrappedOpen && <UpdateDialog items={update.items} onClose={closeUpdate} />}
       {phone && chatSettings && <ChatSettings errors={modelErrors} onClose={closeChatSettings} settings={chatSettingsList()} />}
       {setup && <ProviderSetup row={setup.row} first={!!setup.pick} busy={!!setup.sending} onAnswer={(a) => void answerSetup(a)} onClose={closeSetup} />}
       {handoff && (

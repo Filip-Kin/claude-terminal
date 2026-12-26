@@ -14,7 +14,7 @@ writeFileSync(rationFile, JSON.stringify({
   computedAt: new Date().toISOString(),
   tracks: {
     weekly: { spent: false, active: false },
-    fable: { spent: true, active: true, nextAtLabel: "03:00" },
+    fable: { spent: true, active: true, nextAtLabel: "Sun 03:00" },
   },
 }));
 const reply = (model: string) => JSON.stringify({ type: "assistant", message: { model, content: [] } });
@@ -39,7 +39,7 @@ function run(lines: string[], choices?: Record<string, string>, env: Record<stri
 test("Fable reply, no switch: blocked with the switch hint", () => {
   const o = run([reply("claude-fable-5-2")]);
   expect(o.decision).toBe("block");
-  expect(o.reason).toContain("next at 03:00");
+  expect(o.reason).toContain("next at Sun 03:00");
 });
 
 test("Fable reply then /model to Opus: not blocked (the deadlock)", () => {

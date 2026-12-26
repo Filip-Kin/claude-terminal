@@ -1274,6 +1274,20 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     return jsonRes({ favorites: [...f] }, ctx, req);
   }
 
+  // The update dialog (app/updates.ts): the last version this person saw, on the server so that every device knows.
+  if (path === "/app/api/updates" && (req.method === "GET" || req.method === "POST")) {
+    const file = join(dirname(ctx.mcpFile), "claude-app-update-seen.json");
+    let seen: number | null = null;
+    try { const v = (JSON.parse(readFileSync(file, "utf8")) as { version?: unknown }).version; if (typeof v === "number") seen = v; }
+    catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") console.error("[updates] seen version not read:", e); }
+    if (req.method === "POST") {
+      const b = await req.json().catch(() => null) as { version?: unknown } | null, v = b?.version;
+      if (typeof v !== "number" || !Number.isInteger(v) || v < 1) return jsonRes({ error: "version required" }, ctx, req, 400);
+      if (v > (seen ?? 0)) { seen = v; writeFileSync(file, JSON.stringify({ version: v })); } // an old page never moves it back
+    }
+    return jsonRes({ seen }, ctx, req);
+  }
+
   // Read markers. GET returns the whole {id: lastReadMs} map; POST merges one or many, keeping the
   // MAX per id so the most-recent read on any device wins and a stale device can never un-read a chat.
   if (req.method === "GET" && path === "/app/api/reads") {

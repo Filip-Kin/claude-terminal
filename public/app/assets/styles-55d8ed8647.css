@@ -245,6 +245,12 @@ a { color: var(--accent-2); }
 .modal-list button.active { background: var(--bg-3); }
 .handoff-modal p { padding: 14px 16px; margin: 0; line-height: 1.5; }
 .setup-modal p + p { padding-top: 0; }
+.update-dialog dl { margin: 0; padding: 6px 16px 10px; overflow-y: auto; }
+.update-dialog dl > div { padding: 10px 0; }
+.update-dialog dl > div + div { border-top: 1px solid var(--line-2); }
+.update-dialog dt { font-weight: 600; margin-bottom: 3px; }
+.update-dialog dd { margin: 0; line-height: 1.5; color: var(--text-2); }
+.update-dialog .handoff-actions { padding-top: 12px; border-top: 1px solid var(--line-2); }
 .handoff-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 0 16px 14px; }
 .handoff-actions button { min-height: 36px; padding: 0 16px; border-radius: 9px; border: 1px solid var(--line); background: transparent; color: var(--text); }
 .handoff-actions button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }

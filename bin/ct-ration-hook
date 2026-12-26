@@ -14,7 +14,7 @@ esac
 f=${RATION_FILE:-/var/lib/claude-terminal/ration/ration.json}
 [ -r "$f" ] || f=/var/lib/claude-terminal/ration.json
 [ -r "$f" ] || exit 0
-read -r at wspent wactive wlabel fspent factive flabel < <(jq -r '[.computedAt, .tracks.weekly.spent, .tracks.weekly.active, (.tracks.weekly.nextAtLabel // "-"), .tracks.fable.spent, .tracks.fable.active, (.tracks.fable.nextAtLabel // "-")] | map(tostring) | join(" ")' "$f" 2>/dev/null)
+IFS=$'\t' read -r at wspent wactive wlabel fspent factive flabel < <(jq -r '[.computedAt, .tracks.weekly.spent, .tracks.weekly.active, (.tracks.weekly.nextAtLabel // "-"), .tracks.fable.spent, .tracks.fable.active, (.tracks.fable.nextAtLabel // "-")] | map(tostring) | join("\t")' "$f" 2>/dev/null)
 age=$(( $(date +%s) - $(date -d "$at" +%s 2>/dev/null || echo 0) ))
 [ "$age" -le 600 ] || exit 0
 # "-" stands for no next period.
