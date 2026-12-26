@@ -230,6 +230,28 @@ prompt names it and `my_usage` gives the current use. At 85% the running chats t
 After a kill, the chat that lost a process is told, and a killed chat is started again. What a chat starts
 gets `oom_score_adj` 800, so the system kills it before the chat itself.
 
+### Shared browser (`browser.ts`)
+
+One browser per person. It starts when a chat or the person first needs it, and closes after 30 minutes
+without use.
+
+| Part | File |
+|---|---|
+| Start, watch, stop; sockets; tickets | `browser.ts` |
+| Filter that shows each chat only its own tabs | `browser-cdp.ts` |
+| Tools (`mcp__browser__*`) of all chats, one node process | `browser-mcp.mjs` |
+| Panel: live view, tabs, clipboard, phone keyboard | `app/browser-panel.tsx` |
+| Side panel in its own window | `app/popout.tsx` |
+
+- **Needs** `Xvnc` (tigervnc-standalone-server), `openbox`, `chromium` and `node` on the PATH. Without them
+  there is no browser, no tools and no button.
+- **Logins** are kept in `<stateDir>/browser/profile` and shared by all chats. Each chat has its own tabs.
+- **Off:** `"browser": false` in config.json. **Another browser:** `"browser": {"cdp": "http://127.0.0.1:9231",
+  "vnc": "127.0.0.1:5997"}` uses one that already runs.
+- **Access:** the view needs a ticket from the owner-gated `POST /app/api/browser`, valid once for 30 seconds.
+  The tools' socket needs the chat's random token.
+- **Proxy:** `/app/api/browser/view` is a WebSocket, so the reverse proxy must pass upgrades on `/app/*`.
+
 ### Wrapped (`/app?wrapped=1`, drawer item "Wrapped <year>")
 
 A Stories-style yearly recap. `GET /app/api/wrapped?year=` returns the cached result, or starts
