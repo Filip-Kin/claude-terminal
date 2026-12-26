@@ -22,6 +22,7 @@ type Tab = { id: string; title: string; url: string; chat: string | null };
 type State = "off" | "starting" | "on";
 
 const IDLE_MS = 30 * 60_000;       // nobody looked and no chat used it for this long: closed
+const CHAT_IDLE_MS = 60 * 60_000;  // a chat that did not use its tabs for this long loses them
 const TICK_MS = 5_000;
 const START_MS = 20_000;
 const TICKET_MS = 30_000;
@@ -33,17 +34,22 @@ let cfg: BrowserConfig | null = null, paths: Paths | null = null, dir = "", port
 let state: State = "off", starting: Promise<void> | null = null, children: ChildProcess[] = [], ending = false;
 let cdpUrl = "", control: Control | null = null, usedAt = 0, viewing: string | null = null;
 const tabs = new Tabs(), info = new Map<string, Tab>(), tokens = new Map<string, () => string>(), tickets = new Map<string, number>();
+const chatUsed = new Map<string, number>();
 const viewers = new Set<ServerWebSocket<Sock>>(), tools = new Set<ServerWebSocket<Sock>>();
 
 // #region finding the programs
 const onPath = (names: string[]): string | null => { for (const n of names) for (const d of (process.env.PATH || "").split(":")) if (d && existsSync(join(d, n))) return join(d, n); return null; };
+// A distribution's Chromium first: Google refuses a sign-in from Playwright's own build, and that build says so
+// in a bar on every page.
 function findChrome(): string | null {
+  const own = onPath(["chromium", "google-chrome", "brave-browser"]);
+  if (own) return own;
   const root = process.env.PLAYWRIGHT_BROWSERS_PATH;
   try {
     const v = root ? readdirSync(root).filter((n) => /^chromium-\d+$/.test(n)).sort((a, b) => Number(b.slice(9)) - Number(a.slice(9)))[0] : undefined;
     if (v) for (const sub of ["chrome-linux64/chrome", "chrome-linux/chrome"]) if (existsSync(join(root!, v, sub))) return join(root!, v, sub);
   } catch { /* no such folder */ }
-  return onPath(["chromium", "google-chrome", "brave-browser"]);
+  return null;
 }
 const MCP_LIB = join(import.meta.dir, "node_modules/@playwright/mcp/index.js");
 export async function setupBrowser(o: { config?: BrowserConfig | false; stateDir: string; port: number; downloads: string }): Promise<void> {
@@ -125,6 +131,9 @@ async function launch(p: Paths): Promise<void> {
   mkdirSync(profile, { recursive: true, mode: 0o700 }); mkdirSync(downloads, { recursive: true });
   for (const f of ["SingletonLock", "SingletonSocket", "SingletonCookie", "DevToolsActivePort"]) rmSync(join(profile, f), { force: true });
   for (const f of [sock, `/tmp/.X${DISPLAY}-lock`, `/tmp/.X11-unix/X${DISPLAY}`]) rmSync(f, { force: true });
+  // No window buttons of its own: the panel has them, and a minimised window could not be brought back.
+  const prefs = join(profile, "Default", "Preferences");
+  if (!existsSync(prefs)) { mkdirSync(join(profile, "Default"), { recursive: true }); writeFileSync(prefs, JSON.stringify({ browser: { custom_chrome_frame: false }, signin: { allowed: false, allowed_on_next_startup: false } })); }
   writeFileSync(wm, '<openbox_config xmlns="http://openbox.org/3.4/rc"><focus><focusNew>no</focusNew></focus><applications><application class="*" type="normal"><decor>no</decor><maximized>yes</maximized></application></applications></openbox_config>');
   const env = { DISPLAY: `:${DISPLAY}` };
   run(p.xvnc, [`:${DISPLAY}`, "-rfbport", "-1", "-rfbunixpath", sock, "-SecurityTypes", "None", "-geometry", "1280x800", "-depth", "24", "-AcceptSetDesktopSize=1", "-SendPrimary=0", "-SetPrimary=0", "-nolisten", "tcp"], {});
@@ -159,6 +168,11 @@ async function stop(ask: boolean): Promise<void> {
 async function tick(): Promise<void> {
   for (const [t, until] of tickets) if (until < Date.now()) tickets.delete(t);
   if (state === "on" && viewers.size) usedAt = Date.now();
+  for (const [chat, at] of chatUsed) {
+    if (chat === viewing || Date.now() - at < CHAT_IDLE_MS) continue;
+    chatUsed.delete(chat);
+    for (const id of tabs.chat(chat)) await control?.call("Target.closeTarget", { targetId: id }).catch(() => { /* closed already */ });
+  }
   if (state === "on" && Date.now() - usedAt > IDLE_MS && paths) { log("unused, closing"); await stop(true); }
 }
 // #endregion
@@ -254,7 +268,7 @@ export const browserSocket = {
   message(ws: ServerWebSocket<Sock>, m: string | Uint8Array): void {
     const d = ws.data;
     if (d.kind === "view") { const b = typeof m === "string" ? new TextEncoder().encode(m) : new Uint8Array(m); if (!d.pipe) d.early.push(b); else { d.out.push(b); flush(d); } return; }
-    usedAt = Date.now();
+    usedAt = Date.now(); chatUsed.set(d.chat(), usedAt);
     if (!d.filter) d.early.push(String(m)); else d.filter.fromTools(String(m));
   },
   drain(ws: ServerWebSocket<Sock>): void { if (ws.data.kind === "view") ws.data.pipe?.resume(); },

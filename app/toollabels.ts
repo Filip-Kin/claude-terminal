@@ -88,7 +88,7 @@ const LABELS: Record<string, string> = {
 
 // Input fields worth showing next to the label, in priority order.
 const SUMMARY_KEYS = [
-  "query", "q", "message", "prompt", "text", "question", "title", "summary", "subject", "to", "name",
+  "url", "element", "query", "q", "message", "prompt", "text", "question", "title", "summary", "subject", "to", "name",
   "asin", "itemId", "item_id", "range", "find", "documentId", "spreadsheetId", "presentationId", "formId", "path", "fileId", "eventId", "timeMin",
 ];
 
@@ -98,7 +98,8 @@ export function toolDisplay(name: string, input: unknown): { label: string; summ
   const m = /^mcp__(.+?)__(.+)$/.exec(name || "");
   if (!m) return null;
   const [, server, tool] = m;
-  const label = LABELS[`${server}:${tool}`] || `${server} · ${words(tool)}`;
+  const own = server === "browser" ? words(tool.replace(/^browser_/, "")) : ""; // "Browser · Navigate"
+  const label = LABELS[`${server}:${tool}`] || (own ? `Browser · ${own[0].toUpperCase()}${own.slice(1)}` : `${server} · ${words(tool)}`);
   let summary = "";
   const inp = input && typeof input === "object" ? (input as Record<string, unknown>) : {};
   for (const k of SUMMARY_KEYS) {

@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import type RFB from "@novnc/novnc";
 import { BackToPanelButton, PopOutButton, type ArtifactViewerMode } from "./artifacts";
 
+const MIN_WIDTH = 520;
 export type BrowserView = { chat: string | null };
 type Tab = { id: string; title: string; url: string; chat: string | null };
 const post = async (body: object): Promise<{ ticket?: string; tabs?: Tab[]; error?: string }> => {
@@ -70,7 +71,7 @@ class Clipboard {
 // #endregion
 
 export function BrowserPanel({ view, mode, onClose, onPopOut, onBack }: { view: BrowserView; mode: ArtifactViewerMode; onClose?: () => void; onPopOut?: () => void; onBack?: (() => void) | null }) {
-  const screen = useRef<HTMLDivElement>(null), rfb = useRef<RFB | null>(null), clip = useRef<Clipboard | null>(null), typing = useRef<HTMLTextAreaElement>(null);
+  const box = useRef<HTMLDivElement>(null), screen = useRef<HTMLDivElement>(null), rfb = useRef<RFB | null>(null), clip = useRef<Clipboard | null>(null), typing = useRef<HTMLTextAreaElement>(null);
   const [state, setState] = useState<"starting" | "on" | string>("starting"), [tabs, setTabs] = useState<Tab[]>([]), [attempt, setAttempt] = useState(0);
   const touch = mode === "sheet" || matchMedia("(pointer: coarse)").matches;
   const chat = view.chat;
@@ -84,11 +85,20 @@ export function BrowserPanel({ view, mode, onClose, onPopOut, onBack }: { view: 
       if (dead) return;
       if (!Rfb || !open.ticket) { setState(open.error || "Browser unavailable"); return; }
       setTabs(open.tabs ?? []);
-      const r = new Rfb(screen.current!, `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/app/api/browser/view?ticket=${open.ticket}`, { shared: true });
+      // The browser's window has a smallest width. A narrower panel asks once for a screen of that width in its own
+      // proportions, then shows it scaled down.
+      const el = screen.current!, w = box.current!.clientWidth, h = box.current!.clientHeight, narrow = w < MIN_WIDTH;
+      if (narrow) { el.style.width = `${MIN_WIDTH}px`; el.style.height = `${Math.round((h * MIN_WIDTH) / w)}px`; }
+      const r = new Rfb(el, `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/app/api/browser/view?ticket=${open.ticket}`, { shared: true });
       r.scaleViewport = true; r.resizeSession = true; r.background = "transparent"; r.qualityLevel = 8; r.compressionLevel = 2;
       const c = new Clipboard(r);
       rfb.current = r; clip.current = c;
-      r.addEventListener("connect", () => { setState("on"); if (!touch) r.focus({ preventScroll: true }); });
+      const fit = (tries: number) => {
+        if (dead) return;
+        if (tries && el.querySelector("canvas")?.width !== MIN_WIDTH) { setTimeout(() => fit(tries - 1), 100); return; }
+        r.resizeSession = false; el.style.width = el.style.height = ""; setState("on");
+      };
+      r.addEventListener("connect", () => { if (narrow) fit(25); else setState("on"); if (!touch) r.focus({ preventScroll: true }); });
       r.addEventListener("clipboard", (e) => c.arrived((e as CustomEvent<{ text: string }>).detail.text));
       r.addEventListener("disconnect", () => { if (!dead) { setState("starting"); retry = setTimeout(() => setAttempt((n) => n + 1), 1500); } });
     })();
@@ -160,7 +170,7 @@ export function BrowserPanel({ view, mode, onClose, onPopOut, onBack }: { view: 
           {onClose && <button className="ct-av-close" onClick={onClose} title="Close" aria-label="Close"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg></button>}
         </div>
       </div>
-      <div className="browser-screen" ref={screen} />
+      <div className="browser-screen" ref={box}><div className="browser-view" ref={screen} /></div>
       {touch && <textarea className="browser-typing" ref={typing} defaultValue=" " onInput={typed} onCompositionEnd={(e) => { const r = rfb.current; if (r) for (const ch of e.data) tap(r, keysym(ch)); e.currentTarget.value = " "; }} autoCapitalize="off" autoCorrect="off" spellCheck={false} aria-label="Keyboard input" />}
       {state !== "on" && <div className="browser-state" role="status">{state === "starting" ? <><span className="ct-av-spin" />Starting</> : <>{state}<button className="ct-av-btn" onClick={() => setAttempt((n) => n + 1)}>Retry</button></>}</div>}
     </div>
