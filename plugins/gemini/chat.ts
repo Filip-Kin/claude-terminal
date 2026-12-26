@@ -39,6 +39,10 @@ export const appId = (agyId: string): string => (agyId.startsWith("gemini-") ? a
 export const agyId = (id: string): string => (id.startsWith("agy-") ? id.slice(4) : id);
 const stripMeta = (a: Json): Json => { const { toolSummary: _s, toolAction: _a, ...rest } = a; return rest; };
 
+// agy's own words: "set to 500 for commands intended to run in the background". Such a command holds the turn
+// open and its end is told to the model there; one with IsDaemon does not hold it.
+const inBackground = (a: Json): boolean => a.IsDaemon === true || (typeof a.WaitMsBeforeAsync === "number" && a.WaitMsBeforeAsync <= 500);
+
 // An agy tool call -> the Claude name and input the chat already has cards for. MCP tools are either
 // eager (mcp_<server>_<tool>) or lazy (call_mcp_tool).
 export function chatTool(name: string, raw: Json, servers: string[]): { name: string; input: Json } {
@@ -48,7 +52,7 @@ export function chatTool(name: string, raw: Json, servers: string[]): { name: st
   if (server) return { name: `mcp__${server}__${name.slice(server.length + 5)}`, input: a };
   switch (name) {
     case "search_web": return { name: "WebSearch", input: { query: str(a.query) } };
-    case "run_command": return { name: "Bash", input: { command: str(a.CommandLine), ...(str(raw.toolSummary) ? { description: str(raw.toolSummary) } : {}), ...(a.IsDaemon === true ? { run_in_background: true } : {}) } };
+    case "run_command": return { name: "Bash", input: { command: str(a.CommandLine), ...(str(raw.toolSummary) ? { description: str(raw.toolSummary) } : {}), ...(inBackground(a) ? { run_in_background: true } : {}) } };
     case "read_file": {
       const skill = /\/config\/skills\/([^/]+)\/SKILL\.md$/.exec(str(a.Path))?.[1]; // how agy loads a skill
       if (skill) return { name: "Skill", input: { skill } };
@@ -65,7 +69,7 @@ export function chatTool(name: string, raw: Json, servers: string[]): { name: st
 // The other way, for an input a hook changed: the fields of agy's call that differ.
 export function agyInput(name: string, raw: Json, was: Json, now: Json): Json {
   const FIELDS: Record<string, Record<string, string>> = {
-    search_web: { query: "query" }, run_command: { command: "CommandLine", run_in_background: "IsDaemon", description: "toolSummary" }, read_file: { file_path: "Path" },
+    search_web: { query: "query" }, run_command: { command: "CommandLine", description: "toolSummary" }, read_file: { file_path: "Path" },
     write_file: { file_path: "Path", content: "Content" }, edit_file: { file_path: "Path", old_string: "Target", new_string: "Replacement" },
     invoke_subagent: { description: "Role", subagent_type: "TypeName", prompt: "Prompt" }, send_message: { to: "Recipient", message: "Message" },
   };
