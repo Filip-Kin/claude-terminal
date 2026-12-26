@@ -142,8 +142,9 @@ async function launch(p: Paths): Promise<void> {
   run(p.xvnc, [`:${DISPLAY}`, "-rfbport", "-1", "-rfbunixpath", sock, "-SecurityTypes", "None", "-geometry", "1280x800", "-depth", "24", "-AcceptSetDesktopSize=1", "-SendPrimary=0", "-SetPrimary=0", "-nolisten", "tcp"], {});
   await until("Screen", () => existsSync(sock) && existsSync(`/tmp/.X11-unix/X${DISPLAY}`));
   run(p.wm, ["--sm-disable", "--config-file", wm], env);
+  // In a container Chromium cannot start its own sandbox; the container is the wall there.
   run(p.chrome, [
-    `--user-data-dir=${profile}`, "--remote-debugging-port=0", "--no-sandbox", "--test-type", "--no-first-run", "--no-default-browser-check", "--disable-dev-shm-usage", "--password-store=basic",
+    `--user-data-dir=${profile}`, "--remote-debugging-port=0", ...(existsSync("/.dockerenv") ? ["--no-sandbox", "--test-type"] : []), "--no-first-run", "--no-default-browser-check", "--disable-dev-shm-usage", "--password-store=basic",
     "--start-maximized", "--restore-last-session", "--hide-crash-restore-bubble", // restore: a login that ends with the session stays
     "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling", // a chat's window is drawn behind another
   ], env);
