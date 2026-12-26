@@ -324,6 +324,14 @@ if (!process.env.CT_PARITY_CHILD) {
     await d.until(() => reply(d.events).includes("it ended"), "the own turn's words");
     await d.turn("hello"); // sent while that turn runs
     await d.until(() => d.results() === 3 && !d.conv.busy, "both turns");
+    // Stop ends one that hangs
+    const e = open();
+    await e.turn("<<daemon 100>> stuck");
+    await e.until(() => reply(e.events).includes("it ended"), "the own turn's words");
+    await e.conv.interrupt();
+    for (let i = 0; e.results() < 2 && i < 150; i++) await Bun.sleep(100);
+    expect([e.results(), e.conv.busy]).toEqual([2, false]);
+    await e.turn("hello");
   }, 60_000);
 
   test("a text too long for agy's messages is saved whole, and the message says where to read on", async () => {

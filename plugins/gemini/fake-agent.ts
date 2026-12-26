@@ -157,6 +157,7 @@ async function prompt(id: unknown, sid: string, text: string) {
     await hook("PostToolUse", sid, { toolCall: { id: `call_1_${turnId}`, name: "run_command", args: { CommandLine: "serve", IsDaemon: true } }, result: "Command exited with code 0." });
     await hook("PreInvocation", sid, {});
     chunk(sid, "it ended");
+    if (text.includes("stuck")) return; // never says it is over
     const log = join(own, "brain", sid, ".system_generated", "logs");
     mkdirSync(log, { recursive: true });
     appendFileSync(join(log, "transcript_full.jsonl"), JSON.stringify({ step_index: 90, type: "PLANNER_RESPONSE", content: "it ended", input_tokens: 21, output_tokens: 3, cache_read_tokens: 2 }) + "\n");
