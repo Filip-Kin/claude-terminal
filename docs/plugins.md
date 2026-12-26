@@ -153,7 +153,15 @@ id to the transcript; `owns` accepts both forms. A change of level applies from 
 - `assistant` messages carry `tool_use` blocks; `user` messages carry `tool_result` blocks
 - `result` ends each turn; optional `context: {used, max}` when `usage` sums several model calls
 - an error is an `assistant` message with `model: "<synthetic>"` and one line of text. A dead login
-  adds `error: "authentication_failed"`: a chat on a connected plan then shows the sign-in card
+  adds `error: "authentication_failed"`: a chat on a connected plan then shows the sign-in card. A
+  used-up plan adds `limit: {resetsAt}` (unix ms, or null when unknown), on the transcript row too: the
+  chat shows Claude's limit notice and the turn is sent again at the reset
+- a subagent is a `tool_use` named `Agent` (`{description, subagent_type, prompt}`) whose result starts
+  `Async agent launched`, then `system` / `task_progress` and `task_notification` messages with its
+  `tool_use_id`. Its own calls stay out of the chat: its transcript goes to
+  `<project>/<session>/subagents/agent-<id>.jsonl` with `agent-<id>.meta.json`
+  (`{agentType, description, toolUseId}`), without `usage` when the main transcript counts it. The end is
+  also a transcript row holding a `<task-notification>` block (`plugins/gemini/subagents.ts`)
 
 `options`: `cwd`, `model`, `resume`, `sessionId`, `systemPrompt` (append it natively), `mcpServers`
 (stdio and http only: the app's own tools arrive as loopback http servers `app-ui` and `plugin-<id>`

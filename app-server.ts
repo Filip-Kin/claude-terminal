@@ -1019,7 +1019,8 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
 
   // --- Memory management (~/.claude memory files) — all paths guarded to ~/.claude ---
   const msCtx: MemSkillCtx = { dataDir: ctx.dataDir, claudeDir: ctx.claudeDir };
-  const spawnCtx: SpawnedCtx = { dataDir: ctx.dataDir, claudeDir: ctx.claudeDir };
+  // a provider's chats, and their subagents, are in its own transcript folder
+  const spawnedIn = (id: string): SpawnedCtx => ({ dataDir: providerForSession(id)?.transcriptDir ?? ctx.dataDir, claudeDir: ctx.claudeDir });
   if (req.method === "GET" && path === "/app/api/memory") {
     return jsonRes({ projects: listMemory(msCtx) }, ctx, req);
   }
@@ -1069,7 +1070,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   if (req.method === "GET" && path === "/app/api/spawned") {
     const id = new URL(req.url).searchParams.get("id") || "";
     try {
-      const r = await listSpawned(spawnCtx, id);
+      const r = await listSpawned(spawnedIn(id), id);
       if ("error" in r) return jsonRes(r, ctx, req, r.error === "not found" ? 404 : 400);
       return jsonRes(r, ctx, req);
     } catch (e: any) { return jsonRes({ error: String(e?.message || e) }, ctx, req, 400); }
@@ -1081,7 +1082,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const sinceRaw = u.searchParams.get("since");
     const since = sinceRaw == null ? null : parseInt(sinceRaw, 10);
     try {
-      const r = await getSpawnedTranscript(spawnCtx, id, key, Number.isInteger(since as number) ? (since as number) : null);
+      const r = await getSpawnedTranscript(spawnedIn(id), id, key, Number.isInteger(since as number) ? (since as number) : null);
       if ("error" in r) return jsonRes({ error: r.error }, ctx, req, r.status || 400);
       return jsonRes(r, ctx, req);
     } catch (e: any) { return jsonRes({ error: String(e?.message || e) }, ctx, req, 400); }

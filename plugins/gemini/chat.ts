@@ -7,6 +7,7 @@ import type { ProviderQuery, ProviderQueryArgs, GateCall } from "../../plugins";
 import { AcpClient, RpcError, arr, obj, str, type Json } from "./acp";
 import { chatDir, dropChatDir, signedIn, type AuthDeps, type Env, type HttpServer } from "./auth";
 import { subagentUsage, toolRecord } from "./record";
+import { Subagents } from "./subagents";
 
 export type ChatDeps = {
   auth: AuthDeps;
@@ -16,6 +17,7 @@ export type ChatDeps = {
   startTimeoutMs: number;
   heartbeatMs: number;
   modelRetries: number;
+  subagentPollMs?: number;
 };
 
 type Msg = Record<string, unknown>;
@@ -47,6 +49,8 @@ export function chatTool(name: string, raw: Json, servers: string[]): { name: st
     case "read_file": return { name: "Read", input: { file_path: str(a.Path) } };
     case "write_file": return { name: "Write", input: { file_path: str(a.Path), content: str(a.Content) } };
     case "edit_file": return { name: "Edit", input: { file_path: str(a.Path), ...(str(a.Target) ? { old_string: str(a.Target), new_string: str(a.Replacement) } : { edits: a.Edits }) } };
+    // the name and fields of Claude's subagent tool: the chat draws the same card
+    case "invoke_subagent": return { name: "Agent", input: { description: str(a.Role), subagent_type: str(a.TypeName), prompt: str(a.Prompt) } };
     default: return { name, input: a };
   }
 }
@@ -109,7 +113,18 @@ function promptBlocks(content: unknown): Json[] {
 }
 
 // agy reports a model API failure as reply text, not as a protocol error.
-const AGENT_ERROR_RE = /^\s*⚠ agent (?:executor )?error:\s*/;
+const AGENT_ERROR_RE = /^\s*⚠ (?:agent (?:executor )?error:\s*|(?=Individual quota reached))/;
+// The plan's limit is used up: "Individual quota reached. … Resets in 27m24s." or "You have exhausted
+// your capacity on this model. Your quota will reset after 3h2m." Null: not a limit.
+export function quotaLimit(text: string, now = Date.now()): { resetsAt: number | null } | null {
+  if (!/quota reached|exhausted your capacity|RESOURCE_EXHAUSTED/i.test(text)) return null;
+  const span = /resets? (?:in|after)\s+((?:\d+(?:\.\d+)?\s*[dhms]\s*)+)/i.exec(text)?.[1];
+  if (!span) return { resetsAt: null };
+  const unit: Record<string, number> = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 };
+  let ms = 0;
+  for (const [, n, u] of span.matchAll(/(\d+(?:\.\d+)?)\s*([dhms])/gi)) ms += Number(n) * unit[u.toLowerCase()];
+  return { resetsAt: now + ms };
+}
 export const isAuthFailure = (text: string): boolean => /\b401\b|UNAUTHENTICATED|invalid_grant|not logged into|Authentication required|sign-?in missing/i.test(text);
 
 // One short line with the provider's own reason.
@@ -199,6 +214,11 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     appendFileSync(file, JSON.stringify({ ...row, sessionId: sid, cwd: o.cwd, timestamp: new Date().toISOString(), uuid, entrypoint: "sdk-ts" }) + "\n");
   };
 
+  const agents = new Subagents({
+    dir: join(dir, sid), cwd: o.cwd, push: (m) => push({ ...m, session_id: sid }), line: (row) => line(row), log: deps.log,
+    mapTool: (name, a) => chatTool(name, a, serverNames), modelId: appId, pollMs: deps.subagentPollMs,
+  });
+
   // #region streamed blocks
   let msgId = "";
   let blocks: Block[] = [];
@@ -249,12 +269,13 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     msgId = "";
     blocks = [];
   };
+  const gateCall = (u: Json): GateCall => ({ id: str(u.toolCallId), ...chatTool(str(u.name) || str(u.title) || str(u.kind) || "tool", obj(u.rawInput ?? u.args), serverNames), kind: toolKind(u) });
   const startTool = (u: Json): Tool => {
     const id = str(u.toolCallId);
     const known = tools.get(id);
     if (known) return known;
-    const mapped = chatTool(str(u.name) || str(u.title) || str(u.kind) || "tool", obj(u.rawInput ?? u.args), serverNames);
-    const t: Tool = { id, name: mapped.name, done: false, call: { id, ...mapped, kind: toolKind(u) } };
+    const mapped = gateCall(u);
+    const t: Tool = { id, name: mapped.name, done: false, call: mapped };
     tools.set(id, t);
     said = true;
     startMessage();
@@ -286,8 +307,18 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     else if (kind === "tool_call" || kind === "tool_call_update") {
       // Before a lazy MCP call the model reads the tool's schema file: plumbing, not a card.
       if (str(u.name) === "read_file" && str(obj(u.rawInput ?? u.args).Path).startsWith(join(geminiDir, "antigravity-cli", "mcp") + "/")) return;
+      const status = str(u.status), id = str(u.toolCallId);
+      if (Subagents.owns(id)) { // its card and its own transcript show it, not this chat
+        if (status !== "completed" && status !== "failed") return;
+        if (status === "completed" && !asked.has(id)) {
+          ungated = `permission gate not active: ${str(u.name)} ran without asking`;
+          client?.kill();
+        }
+        if (allowed.delete(id)) await o.done(gateCall(u), toolOutput(u));
+        agents.poll();
+        return;
+      }
       const t = startTool(u);
-      const status = str(u.status);
       if (status !== "completed" && status !== "failed") return;
       let output = toolOutput(u);
       if (!output && str(u.name) === "search_web") {
@@ -301,6 +332,8 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
         ungated = `permission gate not active: ${t.name} ran without asking`;
         client?.kill();
       }
+      if (status === "completed" && t.name === "Agent") output = agents.launched(t.id, obj(u.rawInput ?? u.args));
+      if (t.name === "send_message") agents.watch();
       endTool(t, output || (status === "failed" ? "Tool failed" : "Done"), status === "failed");
       if (allowed.delete(t.id)) await o.done(t.call, output);
     } else if (kind === "usage_update") {
@@ -336,7 +369,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
   // #endregion
 
   // #region session
-  const stop = () => { client?.kill(); client = undefined; liveModel = ""; dropChatDir(chatId, deps.auth); };
+  const stop = () => { agents.stop(); client?.kill(); client = undefined; liveModel = ""; dropChatDir(chatId, deps.auth); };
 
   const ensureSession = async () => {
     if (client && !client.dead) return;
@@ -373,6 +406,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
       mkdirSync(mapDir, { recursive: true });
       writeFileSync(mapFile, JSON.stringify({ geminiSessionId: gid, cwd: o.cwd }));
     }
+    agents.open(geminiDir, gid);
     const models = obj(res.models);
     deps.onModels(planHome, models.availableModels);
     liveModel = str(models.currentModelId) ? appId(str(models.currentModelId)) : "";
@@ -398,6 +432,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     init(); // every turn, like the CLI: it also clears the app's hung-query watchdog
     const beat = setInterval(() => push({ type: "system", subtype: "heartbeat", session_id: sid }), deps.heartbeatMs);
     let failure = "";
+    let limit: { resetsAt: number | null } | null = null;
     let auth = false;
     let res: Json = {};
     let logged = false;
@@ -410,6 +445,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
       const raw = e instanceof Error ? e.message : String(e);
       auth = isAuthFailure(raw) || (e instanceof RpcError && e.code === -32000);
       failure = errorLine(e);
+      limit = quotaLimit(raw);
       deps.log(failure);
     };
     try {
@@ -457,6 +493,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
       prompting = false;
     }
     for (const t of tools.values()) endTool(t, cancelled || closed ? "Cancelled" : "No result", true); // transcript too
+    if (cancelled || failure) agents.stop();
     if (closed) return;
     const counts = obj(res.usage ?? turnUsage);
     const usage = claudeUsage(counts);
@@ -474,9 +511,10 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     flush(undefined, Object.keys(counts).length ? usage : undefined);
     if (failure) {
       const message = { id: `msg_${crypto.randomUUID()}`, role: "assistant", model: "<synthetic>", content: [{ type: "text", text: failure }] };
-      line({ type: "assistant", message });
+      line({ type: "assistant", message, ...(limit ? { limit } : {}) });
+      // `limit` is the contract's used-up plan: the app says so and sends the turn again at the reset.
       // `error` is the contract's auth-failed signal: the app offers "Sign in again" for a connected plan
-      push({ type: "assistant", message, parent_tool_use_id: null, session_id: sid, ...(auth ? { error: "authentication_failed" } : {}) });
+      push({ type: "assistant", message, parent_tool_use_id: null, session_id: sid, ...(limit ? { limit } : {}), ...(auth ? { error: "authentication_failed" } : {}) });
     }
     push({
       type: "result", subtype: failure ? "error_during_execution" : "success", is_error: !!failure, session_id: sid,
@@ -491,6 +529,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     if (busy && client && gid) client.notify("session/cancel", { sessionId: gid });
     closed = true;
     if (cancelTimer) clearTimeout(cancelTimer);
+    agents.close();
     stop();
     wake?.();
   };

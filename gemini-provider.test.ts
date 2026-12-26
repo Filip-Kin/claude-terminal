@@ -13,7 +13,8 @@ import { userInfo } from "os";
 import { loadPlugins, providerForModel, providerModels, providerForSession, needsApproval, type LoadedProvider, type ProviderQueryArgs } from "./plugins";
 import { replayTranscript } from "./app-runner";
 import { bridgeMcp } from "./mcp-bridge";
-import { errorLine } from "./plugins/gemini/chat";
+import { errorLine, quotaLimit } from "./plugins/gemini/chat";
+import { getSpawnedTranscript, listSpawned } from "./spawned";
 import { parseUsage, tokenFileOf } from "./plugins/gemini/auth";
 import { tmpTracker } from "./tmpdirs";
 const tmp = tmpTracker();
@@ -30,7 +31,7 @@ let p: LoadedProvider;
 beforeAll(async () => {
   process.env.HOME = HOME;
   process.env.FAKE_TRACE = TRACE;
-  await loadPlugins({ plugins: { gemini: { bin: FAKE } } }, import.meta.dir, STATE);
+  await loadPlugins({ plugins: { gemini: { bin: FAKE, subagentPollMs: 50 } } }, import.meta.dir, STATE);
   p = providerForModel("gemini-fake-pro")!;
 });
 afterAll(() => { process.env.HOME = oldHome; delete process.env.FAKE_TRACE; });
@@ -226,7 +227,7 @@ test("a dead child, a quota error and a dead login each end the turn with one li
   expect(notice(a).message!.content[0].text).toBe("Gemini error: Request had invalid authentication credentials.");
   expect(notice(a).error).toBe("authentication_failed");
   expect(text(await c.turn("still here"))).toBe("echo: still here");
-  expect((await replayTranscript(file(c.sessionId))).some((e) => e.t === "notice" && String((e as { text: string }).text).includes("exhausted"))).toBe(true);
+  expect((await replayTranscript(file(c.sessionId))).some((e) => e.t === "notice" && String((e as { text: string }).text).startsWith("Subscription limit reached. This turn will auto-resume around "))).toBe(true);
   c.q.close();
 });
 
@@ -406,4 +407,49 @@ test("subagents' model calls are counted once each, their own subagents' include
   expect(subagentUsage(dir, "main", seen)).toEqual([]);
   put(join(logs("a"), "transcript_full.jsonl"), row(5, "gemini-x-high", 7, 7));
   expect(subagentUsage(dir, "main", seen)).toEqual([{ model: "gemini-x-high", input: 7, output: 7, cacheRead: 3 }]);
+});
+
+test("a used-up plan is a limit with its reset time, never a reply", async () => {
+  const c = chat(), before = Date.now();
+  const ms = await c.turn("individual");
+  expect(text(ms)).toBe("");
+  const limit = (notice(ms) as { limit?: { resetsAt: number } }).limit!;
+  expect(limit.resetsAt - before).toBeGreaterThanOrEqual((27 * 60 + 24) * 1000);
+  expect(limit.resetsAt - before).toBeLessThan((27 * 60 + 34) * 1000);
+  c.q.close();
+  expect(quotaLimit("Your quota will reset after 3d2h1m0.5s. exhausted your capacity", 0)).toEqual({ resetsAt: ((3 * 24 + 2) * 3600 + 60.5) * 1000 });
+  expect(quotaLimit("Individual quota reached.")).toEqual({ resetsAt: null });
+  expect(quotaLimit("Connection reset in transit")).toBeNull();
+});
+
+test("subagents get Claude's card and their own transcript; none of their calls are in the chat", async () => {
+  const c = chat();
+  type Sys = M & { tool_use_id?: string; status?: string; summary?: string; usage?: { tool_uses: number } };
+  const ms = (await c.turn("delegate")) as Sys[];
+  const cards = blocks(ms, "tool_use");
+  expect(cards.map((b) => [b.name, (b.input as { prompt: string }).prompt])).toEqual([["Agent", "first brief"], ["Agent", "second brief"]]);
+  const ended = ms.filter((m) => m.subtype === "task_notification");
+  expect(ended).toMatchObject([{ tool_use_id: cards[0].id, status: "completed", summary: "report on first brief" }]);
+  expect(ms.filter((m) => m.subtype === "task_progress" && m.tool_use_id === cards[1].id).at(-1)?.usage?.tool_uses).toBe(1);
+  const ctx = { dataDir: p.transcriptDir, claudeDir: HOME };
+  const list = async () => { const r = await listSpawned(ctx, c.sessionId); if ("error" in r) throw new Error(r.error); return cards.map((b) => r.items.find((i) => i.toolUseId === b.id)!); };
+  expect((await list()).map((i) => [i.label, i.detail, i.status])).toEqual([["Reader", "research", "finished"], ["Reader", "research", "running"]]);
+  const one = await getSpawnedTranscript(ctx, c.sessionId, (await list())[0].key, null);
+  if ("error" in one) throw new Error(one.error);
+  expect(one.events.map((e) => e.t)).toEqual(["user", "tool_use", "tool_result", "tool_use", "tool_result", "text", "model"]);
+  expect(one.events[0]).toMatchObject({ text: "first brief" });
+  expect(one.events[1]).toMatchObject({ name: "Read", input: { file_path: "/x/a.md" } });
+  c.q.close(); // the engine is gone: the second one will not report
+  expect((await list()).map((i) => i.status)).toEqual(["finished", "failed"]);
+  const again = await replayTranscript(file(c.sessionId));
+  expect(again.filter((e) => e.t === "tool_use").length).toBe(2);
+  expect(again.filter((e) => e.t === "agent_done").map((e) => (e as { status: string }).status)).toEqual(["completed", "stopped"]);
+});
+
+test("a used-up plan stops the subagents that still run", async () => {
+  const c = chat();
+  const ms = await c.turn("delegate limit");
+  expect(ms.filter((m) => m.subtype === "task_notification").map((m) => (m as { status?: string }).status)).toEqual(["completed", "stopped"]);
+  expect((notice(ms) as { limit?: unknown }).limit).toBeDefined();
+  c.q.close();
 });

@@ -34,6 +34,8 @@ No binary or no login: no Gemini models in the selector.
 | Chat title | agy's own name for the conversation (ACP `session_info_update`); the prompt asks for none |
 | Usage | each turn's transcript line holds `input_tokens` (without cache), `output_tokens` (with thinking), `cache_read_input_tokens` |
 | Errors | agy's model API error is shown as one line; a 401 offers the plan's sign-in card |
+| Limit reached | agy says it as reply text ("Individual quota reached. … Resets in 27m24s."); the chat shows the limit notice and sends the turn again at the reset, as with Claude |
+| Subagents | `invoke_subagent` shows Claude's subagent card. agy sends a subagent's calls as `<conversation>:<call>`; they go to its own transcript, built from agy's log, not to the chat |
 
 ## Limit samples
 

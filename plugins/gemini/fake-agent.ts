@@ -131,6 +131,36 @@ async function prompt(id: unknown, sid: string, text: string) {
     ].map((r) => JSON.stringify(r)).join("\n") + "\n");
     chunk(sid, "Version 9.9, https://example.test/releases");
     end();
+  } else if (text.includes("individual")) {
+    chunk(sid, "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 27m24s.\n");
+    end();
+  } else if (text.includes("delegate")) {
+    // two subagents of one role, as agy logs them: only the brief tells them apart
+    const gen = (id: string) => join(own, "brain", id, ".system_generated");
+    const put = (id: string, rows: Json[]) => { mkdirSync(join(gen(id), "logs"), { recursive: true }); writeFileSync(join(gen(id), "logs", "transcript_full.jsonl"), rows.map((r, i) => JSON.stringify({ step_index: i, status: "DONE", created_at: new Date().toISOString(), ...r })).join("\n") + "\n"); };
+    const kids = ["first brief", "second brief"].map((p) => ({ p, id: crypto.randomUUID() }));
+    const said = (p: string) => ({ type: "SYSTEM_MESSAGE", source: "SYSTEM", content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=now sender=${sid} priority=MESSAGE_PRIORITY_HIGH content=${p}\n</SYSTEM_MESSAGE>` });
+    const read = { type: "PLANNER_RESPONSE", model: "gemini-fake-flash", input_tokens: 10, output_tokens: 5, tool_calls: [{ name: "read_file", args: { Path: "/x/a.md" } }] };
+    const got = { type: "GENERIC", content: "Created At: now\nCompleted At: now\nfile text" };
+    for (const [i, k] of kids.entries()) {
+      const args = { Prompt: k.p, Role: "Reader", TypeName: "research" };
+      if (!(await start(`call_${i}`, "invoke_subagent", args))) return end();
+      put(k.id, [said(k.p)]);
+      mkdirSync(join(gen(sid), "subagents"), { recursive: true });
+      writeFileSync(join(gen(sid), "subagents", `${k.id}.json`), JSON.stringify({ conversationId: k.id, subagentDescriptor: { typeName: "research", role: "Reader" } }));
+      tool(`call_${i}`, "invoke_subagent", args, "completed");
+    }
+    for (const k of kids) {
+      if (!(await start(`${k.id}:call_9`, "read_file", { Path: "/x/a.md" }))) return end();
+      put(k.id, [said(k.p), read, got]);
+      tool(`${k.id}:call_9`, "read_file", { Path: "/x/a.md" }, "completed", "file text");
+    }
+    const report = { type: "PLANNER_RESPONSE", model: "gemini-fake-flash", input_tokens: 10, output_tokens: 5, tool_calls: [{ name: "send_message", args: { Recipient: sid, Message: `report on ${kids[0].p}` } }] };
+    put(kids[0].id, [said(kids[0].p), read, got, report, { type: "GENERIC", content: "sent" }, { type: "PLANNER_RESPONSE", model: "gemini-fake-flash", content: "Finished." }]);
+    await Bun.sleep(200);
+    chunk(sid, "both started");
+    if (text.includes("limit")) chunk(sid, "\n⚠ Individual quota reached. Resets in 1h.\n");
+    end();
   } else if (text.includes("nametitle")) {
     chunk(sid, "named");
     update(sid, { sessionUpdate: "session_info_update", title: "Fake agy title" });

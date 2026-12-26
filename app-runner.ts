@@ -583,9 +583,9 @@ function sessionLimitResetAt(text: string, now = Date.now()): number | null {
   if (d.getTime() <= now) d.setDate(d.getDate() + 1); // a bare wall clock that has passed means tomorrow
   return d.getTime();
 }
-function limitNoticeText(resumeAt: number | null): string {
+export function limitNoticeText(resumeAt: number | null, now = Date.now()): string {
   if (!resumeAt) return "Subscription limit reached. This turn will auto-resume when the limit resets.";
-  const when = new Date(resumeAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const when = new Date(resumeAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", ...(resumeAt - now > 20 * 3600_000 ? { weekday: "short" } : {}) }); // a weekly limit
   return `Subscription limit reached. This turn will auto-resume around ${when} when the limit resets.`;
 }
 
@@ -1239,6 +1239,7 @@ export class Conversation {
     try {
       const denial = await preToolDenial(hooks, call, this.cwd);
       if (denial !== null) return { allow: false, reason: denial };
+      this.budget?.tool(); // here, not from the messages: a subagent's calls count too
       if (this.budget?.over) return { allow: false, reason: SETUP_OVER };
       if (this.closed) return { allow: false };
       if (!approvalCards() || !needsApproval(call, this.cwd, this.memory)) return { allow: true };
@@ -1806,6 +1807,11 @@ export class Conversation {
             this.ownPlanAuthFailed(t);
             break;
           }
+          // A provider's plan is used up (`limit`): the same notice and the same resume as Claude's.
+          if (this.provider && anyM.limit) {
+            const at = Number(anyM.limit.resetsAt);
+            if (at > 0) { this.pendingRateLimit = { resumeAt: at }; this.setPhase("limited"); break; }
+          }
           if (!this.provider && SESSION_LIMIT_RE.test(t)) {
             if (!this.pendingRateLimit) {
               const at = sessionLimitResetAt(t) ?? this.resetAtFrom({});
@@ -1836,7 +1842,6 @@ export class Conversation {
         const blocks = (anyM.message?.content as any[]) || [];
         for (const b of blocks) {
           if (b?.type !== "tool_use") continue;
-          this.budget?.tool(); // a subagent's calls count too
           if (b.name === "mcp__app-ui__ask_user" || b.name === "mcp__app-ui__show_widget") { this.askToolUseIds.add(b.id); continue; } // the ask/widget card renders this, not a raw tool card
           this.noteScheduling(b.name, b.input);
           if (!anyM.parent_tool_use_id) { const i = b.input || {}; this.lastToolDesc = `${b.name}: ${String(i.description || i.command || i.prompt || i.file_path || i.url || "").replace(/\s+/g, " ")}`.slice(0, 120); }
@@ -2242,6 +2247,7 @@ async function parseTranscript(path: string, stats: { chars: number } = { chars:
       // conversation disagreed with the one that was open when the limit hit.
       if (msg.model === "<synthetic>") {
         const t = textOfContent(msg.content);
+        if (o.limit?.resetsAt > 0) { out.push({ t: "notice", kind: "info", text: limitNoticeText(Number(o.limit.resetsAt), rowTs) }); continue; } // a provider's
         if (SESSION_LIMIT_RE.test(t)) {
           const at = sessionLimitResetAt(t, o.timestamp ? Date.parse(o.timestamp) || Date.now() : Date.now());
           out.push({ t: "notice", kind: "info", text: limitNoticeText(at) });

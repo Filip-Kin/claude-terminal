@@ -78,6 +78,7 @@ export default async function (ctx: PluginCtx) {
   const deps: ChatDeps = {
     auth, stateDir: ctx.stateDir, log: ctx.log, startTimeoutMs, modelRetries,
     heartbeatMs: num(ctx.config.heartbeatMs, 20_000),
+    subagentPollMs: num(ctx.config.subagentPollMs, 2000),
     onModels: (home, m) => { remember(home, m); },
   };
   ctx.provider({
