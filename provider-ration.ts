@@ -23,7 +23,7 @@ type Entry = { at: number; value?: ProviderLimits | null; running?: Promise<void
 const cache = new Map<string, Entry>();
 // The last answer of limits(), refreshed in the background when it is old. `value` undefined: none yet.
 export function cachedLimits(p: LoadedProvider, plan: string, home: string | null, model: string): Entry {
-  const key = `${p.spec.id}|${plan}|${model}`, e = cache.get(key) ?? { at: 0 };
+  const key = `${p.spec.id}|${plan}|${groupOf(p, model)}`, e = cache.get(key) ?? { at: 0 };
   cache.set(key, e);
   const limits = p.spec.plans?.limits;
   if (limits && !e.running && Date.now() - e.at >= LIMITS_TTL) {
@@ -33,6 +33,18 @@ export function cachedLimits(p: LoadedProvider, plan: string, home: string | nul
       .finally(() => { e.at = Date.now(); e.running = undefined; });
   }
   return e;
+}
+// While a chat's turn runs its plan's limits move: they are read again as soon as the last reading is old,
+// whether a page is open or not. The returned function ends that with one last reading, begun after the turn.
+const CLOCK_MS = 10_000;
+export function followLimits(p: LoadedProvider, plan: string, home: string | null, model: string): () => void {
+  const clock = setInterval(() => cachedLimits(p, plan, home, model), CLOCK_MS);
+  clock.unref?.();
+  return () => {
+    clearInterval(clock);
+    const e = cachedLimits(p, plan, home, model);
+    void (e.running ?? Promise.resolve()).then(() => { e.at = 0; cachedLimits(p, plan, home, model); });
+  };
 }
 export function dropLimits(plan: string): void {
   for (const key of cache.keys()) if (key.split("|")[1] === plan) cache.delete(key);
@@ -94,6 +106,17 @@ function readState(provider: string, now: number): State | null {
     const state = JSON.parse(readFileSync(fileOf(provider), "utf8")) as State;
     return now - Date.parse(state.computedAt) <= STALE_MS ? state : null;
   } catch (e) { console.error(`[ration] ${fileOf(provider)}:`, (e as Error).message); return null; }
+}
+// A plan's limit windows with the time they were read. The shared plan falls back to the state file: the
+// only source in a guest, where the login is not.
+export async function planLimits(p: LoadedProvider, plan: string, home: string | null, model: string, now = Date.now()): Promise<{ limits: ProviderLimits; at: number } | null> {
+  if (plan !== "shared" || p.spec.plans?.signedIn(null)) {
+    const e = cachedLimits(p, plan, home, model);
+    if (e.value === undefined && e.running) await Promise.race([e.running, Bun.sleep(15_000)]);
+    if (e.value) return { limits: e.value, at: e.at };
+  }
+  const s = plan === "shared" ? readState(p.spec.id, now) : null, group = groupOf(p, model);
+  return s ? { limits: { sevenDay: s.groups[group] ?? null, fiveHour: s.fiveHour?.[group] ?? null }, at: Date.parse(s.computedAt) } : null;
 }
 // #region owner bypass: one provider's ration off until the next block starts
 const bypassFile = (provider: string) => join(dir(), `provider-${provider}-bypass.json`);

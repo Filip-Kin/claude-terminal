@@ -6,7 +6,7 @@ import { join } from "path";
 const SCRIPT = join(import.meta.dir, "bin", "claude-spawn");
 type Body = Record<string, unknown>;
 
-async function run(args: string[], reply: (body: Body) => Response, stdin?: string) {
+async function run(args: string[], reply: (body: Body) => Response, stdin?: string, env: Record<string, string> = {}) {
   const seen: { path: string; user: string | null; body: Body }[] = [];
   const server = Bun.serve({
     port: 0, hostname: "127.0.0.1",
@@ -18,7 +18,7 @@ async function run(args: string[], reply: (body: Body) => Response, stdin?: stri
   });
   try {
     const proc = Bun.spawn(["bash", SCRIPT, ...args], {
-      env: { PATH: process.env.PATH || "", HOME: "/nonexistent", CT_SPAWN_URL: `http://127.0.0.1:${server.port}/sessions/spawn`, CT_OWNER: "filip", TMUX_TMPDIR: "/nonexistent" },
+      env: { PATH: process.env.PATH || "", HOME: "/nonexistent", CT_SPAWN_URL: `http://127.0.0.1:${server.port}/sessions/spawn`, CT_OWNER: "filip", TMUX_TMPDIR: "/nonexistent", ...env },
       stdin: stdin === undefined ? "ignore" : new Response(stdin), stdout: "pipe", stderr: "pipe",
     });
     const out = await new Response(proc.stdout).text();
@@ -42,6 +42,12 @@ test("prompt from stdin, no name: the server's generated name is printed", async
   expect(r.code).toBe(0);
   expect(r.out).toBe("spawn-120509-1\n");
   expect(r.seen[0].body).toEqual({ prompt: "long brief", cwd: "/tmp" });
+});
+
+test("the chat it runs in goes along: a provider chat's id before a Claude session's", async () => {
+  const parent = async (env: Record<string, string>) => (await run(["--prompt", "x", "--cwd", "/tmp"], ok, undefined, env)).seen[0].body.parent;
+  expect(await parent({ CLAUDE_CODE_SESSION_ID: "claude-1" })).toBe("claude-1");
+  expect(await parent({ CLAUDE_CODE_SESSION_ID: "claude-1", CT_CHAT: "gemini-1" })).toBe("gemini-1");
 });
 
 test("a refusal by the server is an error with its reason, and nothing is printed", async () => {

@@ -20,11 +20,16 @@ No binary or no login: no Gemini models in the selector.
 | Item | How |
 |---|---|
 | Process | one `agy acp` per chat, in the chat's folder; the whole process tree is killed on close |
-| Approvals | a `PreToolUse` hook in the chat's gemini dir answers `force_ask`, so every tool asks over `session/request_permission`; the app decides ([plugins.md](plugins.md), Permissions). A tool that completes without asking ends the turn |
+| Approvals | agy's `PreToolUse` hook in the chat's gemini dir runs `hook-send.ts`, which asks the app over a loopback server (`hook-bridge.ts`, a secret path per chat). The app's answer goes back as `deny` with its reason, which the model reads, or as `force_ask`, with `overwrite` for an input a hook changed; the ACP permission request that follows gets the same answer. With no answer agy asks over ACP and the app decides there. A tool that completes without asking ends the turn |
+| Hooks | the person's Claude hooks ([plugins.md](plugins.md), Hooks from Claude's settings). A command agy is told to run in the background (`WaitMsBeforeAsync` 500 or `IsDaemon`) has `run_in_background` in the hook input; the turn stays open until such a command ends, and the model is told then. An `IsDaemon` one does not hold the turn. agy's `PostToolUse`, `PreInvocation` (text for the model), `Stop` and a subagent's `SessionStart` and `Stop` reach them over the same bridge |
+| Long messages between agents | agy keeps 49,152 bytes of one, header included, and drops the rest. The app saves a report or brief over 48,000 bytes whole in `brain/<id>/messages/` and sends the first 40,000 with the path and the byte to read on from (`long-message.ts`). A subagent that ends on such a long answer without `send_message` gets a line beside the cut message |
 | Tools | agy's own (web search, shell, files), the chat's stdio and http MCP servers, and the app's ask_user, widgets and plug-in tools through the loopback bridge |
 | App tools timeout | agy gives an MCP call 3 minutes unless `mcp_config.json` says otherwise, so a chat runs on its own gemini dir (`<stateDir>/chats/<id>/.gemini`) with the bridged servers at 24 h |
 | App instructions | `_meta.antigravity.systemPrompt.append` on session new and resume |
 | Resume | `session/resume`; app id to agy id in `<stateDir>/sessions/`. If it fails, the transcript is sent as context |
+| Edit, Delete | after each turn the transcript gets a row with agy's session and its last step (`history.ts`). An edited chat is a new agy session, forked after the last kept turn (`session/fork` with `_meta.jetbrains.air.fork.messageId`); a cut chat is forked the same way at its next message, under its own id. Without a row (chats from before 2026-12-26) or when agy cannot fork, the kept transcript is sent as context |
+| Skills | each skill of `options.skills` is linked into the chat's `config/skills`, where agy finds it, lists it to the model and takes `/<name>`; the person's own agy skills (`~/.gemini/config/skills`) come too. agy loads one by reading its `SKILL.md`, shown as Claude's Skill card with no approval card. agy caps all customizations at 20,000 tokens (its default) |
+| Compact | `/compact` and the context ring's button send agy's own `/compact`; the card shows when its log has a new `CHECKPOINT` step. Words after the command steer the summary; the turn is cancelled when the summary is done, since agy would answer them. A compaction agy makes by itself in a turn shows the same card |
 | Plan change | same agy session: each plan's gemini dir links `conversations/` and `brain/` of the default one |
 | Web search results | ACP sends none: read from agy's log (`brain/<id>/.system_generated/logs/transcript_full.jsonl`) |
 | Models | from `session/new`, cached 10 minutes. One row per Gemini model (Neon, Carbon, Helium, Hydrogen); agy's one id per level (`gemini-4-neon-high`) is what the Effort box picks and what the transcript records |
@@ -129,6 +134,6 @@ Config (`plugins.gemini`): `bin`, `startTimeoutMs` (60000), `heartbeatMs` (20000
 
 ## Not supported
 
-- Edit-and-rerun and Delete from here (an agy session cannot be cut at a message), file rewind, `/compact`, skills.
-- A plug-in hook that rewrites a tool's input: agy cannot take the rewrite, so the call is refused.
+- The size of the context right after `/compact`: agy gives it with the next model call, so the card shows no freed tokens.
+- `PreCompact` for a compaction agy starts by itself: it is known only when it is done. `PostCompact` has no summary text.
 - agy titles each new conversation with a small extra model call that is not in the turn's usage.

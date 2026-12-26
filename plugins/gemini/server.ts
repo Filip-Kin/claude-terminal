@@ -8,8 +8,9 @@ import { geminiDirOf, linkShared, planEnv, prepare, signedIn, signinFlow, unlink
 import { hostSide } from "./shared-host";
 import { GEMINI_ICON } from "./icons";
 import { modelRows, OFFERED } from "./models";
+import { geminiShare } from "./share";
 import { quietDir, startupCommands } from "./startup";
-import { INIT, acpArgs, appId, childEnv, geminiQuery, type ChatDeps } from "./chat";
+import { INIT, acpArgs, appId, childEnv, geminiQuery, sessionMapFile, type ChatDeps } from "./chat";
 
 const MODELS_TTL = 10 * 60_000, EMPTY_TTL = 60_000;
 
@@ -94,14 +95,18 @@ export default async function (ctx: PluginCtx) {
       // a guest uses the shared plan through the host, which holds the login
       sharedProxy: { ...hostSide(auth), guest: (link) => linkShared(link, ctx.stateDir) },
       limits: (home) => usage(home, auth),
+      share: geminiShare,
     },
     models,
     offlineModels: () => modelRows(OFFERED),
     setupModel: { id: "gemini-4-neon", effort: "low" }, // sorting, not deep reasoning
     setupLines: [
-      "You have none of Claude Code's tools (Skill, Task, TodoWrite, AskUserQuestion, Monitor, background Bash) and Claude's skills are not loaded. A rule that depends on one applies reworded, or does not apply.",
+      "You have none of Claude Code's tools (Task, TodoWrite, AskUserQuestion, Monitor, background Bash). Claude's skills are loaded. A rule that depends on one applies reworded, or does not apply.",
+      "The command hooks of Claude's settings run on your prompts, tools, subagents and turn ends as they do for Claude: a hook that refuses tells you why. Verdict for each such hook: it runs for you, no rule needed. Write a rule only for one that depends on a tool you lack.",
     ],
     startupCommands,
+    rewind: true,
+    cut: (sid) => rmSync(sessionMapFile(ctx.stateDir, sid), { force: true }),
     owns: (m) => m.startsWith("gemini-") || m.startsWith("agy-"),
     query: (args) => geminiQuery(args, deps),
   });

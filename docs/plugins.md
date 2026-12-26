@@ -134,7 +134,8 @@ provider. A call with another id, or a second call, fails that plug-in's load wi
 | `query({ prompt, options })` | one chat, as below |
 | `icon` | optional; the provider's mark. A model's own `icon` (in `models()`) is its maker's mark; without one it takes the provider's. Inline SVG, one colour, `viewBox` set and `xmlns="http://www.w3.org/2000/svg"`: the page uses it as a mask and paints it in the text colour, so its own colours and scripts do nothing. |
 | `plans` | optional; absent means one login and no plan selector |
-| `rewind` | optional; the history can be cut at a message (`options.resumeSessionAt`, `forkSession`). Without it Edit and Delete are hidden and refused |
+| `rewind` | optional; the history can be cut at a message (`options.resumeSessionAt`, `forkSession`, see Edit and Delete). Without it Edit and Delete are hidden and refused |
+| `cut(sessionId)` | with `rewind`: Delete stopped this chat and cut its transcript; the next `query` that resumes it continues from what the transcript holds now |
 
 One row of the model menu is one `models()` entry. A model with reasoning levels carries
 `efforts: [{id, label, model}]` and `effort` (the default level's id); the menu shows one row and an
@@ -145,7 +146,7 @@ id to the transcript; `owns` accepts both forms. A change of level applies from 
 `setModel` must switch a live session or the query must restart it.
 
 `query` returns an async iterable of Agent SDK messages plus `close()` (and optional `interrupt()`,
-`setModel()`):
+`setModel()`, `inject(text)`: a message in front of the running turn's next model call, true once the model has it; without it a trigger waits for the turn to end):
 
 - `system` / `init` with `session_id` first
 - text as `stream_event` deltas (`message_start`, `content_block_start`, `content_block_delta`,
@@ -156,6 +157,10 @@ id to the transcript; `owns` accepts both forms. A change of level applies from 
   adds `error: "authentication_failed"`: a chat on a connected plan then shows the sign-in card. A
   used-up plan adds `limit: {resetsAt}` (unix ms, or null when unknown), on the transcript row too: the
   chat shows Claude's limit notice and the turn is sent again at the reset
+- the core sends `/compact` (the button) as a message without `origin`; a typed one arrives with the app's hidden
+  blocks around it. The engine compacts and sends `system` / `status` with `status: "compacting"`, then
+  `system` / `compact_boundary` with `compact_metadata: {trigger, pre_tokens?, post_tokens?, duration_ms?}`
+  (transcript row: `compactMetadata`, camelCase), or `status` with `compact_result: "failed", compact_error`
 - a subagent is a `tool_use` named `Agent` (`{description, subagent_type, prompt}`) whose result starts
   `Async agent launched`, then `system` / `task_progress` and `task_notification` messages with its
   `tool_use_id`. Its own calls stay out of the chat: its transcript goes to
@@ -166,7 +171,8 @@ id to the transcript; `owns` accepts both forms. A change of level applies from 
 `options`: `cwd`, `model`, `resume`, `sessionId`, `systemPrompt` (append it natively), `mcpServers`
 (stdio and http only: the app's own tools arrive as loopback http servers `app-ui` and `plugin-<id>`
 with a bearer header, from `mcp-bridge.ts`; a question can wait for hours, so raise the CLI's tool
-timeout), `env` (includes `plans.env(planHome)`), `transcriptDir`, `planHome`.
+timeout), `env` (includes `plans.env(planHome)`), `transcriptDir`, `planHome`,
+`skills` (`[{name, dir}]`, below).
 
 Write the transcript to `options.transcriptDir/<project>/<session id>.jsonl` in Claude Code's JSONL
 format (`type: user|assistant`, `message`, `sessionId`, `cwd`, `timestamp`, `uuid`). Put the model id
@@ -174,6 +180,19 @@ in `message.model` and the turn's counts in `message.usage` (`input_tokens` with
 `output_tokens`, `cache_read_input_tokens`). The chat list, reopening, search and delete read it
 there. So do the usage collectors, which find the folder through `pluginStateRoot(config)`
 (providers.ts): the server writes to the same root. A saved chat keeps its provider. A plug-in implements nothing for a change of provider (below).
+
+### Edit and Delete
+
+Edit calls `query` with `resume` (the old session), `forkSession: true` and `resumeSessionAt` (the uuid
+of the last transcript row to keep). The provider answers under a new session id (in `init`), with a new
+transcript that starts with the kept rows; the old session and file stay as they are. A copied row holds
+its counts in `copiedUsage` instead of `message.usage`, since the collectors counted them already. An edit
+of the first message is a plain new session. Delete cuts the transcript in place and calls `cut`.
+
+An edit also puts files back, as for Claude. The core does that (`provider-checkpoints.ts`): each `Write`
+or `Edit` call that `approve` lets through saves the file (50 MB at most) as it was before that turn, in
+`claude-app-checkpoints/` beside the app's other state, for 30 days. What a shell command changes is not
+put back, the same as in Claude. Delete leaves files alone.
 
 ### A new provider id
 
@@ -229,6 +248,14 @@ working folder or above, it reads every `.claude/AGENTS.md` up the tree, so a ch
 reads `<config>/AGENTS.md` (seen on Haiku; https://code.claude.com/docs/en/memory). Where a project
 `CLAUDE.md` exists, add `@AGENTS.md` to `<config>/CLAUDE.md` to have Claude read it too.
 
+### Skills
+
+`options.skills` holds what a Claude chat in that folder has (`provider-claude-config.ts`): `<config>/skills`,
+`.claude/skills` of the working folder and each folder above it up to the checkout's root, and the skills of
+the enabled Claude plug-ins, without a namespace. The person's own wins over another of the same name. One
+turned off in Settings is left out. The provider makes them known to its engine and shows a use as a
+`tool_use` named `Skill` with `{skill}`. They are read when a chat's process starts.
+
 ### Setup chat
 
 A provider's models follow their own instruction files (above), which do not exist at first. The first
@@ -251,6 +278,24 @@ report (a subagent's inner calls, for one) count only against the time.
 Every provider chat is also told that a new rule goes into the shared file when it fits any model, else
 into the provider's file.
 
+### Hooks from Claude's settings
+
+The core runs the command hooks of the person's Claude settings for a provider chat, with Claude Code's
+own contract (`provider-hooks.ts`): user, project and local settings files and enabled plug-ins, matchers,
+`if`, stdin JSON, exit code 2, `async`, `asyncRewake`, `disableAllHooks`. In a guest's container these are the
+guest's own. The setup chat runs none. The hooks get `CT_PLAN` set to the provider's id, or the connected
+plan's, so the ration of the shared Claude plan does not hold the chat back.
+
+| Event | Where |
+|---|---|
+| `SessionStart`, `UserPromptSubmit`, `PreCompact` (manual), `PostCompact`, `SessionEnd` | the core alone. Their text for the model comes as `context` on the prompt message: send it with the turn, keep it out of the user row |
+| `PreToolUse`, `PostToolUse`, `PostToolUseFailure` | inside `approve` and `done`. `approve` may answer `reason` (for the model), `input` (run the call with it, or refuse) and `context`; `done` may answer `context`. A subagent's call names it in `call.agent` |
+| `Stop`, `SubagentStop` | call `options.stop({text, again, agent?})` when the model ends its turn. A string: write it as a user row with `isMeta`, give it to the model and go on in the same turn. The core stops this after 8 in a row |
+| `SubagentStart` | `options.agentStart(agent)`: text for the subagent |
+
+A provider that never calls `stop` has no Stop hooks; the rest works without it. Not run: hooks of type
+`http`, `mcp_tool`, `prompt` and `agent` (one log line each), and the other events.
+
 ### Permissions
 
 Cards are an install option, off by default: `"providerApprovals": "ask"` in the server config turns them
@@ -260,12 +305,12 @@ hooks (a `failClosed` one that throws refuses) and `postToolUse` hooks apply.
 
 With cards on, a provider chat never runs tools unasked. Before every tool, subagents' tools included, call
 `options.approve({id, name, input, kind})` and run it only on `{allow: true}`; a missing answer is a
-refusal. After an allowed tool finished, call `options.done(call, result)`. `name` and `input` are as
+refusal. After an allowed tool finished, call `options.done(call, result, failed)`. `name` and `input` are as
 Claude Code names them (`Bash` `{command}`, `Write` `{file_path}`, `mcp__<server>__<tool>`), `kind` is
 the ACP tool kind.
 
-The core runs the plug-in `preToolUse` hooks first (a deny, a throwing `failClosed` hook or an input
-rewrite refuses), then allows `read`, `search`, `fetch`, `think` and the app's ask_user and
+The core runs the person's Claude hooks and then the plug-in `preToolUse` hooks first (a deny or a
+throwing `failClosed` hook refuses, a changed input is the answer's `input`), then allows `read`, `search`, `fetch`, `think` and the app's ask_user and
 show_widget. A `read` or `search` whose `file_path` or `path` asks too when it leads outside the chat's
 folder, or inside it names something with a hidden part (any name starting with `.`) or a secret-looking
 file name (`*.pem`, `*.key`, `*.p12`, `*.kdbx`, `id_rsa*`, `id_ed25519*`, `*token*`, `*secret*`,
@@ -300,6 +345,7 @@ on this box.
 | `problem()` | one short line when the shared login cannot be used; else null. Log the reason |
 | `limitGroup(model)` | for a provider with several limits: the group a model draws on |
 | `limits(home, model)` | `{fiveHour?, sevenDay?}`, each `{utilization (percent), resetsAt (ISO or null)}`; omit a window the provider lacks |
+| `share(plan, model, tokens)` | the points of the plan's limits those tokens took, `{week, fiveHour, margin}` (the true value lies between `/ margin` and `* margin`), or null when not measured; a chat's own share (docs/chats.md). Absent: chats see tokens and totals |
 
 The shared plan of a provider whose `limits` report `sevenDay` is rationed like Claude's weekly track
 (`provider-ration.ts`): 0% at the window start to 100% at reset minus 12 h in 6 h blocks, plus the

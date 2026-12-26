@@ -8,13 +8,17 @@
 // no ANTHROPIC_API_KEY needed. Verified live 2026-08-26.
 
 import { query, createSdkMcpServer, tool, type SDKMessage, type SDKUserMessage, type Query, type McpServerConfig, type McpServerStatus, type EffortLevel } from "@anthropic-ai/claude-agent-sdk";
-import { mkdirSync, readdirSync, readFileSync, existsSync, statSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { armResume, cancelResume } from "./subscription-resume.ts";
 import { mcpServersForQuery } from "./app-mcp.ts";
 import { copyHandoff, pendingContext, setDelivered } from "./provider-handoff.ts";
+import { claudeSkills } from "./provider-claude-config.ts";
+import { ChatHooks, contextBlock, type HookAnswer } from "./provider-hooks.ts";
+import { copyCheckpoints, restoreFiles, saveBefore } from "./provider-checkpoints.ts";
 import { instructionFiles, providerInstructions, type MemoryAccess } from "./provider-instructions.ts";
 import { SETUP_MAX_MS, SETUP_MAX_TOOL_CALLS, SETUP_OVER, setupBudget, type SetupBudget } from "./provider-setup.ts";
 import { classifyUserRow, HIDDEN_STRIP, noticeBody, noticeOf, RESUME_PROMPT_RE, skillLoadName, textOfContent, type RowState } from "./user-rows.ts";
@@ -23,12 +27,14 @@ import { transcriptLines } from "./transcript-lines.ts";
 import { chatPlanEnv, recordSessionPlan, refreshExpiringPlans, isLoginPlan, loginDir, planName, planHome, planToken, planTokenStale, planTokenExpiry, readPlan, readPlans, setPlan, usablePlan, usableProviderPlan, type PlanId } from "./plan.ts";
 import { bridgeMcp, type McpBridge } from "./mcp-bridge.ts";
 import { CHATS_PROMPT, chatsServer } from "./chats.ts";
+import { followLimits } from "./provider-ration.ts";
 import { makeUsageCache } from "./usage-cache.ts";
+import { chatRenamed, type Tokens } from "./self-usage.ts";
 import { loginExpiresSoon, renewLogin } from "./login-renew.ts";
 import { fetchSharedUsage, readSharedToken, usageSource } from "./shared-usage-token.ts";
 import { mergeStatus, spawnQueryOpts, type LiveStatus } from "./app-sessions.ts";
 import { sameProcess } from "./session-lock.ts";
-import { pluginMcpServers, pluginHooks, pluginPrompt, widgetSpec, providerForModel, providerForSession, sharedPlan, approvalCards, preToolDenial, postToolHooks, needsApproval, type LoadedProvider, type GateCall, type WidgetResult } from "./plugins.ts";
+import { pluginMcpServers, pluginHooks, pluginPrompt, widgetSpec, providerForModel, providerForSession, sharedPlan, approvalCards, preToolHooks, postToolHooks, needsApproval, type LoadedProvider, type GateAgent, type GateCall, type ProviderPrompt, type WidgetResult } from "./plugins.ts";
 
 // Turn logging, paired with the "[turn] accept" lines app-server writes. An accept with no matching
 // done/error/closed is a turn the runner swallowed; a done with the user still seeing nothing points at
@@ -106,7 +112,7 @@ export type AppEvent =
   | { t: "user"; text: string; cid?: string; midTurn?: boolean; uuid?: string; held?: boolean; ranOn?: { model: string; plan: PlanId } } // an echoed user turn; cid = the sender's client id, so it can match its own echo exactly; midTurn = sent while a turn was running (folded into it, not a turn of its own)
   // Real token accounting for the turn (from the SDK result message): output = tokens Claude
   // actually generated this turn (thinking + text + tool-call args); in/cacheRead = context read.
-  | { t: "result"; subtype: string; sessionId: string; costUsd: number; usage?: TurnUsage }
+  | { t: "result"; subtype: string; sessionId: string; costUsd: number; usage?: TurnUsage; error?: string } // error: why a turn stopped, as its engine says it
   // A background/peer event surfaced in the thread: a subagent task settling, or a message from
   // another of Filip's running sessions (peer-send-message). kind drives how it renders.
   | { t: "notice"; kind: "task" | "peer" | "info" | "skill" | "error"; text: string; full?: string; from?: string; status?: string } // full: the whole text, when text shows only part
@@ -546,6 +552,7 @@ const WAKE_TEXT_RE = /^The service hosting this conversation restarted/;
 const WAKE_NOTICE = "Resumed after a service restart.";
 const machineNotice = (t: string) => noticeBody(WAKE_TEXT_RE.test(t.trim()) ? WAKE_NOTICE : "Automated: " + noticeOf(t).text, t);
 // A person's turn carries origin {kind:"human"} into the transcript row, which is what replay trusts.
+const agentFields = (a?: GateAgent): Record<string, unknown> => (a ? { agent_id: a.id, agent_type: a.type } : {});
 // Another chat's message (chats.ts) is stamped too. A provider's transcript keeps that stamp; the Claude
 // CLI drops it, so user-rows.ts also knows the message by its first line.
 const userMsg = (content: string, human: boolean, uuid?: string, fromChat?: boolean): SDKUserMessage => ({
@@ -703,6 +710,9 @@ export class Conversation {
     this.liveTasks.clear(); this.liveTaskInfo = [];
     this.cronCreated = this.cronDeleted = this.cronHoldUntil = this.wakeHoldUntil = 0;
   }
+  turnStartedAt?: number; // when the running turn, or the last one, began
+  // The running turn's tokens that no transcript holds yet, per model (a provider's turn_usage).
+  liveUsage: { model: string; tokens: Tokens }[] = [];
   // A turn is running now (background work alone does not count: that is holdsWork).
   get midTurn(): boolean { return this.phase !== "idle"; }
   // True while closing this conversation would kill work the user started: a background task, a
@@ -724,7 +734,7 @@ export class Conversation {
   private resume?: string;
   readonly spawnName?: string;
   brief?: string; // a spawned chat's first message: its title until the transcript has one
-  private chatsServer?: McpServerConfig; // list_chats / spawn_chat / ask_chat, bound to this chat
+  private chatsServer?: McpServerConfig; // list_chats / spawn_chat / message_chat, bound to this chat
   private currentTurnFromChat = false;
   private notifier?: AskNotifier;
   private mcpFile?: string;
@@ -760,6 +770,7 @@ export class Conversation {
   // get this turn's events, not the whole multi-turn history (which the client already has
   // from the transcript). Otherwise reopening a live conversation replays every prior turn.
   private seqCounter = 0; // stable per-conversation sequence so a reconnect can dedupe
+  private turnUuid = ""; // id of the user message the engine works on
   private currentTurnText = ""; // text of the in-flight user turn — re-sent if the limit cuts it off
   private currentTurnHuman = false; // whether a person typed it, kept for the re-send
   private lastAuthRetry = 0; // when a turn was last retried after a renewed plan token
@@ -808,6 +819,12 @@ export class Conversation {
     this.plan = this.planChoice = this.usable(opts.plan ?? readPlan(homedir(), this.providerId()));
   }
   providerId(): string { return this.provider?.spec.id ?? "claude"; }
+  // The person's Claude hooks (provider-hooks.ts). Claude Code runs them itself in a Claude chat.
+  private claudeHooks?: ChatHooks;
+  private hookContext: string[] = []; // hook text for the model that waits for the next message
+  private stopBlocks = 0;             // Stop hooks that kept this turn going, with no tool call between
+  private named?: () => void;         // the engine told its session id
+  private compacted: Promise<void> = Promise.resolve(); // the hooks of the last compaction
   private memory?: MemoryAccess; // a provider chat's memory folder and instruction files
   // A chat carried over from another provider: the earlier turns go in front of the first message
   // that reaches the engine, and again after a turn that failed.
@@ -927,12 +944,20 @@ export class Conversation {
     const wasBusy = this.busy, turnEnded = phase === "idle" && this.phase !== "idle";
     if (this.phase === "idle" && phase !== "idle" && setupChatOf(this.id)) this.budget = setupBudget(() => this.stopOverBudget(), setupLimits.calls, setupLimits.ms);
     if (turnEnded) { this.budget?.end(); this.budget = undefined; }
+    if (this.phase === "idle" && phase !== "idle") {
+      this.turnStartedAt = Date.now();
+      if (this.provider?.spec.plans?.limits) this.limitsClock = followLimits(this.provider, this.plan, planHome(this.plan), this.model || "");
+    }
+    if (turnEnded) this.endLimitsClock();
     this.phase = phase; this.phaseDetail = detail; this.phaseSince = Date.now();
     this.emit({ t: "status", phase, since: this.phaseSince, ...(detail ? { detail } : {}) });
     if (wasBusy !== this.busy) this.emit({ t: "busy", busy: this.busy });
     if (turnEnded && this.held.length) void this.releaseHeld();
   }
+  private limitsClock?: () => void; // reads the plan's limits while a provider's turn runs
+  private endLimitsClock() { this.limitsClock?.(); this.limitsClock = undefined; }
   private budget?: SetupBudget; // the running turn of a setup chat
+  get turnBudget(): { calls: number; maxCalls: number; endsAt: number } | undefined { return this.budget; }
   private stopOverBudget() {
     const budget = this.budget;
     tlog("setup-over", { conv: this.id });
@@ -967,6 +992,7 @@ export class Conversation {
     if (typeof tz !== "string" || !tz || tz.length > 64) return;
     try { new Intl.DateTimeFormat("en-US", { timeZone: tz }); this.clientTz = tz; } catch { /* unknown zone: keep the last good one */ }
   }
+  timeZone(): string { return this.clientTz || Intl.DateTimeFormat().resolvedOptions().timeZone; }
   private turnContext(): string {
     const now = Date.now();
     const fmt = (timeZone?: string) => new Date(now).toLocaleString("en-US", {
@@ -1076,6 +1102,27 @@ export class Conversation {
       tlog("requery", { conv: this.id });
       void this.run();
     }
+  }
+
+  // A trigger's text for the running turn (self-usage.ts): the model reads it before its next step. True
+  // when the turn took it; false when there was no turn to take it, or the chat was closed first.
+  async inject(text: string): Promise<boolean> {
+    if (this.closed || !this.running || !this.midTurn) return false;
+    const ended = new Promise<boolean>((resolve) => {
+      const off = this.onEvent((e) => { if (e.t === "closed" || (e.t === "status" && e.phase === "idle")) { off(); resolve(e.t === "status"); } });
+    });
+    const shown = () => this.emit({ t: "notice", kind: "info", ...noticeOf(text) });
+    if (this.provider) {
+      const inject = (this.q as unknown as { inject?: (t: string) => Promise<boolean> }).inject;
+      if (!inject) { await ended; return false; }
+      const taken = await inject(text);
+      if (taken) shown();
+      return taken;
+    }
+    shown();
+    const msg = userMsg(text, false);
+    if (this.waiter) { const w = this.waiter; this.waiter = undefined; w(msg); } else this.queue.push(msg);
+    return ended;
   }
 
   private armHungWatch() {
@@ -1235,19 +1282,117 @@ export class Conversation {
   // The gate for a provider's tools (ProviderQueryArgs.approve): hooks, then the Allow / Deny card where the
   // install turns cards on (providerApprovals).
   // Anything that goes wrong is a refusal.
-  async approveTool(call: GateCall, hooks: ReturnType<typeof pluginHooks>): Promise<{ allow: boolean; reason?: string }> {
+  async approveTool(asked: GateCall, hooks: ReturnType<typeof pluginHooks>): Promise<{ allow: boolean; reason?: string; input?: Record<string, unknown>; context?: string }> {
+    let call = asked;
     try {
-      const denial = await preToolDenial(hooks, call, this.cwd);
-      if (denial !== null) return { allow: false, reason: denial };
+      const own = await this.toolHook("PreToolUse", call, {});
+      const context = contextBlock(`PreToolUse:${call.name}`, own.context) || undefined;
+      const refuse = (reason?: string) => ({ allow: false, reason, context });
+      if (own.decision === "deny" || own.block) return refuse(own.reason || own.block);
+      if (own.halt !== undefined) { void this.interrupt(); return refuse(own.halt || "Stopped by a hook"); }
+      const plugins = await preToolHooks(hooks, own.input ? { ...call, input: own.input } : call, this.cwd);
+      if (plugins.denial !== undefined) return refuse(plugins.denial);
+      const input = plugins.input ?? own.input;
+      if (input) call = { ...call, input };
+      if (own.decision === "ask" && !(await this.askApproval(own.reason || call.name, approvalTarget(call)))) return refuse("Denied by the user");
       this.budget?.tool(); // here, not from the messages: a subagent's calls count too
       if (this.budget?.over) return { allow: false, reason: SETUP_OVER };
       if (this.closed) return { allow: false };
-      if (!approvalCards() || !needsApproval(call, this.cwd, this.memory)) return { allow: true };
-      return { allow: await this.askApproval(call.name, approvalTarget(call)) };
+      this.stopBlocks = 0;
+      const allow = !approvalCards() || !needsApproval(call, this.cwd, this.memory) || (await this.askApproval(call.name, approvalTarget(call)));
+      if (allow) this.checkpoint(call);
+      return { allow, ...(allow ? { input, context } : {}) };
     } catch (e) {
       console.error("[approval]", call.name, e);
       return { allow: false };
     }
+  }
+
+  // #region hooks of a provider chat
+  private toolHook(event: "PreToolUse" | "PostToolUse" | "PostToolUseFailure", call: GateCall, more: Record<string, unknown>): Promise<HookAnswer> {
+    const input = { ...call.input };
+    if (typeof input.file_path === "string" && !input.file_path.includes("://")) input.file_path = resolve(this.cwd, input.file_path);
+    const edits = input.edits as { old_string?: string; new_string?: string }[] | undefined;
+    // several edits in one call: a hook that knows only Edit's own fields sees the text of all of them
+    if (call.name === "Edit" && Array.isArray(edits)) for (const k of ["old_string", "new_string"] as const) input[k] = edits.map((e) => e?.[k] ?? "").join("\n");
+    return this.runHook(event, call.name, { ...agentFields(call.agent), tool_name: call.name, tool_input: input, tool_use_id: call.id, ...more }, { tool: call.name, input });
+  }
+  private async runHook(event: Parameters<ChatHooks["run"]>[0], target: string, fields: Record<string, unknown>, call?: { tool: string; input: Record<string, unknown> }): Promise<HookAnswer> {
+    const r = (await this.claudeHooks?.run(event, target, fields, call)) ?? { context: [], notes: [] };
+    for (const n of r.notes) this.emit({ t: "notice", kind: "info", ...noticeBody(noticeOf(n).text, n) });
+    return r;
+  }
+  private async toolDone(call: GateCall, result: string, failed: boolean, hooks: ReturnType<typeof pluginHooks>): Promise<{ context?: string }> {
+    await postToolHooks(hooks, call, result, this.cwd);
+    const event = failed ? "PostToolUseFailure" : "PostToolUse";
+    const r = await this.toolHook(event, call, failed ? { error: result } : { tool_response: call.name === "Bash" ? { stdout: result, stderr: "", interrupted: false } : result });
+    if (r.halt !== undefined) void this.interrupt();
+    const said = [contextBlock(`${event}:${call.name}`, r.context), r.block ? `<system-reminder>\n${event}:${call.name} hook blocking error: ${r.block}\n</system-reminder>` : ""].filter(Boolean).join("\n");
+    return said ? { context: said } : {};
+  }
+  // What a Stop or SubagentStop hook says the model must still do, else null. After 8 in a row it may stop.
+  private async stopHook(ev: { text: string; again: boolean; agent?: GateAgent }): Promise<string | null> {
+    if (this.closed) return null;
+    const event = ev.agent ? "SubagentStop" : "Stop";
+    const r = await this.runHook(event, ev.agent?.type ?? "", { ...agentFields(ev.agent), ...(ev.agent ? { agent_transcript_path: ev.agent.transcript } : {}), stop_hook_active: ev.again, last_assistant_message: ev.text, background_tasks: [], session_crons: [] });
+    if (r.halt !== undefined || (!r.block && !r.context.length)) return null;
+    if (++this.stopBlocks > 8) { console.error(`[hooks] ${event}: 8 blocks in a row, the turn ends`); return null; }
+    return `${event} hook feedback:\n${r.block ?? r.context.join("\n\n")}`;
+  }
+  // The hooks of one prompt: SessionStart first in a new process, then UserPromptSubmit. Null: a hook
+  // refused the prompt, so the model never gets it.
+  private async promptHooks(msg: SDKUserMessage, start: { source?: string }): Promise<SDKUserMessage | null> {
+    if (!this.claudeHooks) return msg;
+    this.stopBlocks = 0;
+    if (this.hungWatch) { clearTimeout(this.hungWatch); this.hungWatch = undefined; } // the engine is not asked yet
+    try {
+      await this.compacted;
+      const prompt = textOfContent(msg.message.content), command = /^\/compact(?:\s+([\s\S]*))?$/.exec(prompt.replace(HIDDEN_STRIP, "").trim());
+      if (start.source) {
+        const source = start.source;
+        start.source = undefined;
+        this.hookContext.push(contextBlock("SessionStart", (await this.runHook("SessionStart", source, { source, model: this.model })).context));
+      }
+      const r = command ? await this.runHook("PreCompact", "manual", { trigger: "manual", custom_instructions: command[1] ?? "" }) : await this.runHook("UserPromptSubmit", "", { prompt });
+      if (this.closed) return null;
+      if (r.block || r.halt !== undefined) { this.dropPrompt(prompt, r, !!command); return null; }
+      if (command) return msg;
+      const context = [...this.hookContext.splice(0), contextBlock("UserPromptSubmit", [...r.context, ...this.claudeHooks.takeLate()])].filter(Boolean).join("\n");
+      return context ? ({ ...msg, context } as ProviderPrompt) : msg;
+    } catch (e) { console.error("[hooks]", e); return msg; }
+    finally { if (!this.closed) this.armHungWatch(); }
+  }
+  // A refused prompt, as the CLI records it: the reason and the message in a row of the transcript. One a
+  // hook holds back (`continue: false`) shows only a reason it gives.
+  private dropPrompt(prompt: string, r: HookAnswer, compaction: boolean): void {
+    const why = r.block || r.halt || "";
+    if (compaction) this.emit({ t: "notice", kind: "info", text: `Compaction failed: ${why || "stopped by a hook"}` });
+    else if (why) {
+      const row = { type: "system", subtype: "informational", content: `UserPromptSubmit operation blocked by hook:\n${why}\n\nOriginal prompt: ${prompt}` };
+      try { const file = this.transcript(); mkdirSync(dirname(file), { recursive: true }); appendFileSync(file, JSON.stringify({ ...row, sessionId: this.id, cwd: this.cwd, timestamp: new Date().toISOString(), uuid: crypto.randomUUID() }) + "\n"); }
+      catch (e) { console.error("[hooks] blocked prompt not saved:", e); }
+      this.handle(row as unknown as SDKMessage);
+    }
+    this.handle({ type: "result", subtype: "success", is_error: false, session_id: this.id, usage: {}, modelUsage: {} } as unknown as SDKMessage);
+  }
+  private transcript(): string { return join(this.provider!.transcriptDir, this.cwd.replace(/[^A-Za-z0-9]/g, "-"), `${this.id}.jsonl`); }
+  // Something the app or a hook sends by itself; nothing shows it as a message.
+  private wakeByHook(text: string): void {
+    if (this.closed) return;
+    const msg = { ...userMsg(text, false), origin: { kind: "task-notification" } } as unknown as SDKUserMessage;
+    this.setPhase("waiting");
+    if (this.waiter) { const w = this.waiter; this.waiter = undefined; w(msg); return; }
+    this.queue.push(msg);
+    if (!this.running) { if (!this.resume && this.inited) this.resume = this.id; void this.run(); }
+  }
+  // #endregion
+
+  // The file as it is before this turn first writes it, for an edit-and-rerun.
+  private checkpoint(call: GateCall): void {
+    const path = call.input.file_path;
+    if ((call.name !== "Write" && call.name !== "Edit") || typeof path !== "string" || !path) return;
+    try { saveBefore(this.id, this.turnUuid, resolve(this.cwd, path.startsWith("file:///") ? fileURLToPath(path) : path)); }
+    catch (e) { console.error("[checkpoint]", path, e); }
   }
 
   // Live status of every MCP server connected to this conversation (connected / failed /
@@ -1321,9 +1466,16 @@ export class Conversation {
   // turn -> start a fresh session). rewindToUuid = the edited user message's uuid (files restore to
   // its pre-turn state). The forked session's new id arrives on the next init event, which re-keys
   // the map and rebinds the client automatically.
-  async editTurn(forkAtUuid: string | null, rewindToUuid: string | null, text: string, cid?: string): Promise<RewindInfo> {
+  // dropped: the ids of the turns the edit removes, for a provider chat (provider-checkpoints.ts).
+  async editTurn(forkAtUuid: string | null, rewindToUuid: string | null, text: string, cid?: string, dropped: string[] = []): Promise<RewindInfo> {
     let rewind: RewindInfo = {};
-    if (rewindToUuid && this.q) {
+    if (this.provider) {
+      // the running turn must not write after its files went back
+      try { this.q?.close(); } catch { /* gone */ }
+      const r = restoreFiles(this.id, dropped);
+      if (r.error) this.emit({ t: "notice", kind: "error", text: r.error });
+      rewind = { canRewind: r.canRewind, error: r.error, filesChanged: r.filesChanged };
+    } else if (rewindToUuid && this.q) {
       try {
         const r = await (this.q as any).rewindFiles?.(rewindToUuid);
         if (r) rewind = { canRewind: r.canRewind, error: r.error, filesChanged: r.filesChanged, insertions: r.insertions, deletions: r.deletions };
@@ -1441,6 +1593,7 @@ export class Conversation {
   close() {
     if (this.closed) return;
     this.closed = true;
+    this.endLimitsClock();
     this.queue = [];
     if (this.hungWatch) { clearTimeout(this.hungWatch); this.hungWatch = undefined; }
     if (this.waiter) { const w = this.waiter; this.waiter = undefined; w(null); }
@@ -1450,9 +1603,19 @@ export class Conversation {
     for (const [, w] of this.pendingWidgets) w.resolve({ cancelled: true }); // unblock any open widget
     this.pendingWidgets.clear();
     try { this.q?.close(); } catch {}
+    this.claudeHooks?.close();
     this.emit({ t: "closed" });
   }
 
+  // A provider's prompts go through the hooks first; ready: the chat has the id this run uses.
+  private async *hookedInput(source: string, ready: Promise<void>, ...args: Parameters<Conversation["inputGen"]>): AsyncGenerator<SDKUserMessage> {
+    const start = { source };
+    for await (const m of this.inputGen(...args)) {
+      await ready;
+      const out = await this.promptHooks(m, start);
+      if (out) yield out;
+    }
+  }
   private async *inputGen(first?: string, cid?: string, human = false, fromChat = false): AsyncGenerator<SDKUserMessage> {
     if (first !== undefined) {
       this.currentTurnText = first; // re-sent if the subscription limit cuts this opening turn off
@@ -1468,11 +1631,13 @@ export class Conversation {
       const ask = this.provider ? "" : TITLE_DIRECTIVE + "\n\n";
       const msg = userMsg(this.carry(first) + first + "\n\n" + ask + this.turnContext(), human, uuid, fromChat);
       // A setup chat's built-in message is stamped as the app's, so it reopens as a notice, not as typed.
+      this.turnUuid = uuid;
       yield !human && setupChatOf(this.id) ? { ...msg, origin: { kind: "channel" as const, server: "setup" } } : msg;
     }
     while (!this.closed) {
       const next = this.queue.shift() ?? (await new Promise<SDKUserMessage | null>((res) => { this.waiter = res; }));
       if (next === null || this.closed) return;
+      this.turnUuid = next.uuid ?? "";
       yield next;
     }
   }
@@ -1526,7 +1691,7 @@ export class Conversation {
       return;
     }
     if (this.provider) {
-      // A plug-in provider: same message loop, its own engine. No Claude preset, token or skills.
+      // A plug-in provider: same message loop, its own engine. No Claude preset or token.
       // Its CLI cannot call into this process, so the in-process servers go behind a loopback bridge.
       // read at each launch, so an edit applies to the next chat or reopen
       const own = providerInstructions(this.provider.spec.id, this.cwd);
@@ -1534,18 +1699,32 @@ export class Conversation {
       this.memory = setupChatOf(this.id) === this.provider.spec.id ? { ...own.access, readOnly: [...own.access.readOnly, ...(digest ? [digest] : [])], writable: instructionFiles(this.provider.spec.id) } : own.access;
       const sys = APP_UI_SYSTEM_APPEND + pluginPrompt() + own.text;
       bridge = await bridgeMcp({ ...BUILTIN_MCP, ...this.pluginServers, ...stored, "app-ui": this.askServer!, chats: this.chatsServer });
-      const home = planHome(this.plan);
+      const home = planHome(this.plan), known = !this.resume && !this.inited && UUID_RE.test(this.id);
+      const env = { ...process.env, ...spawn.env, ...this.provider.spec.plans?.env?.(home), CT_PROVIDER_PLAN: this.plan, CT_CHAT: this.id };
+      this.claudeHooks?.close();
+      // as Claude Code's own; the ration hook must not take this chat for one on the shared Claude plan
+      // the setup chat is the app's own job, on a budget
+      this.claudeHooks = setupChatOf(this.id) ? undefined : new ChatHooks({
+        cwd: this.cwd, env: { ...env, CLAUDECODE: "1", CLAUDE_CODE_ENTRYPOINT: "sdk-ts", CT_PLAN: this.plan === "shared" ? this.provider.spec.id : this.plan },
+        session: () => ({ id: this.id, transcript: this.transcript() }), wake: (text) => this.wakeByHook(text),
+      });
+      this.hookContext = [];
+      // an edit or a fresh start gets its id from the engine: the hooks wait for it
+      const ready = known || (this.resume && !("forkSession" in forkOpts)) ? Promise.resolve() : Promise.race([new Promise<void>((r) => { this.named = r; }), Bun.sleep(2000)]);
       this.q = this.provider.spec.query({
-        prompt: this.inputGen(first, cid, human, fromChat),
+        prompt: this.hookedInput("forkSession" in forkOpts ? "fork" : this.resume ? "resume" : "startup", ready, first, cid, human, fromChat),
         options: {
           cwd: this.cwd, ...(this.model ? { model: this.model } : {}), ...(this.resume ? { resume: this.resume } : {}),
-          ...(!this.resume && !this.inited && UUID_RE.test(this.id) ? { sessionId: this.id } : {}),
+          ...(known ? { sessionId: this.id } : {}),
           systemPrompt: sys, mcpServers: bridge.servers as Record<string, McpServerConfig>,
-          env: { ...process.env, ...spawn.env, ...this.provider.spec.plans?.env?.(home), CT_PROVIDER_PLAN: this.plan }, transcriptDir: this.provider.transcriptDir,
+          env, transcriptDir: this.provider.transcriptDir,
+          skills: claudeSkills(this.cwd).filter((s) => !Array.isArray(this.skills) || this.skills.includes(s.name)),
           planHome: home, ...forkOpts,
           approve: (call) => this.approveTool(call, hooks),
           startup: () => this.startupGate(),
-          done: (call, result) => postToolHooks(hooks, call, result, this.cwd),
+          done: (call, result, failed) => this.toolDone(call, result, !!failed, hooks),
+          stop: (ev) => this.stopHook(ev),
+          agentStart: async (agent) => contextBlock("SubagentStart", (await this.runHook("SubagentStart", agent.type, agentFields(agent))).context) || null,
         },
       }) as unknown as Query;
     } else this.q = query({
@@ -1592,6 +1771,7 @@ export class Conversation {
       // Superseded by a refork -> stay silent; the new run owns the stream now.
       if (myGen === this.runGen) {
         this.running = false;
+        this.liveUsage = [];
         this.clearHeldWork(); // it died with the process
         this.setPhase("idle"); // emits busy:false itself if it was busy
         tlog("closed", { conv: this.id, listeners: this.subs.size });
@@ -1654,14 +1834,19 @@ export class Conversation {
     // The query is alive: any message clears the hung-query watchdog until the next send arms it.
     this.lastMsgAt = Date.now();
     if (this.hungWatch) { clearTimeout(this.hungWatch); this.hungWatch = undefined; }
-    if (anyM.session_id && anyM.session_id !== this.id) { copyHandoff(this.id, anyM.session_id); this.id = anyM.session_id; }
+    if (anyM.session_id && anyM.session_id !== this.id) { copyHandoff(this.id, anyM.session_id); copyCheckpoints(this.id, anyM.session_id); chatRenamed(this.id, anyM.session_id); this.id = anyM.session_id; }
     switch (m.type) {
       case "system":
         if (anyM.subtype === "title" && this.takeTitle) {
           const title = String(anyM.title ?? "").replace(/<\/?title>/gi, "").replace(/\s+/g, " ").trim().slice(0, 80);
           if (title) { providerTitleHook?.(this.id, title); this.emit({ t: "title", title }); }
         }
+        if (anyM.subtype === "turn_usage" && this.midTurn) {
+          this.liveUsage = ((anyM.rows as any[]) || []).map((r) => ({ model: String(r.model), tokens: { input: r.usage?.input_tokens || 0, output: r.usage?.output_tokens || 0, cacheRead: r.usage?.cache_read_input_tokens || 0, cacheWrite: r.usage?.cache_creation_input_tokens || 0 } }));
+          break;
+        }
         if (anyM.subtype === "init") {
+          this.named?.(); this.named = undefined;
           this.inited = true;
           this.bgTasks.clear(); // display only: a chat with a standing watcher reads idle again after its next turn
           // The CLI sends init at the start of EVERY turn, not once per process, and does not re-send the
@@ -1707,6 +1892,10 @@ export class Conversation {
         }
         else if (anyM.subtype === "compact_boundary") {
           const md = compactMeta(anyM);
+          if (this.claudeHooks) this.compacted = (async () => {
+            await this.runHook("PostCompact", md.trigger, { trigger: md.trigger, compact_summary: "" });
+            this.hookContext.push(contextBlock("SessionStart", (await this.runHook("SessionStart", "compact", { source: "compact", model: this.model })).context));
+          })().catch((e) => console.error("[hooks] compact", e));
           this.emit({ t: "compacting", active: false });
           this.emit({ t: "compact", trigger: md.trigger, preTokens: md.preTokens, postTokens: md.postTokens, durationMs: md.durationMs });
           if (this.phase === "compacting") this.setPhase("waiting");
@@ -1879,6 +2068,7 @@ export class Conversation {
         // message surviving the idle announcement is the CLIENT's job (see trailingUnsent), because
         // only the client knows what it has not seen echoed back yet.
         if (this.titleScan) this.flushTitle();
+        this.liveUsage = []; // in the transcript now
         this.setPhase("idle");
         this.apiErrors = 0; // per-turn counter
         void this.applyPendingModel(); // a model change picked mid-turn takes effect now the turn is done
@@ -1905,7 +2095,7 @@ export class Conversation {
         this.lastUsage = usage;
         // the engine has the copied turns once a turn succeeded; a failed one sends them again
         if (this.carried) { if (anyM.subtype === "success") setDelivered(this.id, true); else this.carried = false; }
-        this.emit({ t: "result", subtype: anyM.subtype, sessionId: anyM.session_id || this.id, costUsd: usage.costUsd, usage });
+        this.emit({ t: "result", subtype: anyM.subtype, sessionId: anyM.session_id || this.id, costUsd: usage.costUsd, usage, ...(typeof anyM.errors?.[0] === "string" ? { error: anyM.errors[0] } : {}) });
         this.open.clear(); // the turn is over: every block is in the transcript
         if (context > 0) this.emit({ t: "context", used: context, ...(this.ctxMax ? { max: this.ctxMax } : {}) });
         break;
@@ -2277,7 +2467,7 @@ async function parseTranscript(path: string, stats: { chars: number } = { chars:
       }
       // Stamp the turn's token usage from the transcript so historical turns show the same footer as
       // live ones (last usage before the next user turn wins, i.e. the turn total).
-      const u = msg.usage;
+      const u = msg.usage ?? o.copiedUsage; // copiedUsage: a row a provider copied into an edited chat, counted in its first file
       if (u && (u.output_tokens || u.input_tokens)) {
         const input = u.input_tokens || 0;
         const cacheCreate = u.cache_creation_input_tokens || 0, cacheRead = u.cache_read_input_tokens || 0;
@@ -2461,6 +2651,8 @@ async function fetchPlanUsage(id: string): Promise<SubscriptionUsage | null> {
 const planUsageCache = makeUsageCache<SubscriptionUsage>(fetchPlanUsage, SUB_TTL);
 // The connected plan's own limits, non-blocking (null until the first fetch lands).
 export const getPlanUsage = (id: string): SubscriptionUsage | null => planUsageCache.get(id);
+export const planUsageRefreshing = (id: string): boolean => planUsageCache.refreshing(id);
+export const peekPlanUsage = (id: string): SubscriptionUsage | null => planUsageCache.peek(id); // never asks for a new one
 export function dropPlanUsage(id: string): void {
   planUsageCache.drop(id);
   const q = planCtl.get(id); planCtl.delete(id);
@@ -2483,7 +2675,7 @@ export function getSubscriptionUsage(): SubscriptionUsage | null {
 // Fork points for editing or deleting the user message with this id (the transcript entry's uuid,
 // which every message carries on client and server). rewindTo = that entry; forkAt = the last main-
 // chain entry before it (null for the first message).
-export async function resolveEditPoints(path: string, uuid: string): Promise<{ rewindToUuid: string; forkAtUuid: string | null; promptText: string } | null> {
+export async function resolveEditPoints(path: string, uuid: string): Promise<{ rewindToUuid: string; forkAtUuid: string | null; promptText: string; dropped: string[] } | null> {
   let lines: string[];
   try { lines = (await transcriptLines(path)).lines; } catch { return null; }
   const entries: { uuid: string; isSidechain: boolean }[] = [];
@@ -2499,5 +2691,5 @@ export async function resolveEditPoints(path: string, uuid: string): Promise<{ r
   if (hit < 0) return null;
   let forkAtUuid: string | null = null;
   for (let i = hit - 1; i >= 0; i--) if (!entries[i].isSidechain) { forkAtUuid = entries[i].uuid; break; }
-  return { rewindToUuid: uuid, forkAtUuid, promptText: prompt };
+  return { rewindToUuid: uuid, forkAtUuid, promptText: prompt, dropped: entries.slice(hit).map((e) => e.uuid) };
 }

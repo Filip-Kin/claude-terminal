@@ -20,13 +20,15 @@ import { readRation } from "./ration.ts";
 import { setProviderSampleDb } from "./provider-ration.ts";
 import { currentModel } from "./tab-model.ts";
 import { createUsageBoard } from "./usage-board.ts";
-import { appRoutes, runnableModel, spawnRefusal, startSpawned, type AppCtx } from "./app-server.ts";
+import { appRoutes, findTranscript, tellChat, runnableModel, spawnRefusal, startSpawned, type AppCtx } from "./app-server.ts";
 import { MAX_UPLOAD_BYTES, MAX_UPLOAD_LABEL } from "./app/limits.ts";
 import { bodyGuard } from "./upload-stream.ts";
 import { initSubscriptionResume } from "./subscription-resume.ts";
 import { installRestartWake } from "./restart-wake.ts";
+import { noteStarted, startSelfUsage } from "./self-usage.ts";
+import { startClaudeRate } from "./limit-rate.ts";
 import { startStatusPush, type StatusPayload } from "./status-push.ts";
-import { liveActivity, IN_GUEST } from "./app-runner.ts";
+import { liveActivity, IN_GUEST, get as openChat, peekPlanUsage } from "./app-runner.ts";
 import { loadPlugins, pluginOverlayJs, providerList } from "./plugins.ts";
 import { removeAll, startSharedProxyHost } from "./shared-proxy-host.ts";
 import { pluginStateRoot } from "./providers.ts";
@@ -847,6 +849,9 @@ const server = Bun.serve({
       const refused = spawnRefusal(runs);
       if (refused) return new Response(refused.error, { status: refused.status });
       const res = startSpawned(appCtx, { prompt, cwd, name, model: runs });
+      // the chat whose command this was: the new one counts for it (self-usage.ts)
+      const parent = String(body.parent ?? "");
+      if (openChat(parent) || (/^[0-9a-f-]{36}$/i.test(parent) && findTranscript(appCtx, parent))) noteStarted(parent, res.id);
       // id = the spawn name (what claude-spawn prints and the parent's spawn card links by).
       return Response.json({ id: res.name, sessionId: res.id }, { headers: cors(req) });
     }
@@ -935,6 +940,17 @@ setInterval(() => {
 try {
   initSubscriptionResume({ file: join(STATE_DIR, "claude-app-subscription-resume.json"), port: PORT, owner: OWNER });
 } catch (e) { console.error("subscription-resume init failed", e); }
+
+// A chat's own usage and the triggers it sets for itself (self-usage.ts). The shared Claude plan's rate is
+// measured where the usage database is; a guest reads the file.
+try {
+  if (USAGE_PAGE) startClaudeRate(DB_PATH);
+  startSelfUsage({
+    file: join(STATE_DIR, "claude-app-triggers.json"), chat: openChat, planUsage: peekPlanUsage,
+    transcript: (id) => findTranscript(appCtx, id)?.path ?? null,
+    tell: (id, text) => tellChat(appCtx, id, text),
+  });
+} catch (e) { console.error("self-usage init failed", e); }
 
 // A restart no longer waits for every chat to go idle: on SIGTERM the chats it cuts off are written
 // down, and on start each is sent a turn to pick its work back up (restart-wake.ts).

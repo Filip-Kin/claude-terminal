@@ -14,6 +14,7 @@ import { listMemory, readMemory, writeMemory, listSkills, readSkill, writeSkill,
 import { listSpawned, getSpawnedTranscript, type SpawnedCtx } from "./spawned";
 import { wrappedApi } from "./wrapped";
 import { HIDDEN_STRIP, shortTitle } from "./user-rows";
+import { dropCheckpoints, setCheckpointDir } from "./provider-checkpoints";
 import { createHandoff, deleteHandoff, listHandoffs, readHandoff, setHandoffDir } from "./provider-handoff";
 import { readRation, rationLine } from "./ration";
 import { bypassUntil, cachedLimits, canBypass, dropLimits, providerRationRefusal, startBypass, startProviderRation } from "./provider-ration";
@@ -26,8 +27,8 @@ import { cursorOf, eventsAfter } from "./chat-cursor";
 import { setupMessage, setupNeeded, setupStore } from "./provider-setup";
 import { writeDigest } from "./setup-digest";
 import { configDir } from "./provider-instructions";
-import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, setSetupDigests, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, hookBlockedPrompt, onAppSession, onProviderTitle, openChats, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier, type Conversation } from "./app-runner";
-import { setChatsHost, type ChatModel, type ChatRow, type SpawnRequest } from "./chats";
+import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, planUsageRefreshing, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, setSetupDigests, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, hookBlockedPrompt, onAppSession, onProviderTitle, openChats, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier, type Conversation } from "./app-runner";
+import { chatName, setChatsHost, type ChatModel, type ChatRow, type SpawnRequest } from "./chats";
 import { sessionHolders, heldMessage } from "./session-lock";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { MAX_UPLOAD_BYTES, FILE_TOO_LARGE } from "./app/limits";
@@ -169,9 +170,10 @@ function providerUsage(p: LoadedProvider, asked: string | null, model: string) {
   const until = plan === "shared" ? bypassUntil(id) : null;
   const head = { plan, name, ...(until ? { bypassedUntil: until } : {}) };
   if (!p.spec.plans?.limits) return { ...head, error: "Plan limits unavailable" };
-  const { value } = cachedLimits(p, plan, planHome(plan), model);
+  const { value, running } = cachedLimits(p, plan, planHome(plan), model);
   if (value === undefined) return { ...head, pending: true };
-  return value ? { ...head, ...value } : { ...head, error: "Plan limits unavailable" };
+  // refreshing: a newer reading is on its way, the page asks again soon
+  return value ? { ...head, ...value, ...(running ? { refreshing: true } : {}) } : { ...head, error: "Plan limits unavailable" };
 }
 startProviderRation();
 // #endregion
@@ -224,6 +226,7 @@ function ensureModelChoices(ctx: AppCtx) {
   try { const o = JSON.parse(readFileSync(effortChoicesFile, "utf8")); if (o && typeof o === "object") effortChoices = o; } catch { /* none yet */ }
   onEffortChoice(saveEffortChoice);
   setHandoffDir(join(dirname(ctx.mcpFile), "claude-app-handoffs"));
+  setCheckpointDir(join(dirname(ctx.mcpFile), "claude-app-checkpoints"));
   setups = setupStore(join(dirname(ctx.mcpFile), "claude-app-provider-setup.json"));
   setSetupChats(setups.chatProvider);
   setSetupDigests(setups.chatDigest);
@@ -283,7 +286,17 @@ function loadSpawned(ctx: AppCtx): Record<string, string> {
   catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") console.error("[app-spawned] read failed:", e); }
   return spawned;
 }
-export function startSpawned(ctx: AppCtx, o: { prompt: string; cwd: string; name?: unknown; model?: string; fromChat?: boolean; onCreated?: (conv: Conversation) => void }): { id: string; name: string } {
+// id -> the name a chat chose for itself (chats.ts). Apart from the spawn names: those set CLAUDE_SPAWNED_TAB.
+let chosen: Record<string, string> | null = null;
+const chosenFile = (ctx: AppCtx) => join(dirname(ctx.mcpFile), "claude-app-chat-names.json");
+function chosenNames(ctx: AppCtx): Record<string, string> {
+  if (chosen) return chosen;
+  chosen = {};
+  try { const o: unknown = JSON.parse(readFileSync(chosenFile(ctx), "utf8")); if (o && typeof o === "object" && !Array.isArray(o)) chosen = o as Record<string, string>; }
+  catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") console.error("[chat-names] read failed:", e); }
+  return chosen;
+}
+export function startSpawned(ctx: AppCtx, o: { prompt: string; cwd: string; name?: unknown; model?: string; fromChat?: boolean }): { id: string; name: string } {
   loadAppSessions(ctx); // registers the hook that lists this chat
   ensureModelChoices(ctx);
   registerChats(ctx); // a spawned chat can be the first one after a restart
@@ -294,7 +307,6 @@ export function startSpawned(ctx: AppCtx, o: { prompt: string; cwd: string; name
   try { writeFileSync(spawnedFile(ctx), JSON.stringify(m)); } catch (e) { console.error("[app-spawned] write failed:", e); }
   tlog("accept", { route: "spawn", conv: conv.id, name, chars: o.prompt.length, cwd: o.cwd });
   conv.brief = o.prompt;
-  o.onCreated?.(conv);
   void conv.run(o.prompt, undefined, false, o.fromChat); // a brief is not a person typing: it renders as a notice
   notifyListChanged();
   return { id: conv.id, name };
@@ -327,7 +339,7 @@ async function chatTitle(ctx: AppCtx, c: Conversation): Promise<string> {
 export async function chatRows(ctx: AppCtx): Promise<ChatRow[]> {
   return Promise.all(openChats().reverse().map(async (c) => {
     const s = c.statusInfo();
-    return { id: c.id, title: await chatTitle(ctx, c), provider: c.providerId(), model: c.model || "default", busy: s.busy, waiting: s.waiting, cwd: c.cwd, name: c.spawnName ?? null };
+    return { id: c.id, title: await chatTitle(ctx, c), provider: c.providerId(), model: c.model || "default", busy: s.busy, waiting: s.waiting, cwd: c.cwd, name: chatName(c) };
   }));
 }
 async function chatModels(ctx: AppCtx): Promise<ChatModel[]> {
@@ -365,15 +377,49 @@ async function spawnForChat(ctx: AppCtx, o: SpawnRequest): Promise<{ id: string;
   const provider = providerForModel(model)?.spec.id ?? "claude";
   const refused = messageRefusal(provider, model, undefined);
   if (refused) return { error: refused.body.error };
-  return startSpawned(ctx, { prompt: o.prompt, cwd: o.cwd, name: o.name, model, fromChat: true, onCreated: o.onCreated });
+  return startSpawned(ctx, { prompt: o.prompt, cwd: o.cwd, name: o.name, model, fromChat: true });
+}
+// A message to a chat that is not open: resumed as a typed message resumes it (/app/api/start).
+async function wakeForChat(ctx: AppCtx, ref: string, text: string): Promise<{ conv: Conversation } | { error: string } | null> {
+  const named = Object.entries({ ...loadSpawned(ctx), ...chosenNames(ctx) }).filter(([, name]) => name === ref).at(-1)?.[0];
+  const id = named ?? (/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(ref) ? ref : null);
+  const found = id ? findTranscript(ctx, id) : null;
+  if (!id || !found) return null;
+  const held = sessionHolders(id);
+  if (held.length) return { error: heldMessage(held[0]) };
+  const provider = providerForSession(id)?.spec.id ?? "claude";
+  const [meta, choices] = [await convMeta(found.path), await loadModelChoices(modelChoicesFile)];
+  const model = choices[id], refused = messageRefusal(provider, model ?? "", planChoices[id]);
+  if (refused) return { error: refused.body.error };
+  const open = get(id); // reopened by someone else meanwhile
+  if (open) { open.send(text, undefined, false, undefined, true); return { conv: open }; }
+  const conv = getOrCreate(id, { cwd: startCwd({ resume: true, transcriptCwd: meta.cwd || null, defaultCwd: ctx.defaultCwd }), model, plan: planChoices[id], effort: effortChoice(id), resume: id, spawnName: loadSpawned(ctx)[id], notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile });
+  tlog("accept", { route: "chat-message", conv: id, chars: text.length, mode: "resume" });
+  void conv.run(text, undefined, false, true);
+  return { conv };
+}
+// A trigger's text for a chat that runs no turn (self-usage.ts). null: it has it; else why not, "gone" when the chat is.
+export async function tellChat(ctx: AppCtx, id: string, text: string): Promise<string | null> {
+  ensureModelChoices(ctx); registerChats(ctx); // it can be the first thing after a restart
+  const open = get(id);
+  if (!open || open.isClosed()) { const woken = await wakeForChat(ctx, id, text); return !woken ? "gone" : "error" in woken ? woken.error : null; }
+  const refused = messageRefusal(open.providerId(), open.model ?? "", open.planChoice);
+  if (refused) return refused.body.error;
+  open.send(text, undefined, false, undefined, true);
+  return null;
 }
 function registerChats(ctx: AppCtx) {
   setChatsHost({
     list: () => chatRows(ctx),
     open: openChats,
-    title: (c) => chatTitle(ctx, c),
+    names: () => chosenNames(ctx),
+    setName: (id, name) => {
+      chosenNames(ctx)[id] = name;
+      try { writeFileSync(chosenFile(ctx), JSON.stringify(chosenNames(ctx))); } catch (e) { console.error("[chat-names] write failed:", e); }
+    },
     models: () => chatModels(ctx),
     spawn: (o) => spawnForChat(ctx, o),
+    wake: (ref, text) => wakeForChat(ctx, ref, text),
     refusal: (c) => messageRefusal(c.providerId(), c.model ?? "", c.planChoice)?.body.error ?? null,
   });
 }
@@ -587,7 +633,7 @@ export function metaLine(m: Required<ConvMeta>, line: string): void {
   }
 }
 
-function findTranscript(ctx: AppCtx, sessionId: string): { path: string; project: string } | null {
+export function findTranscript(ctx: AppCtx, sessionId: string): { path: string; project: string } | null {
   if (!/^[A-Za-z0-9-]{6,}$/.test(sessionId)) return null;
   for (const root of [ctx.dataDir, ...providerTranscriptRoots()]) {
     let projects: string[] = [];
@@ -785,7 +831,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const name = planName(id) ?? "Plan";
     if (!isLoginPlan(id)) return jsonRes({ plan: id, name, error: "Plan limits unavailable" }, ctx, req);
     const u = getPlanUsage(id);
-    return jsonRes(u ? { plan: id, name, fiveHour: u.fiveHour, sevenDay: u.sevenDay } : { plan: id, name, pending: true }, ctx, req);
+    return jsonRes(u ? { plan: id, name, fiveHour: u.fiveHour, sevenDay: u.sevenDay, ...(planUsageRefreshing(id) ? { refreshing: true } : {}) } : { plan: id, name, pending: true }, ctx, req);
   }
   if (req.method === "POST" && path === "/app/api/plan/signin" && signinMode() === "flow") {
     let b: any = {}; try { b = await req.json(); } catch {}
@@ -1327,6 +1373,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     try { unlinkSync(t.path); } catch {}
     try { rmSync(join(pdir, id), { recursive: true, force: true }); } catch {} // subagents/<id> sidecar dir
     deleteHandoff(id);
+    dropCheckpoints(id);
     const favs = await loadFavs(ctx.favoritesFile); if (favs.delete(id)) await saveFavs(ctx.favoritesFile);
     const titles = await loadTitles(ctx.titlesFile); if (titles[id]) { delete titles[id]; await saveTitles(ctx.titlesFile); }
     return jsonRes({ ok: true }, ctx, req);
@@ -1522,7 +1569,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const text = b.voice ? decorateVoiceTurn(rawText, b.voice) : rawText;
     tlog("accept", { route: "edit", conv: conv.id, cid: shortCid(b.cid), chars: text.length, uuid });
     conv.setClientTz(b.tz);
-    const rewind = await conv.editTurn(points.forkAtUuid, points.rewindToUuid, text, typeof b.cid === "string" ? b.cid : undefined);
+    const rewind = await conv.editTurn(points.forkAtUuid, points.rewindToUuid, text, typeof b.cid === "string" ? b.cid : undefined, points.dropped);
     dedupRecord(b.cid, conv.id);
     return jsonRes({ ok: true, id: conv.id, rewind }, ctx, req);
   }
@@ -1556,6 +1603,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     if (cut < 0) return jsonRes({ error: "could not find the cut point (reload and retry)" }, ctx, req, 409);
     try { mkdirSync(DELETED_DIR, { recursive: true }); writeFileSync(join(DELETED_DIR, `${id}-${Date.now()}.jsonl.cut`), buf.subarray(cut)); } catch { /* the cut still goes ahead */ }
     truncateSync(found.path, cut);
+    providerForSession(id)?.spec.cut?.(id);
     tlog("accept", { route: "delete-from", conv: id, uuid, cutBytes: buf.length - cut });
     return jsonRes({ ok: true, id }, ctx, req);
   }

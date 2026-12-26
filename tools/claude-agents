@@ -343,7 +343,7 @@ def main(argv):
             where = 'in this container' if os.environ.get('GUEST_USER') else 'on this box'
             parts = [f"{len(peers)} other Claude session(s)/groups {where}: {'; '.join(shown)}{more}."] if peers else []
             if others:  # not SendMessage peers: reached with the chats tools
-                parts.append(f"{len(others)} chat(s) on other models (mcp__chats__ask_chat): {'; '.join(others[:5])}{f', +{len(others) - 5} more' if len(others) > 5 else ''}.")
+                parts.append(f"{len(others)} chat(s) on other models (mcp__chats__message_chat): {'; '.join(others[:5])}{f', +{len(others) - 5} more' if len(others) > 5 else ''}.")
             print(" ".join(parts) + " Details and owners of folders/processes: `claude-agents` (or `--find <word>`).")
         return
     rows = collect()

@@ -6,11 +6,12 @@
 // plus its empty "-session" marker; agy counts as signed out without both.
 // Saved conversations are not per plan: each plan's gemini dir links them to the default one, so a
 // chat keeps its history when its plan changes.
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from "fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
-import type { ProviderLimits, SharedProxyLink } from "../../plugins";
+import type { ProviderLimits, ProviderSkill, SharedProxyLink } from "../../plugins";
 import { arr, obj, str } from "./acp";
+import { hooksJson } from "./hook-bridge";
 import { quietDir } from "./startup";
 
 export type Env = Record<string, string | undefined>;
@@ -101,11 +102,15 @@ export const TOOL_TIMEOUT_S = 86_400; // a question card waits for the person
 // The gemini dir one chat's agy runs on, when it has app tools. agy gives an MCP call 3 minutes
 // unless its own mcp_config.json says otherwise (an ACP server entry cannot), so the chat gets a dir
 // of its own with those servers in that file; login, settings and conversations are linked in.
-// agy asks on its own only for some tools: a file write runs unprompted. This hook makes every tool,
-// subagents' included, ask over ACP (session/request_permission), where the app decides.
-const PERMISSION_HOOK = { "app-permissions": { PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: `cat >/dev/null; echo '{"decision":"force_ask"}'`, timeout: 30 }] }] } };
+// agy asks on its own only for some tools: a file write runs unprompted. The hooks (hook-bridge.ts) make
+// every tool, subagents' included, ask the app first.
+// Another hook runs before every model call: a message the app left for this conversation (inbox-<id>.json,
+// chat.ts inject) goes in front of it. The id is checked, so a subagent does not take its parent's.
+const INBOX_HOOK = `id=$(sed -n 's/.*"conversationId": *"\\([A-Za-z0-9-]*\\)".*/\\1/p' | head -n 1); f="inbox-$id.json"; if [ -n "$id" ] && mv "$f" "$f.sent" 2>/dev/null; then cat "$f.sent"; else echo '{}'; fi`;
+const INBOX = { "app-inbox": { PreInvocation: [{ type: "command", command: INBOX_HOOK, timeout: 10 }] } };
 
-export function chatDir(home: string | null, id: string, servers: HttpServer[], d: AuthDeps): string {
+export const skillsDir = (geminiDir: string): string => join(geminiDir, "config", "skills"); // where agy finds a person's skills
+export function chatDir(home: string | null, id: string, servers: HttpServer[], d: AuthDeps, skills: ProviderSkill[] = [], hookUrl: string | null = null): string {
   const from = geminiDirOf(prepare(home, d)), shared = geminiDirOf(userHome());
   const dir = join(d.stateDir, "chats", id, ".gemini"), own = join(dir, "antigravity-cli");
   mkdirSync(own, { recursive: true, mode: 0o700 });
@@ -121,10 +126,19 @@ export function chatDir(home: string | null, id: string, servers: HttpServer[], 
     rmSync(dst, { force: true });
     if (existsSync(src)) symlinkSync(src, dst);
   }
+  // one link per skill; the person's agy skills come too
+  rmSync(skillsDir(dir), { recursive: true, force: true }); // links are removed, not followed
+  mkdirSync(skillsDir(dir), { mode: 0o700 });
+  let theirs: string[] = [];
+  try { theirs = readdirSync(skillsDir(shared)); } catch { /* none */ }
+  for (const s of [...skills, ...theirs.map((name) => ({ name, dir: join(skillsDir(shared), name) }))]) {
+    const link = join(skillsDir(dir), s.name);
+    if (/^[^/]+$/.test(s.name) && !s.name.startsWith(".") && !existsSync(link)) symlinkSync(s.dir, link);
+  }
   let mine: Record<string, unknown> = {};
   try { mine = obj(obj(JSON.parse(readFileSync(join(shared, "config", "mcp_config.json"), "utf8"))).mcpServers); } catch { /* none set up */ }
   const app = Object.fromEntries(servers.map((s) => [s.name, { serverUrl: s.url, headers: s.headers, timeoutSeconds: TOOL_TIMEOUT_S }]));
-  writeFileSync(join(dir, "config", "hooks.json"), JSON.stringify(PERMISSION_HOOK), { mode: 0o600 });
+  writeFileSync(join(dir, "config", "hooks.json"), JSON.stringify({ ...INBOX, ...hooksJson(hookUrl) }), { mode: 0o600 });
   writeFileSync(join(dir, "config", "mcp_config.json"), JSON.stringify({ mcpServers: { ...mine, ...app } }), { mode: 0o600 });
   return dir;
 }
@@ -214,17 +228,17 @@ export function parseUsage(reply: unknown): ProviderLimits | null {
   return out.fiveHour || out.sevenDay ? out : null;
 }
 
-// A reply is kept for a minute: the bar and the ration ask often.
-const replies = new Map<string, { at: number; out: Promise<string> }>();
-async function usageReply(home: string | null, d: AuthDeps): Promise<string> {
-  const dir = prepare(home, d), have = replies.get(dir);
-  if (have && Date.now() - have.at < 60_000) return have.out;
+// Two that ask at once share one call. The app keeps the reading (provider-ration.ts); a second cache here
+// would hand it the old one at the end of a turn.
+const running = new Map<string, Promise<string>>();
+function usageReply(home: string | null, d: AuthDeps): Promise<string> {
+  const dir = prepare(home, d), have = running.get(dir);
+  if (have) return have;
   const out = run(d, ["usage", "--json"], agyEnv(dir, planEnv(home)), 60_000).then((r) => {
     if (r.code !== 0) throw new Error(`agy usage exited ${r.code}: ${r.err.trim().split("\n").at(-1)?.slice(0, 200)}`);
     return r.out;
-  });
-  replies.set(dir, { at: Date.now(), out });
-  out.catch(() => replies.delete(dir)); // a failure is not kept
+  }).finally(() => running.delete(dir));
+  running.set(dir, out);
   return out;
 }
 
