@@ -93,7 +93,7 @@ export default async function (ctx: PluginCtx) {
     },
     models,
     offlineModels: () => modelRows(OFFERED),
-    setupModel: { id: "gemini-4-carbon", effort: "high" },
+    setupModel: { id: "gemini-4-carbon", effort: "medium" },
     setupLines: [
       "In this app: your subagent tool is invoke_subagent.",
       "You have none of Claude Code's tools (Skill, Task, TodoWrite, AskUserQuestion, Monitor, background Bash) and Claude's skills are not loaded. A rule that depends on one applies reworded, or does not apply.",
