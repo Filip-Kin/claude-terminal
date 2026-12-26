@@ -252,6 +252,24 @@ without use.
   The tools' socket needs the chat's random token.
 - **Proxy:** `/app/api/browser/view` is a WebSocket, so the reverse proxy must pass upgrades on `/app/*`.
 
+### Terminal (`terminal.ts`)
+
+Shells in the side panel. Each chat has one, and the chat's commands run in it where the person sees them.
+The person can type in it, and can open more shells without a chat.
+
+| Part | File |
+|---|---|
+| List of shells, tools (`mcp__terminal__run`, `read`, `send`), routes, sockets | `terminal.ts` |
+| One shell: tmux control mode, start and end of each command | `terminal-shell.ts` |
+| Panel: xterm.js, clipboard, phone keys | `app/terminal-panel.tsx` |
+
+- **Needs** `tmux` and `bash` on the PATH. Without them there are no tools and no button.
+- **Lifetime:** the shells are on their own tmux server (`tmux -L ct-app`) and outlive a restart of this
+  server. Under systemd they run in the user slice `ctterm.slice`, with the same memory limit as the service.
+  A shell closes after a day without use.
+- **Checks:** a chat's command goes through the person's `Bash` hooks (PreToolUse, PostToolUse) first.
+- **Proxy:** `/app/api/terminal/view` is a WebSocket, with the same tickets as the browser view.
+
 ### Wrapped (`/app?wrapped=1`, drawer item "Wrapped <year>")
 
 A Stories-style yearly recap. `GET /app/api/wrapped?year=` returns the cached result, or starts
