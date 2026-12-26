@@ -17,6 +17,7 @@ export function makeUsageCache<T>(fetcher: (key: string) => Promise<T | null>, t
       return s?.value ?? null;
     },
     peek: (key: string): T | null => snaps.get(key)?.value ?? null, // starts nothing
+    refreshing: (key: string): boolean => busy.has(key),
     drop(key: string): void { snaps.delete(key); },
   };
 }

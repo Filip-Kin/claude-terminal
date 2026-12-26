@@ -1507,27 +1507,30 @@ function RationTrackBar({ track, name, own }: { track: RationTrack; name: string
   );
 }
 
-type PlanUsage = { bypassedUntil?: string; name?: string; fiveHour?: { utilization: number | null; resetsAt: string | null } | null; sevenDay?: { utilization: number | null; resetsAt: string | null } | null; error?: string; pending?: boolean };
+type PlanUsage = { bypassedUntil?: string; name?: string; fiveHour?: { utilization: number | null; resetsAt: string | null } | null; sevenDay?: { utilization: number | null; resetsAt: string | null } | null; error?: string; pending?: boolean; refreshing?: boolean };
 const hhmm = (iso: string | null | undefined): string | null => {
   const t = iso ? Date.parse(iso) : NaN;
   return isNaN(t) ? null : new Intl.DateTimeFormat("en-GB", { timeZone: "America/Detroit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(t);
 };
 /** A plan's limit windows, polled; a provider plan's also depend on the model. Null plan: nothing to ask. */
-function usePlanUsage(plan: string | null, provider?: string, model?: string, asked = 0): PlanUsage | null { // asked: a change asks again at once
+function usePlanUsage(plan: string | null, provider?: string, model?: string, asked = 0, working = false): PlanUsage | null { // asked: a change asks again at once; so does the end of a turn (working)
   const [u, setU] = useState<PlanUsage | null>(null);
+  const pullRef = useRef<() => void>(() => {});
   useEffect(() => {
     setU(null);
     if (!plan) return;
     const q = new URLSearchParams({ plan, ...(provider ? { provider, model: model ?? "" } : {}) });
     let timer: ReturnType<typeof setTimeout>, live = true;
-    // a first answer is often "pending": ask again soon, then every 30 s
-    const pull = () => fetch("/app/api/plan/usage?" + q).then((r) => r.json()).catch(() => ({ error: "Plan limits unavailable" })).then((d: PlanUsage) => {
+    // "pending" (no reading yet) or "refreshing" (a newer one is on its way): ask again soon, else every 30 s
+    const pull = () => { clearTimeout(timer); return fetch("/app/api/plan/usage?" + q).then((r) => r.json()).catch(() => ({ error: "Plan limits unavailable" })).then((d: PlanUsage) => {
       if (!live) return;
-      setU(d); timer = setTimeout(pull, d.pending ? 4000 : 30000);
-    });
+      setU(d); clearTimeout(timer); timer = setTimeout(pull, d.pending || d.refreshing ? 4000 : 30000);
+    }); };
+    pullRef.current = () => void pull();
     void pull();
-    return () => { live = false; clearTimeout(timer); };
+    return () => { live = false; clearTimeout(timer); pullRef.current = () => {}; };
   }, [plan, provider, model, asked]);
+  useEffect(() => { if (!working) pullRef.current(); }, [working]);
   return u;
 }
 
@@ -2167,7 +2170,7 @@ function App() {
   // A provider chat always shows its plan's limits; a Claude chat only on a connected plan (shared has the ration bars).
   const ownPlanLabel = !modelProvider && activePlan === "shared" ? null : planList.find((p) => p.id === activePlan)?.label ?? (activePlan === "shared" ? "Shared" : "Plan");
   const noPlan = !!modelProvider && !!providerPlans && !providerPlans.plans.length; // nothing connected: no limits to show
-  const planUsage = usePlanUsage(ownPlanLabel === null || noPlan ? null : activePlan, modelProvider, modelProvider ? model : undefined, rationAsked);
+  const planUsage = usePlanUsage(ownPlanLabel === null || noPlan ? null : activePlan, modelProvider, modelProvider ? model : undefined, rationAsked, busy);
   const [modelError, setModelError] = useState<string | null>(null); // the server refused a model pick
   const [rationRetry, setRationRetry] = useState<{ line: string; provider: string; model: string; run: () => void } | null>(null); // the Bypass button on that line
   const [input, setInput] = useState<string>(() => { try { return loadDraft(new URLSearchParams(location.search).get("c")); } catch { return ""; } });

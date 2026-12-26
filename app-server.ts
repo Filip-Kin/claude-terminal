@@ -27,7 +27,7 @@ import { cursorOf, eventsAfter } from "./chat-cursor";
 import { setupMessage, setupNeeded, setupStore } from "./provider-setup";
 import { writeDigest } from "./setup-digest";
 import { configDir } from "./provider-instructions";
-import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, setSetupDigests, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, hookBlockedPrompt, onAppSession, onProviderTitle, openChats, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier, type Conversation } from "./app-runner";
+import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, planUsageRefreshing, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, setSetupDigests, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, hookBlockedPrompt, onAppSession, onProviderTitle, openChats, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier, type Conversation } from "./app-runner";
 import { chatName, setChatsHost, type ChatModel, type ChatRow, type SpawnRequest } from "./chats";
 import { sessionHolders, heldMessage } from "./session-lock";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
@@ -170,9 +170,10 @@ function providerUsage(p: LoadedProvider, asked: string | null, model: string) {
   const until = plan === "shared" ? bypassUntil(id) : null;
   const head = { plan, name, ...(until ? { bypassedUntil: until } : {}) };
   if (!p.spec.plans?.limits) return { ...head, error: "Plan limits unavailable" };
-  const { value } = cachedLimits(p, plan, planHome(plan), model);
+  const { value, running } = cachedLimits(p, plan, planHome(plan), model);
   if (value === undefined) return { ...head, pending: true };
-  return value ? { ...head, ...value } : { ...head, error: "Plan limits unavailable" };
+  // refreshing: a newer reading is on its way, the page asks again soon
+  return value ? { ...head, ...value, ...(running ? { refreshing: true } : {}) } : { ...head, error: "Plan limits unavailable" };
 }
 startProviderRation();
 // #endregion
@@ -830,7 +831,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const name = planName(id) ?? "Plan";
     if (!isLoginPlan(id)) return jsonRes({ plan: id, name, error: "Plan limits unavailable" }, ctx, req);
     const u = getPlanUsage(id);
-    return jsonRes(u ? { plan: id, name, fiveHour: u.fiveHour, sevenDay: u.sevenDay } : { plan: id, name, pending: true }, ctx, req);
+    return jsonRes(u ? { plan: id, name, fiveHour: u.fiveHour, sevenDay: u.sevenDay, ...(planUsageRefreshing(id) ? { refreshing: true } : {}) } : { plan: id, name, pending: true }, ctx, req);
   }
   if (req.method === "POST" && path === "/app/api/plan/signin" && signinMode() === "flow") {
     let b: any = {}; try { b = await req.json(); } catch {}

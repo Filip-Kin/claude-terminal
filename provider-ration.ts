@@ -22,7 +22,7 @@ type Entry = { at: number; value?: ProviderLimits | null; running?: Promise<void
 const cache = new Map<string, Entry>();
 // The last answer of limits(), refreshed in the background when it is old. `value` undefined: none yet.
 export function cachedLimits(p: LoadedProvider, plan: string, home: string | null, model: string): Entry {
-  const key = `${p.spec.id}|${plan}|${model}`, e = cache.get(key) ?? { at: 0 };
+  const key = `${p.spec.id}|${plan}|${groupOf(p, model)}`, e = cache.get(key) ?? { at: 0 };
   cache.set(key, e);
   const limits = p.spec.plans?.limits;
   if (limits && !e.running && Date.now() - e.at >= LIMITS_TTL) {
@@ -32,6 +32,18 @@ export function cachedLimits(p: LoadedProvider, plan: string, home: string | nul
       .finally(() => { e.at = Date.now(); e.running = undefined; });
   }
   return e;
+}
+// While a chat's turn runs its plan's limits move: they are read again as soon as the last reading is old,
+// whether a page is open or not. The returned function ends that with one last reading, begun after the turn.
+const CLOCK_MS = 10_000;
+export function followLimits(p: LoadedProvider, plan: string, home: string | null, model: string): () => void {
+  const clock = setInterval(() => cachedLimits(p, plan, home, model), CLOCK_MS);
+  clock.unref?.();
+  return () => {
+    clearInterval(clock);
+    const e = cachedLimits(p, plan, home, model);
+    void (e.running ?? Promise.resolve()).then(() => { e.at = 0; cachedLimits(p, plan, home, model); });
+  };
 }
 export function dropLimits(plan: string): void {
   for (const key of cache.keys()) if (key.split("|")[1] === plan) cache.delete(key);

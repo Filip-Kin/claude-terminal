@@ -26,6 +26,7 @@ import { transcriptLines } from "./transcript-lines.ts";
 import { chatPlanEnv, recordSessionPlan, refreshExpiringPlans, isLoginPlan, loginDir, planName, planHome, planToken, planTokenStale, planTokenExpiry, readPlan, readPlans, setPlan, usablePlan, usableProviderPlan, type PlanId } from "./plan.ts";
 import { bridgeMcp, type McpBridge } from "./mcp-bridge.ts";
 import { CHATS_PROMPT, chatsServer } from "./chats.ts";
+import { followLimits } from "./provider-ration.ts";
 import { makeUsageCache } from "./usage-cache.ts";
 import { chatRenamed, type Tokens } from "./self-usage.ts";
 import { loginExpiresSoon, renewLogin } from "./login-renew.ts";
@@ -935,12 +936,18 @@ export class Conversation {
     const wasBusy = this.busy, turnEnded = phase === "idle" && this.phase !== "idle";
     if (this.phase === "idle" && phase !== "idle" && setupChatOf(this.id)) this.budget = setupBudget(() => this.stopOverBudget(), setupLimits.calls, setupLimits.ms);
     if (turnEnded) { this.budget?.end(); this.budget = undefined; }
-    if (this.phase === "idle" && phase !== "idle") this.turnStartedAt = Date.now();
+    if (this.phase === "idle" && phase !== "idle") {
+      this.turnStartedAt = Date.now();
+      if (this.provider?.spec.plans?.limits) this.limitsClock = followLimits(this.provider, this.plan, planHome(this.plan), this.model || "");
+    }
+    if (turnEnded) this.endLimitsClock();
     this.phase = phase; this.phaseDetail = detail; this.phaseSince = Date.now();
     this.emit({ t: "status", phase, since: this.phaseSince, ...(detail ? { detail } : {}) });
     if (wasBusy !== this.busy) this.emit({ t: "busy", busy: this.busy });
     if (turnEnded && this.held.length) void this.releaseHeld();
   }
+  private limitsClock?: () => void; // reads the plan's limits while a provider's turn runs
+  private endLimitsClock() { this.limitsClock?.(); this.limitsClock = undefined; }
   private budget?: SetupBudget; // the running turn of a setup chat
   get turnBudget(): { calls: number; maxCalls: number; endsAt: number } | undefined { return this.budget; }
   private stopOverBudget() {
@@ -1489,6 +1496,7 @@ export class Conversation {
   close() {
     if (this.closed) return;
     this.closed = true;
+    this.endLimitsClock();
     this.queue = [];
     if (this.hungWatch) { clearTimeout(this.hungWatch); this.hungWatch = undefined; }
     if (this.waiter) { const w = this.waiter; this.waiter = undefined; w(null); }
@@ -2518,6 +2526,7 @@ async function fetchPlanUsage(id: string): Promise<SubscriptionUsage | null> {
 const planUsageCache = makeUsageCache<SubscriptionUsage>(fetchPlanUsage, SUB_TTL);
 // The connected plan's own limits, non-blocking (null until the first fetch lands).
 export const getPlanUsage = (id: string): SubscriptionUsage | null => planUsageCache.get(id);
+export const planUsageRefreshing = (id: string): boolean => planUsageCache.refreshing(id);
 export const peekPlanUsage = (id: string): SubscriptionUsage | null => planUsageCache.peek(id); // never asks for a new one
 export function dropPlanUsage(id: string): void {
   planUsageCache.drop(id);
