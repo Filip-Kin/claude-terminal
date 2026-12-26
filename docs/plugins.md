@@ -310,48 +310,56 @@ without a weekly window have no ration.
 ### Shared plan proxy
 
 For a provider whose login must stay on the host. A guest runs its own engine; only the model API
-calls leave the container, and the proxy adds the credential. The guest container and its network are
-treated as hostile. Nothing depends on the guest's capabilities.
+calls leave the container, and the proxy adds the credential. The guest container is treated as hostile.
+
+`guest server -> Unix socket -> that guest's filter (no network, no token) -> Unix socket -> sender (token, network) -> provider`
 
 | Part | Does |
 |---|---|
-| Plug-in, `plans.sharedProxy` (host half) | `module` (the proxy half, absolute path), `files` (what it imports from the plug-in), `credential()` returns `{authorization, expiresAt, facts}`, `headers`, `blockHosts`, `guest(link)` |
-| Plug-in, proxy half (`export default`) | `upstream` (one https origin), `headers`, `admit(request, facts)` (allow-list: the body to send, written again from the checked values), `clean(path, status, answer, facts)` (allow-list of the answer), `usage(answer)`, `limitGroup(model)` |
-| Owner's server (`shared-proxy-host.ts`) | on an install with `guestsFile`: makes the folders and certificate, writes the current access token every minute, builds the image, starts, checks (30 s) and replaces the container. `sharedProxy` in config.json: `false` off, or `{name, bridge, baseImage}` |
-| Container `ct-shared-proxy` (`shared-proxy.ts`, `shared-proxy-main.ts`) | holds no login. Read-only root, the server's uid, no capability, no new privileges, 512 MB, 128 processes, no published port. On the guests' docker bridge and every `nethub-*-net` |
-| Guest's server (`shared-proxy-guest.ts`) | on when `GUEST_USER` is set and the secret and certificate are mounted: a loopback forwarder that signs each request (`link.url`) and a loopback HTTPS forward proxy that refuses `blockHosts` (`link.connectProxy`) |
+| Plug-in, `plans.sharedProxy` (host half) | `module` (the proxy half, absolute path), `files` (what it imports from the plug-in), `credential()` returns `{authorization, expiresAt, facts}`, `headers`, `blockHosts`, `engine()`, `guest(link)` |
+| Plug-in, proxy half (`export default`) | `upstream` (one https origin), `paths` (the only ones, with their query), `headers`, `admit(request, facts)` (allow-list: the body to send, written again from the checked values), `event(path, event, facts)` and `clean(path, status, answer, facts)` (allow-lists of a streamed and a whole answer), `usage(answer)`, `points(model, usage)`, `fiveHour`, `limitGroup(model)` |
+| Owner's server (`shared-proxy-host.ts`) | on an install with `guestsFile`: makes the folders, writes the current access token every minute, builds the image, and every 10 s starts, checks and replaces the containers |
+| Container `ct-shared-proxy-<guest>` (`shared-proxy.ts`) | one per guest: every check, limit and count. `--network none`; it never has the token |
+| Container `ct-shared-proxy` (`shared-proxy-send.ts`) | the token, on a network of its own (`ct-shared-proxy-net`). Answers only the filters' sockets, sends only to `upstream` + `paths`, cuts the token out of answers |
+| Guest's server (`shared-proxy-guest.ts`) | on when `GUEST_USER` is set and `/run/shared-proxy` is mounted: a loopback forwarder onto the socket (`link.url`) and a loopback HTTPS forward proxy that refuses `blockHosts` to the engine alone (`link.connectProxy`) |
 
-Folders in `/var/lib/claude-terminal/shared-proxy` (the container mounts only these and `ration/`):
+All containers: read-only root, the server's uid, no capability, no new privileges, memory, CPU and
+process limits, no published port, no docker socket.
 
-| Folder | Content | Container |
+config.json `sharedProxy`: `false` turns it off and removes the containers, or
+`{guestPoints, fiveHourStop, name, baseImage}`.
+
+| Setting | Default | Meaning |
 |---|---|---|
-| `secrets/<user>` | one secret per guest, made by the guest script; folder 0700 | read |
-| `control/revoked` | shut-out users, one per line, written by hand. A secret made again does not undo it | read |
-| `control/allow` | source networks, written by the host | read |
-| `token/<provider>.json` | current access token and facts; folder 0700 | read |
-| `tls/` | key and self-signed certificate (10 years) | read |
-| `public/` | certificate and the proxy's addresses, mounted read-only in each guest | none |
-| `usage/<user>/<provider>.jsonl` | one transcript-shaped line per call | write |
+| `guestPoints` | 5 | estimated points (percent) of the weekly limit each guest may use in 24 hours |
+| `fiveHourStop` | 50 | percent of the 5-hour limit in use at which guests stop |
 
-Checks, in order: source network, `Host`, guest secret, request time (60 s), size (16 MB), signature
-(HMAC-SHA256 over method, path, time, nonce, body hash), nonce once, rate (240 a minute per guest),
-`Content-Type` JSON, 8 at once, `admit`, ration (the owner's bypass does not apply; no fresh ration
-state means no call). The secret never travels. TLS is pinned to the host's certificate, so a
-neighbour on the wire can only drop or block traffic. A guest can read its own secret: it is an
-identity, and every limit is held in the proxy.
+Folders in `/var/lib/claude-terminal/shared-proxy`:
 
-Guest networking: the forwarder ignores `HTTPS_PROXY` for the calls to the proxy. The proxy is a
-neighbour on the guest's own docker network, so a VPN's default route does not cover it. A VPN route
-that does cover it gives one line: `Shared plan not reachable from this container`. The forward proxy
-passes other hosts on through the guest's own `HTTPS_PROXY` / `ALL_PROXY` (HTTP or SOCKS5) and honours
-`NO_PROXY`.
+| Folder | Content | Mounted in |
+|---|---|---|
+| `guests/<user>/api.sock` | the guest's way in; the folder is made by the guest script and is the guest's identity | that guest (read-only), its filter |
+| `send/<user>/send.sock` | the filter's way to the sender | that filter (read-only), the sender |
+| `token/<provider>.json` | current access token; folder 0700 | the sender, read-only |
+| `facts/<provider>.json` | what `credential()` tells about the login; folder 0700 | the filters, read-only |
+| `control/revoked` | shut-out guests, one per line, written by hand: refused at the next call, the filter is removed within 10 s | the filters, read-only |
+| `usage/<user>/<provider>.jsonl`, `.ledger.json` | one transcript-shaped line per call; the points of the last 24 hours | that filter |
 
-Not restricted: the container's outbound network. Code that takes over the proxy gets the current
-access token (about 1 hour, full scope), the guest secrets and the usage files. It does not get the
-refresh token, the owner's files or the docker socket.
+Checks in the filter, in order: shut out, rate (240 a minute), `Content-Type` JSON, size known before it
+is read (16 MB; 32 MB and 8 calls at once), path, `admit`, ration (the owner's bypass does not apply; no
+fresh ration state means no call), 5-hour line, the guest's own limit. A call is booked at an estimate
+before it is sent and corrected by its answer, so a killed proxy or a hang-up is still counted.
 
-Both collectors read the usage files as that guest's shared-plan usage. The guest's own transcript
-lines of shared-plan turns are then not counted (`countedByProxy`).
+No network carries the guest's calls, so its VPN, Tailscale or `HTTPS_PROXY` settings do not change
+them, and other guests cannot see them. The forward proxy passes the engine's other hosts on through the
+guest's own `HTTPS_PROXY` / `ALL_PROXY` (HTTP or SOCKS5) and honours `NO_PROXY`.
+
+Both collectors read the usage files as that guest's shared-plan usage, whatever the guest's own plan
+mirror says. The guest's own transcript lines of shared-plan turns are then not counted
+(`countedByProxy`).
+
+Not restricted: the sender's outbound network, and what a filter that was taken over sends to the listed
+paths (the sender does not read bodies).
 
 ### Codex as a plug-in
 

@@ -164,7 +164,9 @@ export function admit(req: ProxyRequest, facts: Record<string, string>): ProxyAd
   try { body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(req.body) || "{}"); } catch { return no("Request not JSON", 400); }
   if (!body || typeof body !== "object" || Array.isArray(body)) return no("Request not JSON", 400);
   const bad = check(body, infers ? inference : control);
-  if (bad) return no(bad);
+  const asked = (body as Record<string, unknown>).model;
+  // named, so the host's log says which id an agy update added
+  if (bad) return no(bad === MODEL_LINE && typeof asked === "string" && /^[\w.\/-]{1,60}$/.test(asked) ? `${bad}: ${asked}` : bad);
   const b = body as Record<string, unknown>;
   if (infers && !b.model) return no(MODEL_LINE);
   if (!facts.project) return no("Shared plan not ready", 503);

@@ -196,7 +196,7 @@ if (!process.env.CT_PROXY_CHILD) {
 
   test("finding 1: only the listed models, by exact id", async () => {
     for (const model of ["claude-opus-5-5-high", "gemini-4-neon-ultra", "gemini-9-unreleased", "gemini-4-neon-high ", "models/gemini-4-neon-high", undefined]) {
-      expect((await call(STREAM, gen({ model }))).message).toBe("Model not allowed on the shared plan");
+      expect((await call(STREAM, gen({ model }))).message).toStartWith("Model not allowed on the shared plan");
     }
     expect(up.seen).toHaveLength(0);
   });

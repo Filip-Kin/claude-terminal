@@ -112,16 +112,18 @@ never leaves the host. A guest still has the "Shared" plan, through the host
 | Item | Value |
 |---|---|
 | In the guest | `agy` runs on a home with a placeholder login (`<stateDir>/shared-home`), `CLOUD_CODE_URL` = the guest server's forwarder, `HTTPS_PROXY` = the guest server's forward proxy |
-| Blocked hosts | agy 1.6.4 also calls `www.googleapis.com` (userinfo), `aicode.googleapis.com` and `play.googleapis.com` directly. A 401 on userinfo makes it refresh at `oauth2.googleapis.com` and ends the turn; an unreachable host does not. A shell command in such a chat cannot reach these hosts through `HTTPS_PROXY` either |
+| Blocked hosts | agy 1.6.4 also calls `www.googleapis.com` (userinfo), `aicode.googleapis.com` and `play.googleapis.com` directly. A 401 on userinfo makes it refresh at `oauth2.googleapis.com` and ends the turn; an unreachable host does not. Refused to agy alone: a command or connector in the chat reaches them |
 | Print mode | `agy -p` needs userinfo and fails in the placeholder home. The app uses `agy acp` and `agy usage`, which work |
 | Paths | `v1internal:` `loadCodeAssist`, `listExperiments`, `fetchAdminControls`, `fetchUserInfo`, `fetchAvailableModels`, `retrieveUserQuotaSummary`, `streamGenerateContent?alt=sse`, `generateContent` |
 | Requests | every key at every level is listed, with its type. Refused: `enabledCreditTypes` (spends bought credits), `retrieval` tools, `fileData` parts, any model id not listed |
-| Answers | only the listed fields. No project id (`shared-project` instead), address, link or credit balance |
+| Answers | only the listed fields, of control calls and of model answers alike. No project id (`shared-project` instead), address, link or credit balance. Model text is passed as it is |
+| Points | `pointsOf`: tokens at Carbon's list price over $0.31 a point, from two measured tasks. An estimate |
 | Token renewal | in the owner's server: `agy login --status`, then `agy usage --json`, with the owner's home, from 15 minutes before the end |
 | Subagents | the tiered model ids are listed; which of them agy picks for flash and pro subagents is not verified |
 
-After an agy update, a new path or body field is refused until it is added in
-`plugins/gemini/shared-proxy.ts`; the host log names it.
+After an agy update, a new path, body field or model id is refused until it is added in
+`plugins/gemini/shared-proxy.ts`, and a new answer field is left out; `docker logs ct-shared-proxy-<guest>`
+names each.
 
 Config (`plugins.gemini`): `bin`, `startTimeoutMs` (60000), `heartbeatMs` (20000), `modelRetries` (2),
 `probeTimeoutMs` (10000, the model list), `loginTimeoutMs` (60000).
