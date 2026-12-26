@@ -46,6 +46,38 @@ A chat's address is its id or its name. A name never changes and no two chats sh
 else the one the chat chose with `as` in its first message (kept in `claude-app-chat-names.json`), else
 `<provider>-<first 8 of the id>`. Titles are for the person: they change and can repeat.
 
+## Own usage and triggers
+
+`self-usage.ts`, on the same server, for every chat on every provider, on the host and in a guest.
+
+| Tool | Does |
+| --- | --- |
+| `my_usage()` | The time, when the chat and the running turn started, tokens, the chat's share of each limit, each plan's total, armed triggers. |
+| `set_trigger({when, value, since?, provider?, note?})` | One message to the chat itself when it is reached, in the running turn or as a turn of its own. |
+| `cancel_trigger({id})` | Removes one. |
+
+| `when` | Reached at |
+| --- | --- |
+| `tokens` | New input, cache writes and output. Cached re-reads are not counted. |
+| `week`, `five_hour` | Percent of that limit this chat has used (an estimate). |
+| `plan_week`, `plan_five_hour` | Percent of that limit used by everyone. |
+| `minutes` | Time passed since the turn (default), the chat, or now. |
+| `clock` | `HH:MM` in the person's zone, or an ISO time with its offset. |
+
+- A chat's use includes its subagents and the chats it started with `spawn_chat`.
+- Tokens come from the chat's own transcripts (`chat-ledger.ts`), a reply counted once. No usage database.
+- **Share on Claude's shared plan** (`limit-rate.ts`): the tokens at list price, over the dollars one percent
+  of the limit cost in the last 48 h. The owner's server measures that from its samples and writes
+  `<ration dir>/claude-rate.json` every minute, with the last limit reading. Guests read the file. It asks
+  Anthropic nothing. List price fitted 28 days of samples better than the ration's weighted output tokens
+  (mean error 27 % against 36 %, over steps of 5 points), so the ration's weights are not used here.
+- **Share on another provider**: its `plans.share` (docs/plugins.md). Gemini: measured on Carbon on the box's plan.
+- **A connected plan**: no share, its size is not measured. Its totals and `plan_*` triggers work.
+- Triggers are in `claude-app-triggers.json` beside the other `claude-app-*` files, so they outlast a restart
+  and a new guest container. The message that wakes a chat after a restart names those still armed.
+- Checked every 5 s (clock) and 10 s (use), from files and readings the app already has: no model tokens.
+- A step that is running (a long command, a foreground subagent) ends first; the model reads the message then.
+
 Claude Code's own `SendMessage` and `ListAgents` are separate and unchanged.
 
 `claude-spawn --model <provider model id>` uses the same model and plan checks.

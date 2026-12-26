@@ -157,7 +157,7 @@ if (!process.env.CT_CHATS_CHILD) {
     expect(back.isError).toBeUndefined();
     await until(() => claude.prompts.length > n && saidBy(gemini.seen, seen).includes("which one?") && !asker.c.midTurn && !gemini.c.midTurn);
     expect(promptText().slice(n).some((p) => p.startsWith('From chat "beta": I like the second'))).toBe(true);
-    expect(trace().filter((x) => x.chatTools).at(-1)!.chatTools).toEqual(["list_chats", "spawn_chat", "message_chat"]);
+    expect(trace().filter((x) => x.chatTools).at(-1)!.chatTools).toEqual(["list_chats", "spawn_chat", "message_chat", "my_usage", "set_trigger", "cancel_trigger"]);
   }, 30_000);
 
   test("a closed chat is reopened by a message, under its own name and session", async () => {

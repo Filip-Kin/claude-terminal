@@ -6,6 +6,7 @@
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import type { Conversation } from "./app-runner.ts";
+import { KINDS, SINCE, cancelTrigger, myUsage, noteStarted, setTrigger } from "./self-usage.ts";
 
 export type ChatRow = { id: string; title: string; provider: string; model: string; busy: boolean; waiting: boolean; cwd: string; name: string };
 export type ChatModel = { id: string; label: string; provider: string };
@@ -102,6 +103,7 @@ export async function spawnChatTool(caller: Conversation, a: { model: string; pr
   if (name && (running(name) || Object.values(host.names()).includes(name))) return refuse(`Name in use: ${name}`);
   const made = await host.spawn({ prompt: fromChat(chatName(caller), prompt) + toSender(caller.id), model: a.model, name, cwd: a.cwd || caller.cwd });
   if ("error" in made) return refuse(made.error);
+  noteStarted(caller.id, made.id);
   const conv = running(made.id);
   if (conv) reportFailure(caller, conv);
   return say(`Started "${made.name}" (${made.id}). ${LATER}`);
@@ -167,6 +169,25 @@ export function chatsServer(caller: Conversation) {
         },
         async (a) => messageChat(caller, a),
       ),
+      tool(
+        "my_usage",
+        "What this conversation has used: the time, when it and the current turn started, its tokens (subagents and chats it started included), its share of the 5-hour and weekly limits, how much of each limit all chats together have used, and your armed triggers. The share is an estimate, given with its range.",
+        {},
+        async () => myUsage(caller),
+      ),
+      tool(
+        "set_trigger",
+        "Set a trigger for yourself: when it is reached you get a message, in the middle of a running turn or as a new turn when you are idle, also after a restart. It fires once and stops nothing: what to do then is up to you. Set one for each budget or deadline the user gives you (\"up to 5% of the week\", \"45 minutes\"), or to look at something later.",
+        {
+          when: z.enum(KINDS).describe("tokens: new input + output, cached re-reads not counted. week / five_hour: percent of that limit this conversation has used (estimate). plan_week / plan_five_hour: percent used in total by all chats. minutes: time passed. clock: a time of day"),
+          value: z.union([z.number(), z.string()]).describe("The number, e.g. 200000 tokens, 5 for 5%, 45 minutes; for clock HH:MM in the user's zone, or an ISO time with offset"),
+          since: z.enum(SINCE).optional().describe("Count from the start of this turn (default), of the chat, or from now. Not for clock and plan_*"),
+          provider: z.string().optional().describe("Whose limit, e.g. claude or gemini (default: yours)"),
+          note: z.string().optional().describe("Given back to you when it fires: what to do then"),
+        },
+        async (a) => setTrigger(caller, a),
+      ),
+      tool("cancel_trigger", "Cancel one of your triggers (my_usage lists them).", { id: z.string() }, async (a) => cancelTrigger(caller, a.id)),
     ],
   });
 }
@@ -181,4 +202,7 @@ export const CHATS_PROMPT = [
   "  model, and when its answer arrives report it as that model's.",
   "- A message that starts with `From chat \"...\":` comes from another chat, not from the user. Answer it",
   "  with message_chat, to the id in its last line. Send no message that only thanks or confirms.",
+  "- mcp__chats__my_usage, mcp__chats__set_trigger, mcp__chats__cancel_trigger: what this conversation has",
+  "  used (time, tokens, share of the limits) and triggers that wake you at a use, a time passed or a clock",
+  "  time. When the user gives you a budget or a deadline, set a trigger for it at once.",
 ].join("\n");

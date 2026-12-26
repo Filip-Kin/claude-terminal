@@ -1,7 +1,7 @@
 // Test stand-in for `agy`: `acp` (the same JSON-RPC, scripted by words in the prompt), `login`,
 // `login --status` and `usage --json`. The message shapes are copied from agy 1.6.4.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
-import { spawn } from "child_process";
+import { execSync, spawn } from "child_process";
 import { join } from "path";
 
 type Json = Record<string, unknown>;
@@ -69,6 +69,16 @@ function permit(sessionId: string, toolCallId: string, name: string, args: Json,
   send({ id, method: "session/request_permission", params: { sessionId, toolCall: { toolCallId, name, rawInput: args, kind, status: "pending" }, options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] } });
   return new Promise((resolve) => answers.set(id, resolve));
 }
+// The gemini dir's PreInvocation hooks, run as agy runs them before a model call: the messages they add.
+function preInvocation(conversationId: string): string[] {
+  const dir = join(geminiDir, "config");
+  if (!existsSync(join(dir, "hooks.json"))) return [];
+  const all = JSON.parse(readFileSync(join(dir, "hooks.json"), "utf8")) as Record<string, { PreInvocation?: { command: string }[] }>;
+  return Object.values(all).flatMap((h) => h.PreInvocation ?? []).flatMap((h) => {
+    const out = JSON.parse(execSync(h.command, { cwd: dir, input: JSON.stringify({ invocationNum: 1, conversationId }) }).toString()) as { injectSteps?: { userMessage: string }[] };
+    return (out.injectSteps ?? []).map((s) => s.userMessage);
+  });
+}
 const KINDS: Record<string, string> = { run_command: "execute", call_mcp_tool: "execute", write_file: "edit", read_file: "read", search_web: "search" };
 
 async function prompt(id: unknown, sid: string, text: string) {
@@ -97,7 +107,13 @@ async function prompt(id: unknown, sid: string, text: string) {
     chunk(sid, `tool said: ${(r.content as { text: string }[])[0].text}`);
     end();
   } else if (slow) {
-    await Bun.sleep(Number(slow[1]));
+    // steps of half a second, each a model call: its usage first, then what the hooks added
+    for (let left = Number(slow[1]), n = 1; left > 0; left -= 500, n++) {
+      update(sid, { sessionUpdate: "usage_update", used: 12, size: 1000, _meta: { antigravity: { turnUsage: { ...usage, inputTokens: 40_000 * n, outputTokens: 500 * n } } } });
+      await Bun.sleep(Math.min(left, 500));
+      for (const m of preInvocation(crypto.randomUUID())) chunk(sid, `WRONG CONVERSATION ${m}`);
+      for (const m of preInvocation(sid)) chunk(sid, `got: ${m}\n`);
+    }
     chunk(sid, "slow answer");
     end();
   } else if (text.includes("die")) {

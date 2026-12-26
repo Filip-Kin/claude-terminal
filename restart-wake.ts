@@ -25,6 +25,7 @@ import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync, mkdirS
 import { dirname } from "node:path";
 import { wakeSnapshot, wakeText } from "./app-runner";
 import { sessionHolders } from "./session-lock";
+import { armedNote } from "./self-usage";
 
 type Snap = { convId: string; interrupted: boolean; holds: boolean; work?: string[]; cwd?: string; held?: { text: string; cid?: string }[] };
 type WakeEntry = Snap & { at: number; sig?: string };
@@ -127,7 +128,7 @@ export function installRestartWake(opts: { file: string; port: number; owner: st
         const res = await fetch(`http://127.0.0.1:${port}/app/api/start`, {
           method: "POST",
           headers: { "Content-Type": "application/json", "Remote-User": owner },
-          body: JSON.stringify({ resume: e.convId, text: wakeText(e), cid: `restart-wake-${e.convId}-${e.at}` }),
+          body: JSON.stringify({ resume: e.convId, text: wakeText(e) + armedNote(e.convId), cid: `restart-wake-${e.convId}-${e.at}` }),
           signal: AbortSignal.timeout(30_000),
         });
         // Another process runs it (session-lock.ts). A terminal tab: leave it. Anything else can be this

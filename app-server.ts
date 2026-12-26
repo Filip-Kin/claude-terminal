@@ -395,6 +395,16 @@ async function wakeForChat(ctx: AppCtx, ref: string, text: string): Promise<{ co
   void conv.run(text, undefined, false, true);
   return { conv };
 }
+// A trigger's text for a chat that runs no turn (self-usage.ts). null: it has it; else why not, "gone" when the chat is.
+export async function tellChat(ctx: AppCtx, id: string, text: string): Promise<string | null> {
+  ensureModelChoices(ctx); registerChats(ctx); // it can be the first thing after a restart
+  const open = get(id);
+  if (!open || open.isClosed()) { const woken = await wakeForChat(ctx, id, text); return !woken ? "gone" : "error" in woken ? woken.error : null; }
+  const refused = messageRefusal(open.providerId(), open.model ?? "", open.planChoice);
+  if (refused) return refused.body.error;
+  open.send(text, undefined, false, undefined, true);
+  return null;
+}
 function registerChats(ctx: AppCtx) {
   setChatsHost({
     list: () => chatRows(ctx),
@@ -620,7 +630,7 @@ export function metaLine(m: Required<ConvMeta>, line: string): void {
   }
 }
 
-function findTranscript(ctx: AppCtx, sessionId: string): { path: string; project: string } | null {
+export function findTranscript(ctx: AppCtx, sessionId: string): { path: string; project: string } | null {
   if (!/^[A-Za-z0-9-]{6,}$/.test(sessionId)) return null;
   for (const root of [ctx.dataDir, ...providerTranscriptRoots()]) {
     let projects: string[] = [];

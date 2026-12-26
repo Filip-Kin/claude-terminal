@@ -1,7 +1,7 @@
 // One /app chat on Gemini: the ProviderQuery the core drives like the Agent SDK. ACP session/update
 // notifications from `agy acp` become SDK messages, and each finished block goes into a Claude-format
 // transcript.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import type { ProviderQuery, ProviderQueryArgs, GateCall } from "../../plugins";
 import { AcpClient, RpcError, arr, obj, str, type Json } from "./acp";
@@ -338,9 +338,20 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
       if (allowed.delete(t.id)) await o.done(t.call, output);
     } else if (kind === "usage_update") {
       const turn = obj(obj(obj(u._meta).antigravity).turnUsage);
-      if (Object.keys(turn).length) turnUsage = turn;
+      if (Object.keys(turn).length) { turnUsage = turn; reportUsage(); }
       if (Number(u.used) > 0) context = { used: Number(u.used), max: Number(u.size) || 0 };
     }
+  };
+  // The turn's tokens so far, its subagents' included: the transcript gets them when the turn ends.
+  let reportedAt = 0;
+  const countedFile = `${mapFile}.subagents`;
+  const countedSteps = (): Record<string, number> => { try { return JSON.parse(readFileSync(countedFile, "utf8")) as Record<string, number>; } catch { return {}; /* none yet */ } };
+  const reportUsage = () => {
+    if (!busy || Date.now() - reportedAt < 2000) return;
+    reportedAt = Date.now();
+    const subs = gid && geminiDir ? subagentUsage(geminiDir, gid, countedSteps()) : [];
+    const rows = [...(turnUsage ? [{ model: model || liveModel || "gemini", usage: claudeUsage(turnUsage) }] : []), ...subs.map((s) => ({ model: appId(s.model), usage: claudeUsage({ inputTokens: s.input, outputTokens: s.output, cachedReadTokens: s.cacheRead }) }))];
+    if (rows.length) push({ type: "system", subtype: "turn_usage", rows, session_id: sid });
   };
   const onPermission = async (u: Json): Promise<boolean> => {
     const id = str(u.toolCallId);
@@ -430,7 +441,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     tools = new Map();
     ungated = "";
     init(); // every turn, like the CLI: it also clears the app's hung-query watchdog
-    const beat = setInterval(() => push({ type: "system", subtype: "heartbeat", session_id: sid }), deps.heartbeatMs);
+    const beat = setInterval(() => { push({ type: "system", subtype: "heartbeat", session_id: sid }); reportUsage(); }, deps.heartbeatMs);
     let failure = "";
     let limit: { resetsAt: number | null } | null = null;
     let auth = false;
@@ -498,15 +509,13 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     const counts = obj(res.usage ?? turnUsage);
     const usage = claudeUsage(counts);
     // Subagents' calls are not in agy's turn counts: one line per model they ran on, before the main one.
-    const counted = `${mapFile}.subagents`;
-    let steps: Record<string, number> = {};
-    try { steps = JSON.parse(readFileSync(counted, "utf8")) as Record<string, number>; } catch { /* none yet */ }
+    const steps = countedSteps();
     const subs = gid && geminiDir ? subagentUsage(geminiDir, gid, steps) : [];
     for (const s of subs) {
       const own = claudeUsage({ inputTokens: s.input, outputTokens: s.output, cachedReadTokens: s.cacheRead });
       line({ type: "assistant", message: { id: `msg_${crypto.randomUUID()}`, role: "assistant", model: appId(s.model), content: [], usage: own } });
     }
-    if (subs.length) { mkdirSync(mapDir, { recursive: true }); writeFileSync(counted, JSON.stringify(steps)); }
+    if (subs.length) { mkdirSync(mapDir, { recursive: true }); writeFileSync(countedFile, JSON.stringify(steps)); }
     const total = subs.reduce((t, s) => ({ ...t, input_tokens: t.input_tokens + s.input, output_tokens: t.output_tokens + s.output, cache_read_input_tokens: t.cache_read_input_tokens + s.cacheRead }), usage);
     flush(undefined, Object.keys(counts).length ? usage : undefined);
     if (failure) {
@@ -559,6 +568,19 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
       const c = client;
       c.notify("session/cancel", { sessionId: gid });
       cancelTimer = setTimeout(() => c.kill(), 10_000); // no answer to the cancel
+    },
+    // Left for the hook that runs before each model call (auth.ts INBOX_HOOK).
+    inject: async (text: string) => {
+      if (!prompting || !gid || !geminiDir) return false;
+      const box = join(geminiDir, "config", `inbox-${gid}.json`), sent = `${box}.sent`;
+      rmSync(sent, { force: true });
+      writeFileSync(`${box}.tmp`, JSON.stringify({ injectSteps: [{ userMessage: text }] }), { mode: 0o600 });
+      renameSync(`${box}.tmp`, box);
+      while (prompting && !existsSync(sent)) await Bun.sleep(200);
+      rmSync(box, { force: true });
+      if (!existsSync(sent)) return false;
+      line({ type: "user", message: { role: "user", content: text }, origin: { kind: "channel", server: "chats" } });
+      return true;
     },
     setModel: async (m: string) => {
       model = m;

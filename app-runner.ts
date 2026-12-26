@@ -24,6 +24,7 @@ import { chatPlanEnv, recordSessionPlan, refreshExpiringPlans, isLoginPlan, logi
 import { bridgeMcp, type McpBridge } from "./mcp-bridge.ts";
 import { CHATS_PROMPT, chatsServer } from "./chats.ts";
 import { makeUsageCache } from "./usage-cache.ts";
+import { chatRenamed, type Tokens } from "./self-usage.ts";
 import { loginExpiresSoon, renewLogin } from "./login-renew.ts";
 import { fetchSharedUsage, readSharedToken, usageSource } from "./shared-usage-token.ts";
 import { mergeStatus, spawnQueryOpts, type LiveStatus } from "./app-sessions.ts";
@@ -703,6 +704,9 @@ export class Conversation {
     this.liveTasks.clear(); this.liveTaskInfo = [];
     this.cronCreated = this.cronDeleted = this.cronHoldUntil = this.wakeHoldUntil = 0;
   }
+  turnStartedAt?: number; // when the running turn, or the last one, began
+  // The running turn's tokens that no transcript holds yet, per model (a provider's turn_usage).
+  liveUsage: { model: string; tokens: Tokens }[] = [];
   // A turn is running now (background work alone does not count: that is holdsWork).
   get midTurn(): boolean { return this.phase !== "idle"; }
   // True while closing this conversation would kill work the user started: a background task, a
@@ -927,6 +931,7 @@ export class Conversation {
     const wasBusy = this.busy, turnEnded = phase === "idle" && this.phase !== "idle";
     if (this.phase === "idle" && phase !== "idle" && setupChatOf(this.id)) this.budget = setupBudget(() => this.stopOverBudget(), setupLimits.calls, setupLimits.ms);
     if (turnEnded) { this.budget?.end(); this.budget = undefined; }
+    if (this.phase === "idle" && phase !== "idle") this.turnStartedAt = Date.now();
     this.phase = phase; this.phaseDetail = detail; this.phaseSince = Date.now();
     this.emit({ t: "status", phase, since: this.phaseSince, ...(detail ? { detail } : {}) });
     if (wasBusy !== this.busy) this.emit({ t: "busy", busy: this.busy });
@@ -967,6 +972,7 @@ export class Conversation {
     if (typeof tz !== "string" || !tz || tz.length > 64) return;
     try { new Intl.DateTimeFormat("en-US", { timeZone: tz }); this.clientTz = tz; } catch { /* unknown zone: keep the last good one */ }
   }
+  timeZone(): string { return this.clientTz || Intl.DateTimeFormat().resolvedOptions().timeZone; }
   private turnContext(): string {
     const now = Date.now();
     const fmt = (timeZone?: string) => new Date(now).toLocaleString("en-US", {
@@ -1076,6 +1082,27 @@ export class Conversation {
       tlog("requery", { conv: this.id });
       void this.run();
     }
+  }
+
+  // A trigger's text for the running turn (self-usage.ts): the model reads it before its next step. True
+  // when the turn took it; false when there was no turn to take it, or the chat was closed first.
+  async inject(text: string): Promise<boolean> {
+    if (this.closed || !this.running || !this.midTurn) return false;
+    const ended = new Promise<boolean>((resolve) => {
+      const off = this.onEvent((e) => { if (e.t === "closed" || (e.t === "status" && e.phase === "idle")) { off(); resolve(e.t === "status"); } });
+    });
+    const shown = () => this.emit({ t: "notice", kind: "info", ...noticeOf(text) });
+    if (this.provider) {
+      const inject = (this.q as unknown as { inject?: (t: string) => Promise<boolean> }).inject;
+      if (!inject) { await ended; return false; }
+      const taken = await inject(text);
+      if (taken) shown();
+      return taken;
+    }
+    shown();
+    const msg = userMsg(text, false);
+    if (this.waiter) { const w = this.waiter; this.waiter = undefined; w(msg); } else this.queue.push(msg);
+    return ended;
   }
 
   private armHungWatch() {
@@ -1592,6 +1619,7 @@ export class Conversation {
       // Superseded by a refork -> stay silent; the new run owns the stream now.
       if (myGen === this.runGen) {
         this.running = false;
+        this.liveUsage = [];
         this.clearHeldWork(); // it died with the process
         this.setPhase("idle"); // emits busy:false itself if it was busy
         tlog("closed", { conv: this.id, listeners: this.subs.size });
@@ -1654,12 +1682,16 @@ export class Conversation {
     // The query is alive: any message clears the hung-query watchdog until the next send arms it.
     this.lastMsgAt = Date.now();
     if (this.hungWatch) { clearTimeout(this.hungWatch); this.hungWatch = undefined; }
-    if (anyM.session_id && anyM.session_id !== this.id) { copyHandoff(this.id, anyM.session_id); this.id = anyM.session_id; }
+    if (anyM.session_id && anyM.session_id !== this.id) { copyHandoff(this.id, anyM.session_id); chatRenamed(this.id, anyM.session_id); this.id = anyM.session_id; }
     switch (m.type) {
       case "system":
         if (anyM.subtype === "title" && this.takeTitle) {
           const title = String(anyM.title ?? "").replace(/<\/?title>/gi, "").replace(/\s+/g, " ").trim().slice(0, 80);
           if (title) { providerTitleHook?.(this.id, title); this.emit({ t: "title", title }); }
+        }
+        if (anyM.subtype === "turn_usage" && this.midTurn) {
+          this.liveUsage = ((anyM.rows as any[]) || []).map((r) => ({ model: String(r.model), tokens: { input: r.usage?.input_tokens || 0, output: r.usage?.output_tokens || 0, cacheRead: r.usage?.cache_read_input_tokens || 0, cacheWrite: r.usage?.cache_creation_input_tokens || 0 } }));
+          break;
         }
         if (anyM.subtype === "init") {
           this.inited = true;
@@ -1879,6 +1911,7 @@ export class Conversation {
         // message surviving the idle announcement is the CLIENT's job (see trailingUnsent), because
         // only the client knows what it has not seen echoed back yet.
         if (this.titleScan) this.flushTitle();
+        this.liveUsage = []; // in the transcript now
         this.setPhase("idle");
         this.apiErrors = 0; // per-turn counter
         void this.applyPendingModel(); // a model change picked mid-turn takes effect now the turn is done
@@ -2461,6 +2494,7 @@ async function fetchPlanUsage(id: string): Promise<SubscriptionUsage | null> {
 const planUsageCache = makeUsageCache<SubscriptionUsage>(fetchPlanUsage, SUB_TTL);
 // The connected plan's own limits, non-blocking (null until the first fetch lands).
 export const getPlanUsage = (id: string): SubscriptionUsage | null => planUsageCache.get(id);
+export const peekPlanUsage = (id: string): SubscriptionUsage | null => planUsageCache.peek(id); // never asks for a new one
 export function dropPlanUsage(id: string): void {
   planUsageCache.drop(id);
   const q = planCtl.get(id); planCtl.delete(id);
