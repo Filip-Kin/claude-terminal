@@ -43,7 +43,7 @@ export type Segment =
   | { type: "code"; lang: string; code: string }
   | { type: "artifact"; artifact: Artifact };
 
-export type ArtifactViewerMode = "panel" | "sheet";
+export type ArtifactViewerMode = "panel" | "sheet" | "window"; // window: popped out (popout.tsx)
 // #endregion
 
 // #region parsing
@@ -473,11 +473,18 @@ export function ArtifactCard({ artifact, onOpen }: { artifact: Artifact; onOpen:
 // #endregion
 
 // #region ArtifactViewer
+const headIcon = { width: 14, height: 14, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round" as const, strokeLinejoin: "round" as const, "aria-hidden": true };
+export const PopOutButton = ({ onClick }: { onClick: () => void }) => (
+  <button className="ct-av-btn" onClick={onClick} title="Pop out" aria-label="Pop out"><svg {...headIcon}><path d="M14 4h6v6" /><path d="M20 4l-9 9" /><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" /></svg></button>
+);
+export const BackToPanelButton = ({ onClick }: { onClick: () => void }) => (
+  <button className="ct-av-btn ct-av-back" onClick={onClick}><svg {...headIcon}><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M14 4v16" /></svg><span>Back to panel</span></button>
+);
 type Tab = "preview" | "source";
 
 // The live renderer. Works as an embedded right-hand panel (mode="panel", fills its container) or as
 // a full-screen sheet (mode="sheet"). main.tsx chooses which based on viewport width.
-export function ArtifactViewer({ artifact, mode, onClose, onOpen }: { artifact: Artifact; mode: ArtifactViewerMode; onClose: () => void; onOpen?: (a: Artifact) => void }) {
+export function ArtifactViewer({ artifact, mode, onClose, onOpen, onPopOut, onBack }: { artifact: Artifact; mode: ArtifactViewerMode; onClose?: () => void; onOpen?: (a: Artifact) => void; onPopOut?: () => void; onBack?: (() => void) | null }) {
   const [tab, setTab] = useState<Tab>("preview");
   const [doc, setDoc] = useState<string>("");
   const [err, setErr] = useState<string | null>(null);
@@ -495,7 +502,7 @@ export function ArtifactViewer({ artifact, mode, onClose, onOpen }: { artifact: 
   // Esc closes the full-screen sheet.
   useEffect(() => {
     if (mode !== "sheet") return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose?.(); };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [mode, onClose]);
@@ -528,10 +535,15 @@ export function ArtifactViewer({ artifact, mode, onClose, onOpen }: { artifact: 
         <div className="ct-av-actions">
           <CopyButton text={artifact.code} className="ct-av-btn" />
           <button className="ct-av-btn" onClick={download} title="Download source"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3v12" /><path d="M7 11l5 5 5-5" /><path d="M5 21h14" /></svg>Save</button>
-          <button className="ct-av-btn" onClick={openInTab} disabled={!doc} title="Open preview in a new tab"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M14 4h6v6" /><path d="M20 4l-9 9" /><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" /></svg></button>
-          <button className="ct-av-close" onClick={onClose} title="Close">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
-          </button>
+          {onPopOut ? <PopOutButton onClick={onPopOut} /> : (
+              <button className="ct-av-btn" onClick={openInTab} disabled={!doc} title="Open preview in a new tab"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M14 4h6v6" /><path d="M20 4l-9 9" /><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" /></svg></button>
+          )}
+          {onBack && <BackToPanelButton onClick={onBack} />}
+          {onClose && (
+            <button className="ct-av-close" onClick={onClose} title="Close">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
+            </button>
+          )}
         </div>
       </div>
       <div className={"ct-av-body" + (artifact.kind === "markdown" && tab === "preview" ? " ct-av-mdbody" : "")}>
@@ -943,6 +955,7 @@ function injectArtifactCss() {
   /* viewer — shared */
   .ct-av{display:flex;flex-direction:column;background:var(--panel);border:1px solid var(--line);min-height:0;overflow:hidden}
   .ct-av-panel{height:100%;width:100%;border-radius:0;border-top:none;border-bottom:none;border-right:none}
+  .ct-av-window{position:fixed;inset:0;border:none}
   .ct-av-sheet{position:fixed;inset:0;z-index:80;border:none;border-radius:0}
   .ct-av-head{flex:0 0 auto;display:flex;align-items:center;gap:10px;padding:9px 12px;border-bottom:1px solid var(--line-2);background:var(--bg-2)}
   .ct-av-tabs{flex:0 0 auto;display:inline-flex;background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:2px}
@@ -1000,7 +1013,7 @@ function injectArtifactCss() {
   body.theme-light .hljs-type,body.theme-light .hljs-class .hljs-title,body.theme-light .hljs-built_in,body.theme-light .hljs-builtin-name{color:#1f7a7a}
   body.theme-light .hljs-attr,body.theme-light .hljs-property,body.theme-light .hljs-params{color:#7a4fb0}
   body.theme-light .hljs-tag,body.theme-light .hljs-punctuation{color:#6b6259}
-  @media (max-width:820px){.ct-av-head{gap:6px;padding:8px 8px calc(8px)}.ct-av-title{display:none}.ct-av-btn span{display:none}}
+  @media (max-width:820px){.ct-av-head{gap:6px;padding:8px 8px calc(8px)}.ct-av-title{display:none}.ct-av-btn span{display:none}.ct-av-window .ct-av-title{display:block}.ct-av-back span{display:inline}}
   `;
   const el = document.createElement("style"); el.id = "artifacts-css"; el.textContent = css; document.head.appendChild(el);
 }

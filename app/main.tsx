@@ -21,6 +21,7 @@ import { isTodoTool, latestTodos, TodoChecklist } from "./todos";
 import { ConnectionsModal, useMcpNeedsAuth } from "./connections";
 import { WrappedAnnounce } from "./wrapped-announce";
 import { UpdateDialog } from "./update-dialog";
+import { usePopout, usePopoutContent, popoutKind } from "./popout";
 import { unseenUpdate } from "./updates";
 import updates from "../public/updates.json";
 import { UploadStore, xhrTransport, failLine, blocksReload, type Upload, type HeldSend } from "./uploads";
@@ -2357,6 +2358,9 @@ function App() {
   const [queued, setQueued] = useState(0);
   const [artifact, setArtifact] = useState<Artifact | null>(null); // the artifact open in the split-screen / sheet viewer
   const [artifactW, setArtifactW] = useState<number>(() => { const v = Number(localStorage.getItem("ct-artifact-w")); return v >= 360 && v <= 1400 ? v : 560; }); // desktop split panel width (px), draggable + persisted
+  const artifactRef = useRef(artifact); artifactRef.current = artifact;
+  // Sent back: it takes the panel. Its window was closed: only a free panel.
+  const popOutArtifact = usePopout<Artifact>("artifact", (a, asked) => { if (asked || !artifactRef.current) setArtifact(a); });
   const artifactDrag = useRef<{ startX: number; startW: number } | null>(null);
   const onArtifactResizeDown = (e: React.PointerEvent) => { e.preventDefault(); try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* */ } artifactDrag.current = { startX: e.clientX, startW: artifactW }; };
   const onArtifactResizeMove = (e: React.PointerEvent) => { if (!artifactDrag.current) return; const dx = artifactDrag.current.startX - e.clientX; setArtifactW(Math.max(360, Math.min(window.innerWidth - 320, artifactDrag.current.startW + dx))); }; // drag left = wider right panel
@@ -4474,7 +4478,7 @@ function App() {
           ? <ArtifactViewer artifact={artifact} mode="sheet" onClose={() => setArtifact(null)} onOpen={setArtifact} />
           : <div className="artifact-panel" style={{ flex: `0 0 ${artifactW}px` }}>
               <div className="artifact-resizer" onPointerDown={onArtifactResizeDown} onPointerMove={onArtifactResizeMove} onPointerUp={onArtifactResizeUp} onPointerCancel={onArtifactResizeUp} title="Drag to resize" aria-label="Resize artifact panel" />
-              <ArtifactViewer artifact={artifact} mode="panel" onClose={() => setArtifact(null)} onOpen={setArtifact} />
+              <ArtifactViewer artifact={artifact} mode="panel" onClose={() => setArtifact(null)} onOpen={setArtifact} onPopOut={() => { if (popOutArtifact(artifact, artifactW)) setArtifact(null); }} />
             </div>
       )}
       {msgMenu && (
@@ -4521,5 +4525,14 @@ function App() {
   return <PluginFrame themeId={theme} convId={activeId} chat={ui} />;
 }
 
+// A panel popped out to its own window (popout.tsx).
+function PopoutWindow({ kind }: { kind: string }) {
+  const { data, set, back } = usePopoutContent<Artifact>(kind);
+  useEffect(() => { document.title = data?.title || "Claude"; }, [data?.title]);
+  if (kind !== "artifact" || !data) return <div className="popout-empty">Panel content gone</div>;
+  return <><ArtifactViewer artifact={data} mode="window" onOpen={set} onBack={back} /><LightboxHost /></>;
+}
+
 initPlugins();
-createRoot(document.getElementById("root")!).render(<App />);
+const popout = popoutKind();
+createRoot(document.getElementById("root")!).render(popout ? <PopoutWindow kind={popout} /> : <App />);
