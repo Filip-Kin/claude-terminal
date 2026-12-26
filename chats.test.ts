@@ -199,7 +199,8 @@ if (!process.env.CT_CHATS_CHILD) {
     let last = "";
     for (let i = 0; i <= chats.PAIR_MAX && !last.startsWith("Refused"); i++) last = textOf(await chats.messageChat(i % 2 ? asker.c : gemini.c, { chat: i % 2 ? "beta" : "alpha", message: "thanks" }));
     expect(last).toBe(`Refused: ${chats.PAIR_MAX} messages between these chats in an hour`);
-    await until(() => !asker.c.midTurn && !gemini.c.midTurn);
+    // the waiting ones run as turns of their own: done when no new turn has begun for a while
+    for (let quiet = 0; quiet < 20;) { quiet = asker.c.midTurn || gemini.c.midTurn ? 0 : quiet + 1; await Bun.sleep(25); }
   }, 30_000);
 
   test("a spent ration comes back as the tool's error text and starts nothing", async () => {

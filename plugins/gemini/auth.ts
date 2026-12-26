@@ -212,17 +212,17 @@ export function parseUsage(reply: unknown): ProviderLimits | null {
   return out.fiveHour || out.sevenDay ? out : null;
 }
 
-// A reply is kept for a minute: the bar and the ration ask often.
-const replies = new Map<string, { at: number; out: Promise<string> }>();
-async function usageReply(home: string | null, d: AuthDeps): Promise<string> {
-  const dir = prepare(home, d), have = replies.get(dir);
-  if (have && Date.now() - have.at < 60_000) return have.out;
+// Two that ask at once share one call. The app keeps the reading (provider-ration.ts); a second cache here
+// would hand it the old one at the end of a turn.
+const running = new Map<string, Promise<string>>();
+function usageReply(home: string | null, d: AuthDeps): Promise<string> {
+  const dir = prepare(home, d), have = running.get(dir);
+  if (have) return have;
   const out = run(d, ["usage", "--json"], agyEnv(dir, planEnv()), 60_000).then((r) => {
     if (r.code !== 0) throw new Error(`agy usage exited ${r.code}: ${r.err.trim().split("\n").at(-1)?.slice(0, 200)}`);
     return r.out;
-  });
-  replies.set(dir, { at: Date.now(), out });
-  out.catch(() => replies.delete(dir)); // a failure is not kept
+  }).finally(() => running.delete(dir));
+  running.set(dir, out);
   return out;
 }
 
