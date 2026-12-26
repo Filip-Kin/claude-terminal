@@ -39,8 +39,9 @@ export const appId = (agyId: string): string => (agyId.startsWith("gemini-") ? a
 export const agyId = (id: string): string => (id.startsWith("agy-") ? id.slice(4) : id);
 const stripMeta = (a: Json): Json => { const { toolSummary: _s, toolAction: _a, ...rest } = a; return rest; };
 
-// agy's own words: "set to 500 for commands intended to run in the background". Such a command holds the turn
-// open and its end is told to the model there; one with IsDaemon does not hold it.
+// agy's own words: "set to 500 for commands intended to run in the background". agy holds the turn open for
+// such a command, minutes or hours, unless IsDaemon is set: the app sets it, so the turn ends as Claude's does,
+// and agy starts a turn by itself when the command ends.
 const inBackground = (a: Json): boolean => a.IsDaemon === true || (typeof a.WaitMsBeforeAsync === "number" && a.WaitMsBeforeAsync <= 500);
 
 // An agy tool call -> the Claude name and input the chat already has cards for. MCP tools are either
@@ -254,6 +255,10 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
   let prompting = false;        // updates count only during a prompt
   let cancelled = false;
   let cancelTimer: ReturnType<typeof setTimeout> | undefined;
+  // A turn agy starts by itself: a daemon command ended or a timer fired after the last turn. No request
+  // answers it, so agy's hooks tell its start and its end.
+  let byItself: null | { end: (e?: Error) => void } = null;
+  let current: Promise<void> = Promise.resolve();
 
   const init = () => push({ type: "system", subtype: "init", session_id: sid, cwd: o.cwd, model: model || liveModel || "gemini", tools: [], mcp_servers: [] });
   const line = (row: Msg, uuid: string = crypto.randomUUID()) => {
@@ -449,6 +454,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     const overwrite = r.input ? agyInput(str(u.name), args, mapped.input, r.input) : {};
     const field = FIELD[str(u.name)], short = field ? shorten(str(overwrite[field] ?? args[field]), join(own, "brain", gid, "messages")) : null;
     if (short) overwrite[field] = short;
+    if (!Subagents.owns(id) && str(u.name) === "run_command" && mapped.input.run_in_background && args.IsDaemon !== true) overwrite.IsDaemon = true;
     return { allow: true, ...(Object.keys(overwrite).length ? { overwrite } : {}) };
   };
   const gate = (u: Json): Promise<Answer> => {
@@ -468,6 +474,10 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     return r.allow && !closed && !cancelled;
   };
 
+  // Commands that outlive their turn: the app keeps a chat with one open.
+  const background = new Map<string, string>();
+  const tellBackground = () => push({ type: "system", subtype: "background_tasks_changed", tasks: [...background].map(([id, description]) => ({ task_id: id, task_type: "local_bash", description })), session_id: sid });
+
   // agy's own hooks (hook-bridge.ts). A subagent runs under its own conversation id.
   const onHook = async (e: Json): Promise<Json> => {
     const conversation = str(e.conversationId), root = str(e.rootConversationId) || conversation, sub = conversation !== root;
@@ -482,25 +492,28 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
         return { decision: "deny", reason: r.reason || "Refused by the user" };
       }
       case "PostToolUse": {
+        if (background.delete(id)) tellBackground();
         if (allowed.has(id)) await finish(id, gateCall(u), str(e.result) || str(e.error), !!str(e.error));
         return {};
       }
       case "SessionStart": if (sub) note(conversation, await o.agentStart(agents.known(conversation))); return {};
       case "PreInvocation": {
+        if (!sub && !busy && client) current = turn(null, undefined, undefined);
         await finishing;
         const texts = notes.get(conversation) ?? [];
         notes.delete(conversation);
         return texts.length ? { injectSteps: texts.map((text) => ({ systemMessage: { systemMessage: text } })) } : {};
       }
       case "Stop": {
-        if (cancelled || str(e.terminationReason) !== "NO_TOOL_CALL") return {};
+        const over = () => { const t = byItself; if (!sub && t && e.fullyIdle !== false) setTimeout(() => t.end(), 300); return {}; }; // the last updates come first
+        if (cancelled || str(e.terminationReason) !== "NO_TOOL_CALL") return over();
         await chain;
         if (!sub) flush(); // the last words are in the transcript when the hooks read it
         const steps = readSteps(logOf(geminiDir, conversation));
         const text = str(steps.filter((s) => s.type === "PLANNER_RESPONSE").at(-1)?.content);
         const why = await o.stop({ text, again: e.continuationActive === true, agent: sub ? agents.known(conversation) : undefined });
         if (sub && !why) note(gid, longWords(text, join(geminiDir, "antigravity-cli", "brain", gid, "messages")));
-        if (!why || cancelled || closed) return {};
+        if (!why || cancelled || closed) return over();
         if (!sub) line({ type: "user", isMeta: true, message: { role: "user", content: why } });
         return { decision: "continue", reason: why };
       }
@@ -529,7 +542,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
   // #endregion
 
   // #region session
-  const stop = () => { agents.stop(); client?.kill(); client = undefined; liveModel = ""; dropChatDir(chatId, deps.auth); };
+  const stop = () => { if (background.size) { background.clear(); tellBackground(); } agents.stop(); client?.kill(); client = undefined; liveModel = ""; dropChatDir(chatId, deps.auth); };
 
   const saveMap = () => { mkdirSync(mapDir, { recursive: true }); writeFileSync(mapFile, JSON.stringify({ geminiSessionId: gid, cwd: o.cwd })); };
   const ensureSession = async () => {
@@ -602,7 +615,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     if (step >= 0) line(pointRow({ session: gid, step }));
   };
   const turn = async (content: unknown, origin: unknown, uuid: string | undefined, added = "") => {
-    const started = Date.now();
+    const started = Date.now(), own = content === null;
     cancelled = false;
     busy = true;
     said = false;
@@ -613,15 +626,16 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     ungated = "";
     sent = false;
     compacting = null;
-    const command = compactCommand(content);
+    const command = own ? null : compactCommand(content);
     init(); // every turn, like the CLI: it also clears the app's hung-query watchdog
     const beat = setInterval(() => { push({ type: "system", subtype: "heartbeat", session_id: sid }); reportUsage(); }, deps.heartbeatMs);
+    const alive = own ? setInterval(() => { if (!client || client.dead) byItself?.end(new Error("Antigravity CLI ended")); }, 1000) : undefined;
     let failure = "";
     let compactDone = false;
     let limit: { resetsAt: number | null } | null = null;
     let auth = false;
     let res: Json = {};
-    let logged = false;
+    let logged = own; // nobody's message
     const logUser = () => {
       if (logged) return;
       logged = true;
@@ -637,7 +651,15 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     };
     try {
       let refused = false;
-      try {
+      if (own) {
+        prompting = true;
+        sent = true;
+        const calls = () => readSteps(logOf(geminiDir, gid)).filter((s) => s.output_tokens !== undefined), before = Number(calls().at(-1)?.step_index ?? -1);
+        await new Promise<void>((resolve, reject) => { byItself = { end: (e) => (e ? reject(e) : resolve()) }; });
+        // no answer brings the counts of such a turn: agy's log has them per call
+        const n = (k: string) => calls().filter((s) => Number(s.step_index) > before).reduce((t, s) => t + (Number(s[k]) || 0), 0);
+        res = { stopReason: "end_turn", usage: { inputTokens: n("input_tokens"), outputTokens: n("output_tokens"), cachedReadTokens: n("cache_read_tokens") } };
+      } else try {
         // Before every turn, not only a launch: the folder's files can change under a live process.
         const key = await o.startup();
         refused = key === null;
@@ -649,7 +671,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
         }
       } finally { logUser(); } // after ensureSession: the recap must not hold this turn
       if (refused) failure = "Folder hooks denied";
-      if (!cancelled && !refused) {
+      if (!own && !cancelled && !refused) {
         if (command) {
           if (commands && !commands.includes("compact")) throw new Error("this Antigravity CLI session offers no /compact");
           compacting = { from: context?.used ?? 0, words: command !== "/compact", started: Date.now() };
@@ -673,7 +695,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
       else if (reason === "max_tokens") fail("token limit reached");
       else if (reason === "max_turn_requests") fail("turn limit or tool loop reached");
       else if (reason === "refusal") fail("request refused");
-      else if (!said) fail("no response from the model");
+      else if (!said && !own) fail("no response from the model");
       if (auth) stop(); // the next turn starts over and reads the login again
     } catch (e) {
       await chain;
@@ -684,11 +706,18 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
       }
     } finally {
       clearInterval(beat);
+      clearInterval(alive);
+      byItself = null;
       if (cancelTimer) clearTimeout(cancelTimer);
       busy = false;
       prompting = false;
     }
-    for (const t of tools.values()) endTool(t, cancelled || closed ? "Cancelled" : "No result", true); // transcript too
+    if (!cancelled && !closed && client && !client.dead) {
+      const left = [...tools.values()].filter((t) => !t.done && t.call.input.run_in_background);
+      for (const t of left) background.set(t.id, str(t.call.input.command));
+      if (left.length) tellBackground();
+    }
+    for (const t of tools.values()) endTool(t, cancelled || closed ? "Cancelled" : t.call.input.run_in_background ? "Running in the background" : "No result", cancelled || closed || !t.call.input.run_in_background); // transcript too
     if (cancelled || failure) agents.stop();
     if (closed) return mark();
     const counts = obj(res.usage ?? turnUsage);
@@ -745,6 +774,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
       }
       init();
       for await (const m of args.prompt) {
+        while (busy) await current;
         if (closed) break;
         await turn(m.message.content, (m as { origin?: unknown }).origin, m.uuid, m.context);
       }

@@ -306,6 +306,34 @@ if (!process.env.CT_PARITY_CHILD) {
   });
   // #endregion
 
+  test("a turn the engine starts by itself after a background command shows, is counted, and the next message waits for it", async () => {
+    writeFileSync(join(HOME, ".claude", "settings.json"), "{}");
+    const c = open();
+    await c.turn("<<daemon 1500>>");
+    expect(c.events.filter((e) => e.t === "tool_result")).toMatchObject([{ content: "Running in the background", isError: false }]);
+    expect(c.conv.holdsWork()).toBe(true); // the idle sweep leaves the chat open
+    await c.until(() => c.results() === 2, "the engine's own turn");
+    expect(c.conv.holdsWork()).toBe(false);
+    expect(reply(c.events)).toContain("it ended");
+    expect(c.conv.busy).toBe(false);
+    expect(rows(c.conv.id).filter((x) => x.message?.usage).at(-1).message.usage).toMatchObject({ input_tokens: 21, output_tokens: 3, cache_read_input_tokens: 2 });
+    await c.turn("hello");
+    expect(rows(c.conv.id).filter((x) => x.type === "user" && x.origin).length).toBe(2);
+    const d = open();
+    await d.turn("<<daemon 200>>");
+    await d.until(() => reply(d.events).includes("it ended"), "the own turn's words");
+    await d.turn("hello"); // sent while that turn runs
+    await d.until(() => d.results() === 3 && !d.conv.busy, "both turns");
+    // Stop ends one that hangs
+    const e = open();
+    await e.turn("<<daemon 100>> stuck");
+    await e.until(() => reply(e.events).includes("it ended"), "the own turn's words");
+    await e.conv.interrupt();
+    for (let i = 0; e.results() < 2 && i < 150; i++) await Bun.sleep(100);
+    expect([e.results(), e.conv.busy]).toEqual([2, false]);
+    await e.turn("hello");
+  }, 60_000);
+
   test("a text too long for agy's messages is saved whole, and the message says where to read on", async () => {
     const { shorten, whole, longWords } = await import("./plugins/gemini/long-message");
     const text = "zażółć gęślą jaźń\n".repeat(3000), dir = join(HOME, "messages"), sent = shorten(text, dir)!;
