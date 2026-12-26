@@ -8,15 +8,16 @@
 // no ANTHROPIC_API_KEY needed. Verified live 2026-08-26.
 
 import { query, createSdkMcpServer, tool, type SDKMessage, type SDKUserMessage, type Query, type McpServerConfig, type McpServerStatus, type EffortLevel } from "@anthropic-ai/claude-agent-sdk";
-import { mkdirSync, readdirSync, readFileSync, existsSync, statSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { armResume, cancelResume } from "./subscription-resume.ts";
 import { mcpServersForQuery } from "./app-mcp.ts";
 import { copyHandoff, pendingContext, setDelivered } from "./provider-handoff.ts";
 import { claudeSkills } from "./provider-claude-config.ts";
+import { ChatHooks, contextBlock, type HookAnswer } from "./provider-hooks.ts";
 import { copyCheckpoints, restoreFiles, saveBefore } from "./provider-checkpoints.ts";
 import { instructionFiles, providerInstructions, type MemoryAccess } from "./provider-instructions.ts";
 import { SETUP_MAX_MS, SETUP_MAX_TOOL_CALLS, SETUP_OVER, setupBudget, type SetupBudget } from "./provider-setup.ts";
@@ -33,7 +34,7 @@ import { loginExpiresSoon, renewLogin } from "./login-renew.ts";
 import { fetchSharedUsage, readSharedToken, usageSource } from "./shared-usage-token.ts";
 import { mergeStatus, spawnQueryOpts, type LiveStatus } from "./app-sessions.ts";
 import { sameProcess } from "./session-lock.ts";
-import { pluginMcpServers, pluginHooks, pluginPrompt, widgetSpec, providerForModel, providerForSession, sharedPlan, approvalCards, preToolDenial, postToolHooks, needsApproval, type LoadedProvider, type GateCall, type WidgetResult } from "./plugins.ts";
+import { pluginMcpServers, pluginHooks, pluginPrompt, widgetSpec, providerForModel, providerForSession, sharedPlan, approvalCards, preToolHooks, postToolHooks, needsApproval, type LoadedProvider, type GateAgent, type GateCall, type ProviderPrompt, type WidgetResult } from "./plugins.ts";
 
 // Turn logging, paired with the "[turn] accept" lines app-server writes. An accept with no matching
 // done/error/closed is a turn the runner swallowed; a done with the user still seeing nothing points at
@@ -551,6 +552,7 @@ const WAKE_TEXT_RE = /^The service hosting this conversation restarted/;
 const WAKE_NOTICE = "Resumed after a service restart.";
 const machineNotice = (t: string) => noticeBody(WAKE_TEXT_RE.test(t.trim()) ? WAKE_NOTICE : "Automated: " + noticeOf(t).text, t);
 // A person's turn carries origin {kind:"human"} into the transcript row, which is what replay trusts.
+const agentFields = (a?: GateAgent): Record<string, unknown> => (a ? { agent_id: a.id, agent_type: a.type } : {});
 // Another chat's message (chats.ts) is stamped too. A provider's transcript keeps that stamp; the Claude
 // CLI drops it, so user-rows.ts also knows the message by its first line.
 const userMsg = (content: string, human: boolean, uuid?: string, fromChat?: boolean): SDKUserMessage => ({
@@ -817,6 +819,12 @@ export class Conversation {
     this.plan = this.planChoice = this.usable(opts.plan ?? readPlan(homedir(), this.providerId()));
   }
   providerId(): string { return this.provider?.spec.id ?? "claude"; }
+  // The person's Claude hooks (provider-hooks.ts). Claude Code runs them itself in a Claude chat.
+  private claudeHooks?: ChatHooks;
+  private hookContext: string[] = []; // hook text for the model that waits for the next message
+  private stopBlocks = 0;             // Stop hooks that kept this turn going, with no tool call between
+  private named?: () => void;         // the engine told its session id
+  private compacted: Promise<void> = Promise.resolve(); // the hooks of the last compaction
   private memory?: MemoryAccess; // a provider chat's memory folder and instruction files
   // A chat carried over from another provider: the earlier turns go in front of the first message
   // that reaches the engine, and again after a turn that failed.
@@ -1274,21 +1282,110 @@ export class Conversation {
   // The gate for a provider's tools (ProviderQueryArgs.approve): hooks, then the Allow / Deny card where the
   // install turns cards on (providerApprovals).
   // Anything that goes wrong is a refusal.
-  async approveTool(call: GateCall, hooks: ReturnType<typeof pluginHooks>): Promise<{ allow: boolean; reason?: string }> {
+  async approveTool(asked: GateCall, hooks: ReturnType<typeof pluginHooks>): Promise<{ allow: boolean; reason?: string; input?: Record<string, unknown>; context?: string }> {
+    let call = asked;
     try {
-      const denial = await preToolDenial(hooks, call, this.cwd);
-      if (denial !== null) return { allow: false, reason: denial };
+      const own = await this.toolHook("PreToolUse", call, {});
+      const context = contextBlock(`PreToolUse:${call.name}`, own.context) || undefined;
+      const refuse = (reason?: string) => ({ allow: false, reason, context });
+      if (own.decision === "deny" || own.block) return refuse(own.reason || own.block);
+      if (own.halt !== undefined) { void this.interrupt(); return refuse(own.halt || "Stopped by a hook"); }
+      const plugins = await preToolHooks(hooks, own.input ? { ...call, input: own.input } : call, this.cwd);
+      if (plugins.denial !== undefined) return refuse(plugins.denial);
+      const input = plugins.input ?? own.input;
+      if (input) call = { ...call, input };
+      if (own.decision === "ask" && !(await this.askApproval(own.reason || call.name, approvalTarget(call)))) return refuse("Denied by the user");
       this.budget?.tool(); // here, not from the messages: a subagent's calls count too
       if (this.budget?.over) return { allow: false, reason: SETUP_OVER };
       if (this.closed) return { allow: false };
+      this.stopBlocks = 0;
       const allow = !approvalCards() || !needsApproval(call, this.cwd, this.memory) || (await this.askApproval(call.name, approvalTarget(call)));
       if (allow) this.checkpoint(call);
-      return { allow };
+      return { allow, ...(allow ? { input, context } : {}) };
     } catch (e) {
       console.error("[approval]", call.name, e);
       return { allow: false };
     }
   }
+
+  // #region hooks of a provider chat
+  private toolHook(event: "PreToolUse" | "PostToolUse" | "PostToolUseFailure", call: GateCall, more: Record<string, unknown>): Promise<HookAnswer> {
+    const input = { ...call.input };
+    if (typeof input.file_path === "string" && !input.file_path.includes("://")) input.file_path = resolve(this.cwd, input.file_path);
+    const edits = input.edits as { old_string?: string; new_string?: string }[] | undefined;
+    // several edits in one call: a hook that knows only Edit's own fields sees the text of all of them
+    if (call.name === "Edit" && Array.isArray(edits)) for (const k of ["old_string", "new_string"] as const) input[k] = edits.map((e) => e?.[k] ?? "").join("\n");
+    return this.runHook(event, call.name, { ...agentFields(call.agent), tool_name: call.name, tool_input: input, tool_use_id: call.id, ...more }, { tool: call.name, input });
+  }
+  private async runHook(event: Parameters<ChatHooks["run"]>[0], target: string, fields: Record<string, unknown>, call?: { tool: string; input: Record<string, unknown> }): Promise<HookAnswer> {
+    const r = (await this.claudeHooks?.run(event, target, fields, call)) ?? { context: [], notes: [] };
+    for (const n of r.notes) this.emit({ t: "notice", kind: "info", ...noticeBody(noticeOf(n).text, n) });
+    return r;
+  }
+  private async toolDone(call: GateCall, result: string, failed: boolean, hooks: ReturnType<typeof pluginHooks>): Promise<{ context?: string }> {
+    await postToolHooks(hooks, call, result, this.cwd);
+    const event = failed ? "PostToolUseFailure" : "PostToolUse";
+    const r = await this.toolHook(event, call, failed ? { error: result } : { tool_response: call.name === "Bash" ? { stdout: result, stderr: "", interrupted: false } : result });
+    if (r.halt !== undefined) void this.interrupt();
+    const said = [contextBlock(`${event}:${call.name}`, r.context), r.block ? `<system-reminder>\n${event}:${call.name} hook blocking error: ${r.block}\n</system-reminder>` : ""].filter(Boolean).join("\n");
+    return said ? { context: said } : {};
+  }
+  // What a Stop or SubagentStop hook says the model must still do, else null. After 8 in a row it may stop.
+  private async stopHook(ev: { text: string; again: boolean; agent?: GateAgent }): Promise<string | null> {
+    if (this.closed) return null;
+    const event = ev.agent ? "SubagentStop" : "Stop";
+    const r = await this.runHook(event, ev.agent?.type ?? "", { ...agentFields(ev.agent), ...(ev.agent ? { agent_transcript_path: ev.agent.transcript } : {}), stop_hook_active: ev.again, last_assistant_message: ev.text, background_tasks: [], session_crons: [] });
+    if (r.halt !== undefined || (!r.block && !r.context.length)) return null;
+    if (++this.stopBlocks > 8) { console.error(`[hooks] ${event}: 8 blocks in a row, the turn ends`); return null; }
+    return `${event} hook feedback:\n${r.block ?? r.context.join("\n\n")}`;
+  }
+  // The hooks of one prompt: SessionStart first in a new process, then UserPromptSubmit. Null: a hook
+  // refused the prompt, so the model never gets it.
+  private async promptHooks(msg: SDKUserMessage, start: { source?: string }): Promise<SDKUserMessage | null> {
+    if (!this.claudeHooks) return msg;
+    this.stopBlocks = 0;
+    if (this.hungWatch) { clearTimeout(this.hungWatch); this.hungWatch = undefined; } // the engine is not asked yet
+    try {
+      await this.compacted;
+      const prompt = textOfContent(msg.message.content), command = /^\/compact(?:\s+([\s\S]*))?$/.exec(prompt.replace(HIDDEN_STRIP, "").trim());
+      if (start.source) {
+        const source = start.source;
+        start.source = undefined;
+        this.hookContext.push(contextBlock("SessionStart", (await this.runHook("SessionStart", source, { source, model: this.model })).context));
+      }
+      const r = command ? await this.runHook("PreCompact", "manual", { trigger: "manual", custom_instructions: command[1] ?? "" }) : await this.runHook("UserPromptSubmit", "", { prompt });
+      if (this.closed) return null;
+      if (r.block || r.halt !== undefined) { this.dropPrompt(prompt, r, !!command); return null; }
+      if (command) return msg;
+      const context = [...this.hookContext.splice(0), contextBlock("UserPromptSubmit", [...r.context, ...this.claudeHooks.takeLate()])].filter(Boolean).join("\n");
+      return context ? ({ ...msg, context } as ProviderPrompt) : msg;
+    } catch (e) { console.error("[hooks]", e); return msg; }
+    finally { if (!this.closed) this.armHungWatch(); }
+  }
+  // A refused prompt, as the CLI records it: the reason and the message in a row of the transcript. One a
+  // hook holds back (`continue: false`) shows only a reason it gives.
+  private dropPrompt(prompt: string, r: HookAnswer, compaction: boolean): void {
+    const why = r.block || r.halt || "";
+    if (compaction) this.emit({ t: "notice", kind: "info", text: `Compaction failed: ${why || "stopped by a hook"}` });
+    else if (why) {
+      const row = { type: "system", subtype: "informational", content: `UserPromptSubmit operation blocked by hook:\n${why}\n\nOriginal prompt: ${prompt}` };
+      try { const file = this.transcript(); mkdirSync(dirname(file), { recursive: true }); appendFileSync(file, JSON.stringify({ ...row, sessionId: this.id, cwd: this.cwd, timestamp: new Date().toISOString(), uuid: crypto.randomUUID() }) + "\n"); }
+      catch (e) { console.error("[hooks] blocked prompt not saved:", e); }
+      this.handle(row as unknown as SDKMessage);
+    }
+    this.handle({ type: "result", subtype: "success", is_error: false, session_id: this.id, usage: {}, modelUsage: {} } as unknown as SDKMessage);
+  }
+  private transcript(): string { return join(this.provider!.transcriptDir, this.cwd.replace(/[^A-Za-z0-9]/g, "-"), `${this.id}.jsonl`); }
+  // Something the app or a hook sends by itself; nothing shows it as a message.
+  private wakeByHook(text: string): void {
+    if (this.closed) return;
+    const msg = { ...userMsg(text, false), origin: { kind: "task-notification" } } as unknown as SDKUserMessage;
+    this.setPhase("waiting");
+    if (this.waiter) { const w = this.waiter; this.waiter = undefined; w(msg); return; }
+    this.queue.push(msg);
+    if (!this.running) { if (!this.resume && this.inited) this.resume = this.id; void this.run(); }
+  }
+  // #endregion
 
   // The file as it is before this turn first writes it, for an edit-and-rerun.
   private checkpoint(call: GateCall): void {
@@ -1506,9 +1603,19 @@ export class Conversation {
     for (const [, w] of this.pendingWidgets) w.resolve({ cancelled: true }); // unblock any open widget
     this.pendingWidgets.clear();
     try { this.q?.close(); } catch {}
+    this.claudeHooks?.close();
     this.emit({ t: "closed" });
   }
 
+  // A provider's prompts go through the hooks first; ready: the chat has the id this run uses.
+  private async *hookedInput(source: string, ready: Promise<void>, ...args: Parameters<Conversation["inputGen"]>): AsyncGenerator<SDKUserMessage> {
+    const start = { source };
+    for await (const m of this.inputGen(...args)) {
+      await ready;
+      const out = await this.promptHooks(m, start);
+      if (out) yield out;
+    }
+  }
   private async *inputGen(first?: string, cid?: string, human = false, fromChat = false): AsyncGenerator<SDKUserMessage> {
     if (first !== undefined) {
       this.currentTurnText = first; // re-sent if the subscription limit cuts this opening turn off
@@ -1592,19 +1699,32 @@ export class Conversation {
       this.memory = setupChatOf(this.id) === this.provider.spec.id ? { ...own.access, readOnly: [...own.access.readOnly, ...(digest ? [digest] : [])], writable: instructionFiles(this.provider.spec.id) } : own.access;
       const sys = APP_UI_SYSTEM_APPEND + pluginPrompt() + own.text;
       bridge = await bridgeMcp({ ...BUILTIN_MCP, ...this.pluginServers, ...stored, "app-ui": this.askServer!, chats: this.chatsServer });
-      const home = planHome(this.plan);
+      const home = planHome(this.plan), known = !this.resume && !this.inited && UUID_RE.test(this.id);
+      const env = { ...process.env, ...spawn.env, ...this.provider.spec.plans?.env?.(home), CT_PROVIDER_PLAN: this.plan, CT_CHAT: this.id };
+      this.claudeHooks?.close();
+      // as Claude Code's own; the ration hook must not take this chat for one on the shared Claude plan
+      // the setup chat is the app's own job, on a budget
+      this.claudeHooks = setupChatOf(this.id) ? undefined : new ChatHooks({
+        cwd: this.cwd, env: { ...env, CLAUDECODE: "1", CLAUDE_CODE_ENTRYPOINT: "sdk-ts", CT_PLAN: this.plan === "shared" ? this.provider.spec.id : this.plan },
+        session: () => ({ id: this.id, transcript: this.transcript() }), wake: (text) => this.wakeByHook(text),
+      });
+      this.hookContext = [];
+      // an edit or a fresh start gets its id from the engine: the hooks wait for it
+      const ready = known || (this.resume && !("forkSession" in forkOpts)) ? Promise.resolve() : Promise.race([new Promise<void>((r) => { this.named = r; }), Bun.sleep(2000)]);
       this.q = this.provider.spec.query({
-        prompt: this.inputGen(first, cid, human, fromChat),
+        prompt: this.hookedInput("forkSession" in forkOpts ? "fork" : this.resume ? "resume" : "startup", ready, first, cid, human, fromChat),
         options: {
           cwd: this.cwd, ...(this.model ? { model: this.model } : {}), ...(this.resume ? { resume: this.resume } : {}),
-          ...(!this.resume && !this.inited && UUID_RE.test(this.id) ? { sessionId: this.id } : {}),
+          ...(known ? { sessionId: this.id } : {}),
           systemPrompt: sys, mcpServers: bridge.servers as Record<string, McpServerConfig>,
-          env: { ...process.env, ...spawn.env, ...this.provider.spec.plans?.env?.(home), CT_PROVIDER_PLAN: this.plan, CT_CHAT: this.id }, transcriptDir: this.provider.transcriptDir,
+          env, transcriptDir: this.provider.transcriptDir,
           skills: claudeSkills(this.cwd).filter((s) => !Array.isArray(this.skills) || this.skills.includes(s.name)),
           planHome: home, ...forkOpts,
           approve: (call) => this.approveTool(call, hooks),
           startup: () => this.startupGate(),
-          done: (call, result) => postToolHooks(hooks, call, result, this.cwd),
+          done: (call, result, failed) => this.toolDone(call, result, !!failed, hooks),
+          stop: (ev) => this.stopHook(ev),
+          agentStart: async (agent) => contextBlock("SubagentStart", (await this.runHook("SubagentStart", agent.type, agentFields(agent))).context) || null,
         },
       }) as unknown as Query;
     } else this.q = query({
@@ -1726,6 +1846,7 @@ export class Conversation {
           break;
         }
         if (anyM.subtype === "init") {
+          this.named?.(); this.named = undefined;
           this.inited = true;
           this.bgTasks.clear(); // display only: a chat with a standing watcher reads idle again after its next turn
           // The CLI sends init at the start of EVERY turn, not once per process, and does not re-send the
@@ -1771,6 +1892,10 @@ export class Conversation {
         }
         else if (anyM.subtype === "compact_boundary") {
           const md = compactMeta(anyM);
+          if (this.claudeHooks) this.compacted = (async () => {
+            await this.runHook("PostCompact", md.trigger, { trigger: md.trigger, compact_summary: "" });
+            this.hookContext.push(contextBlock("SessionStart", (await this.runHook("SessionStart", "compact", { source: "compact", model: this.model })).context));
+          })().catch((e) => console.error("[hooks] compact", e));
           this.emit({ t: "compacting", active: false });
           this.emit({ t: "compact", trigger: md.trigger, preTokens: md.preTokens, postTokens: md.postTokens, durationMs: md.durationMs });
           if (this.phase === "compacting") this.setPhase("waiting");

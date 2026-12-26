@@ -4,6 +4,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "fs";
 import { join } from "path";
 import { arr, obj, str, type Json } from "./acp";
+import { whole } from "./long-message";
 
 type Row = Record<string, unknown>;
 export type MapTool = (name: string, args: Json) => { name: string; input: Json };
@@ -62,7 +63,7 @@ export function agentRows(steps: Json[], prompt: string, mapTool: MapTool, model
 export function agentReport(steps: Json[]): string {
   for (const s of [...steps].reverse()) {
     const sent = plannerCalls(s).find((c) => c.name === "send_message");
-    if (sent) return str(obj(sent.args).Message);
+    if (sent) return whole(str(obj(sent.args).Message));
   }
   return str(steps.at(-1)?.content);
 }
@@ -94,6 +95,12 @@ export class Subagents {
   static owns = (toolCallId: string): boolean => toolCallId.includes(":");
 
   open(geminiDir: string, session: string): void { this.geminiDir = geminiDir; this.session = session; }
+
+  // What the app calls a subagent; its type once its card is linked to it.
+  known(id: string): { id: string; type: string; transcript: string } {
+    this.poll();
+    return { id: agentIdOf(id), type: this.agents.find((a) => a.id === id)?.type ?? "subagent", transcript: this.file(id, "jsonl") };
+  }
 
   // The call that starts one was accepted. The answer is the launch ack the card knows.
   launched(toolId: string, args: Json): string {

@@ -28,13 +28,13 @@ export function settingsFiles(cwd: string, config = configDir()): string[] {
 }
 
 // The enabled plug-ins with the folder each is installed in.
-export function claudePlugins(cwd: string, config = configDir()): { name: string; dir: string }[] {
+export function claudePlugins(cwd: string, config = configDir()): { id: string; name: string; dir: string }[] {
   const enabled = Object.assign({}, ...settingsFiles(cwd, config).map((f) => obj(readJson(f).enabledPlugins))) as Json;
   const installed = obj(readJson(join(config, "plugins", "installed_plugins.json")).plugins);
   return Object.keys(enabled).filter((id) => enabled[id] === true).flatMap((id) => {
     const at = (Array.isArray(installed[id]) ? installed[id] : []) as Json[];
     const mine = at.find((x) => typeof x.projectPath === "string" && resolve(x.projectPath) === projectRoot(cwd)) ?? at.find((x) => !x.projectPath);
-    return typeof mine?.installPath === "string" && existsSync(mine.installPath) ? [{ name: id.split("@")[0], dir: mine.installPath }] : [];
+    return typeof mine?.installPath === "string" && existsSync(mine.installPath) ? [{ id, name: id.split("@")[0], dir: mine.installPath }] : [];
   });
 }
 

@@ -200,4 +200,120 @@ if (!process.env.CT_PARITY_CHILD) {
     expect(c.events.filter((e) => e.t === "tool_use")).toMatchObject([{ name: "Skill", input: { skill: "mine" } }]);
     expect(JSON.stringify(c.events.filter((e) => e.t === "tool_result"))).toContain("body of " + join(config, "skills", "mine"));
   }, 30_000);
+
+  // #region hooks
+  // A settings.json hook that writes down what it was told and answers by words in it.
+  const HOOK = join(HOME, "hook.ts"), HOOKLOG = join(HOME, "hook.jsonl");
+  writeFileSync(HOOK, `
+    import { appendFileSync } from "fs";
+    const i = JSON.parse(await Bun.stdin.text()), ev = i.hook_event_name, cmd = JSON.stringify(i.tool_input ?? {});
+    appendFileSync(${JSON.stringify(HOOKLOG)}, JSON.stringify({ ...i, env: { plan: process.env.CT_PLAN, token: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null, dir: process.env.CLAUDE_PROJECT_DIR } }) + "\\n");
+    const h = (o: object) => console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: ev, ...o } }));
+    if (ev === "SessionStart") console.log("at " + i.source);
+    if (ev === "UserPromptSubmit" && /blockme/.test(i.prompt)) { console.error("Not that"); process.exit(2); }
+    if (ev === "UserPromptSubmit" && /holdme/.test(i.prompt)) console.log('{"continue":false}');
+    if (ev === "PreToolUse" && /denyme/.test(cmd)) h({ permissionDecision: "deny", permissionDecisionReason: "Because" });
+    if (ev === "PreToolUse" && /changeme/.test(cmd)) h({ updatedInput: { ...i.tool_input, content: "changed" } });
+    if (ev === "PostToolUse") h({ additionalContext: "after " + i.tool_name });
+    if (ev === "Stop" && /echo: (once|always)/.test(i.last_assistant_message) && (!i.stop_hook_active || /always/.test(i.last_assistant_message))) console.log('{"decision":"block","reason":"Go on"}');
+    if (ev === "PreCompact" && /nocompact/.test(i.custom_instructions)) { console.error("Keep it"); process.exit(2); }
+  `);
+  const hooked = (events: string[], extra: object = {}) => writeFileSync(join(HOME, ".claude", "settings.json"), JSON.stringify({ hooks: Object.fromEntries(events.map((e) => [e, [{ hooks: [{ type: "command", command: `"${process.execPath}" "${HOOK}"`, timeout: 60 }] }]])), ...extra }));
+  const told = () => (existsSync(HOOKLOG) ? readFileSync(HOOKLOG, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
+  const EVENTS = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "PreCompact"];
+
+  test("hooks: context, a refused prompt and a held one", async () => {
+    hooked(EVENTS);
+    const c = open(), id = c.conv.id;
+    await c.turn("hello");
+    const prompts = () => trace().filter((x) => x.method === "session/prompt").map((x) => (x.params.prompt as { text: string }[]).map((b) => b.text).join(""));
+    expect(prompts().at(-1)).toContain("SessionStart hook additional context: at startup");
+    expect(told()[0]).toMatchObject({ hook_event_name: "SessionStart", source: "startup", session_id: id, transcript_path: pathOf(id), cwd: WORK, permission_mode: "bypassPermissions", env: { plan: "gemini", token: null, dir: WORK } });
+    expect(rows(id).find((x) => x.type === "user").message.content).not.toContain("hook"); // the person's words only
+    const n = prompts().length;
+    await c.turn("please blockme");
+    await c.turn("please holdme");
+    expect(prompts().length).toBe(n); // the engine got neither
+    expect(c.events.filter((e) => e.t === "notice").map((e) => e.text)).toEqual(["Not sent: Not that"]);
+    const shown = (await runner.replayTranscript(pathOf(id))) as Ev[];
+    expect(shown.filter((e) => e.t === "notice").map((e) => e.text)).toEqual(["please blockme", "Not sent: Not that"]); // as a Claude chat reopens
+    await c.turn("/compact nocompact");
+    expect(c.events.filter((e) => e.t === "compact")).toEqual([]);
+    expect(c.events.at(-1)!.t === "result" || c.events.some((e) => e.text === "Compaction failed: Keep it")).toBe(true);
+  }, 60_000);
+
+  test("hooks: a tool is refused with the reason, changed, and followed by context", async () => {
+    hooked(EVENTS);
+    const c = open(), f = join(WORK, "hooked.txt");
+    await c.turn(`<<write ${f} denyme>>`);
+    expect(existsSync(f)).toBe(false);
+    expect(JSON.stringify(c.events.filter((e) => e.t === "tool_result"))).toContain("Because");
+    await c.turn(`<<write ${f} changeme>>`);
+    expect(trace().filter((x) => x.permission === "write_file").at(-1)).toMatchObject({ allowed: true });
+    expect(told().filter((x) => x.hook_event_name === "PostToolUse").at(-1)).toMatchObject({ tool_name: "Write", tool_input: { file_path: f, content: "changed" } });
+    expect(reply(c.events)).toContain("PostToolUse:Write hook additional context: after Write");
+    // agy says a subagent's id before the call's
+    await c.turn("delegate");
+    expect(told().filter((x) => x.hook_event_name === "PreToolUse" && x.agent_id).map((x) => [x.tool_name, x.agent_type])).toEqual([["Read", "research"], ["Read", "research"]]);
+    hooked(EVENTS, { disableAllHooks: true });
+    const n = told().length;
+    await c.turn("hello");
+    expect(told().length).toBe(n);
+  }, 60_000);
+
+  test("hooks: Stop keeps the turn going with its reason, at most 8 times", async () => {
+    hooked(["Stop"]);
+    const brain = (sid: string) => join(own, "brain", sid, ".system_generated", "logs");
+    const c = open();
+    await c.turn("hello");
+    const sid = JSON.parse(readFileSync(join(HOME, "state", "gemini", "sessions", `${c.conv.id}.json`), "utf8")).geminiSessionId;
+    const says = (text: string) => { mkdirSync(brain(sid), { recursive: true }); writeFileSync(join(brain(sid), "transcript_full.jsonl"), JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", content: text }) + "\n"); };
+    says("echo: once");
+    await c.turn("once");
+    expect(reply(c.events).split("[told: Stop hook feedback:\nGo on]").length - 1).toBe(1);
+    expect(rows(c.conv.id).filter((x) => x.isMeta).map((x) => x.message.content)).toEqual(["Stop hook feedback:\nGo on"]);
+    says("echo: always");
+    const from = c.events.length;
+    await c.turn("always");
+    expect(reply(c.events.slice(from)).split("[told: ").length - 1).toBe(8);
+  }, 60_000);
+
+  test("hooks: an asyncRewake hook wakes the chat, with no message of the person's", async () => {
+    const flag = join(HOME, "woke");
+    writeFileSync(join(HOME, ".claude", "settings.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", asyncRewake: true, command: `[ -e ${flag} ] && exit 0; touch ${flag}; sleep 0.3; echo recall-now >&2; exit 2` }] }] } }));
+    const c = open();
+    await c.turn("hello");
+    await c.until(() => c.results() === 2, "the woken turn");
+    expect(trace().filter((x) => x.method === "session/prompt").at(-1).params.prompt.at(-1).text).toContain('Stop hook blocking error from command "Stop": recall-now');
+    expect(c.events.filter((e) => e.t === "user").length).toBe(1);
+    const shown = (await runner.replayTranscript(pathOf(c.conv.id))) as Ev[];
+    expect(shown.filter((e) => e.t === "user" || e.t === "notice").length).toBe(1);
+  }, 60_000);
+
+  test("hook matchers, rules and sources follow Claude Code's", async () => {
+    const { matches, ruleMatches, handlersOf } = await import("./provider-hooks");
+    expect([matches("Edit|Write", "Write"), matches("Edit, Write", "Write"), matches("Edit", "MultiEdit"), matches("mcp__.*", "mcp__a__b"), matches("*", "x"), matches(undefined, "x")]).toEqual([true, true, false, true, true, true]);
+    const rule = (r: string, command: string) => ruleMatches(r, "Bash", { command }, WORK);
+    expect([rule("Bash(git *)", "cd x && git push"), rule("Bash(git push:*)", "git push"), rule("Bash(git *)", "digit x"), rule("Edit(*.ts)", "git x")]).toEqual([true, true, false, false]);
+    expect([ruleMatches("Edit(*.ts)", "Edit", { file_path: join(WORK, "a", "b.ts") }, WORK), ruleMatches("Edit(src/**)", "Edit", { file_path: join(WORK, "a", "b.ts") }, WORK)]).toEqual([true, false]);
+    const one = { type: "command", command: "one" }, config = join(HOME, "cfg"), at = join(HOME, "proj");
+    for (const d of [config, join(at, ".claude"), join(HOME, "plug", "hooks"), join(config, "plugins")]) mkdirSync(d, { recursive: true });
+    writeFileSync(join(config, "settings.json"), JSON.stringify({ enabledPlugins: { "p@x": true }, hooks: { Stop: [{ hooks: [one] }] } }));
+    writeFileSync(join(at, ".claude", "settings.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [one, { type: "command", command: "two" }, { type: "prompt", prompt: "x" }] }] } }));
+    writeFileSync(join(config, "plugins", "installed_plugins.json"), JSON.stringify({ plugins: { "p@x": [{ installPath: join(HOME, "plug") }] } }));
+    writeFileSync(join(HOME, "plug", "hooks", "hooks.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "${CLAUDE_PLUGIN_ROOT}/x" }] }] } }));
+    expect(handlersOf("Stop", "", at, config).map((h) => [h.command, h.root])).toEqual([["one", undefined], ["two", undefined], ["${CLAUDE_PLUGIN_ROOT}/x", join(HOME, "plug")]]);
+  });
+  // #endregion
+
+  test("a text too long for agy's messages is saved whole, and the message says where to read on", async () => {
+    const { shorten, whole, longWords } = await import("./plugins/gemini/long-message");
+    const text = "zażółć gęślą jaźń\n".repeat(3000), dir = join(HOME, "messages"), sent = shorten(text, dir)!;
+    expect(Buffer.byteLength(sent)).toBeLessThan(48_000);
+    expect(sent).not.toContain("\ufffd");
+    const at = Number(/ByteOffset (\d+)/.exec(sent)![1]);
+    expect(sent.split("\n\n[Cut here")[0] + Buffer.from(text).subarray(at).toString()).toBe(text);
+    expect(whole(sent)).toBe(text);
+    expect([shorten("short", dir), longWords("short", dir)]).toEqual([null, null]);
+  });
 }

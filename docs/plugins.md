@@ -278,6 +278,24 @@ report (a subagent's inner calls, for one) count only against the time.
 Every provider chat is also told that a new rule goes into the shared file when it fits any model, else
 into the provider's file.
 
+### Hooks from Claude's settings
+
+The core runs the command hooks of the person's Claude settings for a provider chat, with Claude Code's
+own contract (`provider-hooks.ts`): user, project and local settings files and enabled plug-ins, matchers,
+`if`, stdin JSON, exit code 2, `async`, `asyncRewake`, `disableAllHooks`. In a guest's container these are the
+guest's own. The setup chat runs none. The hooks get `CT_PLAN` set to the provider's id, or the connected
+plan's, so the ration of the shared Claude plan does not hold the chat back.
+
+| Event | Where |
+|---|---|
+| `SessionStart`, `UserPromptSubmit`, `PreCompact` (manual), `PostCompact`, `SessionEnd` | the core alone. Their text for the model comes as `context` on the prompt message: send it with the turn, keep it out of the user row |
+| `PreToolUse`, `PostToolUse`, `PostToolUseFailure` | inside `approve` and `done`. `approve` may answer `reason` (for the model), `input` (run the call with it, or refuse) and `context`; `done` may answer `context`. A subagent's call names it in `call.agent` |
+| `Stop`, `SubagentStop` | call `options.stop({text, again, agent?})` when the model ends its turn. A string: write it as a user row with `isMeta`, give it to the model and go on in the same turn. The core stops this after 8 in a row |
+| `SubagentStart` | `options.agentStart(agent)`: text for the subagent |
+
+A provider that never calls `stop` has no Stop hooks; the rest works without it. Not run: hooks of type
+`http`, `mcp_tool`, `prompt` and `agent` (one log line each), and the other events.
+
 ### Permissions
 
 Cards are an install option, off by default: `"providerApprovals": "ask"` in the server config turns them
@@ -287,12 +305,12 @@ hooks (a `failClosed` one that throws refuses) and `postToolUse` hooks apply.
 
 With cards on, a provider chat never runs tools unasked. Before every tool, subagents' tools included, call
 `options.approve({id, name, input, kind})` and run it only on `{allow: true}`; a missing answer is a
-refusal. After an allowed tool finished, call `options.done(call, result)`. `name` and `input` are as
+refusal. After an allowed tool finished, call `options.done(call, result, failed)`. `name` and `input` are as
 Claude Code names them (`Bash` `{command}`, `Write` `{file_path}`, `mcp__<server>__<tool>`), `kind` is
 the ACP tool kind.
 
-The core runs the plug-in `preToolUse` hooks first (a deny, a throwing `failClosed` hook or an input
-rewrite refuses), then allows `read`, `search`, `fetch`, `think` and the app's ask_user and
+The core runs the person's Claude hooks and then the plug-in `preToolUse` hooks first (a deny or a
+throwing `failClosed` hook refuses, a changed input is the answer's `input`), then allows `read`, `search`, `fetch`, `think` and the app's ask_user and
 show_widget. A `read` or `search` whose `file_path` or `path` asks too when it leads outside the chat's
 folder, or inside it names something with a hidden part (any name starting with `.`) or a secret-looking
 file name (`*.pem`, `*.key`, `*.p12`, `*.kdbx`, `id_rsa*`, `id_ed25519*`, `*token*`, `*secret*`,
