@@ -13,10 +13,12 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ServerWebSocket } from "bun";
 import { cdpFilter, Tabs } from "./browser-cdp";
 
-export type BrowserConfig = { cdp?: string; vnc?: string; chrome?: string };
+// terminalToken: a secret for Claude in a terminal tab, whose tools are set up outside this server.
+export type BrowserConfig = { cdp?: string; vnc?: string; chrome?: string; terminalToken?: string };
 type Paths = { xvnc: string; wm: string; chrome: string };
 type Tab = { id: string; title: string; url: string; chat: string | null };
 type State = "off" | "starting" | "on";
@@ -60,6 +62,7 @@ export async function setupBrowser(o: { config?: BrowserConfig | false; stateDir
   else if (xvnc && wm && chrome) { cfg = c; paths = { xvnc, wm, chrome }; }
   else return;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (c.terminalToken) tokens.set(c.terminalToken, () => "terminal");
   await startTools();
   usedAt = Date.now();
   if (paths) { sweep(); process.on("exit", killAll); }
@@ -70,7 +73,7 @@ export async function setupBrowser(o: { config?: BrowserConfig | false; stateDir
 // running chat finds it.
 let toolPort = 0;
 async function startTools(): Promise<void> {
-  const p = spawn("node", [join(import.meta.dir, "browser-mcp.mjs"), `ws://127.0.0.1:${port}${CDP_PATH}`, String(toolPort)], { stdio: ["pipe", "pipe", "inherit"] });
+  const p = spawn("node", [fileURLToPath(import.meta.resolve("./browser-mcp.mjs")), `ws://127.0.0.1:${port}${CDP_PATH}`, String(toolPort)], { stdio: ["pipe", "pipe", "inherit"] });
   p.on("error", (e) => fail("tools", e));
   p.on("exit", (code, sig) => { log(`tools ended (${sig ?? code}), starting again`); setTimeout(() => void startTools(), 2000); });
   await new Promise<void>((ok) => {
