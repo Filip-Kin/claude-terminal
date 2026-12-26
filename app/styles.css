@@ -377,7 +377,12 @@ body.theme-light .md pre { background: #f3eee7; }
 .notice-peer { border-color: var(--accent); }
 .notice-peer .notice-ic { color: var(--accent); }
 .notice-error { border-color: var(--danger); color: var(--danger); }
-.notice-text { min-width: 0; word-break: break-word; }
+.notice-text { min-width: 0; word-break: break-word; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.notice.expandable:not(.open) { cursor: pointer; }
+.notice-toggle { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; margin: -7px 0 -7px -10px; padding: 7px 0 7px 10px; background: none; border: 0; font: inherit; color: inherit; cursor: pointer; }
+.notice-toggle .chev { flex: 0 0 auto; color: var(--text-3); transition: transform .15s; }
+.notice.open .chev { transform: rotate(90deg); }
+.notice.open .notice-text { display: block; overflow: visible; white-space: pre-wrap; user-select: text; -webkit-user-select: text; }
 .skill-card { display: inline-flex; align-items: center; gap: 7px; margin: 6px 0; padding: 6px 11px; border-radius: 999px; font-size: 12.5px; background: var(--bg-2); border: 1px solid var(--line); color: var(--text-2); }
 .skill-ic { flex: 0 0 auto; display: inline-flex; color: var(--accent); }
 .skill-text b { color: var(--text); font-weight: 600; }

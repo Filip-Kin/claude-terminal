@@ -26,6 +26,7 @@ import { pickRationTrack, type RationTrack, type RationTracks } from "./ration-p
 import { usageNotesLine } from "./usage-notes";
 import usageNotes from "../public/usage-notes.json";
 import { promoteStatusThoughts } from "./status-thought";
+import { stripLeadingTitle, thoughtText } from "./thought-text";
 import { initPlugins, WidgetCard, PluginToolCard, isPluginTool, cachedPluginThemes, usePluginThemes, setHostBridge, PluginPanelButtons, PluginComposerButtons, PluginSettings, PluginManager, PluginFrame, transformPrompt } from "./pluginhost";
 const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
 
@@ -217,7 +218,7 @@ type AppEvent =
   | { t: "user"; text: string; cid?: string; midTurn?: boolean; uuid?: string; held?: boolean; ranOn?: { model: string; plan: string }; _seq?: number }
   | { t: "convs" }                                                     // the chat list changed (a chat was created): refresh the sidebar
   | { t: "result"; subtype: string; sessionId: string; costUsd: number; usage?: TurnUsage; _seq?: number }
-  | { t: "notice"; kind: "task" | "peer" | "info" | "skill" | "error"; text: string; from?: string; status?: string; _seq?: number }
+  | { t: "notice"; kind: "task" | "peer" | "info" | "skill" | "error"; text: string; full?: string; from?: string; status?: string; _seq?: number } // full: the whole text, when text is a cut line
   | { t: "busy"; busy: boolean; _seq?: number }
   | { t: "error"; message: string; _seq?: number }
   | { t: "plan_reauth"; plan: string; name: string; provider?: string; _seq?: number } // this chat's plan needs a sign-in
@@ -246,7 +247,7 @@ type Item =
   | { kind: "tool"; id: string; name: string; input: unknown; result?: unknown; isError?: boolean; progress?: { tokens?: number; toolUses?: number; durationMs?: number; lastTool?: string }; done?: "completed" | "failed" | "stopped" }
   | { kind: "ask"; askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean; code?: string; approval?: boolean; answered?: string }
   | { kind: "widget"; widgetId: string; plugin: string; widget: string; props: Record<string, unknown>; title?: string; result?: { data: unknown } | { cancelled: true } }
-  | { kind: "notice"; noticeKind: "task" | "peer" | "info" | "skill" | "error"; text: string; from?: string; status?: string }
+  | { kind: "notice"; noticeKind: "task" | "peer" | "info" | "skill" | "error"; text: string; full?: string; from?: string; status?: string }
   | { kind: "reauth"; plan: string; name: string; provider?: string } // sign-in card for a plan whose token died
   | { kind: "ration"; text: string; provider: string; model: string; body: SendBody } // a message the ration refused: the owner's Bypass card
   | { kind: "compact"; savedTokens?: number; durationMs?: number; pctBefore?: number; pctAfter?: number };
@@ -585,7 +586,7 @@ function foldEvent(items: Item[], e: AppEvent): Item[] {
       const pctAfter = max && e.postTokens != null ? (e.postTokens / max) * 100 : undefined;
       return [...items, { kind: "compact", savedTokens: saved || undefined, durationMs: e.durationMs, pctBefore, pctAfter }];
     }
-    case "notice": return [...items, { kind: "notice", noticeKind: e.kind, text: e.text, from: e.from, status: e.status }];
+    case "notice": return [...items, { kind: "notice", noticeKind: e.kind, text: e.text, ...(e.full ? { full: e.full } : {}), from: e.from, status: e.status }];
     case "plan_reauth": return [...items, { kind: "reauth", plan: e.plan, name: e.name, ...(e.provider ? { provider: e.provider } : {}) }];
     case "result": {
       // Stamp the turn's real token usage onto the most recent assistant block so the summary can
@@ -1655,10 +1656,18 @@ function CompactionBanner({ start }: { start: number }) {
 }
 
 const DEFAULT_CTX = 200_000; // fallback window for the estimated context gauge
-// What the thread renders: a status thought (status-thought.ts) reads as a message from Claude. The
-// block it came from rides along so its thinking time and tokens still count in the turn footer.
+// What the thread renders: reasoning text without its title tag or doubled blank lines
+// (thought-text.ts), and a status thought (status-thought.ts) as a message from Claude. The block it
+// came from rides along so its thinking time and tokens still count in the turn footer.
+const tidied = new WeakMap<Item, Item>(); // cached per source item: memoised rows keep their identity
+function tidyThought(it: Item): Item {
+  if (it.kind !== "thinking") return it;
+  let to = tidied.get(it);
+  if (!to) { const text = thoughtText(it.text); to = text === it.text ? it : { ...it, text }; tidied.set(it, to); }
+  return to;
+}
 function showStatusThoughts(items: Item[]): Item[] {
-  return promoteStatusThoughts(items, (it) => (it.kind === "thinking" ? { kind: "assistant", text: it.text, bid: it.bid, thought: it } : it));
+  return promoteStatusThoughts(items.map(tidyThought), (it) => (it.kind === "thinking" ? { kind: "assistant", text: it.text, bid: it.bid, thought: it } : it));
 }
 
 // Rough context-token estimate from the loaded transcript (~chars/4), for conversations that aren't
@@ -1751,6 +1760,43 @@ function thinkingRun(items: Item[], i: number, liveIdx: number): { merged: Think
     end: j,
   };
 }
+
+// #region notice row (automated and system text): two lines, opens to the whole text
+function NoticeRow({ it }: { it: Extract<Item, { kind: "notice" }> }) {
+  const [open, setOpen] = useState(false);
+  const [clipped, setClipped] = useState(false);
+  const textRef = useRef<HTMLSpanElement>(null);
+  const prefix = it.noticeKind === "peer" ? (it.from ? `${it.from}: ` : "Agent: ") : "";
+  const suffix = it.status ? ` · ${it.status}` : "";
+  const short = it.noticeKind === "task" ? taskLabel(it.text) : it.text;
+  const full = it.full ?? it.text;
+  // A chevron only where opening shows more: a longer text, or lines the two-line clamp hides.
+  const expandable = full !== short || clipped;
+  useLayoutEffect(() => {
+    const el = textRef.current;
+    if (!el || open) return;
+    const measure = () => setClipped(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    const watch = new ResizeObserver(measure);
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, [short, open]);
+  const icon = it.noticeKind === "peer" ? "⇄" : it.noticeKind === "task" ? "⛭" : it.noticeKind === "error" ? "!" : "ⓘ";
+  return (
+    <div className={"notice notice-" + it.noticeKind + (expandable ? " expandable" : "") + (open ? " open" : "")} title={it.from ? `from ${it.from}` : undefined}
+      onClick={expandable && !open ? () => { if (!window.getSelection()?.toString()) setOpen(true); } : undefined}>
+      {expandable ? (
+        // Open, only this button closes: a click in the text is for selecting it.
+        <button className="notice-toggle" aria-expanded={open} onClick={(e) => { e.stopPropagation(); setOpen((o) => !o); }}>
+          <svg className="chev" width="12" height="12" viewBox="0 0 24 24" fill="none"><path d="M9 6l6 6-6 6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
+          <span className="notice-ic">{icon}</span>
+        </button>
+      ) : <span className="notice-ic">{icon}</span>}
+      <span ref={textRef} className="notice-text">{prefix}{open ? full : short}{suffix}</span>
+    </div>
+  );
+}
+// #endregion
 
 function ThinkingCard({ it, isLast, busy }: { it: Extract<Item, { kind: "thinking" }>; isLast: boolean; busy: boolean }) {
   // Live means: last item, no block_end yet, and the conversation is actually busy. Before the third
@@ -1980,13 +2026,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
         </div>
       );
     }
-    const icon = it.noticeKind === "peer" ? "⇄" : it.noticeKind === "task" ? "⛭" : it.noticeKind === "error" ? "!" : "ⓘ";
-    return (
-      <div className={"notice notice-" + it.noticeKind} title={it.from ? `from ${it.from}` : undefined}>
-        <span className="notice-ic">{icon}</span>
-        <span className="notice-text">{it.noticeKind === "peer" ? (it.from ? `${it.from}: ` : "Agent: ") : ""}{it.noticeKind === "task" ? taskLabel(it.text) : it.text}{it.status ? ` · ${it.status}` : ""}</span>
-      </div>
-    );
+    return <NoticeRow it={it} />;
   }
   // assistant — show a role label only when it opens an assistant run
   const prev = items[i - 1];
@@ -2009,10 +2049,11 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
   // Hover: the full picture — output (incl. the exact thinking subset), the context read (mostly
   // cached history, so the big number), the grand total processed, and cost.
   const tip = usage ? `output ${usage.output}${usage.thinking ? ` (thinking ${usage.thinking})` : ""} · context ${usage.context.toLocaleString()} · total ${usage.total.toLocaleString()} · $${usage.costUsd.toFixed(4)}` : undefined;
+  const answer = stripLeadingTitle(it.text);
   return (
-    <div className="msg bubble-assistant" {...menuBind(it.text, "assistant")}>
+    <div className="msg bubble-assistant" {...menuBind(answer, "assistant")}>
       {showRole && <div className="role">{it.by || role || "Claude"}</div>}
-      <AssistantContent text={it.text} convId={convId} onOpenArtifact={onOpenArtifact} v={i} />
+      <AssistantContent text={answer} convId={convId} onOpenArtifact={onOpenArtifact} v={i} />
       {raPill}
       {summary && <div className="turn-think" title={tip}>{summary}</div>}
     </div>
