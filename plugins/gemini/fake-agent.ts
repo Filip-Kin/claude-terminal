@@ -150,10 +150,11 @@ async function prompt(id: unknown, sid: string, text: string) {
   const call = /<<call (\w+) (\{.*?\})>>/.exec(text), slow = /<<slow (\d+)>>/.exec(text);
   const daemon = /<<daemon (\d+)>>/.exec(text); // a command that outlives the turn; agy then calls the model by itself
   if (daemon) {
-    await start("call_1", "run_command", { CommandLine: "serve", toolSummary: "x", IsDaemon: true });
+    await start("call_1", "run_command", { CommandLine: "serve", toolSummary: "x", WaitMsBeforeAsync: 500 });
     chunk(sid, "started");
     await end();
     await Bun.sleep(Number(daemon[1]));
+    await hook("PostToolUse", sid, { toolCall: { id: `call_1_${turnId}`, name: "run_command", args: { CommandLine: "serve", IsDaemon: true } }, result: "Command exited with code 0." });
     await hook("PreInvocation", sid, {});
     chunk(sid, "it ended");
     const log = join(own, "brain", sid, ".system_generated", "logs");

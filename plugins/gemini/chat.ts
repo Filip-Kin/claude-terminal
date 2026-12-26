@@ -39,8 +39,9 @@ export const appId = (agyId: string): string => (agyId.startsWith("gemini-") ? a
 export const agyId = (id: string): string => (id.startsWith("agy-") ? id.slice(4) : id);
 const stripMeta = (a: Json): Json => { const { toolSummary: _s, toolAction: _a, ...rest } = a; return rest; };
 
-// agy's own words: "set to 500 for commands intended to run in the background". Such a command holds the turn
-// open and its end is told to the model there; one with IsDaemon does not hold it.
+// agy's own words: "set to 500 for commands intended to run in the background". agy holds the turn open for
+// such a command, minutes or hours, unless IsDaemon is set: the app sets it, so the turn ends as Claude's does,
+// and agy starts a turn by itself when the command ends.
 const inBackground = (a: Json): boolean => a.IsDaemon === true || (typeof a.WaitMsBeforeAsync === "number" && a.WaitMsBeforeAsync <= 500);
 
 // An agy tool call -> the Claude name and input the chat already has cards for. MCP tools are either
@@ -452,6 +453,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     const overwrite = r.input ? agyInput(str(u.name), args, mapped.input, r.input) : {};
     const field = FIELD[str(u.name)], short = field ? shorten(str(overwrite[field] ?? args[field]), join(own, "brain", gid, "messages")) : null;
     if (short) overwrite[field] = short;
+    if (!Subagents.owns(id) && str(u.name) === "run_command" && mapped.input.run_in_background && args.IsDaemon !== true) overwrite.IsDaemon = true;
     return { allow: true, ...(Object.keys(overwrite).length ? { overwrite } : {}) };
   };
   const gate = (u: Json): Promise<Answer> => {
@@ -471,6 +473,10 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     return r.allow && !closed && !cancelled;
   };
 
+  // Commands that outlive their turn: the app keeps a chat with one open.
+  const background = new Map<string, string>();
+  const tellBackground = () => push({ type: "system", subtype: "background_tasks_changed", tasks: [...background].map(([id, description]) => ({ task_id: id, task_type: "local_bash", description })), session_id: sid });
+
   // agy's own hooks (hook-bridge.ts). A subagent runs under its own conversation id.
   const onHook = async (e: Json): Promise<Json> => {
     const conversation = str(e.conversationId), root = str(e.rootConversationId) || conversation, sub = conversation !== root;
@@ -485,6 +491,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
         return { decision: "deny", reason: r.reason || "Refused by the user" };
       }
       case "PostToolUse": {
+        if (background.delete(id)) tellBackground();
         if (allowed.has(id)) await finish(id, gateCall(u), str(e.result) || str(e.error), !!str(e.error));
         return {};
       }
@@ -534,7 +541,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
   // #endregion
 
   // #region session
-  const stop = () => { agents.stop(); client?.kill(); client = undefined; liveModel = ""; dropChatDir(chatId, deps.auth); };
+  const stop = () => { if (background.size) { background.clear(); tellBackground(); } agents.stop(); client?.kill(); client = undefined; liveModel = ""; dropChatDir(chatId, deps.auth); };
 
   const saveMap = () => { mkdirSync(mapDir, { recursive: true }); writeFileSync(mapFile, JSON.stringify({ geminiSessionId: gid, cwd: o.cwd })); };
   const ensureSession = async () => {
@@ -703,6 +710,11 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
       if (cancelTimer) clearTimeout(cancelTimer);
       busy = false;
       prompting = false;
+    }
+    if (!cancelled && !closed && client && !client.dead) {
+      const left = [...tools.values()].filter((t) => !t.done && t.call.input.run_in_background);
+      for (const t of left) background.set(t.id, str(t.call.input.command));
+      if (left.length) tellBackground();
     }
     for (const t of tools.values()) endTool(t, cancelled || closed ? "Cancelled" : t.call.input.run_in_background ? "Running in the background" : "No result", cancelled || closed || !t.call.input.run_in_background); // transcript too
     if (cancelled || failure) agents.stop();

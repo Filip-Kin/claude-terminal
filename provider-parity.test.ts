@@ -309,9 +309,11 @@ if (!process.env.CT_PARITY_CHILD) {
   test("a turn the engine starts by itself after a background command shows, is counted, and the next message waits for it", async () => {
     writeFileSync(join(HOME, ".claude", "settings.json"), "{}");
     const c = open();
-    await c.turn("<<daemon 300>>");
+    await c.turn("<<daemon 1500>>");
     expect(c.events.filter((e) => e.t === "tool_result")).toMatchObject([{ content: "Running in the background", isError: false }]);
+    expect(c.conv.holdsWork()).toBe(true); // the idle sweep leaves the chat open
     await c.until(() => c.results() === 2, "the engine's own turn");
+    expect(c.conv.holdsWork()).toBe(false);
     expect(reply(c.events)).toContain("it ended");
     expect(c.conv.busy).toBe(false);
     expect(rows(c.conv.id).filter((x) => x.message?.usage).at(-1).message.usage).toMatchObject({ input_tokens: 21, output_tokens: 3, cache_read_input_tokens: 2 });
