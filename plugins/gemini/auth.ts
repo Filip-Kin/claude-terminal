@@ -9,7 +9,7 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
-import type { ProviderLimits } from "../../plugins";
+import type { ProviderLimits, SharedProxyLink } from "../../plugins";
 import { arr, obj, str } from "./acp";
 import { quietDir } from "./startup";
 
@@ -32,11 +32,27 @@ export const tokenFileOf = (home: string) => join(geminiDirOf(home), "antigravit
 // A login is always a token file, never the desktop keyring: every agy process here gets
 // AGY_CLI_FORCE_FILE_TOKEN_STORAGE, so a box signs its shared plan in with the same variable set.
 const FILE_LOGIN: Record<string, string> = { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", DBUS_SESSION_BUS_ADDRESS: "unix:path=/nonexistent" };
-// The home agy runs on for a plan (null: the box's own login).
-export function homeFor(home: string | null): string {
-  return home ?? userHome();
+// A guest's shared plan runs through the host's proxy (shared-proxy.ts in this folder): agy gets a home
+// whose login file holds no credential, the proxy's loopback address for its API, and an HTTPS proxy
+// that refuses the Google hosts agy would otherwise call with that placeholder (a 401 from one of them
+// ends the turn). agy wants a refresh token in the file before it starts an ACP session.
+const PLACEHOLDER = "placeholder-not-a-token";
+let linked: { home: string; env: Record<string, string> } | null = null;
+export function linkShared(link: SharedProxyLink, stateDir: string): void {
+  const home = join(stateDir, "shared-home"), file = tokenFileOf(home);
+  mkdirSync(join(file, ".."), { recursive: true, mode: 0o700 });
+  const token = { access_token: PLACEHOLDER, token_type: "Bearer", refresh_token: PLACEHOLDER, expiry: "2099-01-01T00:00:00Z" };
+  writeFileSync(file, JSON.stringify({ token, auth_method: "consumer", unified: true, id_token_email: "shared@example.invalid" }), { mode: 0o600 });
+  writeFileSync(join(file, "..", MARKER), "", { mode: 0o600 });
+  const tunnel = link.connectProxy, direct = "127.0.0.1,localhost";
+  linked = { home, env: { CLOUD_CODE_URL: link.url, HTTPS_PROXY: tunnel, https_proxy: tunnel, NO_PROXY: direct, no_proxy: direct } };
 }
-export const planEnv = (): Record<string, string> => ({ ...FILE_LOGIN });
+export const unlinkShared = (): void => { linked = null; };
+// The home agy runs on for a plan (null: the shared login, or in a linked guest the placeholder).
+export function homeFor(home: string | null): string {
+  return home ?? linked?.home ?? userHome();
+}
+export const planEnv = (home: string | null): Record<string, string> => ({ ...FILE_LOGIN, ...(home === null ? linked?.env : {}) });
 
 const script = (bin: string) => /\.[cm]?[jt]s$/.test(bin); // the test agent runs under this bun
 const argv = (bin: string, args: string[]) => (script(bin) ? [process.execPath, bin, ...args] : [bin, ...args]);
@@ -62,7 +78,7 @@ export async function statusOf(d: AuthDeps, home: string, env: Record<string, st
 }
 
 export function signedIn(home: string | null): boolean {
-  return existsSync(tokenFileOf(home ?? userHome()));
+  return existsSync(tokenFileOf(homeFor(home)));
 }
 
 function linkStore(own: string, base: string, d: AuthDeps): void {
@@ -203,7 +219,7 @@ const replies = new Map<string, { at: number; out: Promise<string> }>();
 async function usageReply(home: string | null, d: AuthDeps): Promise<string> {
   const dir = prepare(home, d), have = replies.get(dir);
   if (have && Date.now() - have.at < 60_000) return have.out;
-  const out = run(d, ["usage", "--json"], agyEnv(dir, planEnv()), 60_000).then((r) => {
+  const out = run(d, ["usage", "--json"], agyEnv(dir, planEnv(home)), 60_000).then((r) => {
     if (r.code !== 0) throw new Error(`agy usage exited ${r.code}: ${r.err.trim().split("\n").at(-1)?.slice(0, 200)}`);
     return r.out;
   });
@@ -212,8 +228,23 @@ async function usageReply(home: string | null, d: AuthDeps): Promise<string> {
   return out;
 }
 
+// The API answers a call that does not look like agy with a 403, or as "ineligible" with no project.
+export const AGY_HEADERS = { "user-agent": "antigravity/cli/1.6.4 (aidev_client; os_type=linux; arch=amd64; auth_method=consumer)", "x-aicode-account-track": "consumer" };
+// A linked guest asks the host's proxy itself: `agy usage` needs userinfo, which the placeholder login
+// cannot read. The API leaves out a fraction of zero.
+async function sharedUsage(url: string): Promise<ProviderLimits | null> {
+  const res = await fetch(`${url}/v1internal:retrieveUserQuotaSummary`, { method: "POST", headers: { ...AGY_HEADERS, "content-type": "application/json" }, body: "{}" });
+  if (!res.ok) throw new Error(`shared plan limits answered ${res.status}`);
+  const groups = arr(obj(await res.json()).groups).map(obj).map((g) => ({
+    name: str(g.displayName),
+    buckets: arr(g.buckets).map(obj).map((b) => ({ window: b.window, remaining_fraction: b.remainingFraction ?? (b.resetTime ? 0 : undefined), reset_time: b.resetTime })),
+  }));
+  return parseUsage({ command: { data: { groups } } });
+}
+
 export async function usage(home: string | null, d: AuthDeps): Promise<ProviderLimits | null> {
   if (!signedIn(home)) return null;
+  if (home === null && linked) return sharedUsage(linked.env.CLOUD_CODE_URL);
   const out = await usageReply(home, d);
   const limits = parseUsage(JSON.parse(out));
   if (!limits) d.log("agy usage: no quota window recognised:", out.slice(0, 600));

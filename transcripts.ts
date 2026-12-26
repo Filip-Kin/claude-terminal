@@ -5,9 +5,9 @@
 // The nested rule matters: some tracked users' project dirs live UNDER another user's dataDir
 // (stonkbot and sleeper both sit inside filip's ~/.claude/projects). Their transcripts must be
 // counted as those users, not as the owner, so the owner's walk excludes them.
-import { readdirSync, statSync, readFileSync, readSync } from "node:fs";
+import { existsSync, readdirSync, statSync, readFileSync, readSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { pluginStateRoot, type Provider } from "./providers.ts";
+import { pluginStateRoot, sharedProxyDir, sharedUsageFile, type Provider } from "./providers.ts";
 
 export interface CollectorConfig {
   owner: string;
@@ -143,7 +143,18 @@ export function providerTranscripts(cfg: CollectorConfig, user: string): Map<str
     try { ids = readdirSync(root).sort(); } catch { continue; }
     for (const id of ids) for (const f of walkJsonl(join(root, id, "transcripts")).sort()) files.set(f, id);
   }
+  // a guest's calls on a shared plan, as the host's proxy counted them
+  const own = join(sharedProxyDir(), "usage", user);
+  if (user !== cfg.owner) for (const f of walkJsonl(own).sort()) files.set(f, basename(f, ".jsonl"));
   return files;
+}
+// Whether a transcript record's tokens are already counted from the proxy's file: a guest has no
+// shared login of its own, so its own record of a shared-plan call is a second copy, and one a guest
+// could edit. `plan` is the record's plan (planRouter).
+export function countedByProxy(cfg: CollectorConfig, user: string, file: string, provider: Provider, plan: string): boolean {
+  if (user === cfg.owner || plan !== "shared") return false;
+  const counted = sharedUsageFile(user, provider);
+  return file !== counted && existsSync(counted);
 }
 
 // #region box login -> billed or not

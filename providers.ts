@@ -9,6 +9,12 @@ export function pluginStateRoot(cfg: { stateDir?: string; dataDir?: string }): s
   return join(configDir, "claude-terminal-plugins");
 }
 
+// What guests use of a provider's shared plan through the host's proxy (shared-proxy.ts): the guests'
+// secrets and one usage file per guest and provider, written by the host and read by the collectors.
+// A fixed folder: the collector runs as another user with another HOME.
+export const sharedProxyDir = (): string => process.env.CT_SHARED_PROXY_DIR || (process.env.NODE_ENV === "test" ? "/nonexistent/shared-proxy" : "/var/lib/claude-terminal/shared-proxy");
+export const sharedUsageFile = (user: string, provider: string): string => join(sharedProxyDir(), "usage", user, `${provider}.jsonl`);
+
 // Provider of a usage row. A LOCAL row's provider is where it was read: a Claude transcript root is
 // "claude", a plug-in transcript root is that plug-in's id (transcripts.ts providerTranscripts), and it
 // is stored (model_usage and hourly* are Claude; provider_* carry a provider column). Only EXTERNAL

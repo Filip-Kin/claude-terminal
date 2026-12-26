@@ -278,6 +278,7 @@ on this box.
 | `signin.cancel()` | end a started sign-in |
 | `env(home)` | env added to a chat on that plan |
 | `sharedInGuests` | optional; absent means no. In a guest container (`GUEST_USER` set) a provider without it has no shared plan: the Plan list holds only the guest's own connected plans |
+| `sharedProxy` | optional; guests use the shared plan through the host, with no login in the container ([Shared plan proxy](#shared-plan-proxy)) |
 | `problem()` | one short line when the shared login cannot be used; else null. Log the reason |
 | `limitGroup(model)` | for a provider with several limits: the group a model draws on |
 | `limits(home, model)` | `{fiveHour?, sevenDay?}`, each `{utilization (percent), resetsAt (ISO or null)}`; omit a window the provider lacks |
@@ -287,6 +288,33 @@ The shared plan of a provider whose `limits` report `sevenDay` is rationed like 
 extra points. The owner's server samples it every 5 minutes into `ration/provider-<id>.json`, which
 guests read; `/send` on the shared plan answers 429 while it is spent. Own plans and providers
 without a weekly window have no ration.
+
+### Shared plan proxy
+
+For a provider whose login must stay on the host. A guest runs its own engine; only the model API
+calls leave the container, and the host adds the credential.
+
+| Side | Does |
+|---|---|
+| Plug-in, `plans.sharedProxy` | `upstream` (one https origin), `headers`, `authorization()` (host), `admit(request)` (allow-list: the body to send, `model` when the call draws on the plan, `clean` when the answer can name the account), `clean(text)`, `usage(answer)`, `blockHosts`, `guest(link)` |
+| Owner's server (`shared-proxy.ts`) | listens on `127.0.0.1` and `10.200.0.1` port 7810, path `/<provider>/<upstream path>`, when config has `guestsFile`. `sharedProxy` in config.json: `false` off, or `{port, hosts, allow, maxBodyBytes, perMinute, concurrent}` |
+| Guest's server (`shared-proxy-guest.ts`) | on when `CT_SHARED_PROXY` is set and the secret file exists: a loopback forwarder that adds the secret (`link.url`) and a loopback HTTPS forward proxy that refuses `blockHosts` (`link.connectProxy`) |
+
+Checks on the owner's server, in order: source address (loopback or a docker address pool), `Host` header,
+guest secret, rate (240 a minute, 8 at once, per guest), size (16 MB), `admit`, ration (the owner's
+bypass does not apply). Every refusal is one line. Only `content-type`, `user-agent`, `accept` and
+the spec's `headers` go upstream; only `content-type` and `retry-after` come back; the token is cut out
+of every answer.
+
+Guest secret: `/var/lib/claude-terminal/shared-proxy/secrets/<user>` (folder 0700, one file per guest),
+made by the guest script and mounted read-only as `/run/shared-proxy/secret` in that guest only.
+Deleting the file shuts the guest out. The guest can read its own secret: it is an identity, and every
+limit is held on the host.
+
+Usage: the proxy appends one transcript-shaped line per call to
+`/var/lib/claude-terminal/shared-proxy/usage/<user>/<provider>.jsonl`. Both collectors read it as that
+guest's shared-plan usage. The guest's own transcript lines of shared-plan turns are then not counted
+(`countedByProxy`), so a guest cannot edit their own figure and nothing counts twice.
 
 ### Codex as a plug-in
 

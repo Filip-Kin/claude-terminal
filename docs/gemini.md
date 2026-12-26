@@ -103,10 +103,22 @@ empty folder of their own.
 
 ## Guests
 
-A guest container has no shared Gemini plan: the box's Google token carries cloud-platform scope and a
-refresh token for the owner's account, so it never leaves the host. A guest connects their own plan
-(Settings > Plans). With none, the Gemini rows still show; picking one opens those steps. The guest
-image holds the `agy` binary and `plugins/` for that. The shared plan's ration is the owner's only.
+The box's Google token has the cloud-platform scope and a refresh token for the owner's account, so it
+never leaves the host. A guest still has the "Shared" plan, through the host
+([plugins.md](plugins.md), Shared plan proxy). A guest can also connect their own plan.
+
+| Item | Value |
+|---|---|
+| In the guest | `agy` runs on a home with a placeholder login (`<stateDir>/shared-home`), `CLOUD_CODE_URL` = the guest server's forwarder, `HTTPS_PROXY` = the guest server's forward proxy |
+| Blocked hosts | agy 1.6.4 also calls `www.googleapis.com` (userinfo), `aicode.googleapis.com` and `play.googleapis.com` directly. A 401 on userinfo makes it refresh at `oauth2.googleapis.com` and ends the turn; an unreachable host does not. A shell command in such a chat cannot reach these hosts through `HTTPS_PROXY` either |
+| Print mode | `agy -p` needs userinfo and fails in the placeholder home. The app uses `agy acp` and `agy usage`, which work |
+| Paths | `v1internal:` `loadCodeAssist`, `listExperiments`, `fetchAdminControls`, `fetchUserInfo`, `fetchAvailableModels`, `retrieveUserQuotaSummary`, `streamGenerateContent?alt=sse`, `generateContent` |
+| Refused | other paths and body fields (`enabledCreditTypes` spends bought credits), `retrieval` tools, `fileData` parts, non-Gemini models |
+| Hidden from the guest | the project id (sent as `shared-project`), addresses, credit balance |
+| Token renewal | `agy login --status`, then `agy usage --json`, with the owner's home, when under a minute is left |
+
+After an agy update, a new path or body field is refused until it is added in
+`plugins/gemini/shared-proxy.ts`; the host log names it.
 
 Config (`plugins.gemini`): `bin`, `startTimeoutMs` (60000), `heartbeatMs` (20000), `modelRetries` (2),
 `probeTimeoutMs` (10000, the model list), `loginTimeoutMs` (60000).

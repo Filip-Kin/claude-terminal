@@ -138,9 +138,10 @@ export function startBypass(provider: string, model: string | undefined, now = D
 
 // The refusal for a message on a provider's shared plan, or null. Missing or old state, or a plan
 // with no weekly window, means no ration.
-export function providerRationRefusal(provider: string, model: string, now = Date.now()): string | null {
+// bypass: false for a request made for someone else than the owner (shared-proxy.ts).
+export function providerRationRefusal(provider: string, model: string, now = Date.now(), { bypass = true } = {}): string | null {
   const p = providerList().find((x) => x.spec.id === provider);
-  const state = p && !bypassUntil(provider, now) ? readState(provider, now) : null;
+  const state = p && !(bypass && bypassUntil(provider, now)) ? readState(provider, now) : null;
   const track = p && state ? trackOf(state, groupOf(p, model), now) : null;
   return track?.spent ? rationLine(track) : null;
 }

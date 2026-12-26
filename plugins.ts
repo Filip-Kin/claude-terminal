@@ -16,6 +16,7 @@
 // (erased at run time). Front-end types: app/plugin-api.ts.
 
 import { inGuest } from "./plan.ts";
+import { guestLink } from "./shared-proxy-guest.ts";
 import type { MemoryAccess } from "./provider-instructions.ts";
 import { basename, dirname, join, resolve } from "path";
 import { existsSync, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync, renameSync, rmSync, realpathSync } from "fs";
@@ -125,6 +126,29 @@ export type ProviderSignin = {
   | { finish: (code: string) => Promise<SigninResult>; status?: never }
   | { status: () => Promise<{ pending: true } | SigninResult>; finish?: never }
 );
+// A shared plan that guest containers use without its login (docs/plugins.md, Shared plan proxy). On
+// the owner's server the core forwards their API calls (shared-proxy.ts) and adds the token there; in
+// a guest the plug-in runs its engine against a loopback address with no credential.
+export type ProxyRequest = { method: string; path: string; query: string; headers: Record<string, string>; body: Uint8Array }; // headers: those that go upstream
+// refuse: one short line. model: the call draws on the plan (rationed and counted for the guest).
+// clean: the answer can name the account, so it goes through clean() too (errors always do).
+export type ProxyAdmit = { refuse: string; status: number } | { body: string; model?: string; clean?: boolean };
+export type ProxyUsage = { input: number; output: number; cacheRead: number }; // input without the cached part
+export type SharedProxyLink = { url: string; connectProxy: string };
+export type SharedProxy = {
+  // host side
+  upstream: string; // the only origin calls go to, https://host
+  headers?: string[]; // request headers that go upstream beside content-type, user-agent and accept
+  authorization: () => Promise<string>; // the Authorization header of the shared login
+  admit: (req: ProxyRequest) => Promise<ProxyAdmit> | ProxyAdmit; // the allow-list: refuse all it does not know
+  clean?: (text: string) => string;
+  usage?: (answer: string) => ProxyUsage | null;
+  // guest side
+  blockHosts?: string[]; // hosts the engine would call directly with no credential: refused by the forward proxy
+  // Called at load in a linked guest: from then on the shared plan runs on link.url, with the engine's
+  // HTTPS proxy set to link.connectProxy, and signedIn(null) is true.
+  guest: (link: SharedProxyLink) => void;
+};
 export type ProviderPlans = {
   signedIn: (home: string | null) => boolean;
   signin: ProviderSignin;
@@ -133,6 +157,7 @@ export type ProviderPlans = {
   problem?: () => string | null;
   // Whether the shared plan (the box's own login) may be used inside a guest container. Absent: no.
   sharedInGuests?: boolean;
+  sharedProxy?: SharedProxy; // guests use the shared plan through the host
   // Which limit a model draws on, for a provider with several; limits(home, model) reports that one.
   limitGroup?: (model: string) => string;
   env?: (home: string | null) => Record<string, string>; // added to a chat's env on that plan
@@ -281,7 +306,14 @@ export function discoverPlugins(cfg: PluginConfig, repoDir: string, inGuest = fa
 // #region registry
 const loaded = new Map<string, Loaded>();
 const providers = new Map<string, LoadedProvider>(); // by provider id
+const linked = new WeakSet<ProviderSpec>(); // a guest's providers whose shared plan runs through the host
 const infos: PluginInfo[] = [];
+
+// A guest's provider whose login stays on the host: point it at the link, when the host gave one.
+function linkSharedPlan(spec: ProviderSpec): void {
+  const proxy = spec.plans?.sharedProxy, link = proxy && inGuest() ? guestLink(spec.id, proxy) : null;
+  if (proxy && link) { proxy.guest(link); linked.add(spec); }
+}
 
 function errText(e: unknown): string { return e instanceof Error ? e.message : String(e); }
 function sub$(s: string, dir: string) { return s.replaceAll("${dir}", dir); }
@@ -333,6 +365,8 @@ export async function loadPlugins(cfg: PluginConfig, repoDir: string, stateRoot:
             if (spec.id !== m.id) throw new Error(`provider id ${spec.id} must be the plug-in id ${m.id}`);
             if (pendingProviders.length) throw new Error("one provider per plug-in");
             if (providers.has(spec.id)) throw new Error(`provider ${spec.id} already registered`);
+            // here, not after init: the plug-in's init may already ask what the shared plan offers
+            linkSharedPlan(spec);
             pendingProviders.push({ plugin: m.id, spec, transcriptDir: join(stateDir, "transcripts") });
           },
         };
@@ -720,7 +754,7 @@ export function providerTranscriptRoots(): string[] { return [...providers.value
 // container unless the provider says so.
 export function sharedPlan(p: LoadedProvider): boolean {
   const plans = p.spec.plans;
-  return !plans || ((!inGuest() || !!plans.sharedInGuests) && plans.signedIn(null));
+  return !plans || ((!inGuest() || !!plans.sharedInGuests || linked.has(p.spec)) && plans.signedIn(null));
 }
 export function providerList(): LoadedProvider[] { return [...providers.values()]; }
 export function providerById(id: string): LoadedProvider | undefined { return providers.get(id); }

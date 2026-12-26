@@ -17,7 +17,7 @@
 // must never disturb token collection.
 import { openSync, fstatSync, readSync, closeSync } from "node:fs";
 import { openDb } from "./db.ts";
-import { minuteKey, trackedUsers, userTranscripts, providerTranscripts, accountRouter, turnClock, type CollectorConfig } from "./transcripts.ts";
+import { minuteKey, trackedUsers, userTranscripts, providerTranscripts, accountRouter, planRouter, turnClock, countedByProxy, type CollectorConfig } from "./transcripts.ts";
 
 // IF NOT EXISTS so this ships on the next collector tick with no migration and no service
 // restart, the same way subscription_samples did.
@@ -81,6 +81,7 @@ export async function sampleModelUsage(configPath: string): Promise<void> {
 
     // Same per-account routing as collector.ts, so the weighted split sees the same rows.
     const routeOf = accountRouter(cfg, db as any);
+    const planOf = planRouter(cfg, db as any);
     for (const user of trackedUsers(cfg)) {
       const offsets = new Map<string, number>();
       for (const r of getOffsets.all(user) as any[]) offsets.set(r.path, r.offset);
@@ -122,6 +123,7 @@ export async function sampleModelUsage(configPath: string): Promise<void> {
             if (!usage || typeof usage !== "object") continue;
             const model = String(rec.message?.model || "unknown");
             const provider = providerFiles.get(f) ?? "claude";
+            if (provider !== "claude" && countedByProxy(cfg, user, f, provider, planOf(user, f, rec.timestamp || "", at, provider))) continue;
             const key = [routeOf(user, f, rec.timestamp || "", at, provider), provider, minuteKey(rec.timestamp || ""), model].join("\t");
             const b = delta.get(key) || zero();
             let lineTotal = 0;

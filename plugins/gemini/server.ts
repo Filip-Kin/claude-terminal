@@ -4,7 +4,8 @@ import { homedir } from "os";
 import { join } from "path";
 import type { PluginCtx, ProviderModel } from "../../plugins";
 import { AcpClient, arr, obj, str } from "./acp";
-import { geminiDirOf, planEnv, prepare, signedIn, signinFlow, usage, type AuthDeps } from "./auth";
+import { geminiDirOf, linkShared, planEnv, prepare, signedIn, signinFlow, unlinkShared, usage, type AuthDeps } from "./auth";
+import { hostProxy } from "./shared-proxy";
 import { GEMINI_ICON } from "./icons";
 import { modelRows, OFFERED } from "./models";
 import { quietDir, startupCommands } from "./startup";
@@ -43,7 +44,7 @@ export default async function (ctx: PluginCtx) {
   const fromAcp = async (path: string, home: string | null): Promise<ProviderModel[]> => {
     const cwd = quietDir(ctx.stateDir);
     const dir = prepare(home, auth);
-    const c = new AcpClient({ bin: path, cwd, env: childEnv({ ...process.env, ...planEnv() }, modelRetries), args: acpArgs(geminiDirOf(dir)), log: ctx.log });
+    const c = new AcpClient({ bin: path, cwd, env: childEnv({ ...process.env, ...planEnv(home) }, modelRetries), args: acpArgs(geminiDirOf(dir)), log: ctx.log });
     let sid = "";
     try {
       await c.request("initialize", INIT, probeTimeoutMs);
@@ -72,7 +73,6 @@ export default async function (ctx: PluginCtx) {
     }
     return have?.list.length ? have.list : run; // a stale list answers while it refreshes
   };
-  void models(); // the first page load finds them ready
   // #endregion
 
   const deps: ChatDeps = {
@@ -80,6 +80,7 @@ export default async function (ctx: PluginCtx) {
     heartbeatMs: num(ctx.config.heartbeatMs, 20_000),
     onModels: (home, m) => { remember(home, m); },
   };
+  unlinkShared(); // a reload links again below
   ctx.provider({
     id: "gemini",
     label: "Gemini",
@@ -87,8 +88,10 @@ export default async function (ctx: PluginCtx) {
     plans: {
       signedIn: (home) => signedIn(home),
       signin: signinFlow(auth),
-      env: () => planEnv(),
+      env: (home) => planEnv(home),
       sharedInGuests: false, // the box's Google login never goes into a guest's container
+      // a guest uses the shared plan through the host, which holds the login
+      sharedProxy: { ...hostProxy(auth), guest: (link) => linkShared(link, ctx.stateDir) },
       limits: (home) => usage(home, auth),
     },
     models,
@@ -102,4 +105,5 @@ export default async function (ctx: PluginCtx) {
     owns: (m) => m.startsWith("gemini-") || m.startsWith("agy-"),
     query: (args) => geminiQuery(args, deps),
   });
+  void models(); // the first page load finds them ready; after provider(), which links a guest's shared plan
 }

@@ -27,7 +27,8 @@ import { initSubscriptionResume } from "./subscription-resume.ts";
 import { installRestartWake } from "./restart-wake.ts";
 import { startStatusPush, type StatusPayload } from "./status-push.ts";
 import { liveActivity, IN_GUEST } from "./app-runner.ts";
-import { loadPlugins, pluginOverlayJs } from "./plugins.ts";
+import { loadPlugins, pluginOverlayJs, providerList } from "./plugins.ts";
+import { startSharedProxy } from "./shared-proxy.ts";
 import { pluginStateRoot } from "./providers.ts";
 import { initBstats, recordSample, countEvent, buildReport } from "./battery-stats.ts";
 import { importUserFor, applyImport } from "./claudeai-import.ts";
@@ -74,6 +75,9 @@ const PWA_DIR = join(import.meta.dir, "pwa");
 // Plug-ins (plugins.ts): <repo>/plugins plus cfg.pluginDirs. A plug-in that fails to load is reported
 // at /app/api/plugins and skipped; it never stops the server.
 try { await loadPlugins(cfg, import.meta.dir, pluginStateRoot(cfg), IN_GUEST); } catch (e) { console.error("[plugin] loader failed", e); }
+// Guests use a shared provider plan through this server (shared-proxy.ts): only an owner's install with
+// guests, never a guest's own. config.json sharedProxy: false turns it off, or sets port, hosts, allow.
+if (!IN_GUEST && !process.env.GUEST_USER && cfg.guestsFile && cfg.sharedProxy !== false && providerList().some((p) => p.spec.plans?.sharedProxy)) startSharedProxy(cfg.sharedProxy || {});
 const swPath = join(import.meta.dir, "sw.js");
 const PWA_MIME: Record<string, string> = { ".png": "image/png", ".svg": "image/svg+xml", ".ico": "image/x-icon" };
 // #endregion

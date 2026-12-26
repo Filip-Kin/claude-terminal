@@ -11,7 +11,7 @@
 import { openSync, fstatSync, readSync, closeSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { openDb } from "./db.ts";
-import { hourKey, trackedUsers as listUsers, userTranscripts, providerTranscripts, recordLogin, accountRouter, planRouter, turnClock } from "./transcripts.ts";
+import { hourKey, trackedUsers as listUsers, userTranscripts, providerTranscripts, recordLogin, accountRouter, planRouter, turnClock, countedByProxy } from "./transcripts.ts";
 import { backfillHourlyPlan, BACKFILL_MARKER } from "./plan-backfill.ts";
 import { sampleModelUsage } from "./model-collector.ts";
 import { sampleCloudCost } from "./cost-collector.ts";
@@ -20,7 +20,7 @@ import { sampleSubscriptionUsage } from "./subscription-collector.ts";
 import { sampleClaudeaiLinks } from "./claudeai-link.ts";
 import { readRation } from "./ration.ts";
 import { runPluginCollectors } from "./plugins.ts";
-import { pluginStateRoot } from "./providers.ts";
+import { pluginStateRoot, sharedUsageFile } from "./providers.ts";
 
 const CONFIG_PATH = process.argv[2] || join(import.meta.dir, "config.json");
 const cfg = JSON.parse(await Bun.file(CONFIG_PATH).text());
@@ -148,11 +148,13 @@ function collectUser(user: string): void {
           }
           if (!tot) continue;
           const row = routeOf(user, f, rec.timestamp || "", at, provider);
-          const k = [row, provider, planOf(user, f, rec.timestamp || "", at, provider), hourKey(rec.timestamp || "")].join("\t");
+          const plan = planOf(user, f, rec.timestamp || "", at, provider);
+          if (f !== sharedUsageFile(user, provider)) providerSessions.add([row, provider, f].join("\t")); // the proxy's file is no chat
+          if (countedByProxy(cfg, user, f, provider, plan)) continue;
+          const k = [row, provider, plan, hourKey(rec.timestamp || "")].join("\t");
           const h = providerHours.get(k) || { total: 0, output: 0 };
           h.total += tot; h.output += out;
           providerHours.set(k, h);
-          providerSessions.add([row, provider, f].join("\t"));
           continue;
         }
         const acc = accFor(accs, routeOf(user, f, rec.timestamp || "", at));
