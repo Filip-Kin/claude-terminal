@@ -52,3 +52,13 @@ test("a client further behind than the live log reaches is told so", () => {
   expect(c.lostSince(998)).toBe(true);
   expect(c.lostSince(999)).toBe(false); // the log starts at 1000
 });
+
+test("every message carries the time it was written, a chat read from disk as well as a live one", async () => {
+  const queued = JSON.stringify({ type: "attachment", timestamp: at(3), attachment: { type: "queued_command", prompt: "q2", origin: { kind: "human" } } });
+  const ev = await parse([user("q1", 1), reply("a1", 2), queued]);
+  expect(ev.filter((e) => e.t === "user" || e.t === "text").map((e) => [e.text, e.at])).toEqual([["q1", Date.parse(at(1))], ["a1", Date.parse(at(2))], ["q2", Date.parse(at(3))]]);
+  const c = new Conversation("t-at", { cwd: "/tmp" } as any), before = Date.now();
+  (c as any).emit({ t: "user", text: "x" });
+  (c as any).emit({ t: "text_delta", text: "y", bid: "b:0" });
+  for (const e of (c as any).log.filter((e: any) => e.t === "user" || e.t === "text_delta")) expect(e.at).toBeGreaterThanOrEqual(before);
+});

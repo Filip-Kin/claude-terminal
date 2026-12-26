@@ -45,7 +45,7 @@ export function copyHandoff(from: string, to: string): void {
 export function copiedEvents(events: AppEvent[], by = "Claude"): Copied[] {
   const answered = new Set(events.flatMap((e) => (e.t === "ask_done" ? [e.askId] : [])));
   return events.flatMap((e): Copied[] => {
-    if (e.t === "user") return [{ t: "user", text: e.text, copied: true }];
+    if (e.t === "user") return [{ t: "user", text: e.text, ...(e.at ? { at: e.at } : {}), copied: true }];
     if (e.t === "text") return [{ ...e, copied: true, by: (e as Partial<Copied>).by ?? by }]; // a copy of a copy keeps its writer
     if (e.t === "tool_use" || e.t === "tool_result" || e.t === "notice" || e.t === "compact" || e.t === "ask_done") return [{ ...e, copied: true }];
     return e.t === "ask" && answered.has(e.askId) ? [{ ...e, copied: true }] : [];

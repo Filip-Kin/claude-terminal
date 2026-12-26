@@ -92,10 +92,11 @@ function compactMeta(o: any): { trigger: "manual" | "auto"; preTokens?: number; 
 // #region normalized events (one shape for live SDK output AND replayed .jsonl history)
 export type AppEvent =
   | { t: "init"; sessionId: string; model: string; cwd: string; plan?: PlanId }
-  | { t: "text"; text: string; bid?: string }
-  | { t: "text_delta"; text: string; bid?: string } // streamed token (includePartialMessages)
-  | { t: "thinking"; text: string; bid?: string }
-  | { t: "thinking_delta"; text: string; bid?: string } // streamed thinking token (when content is exposed)
+  // at (text, thinking and user): when it was written, in ms. The page shows it under the message; on a delta the last one counts.
+  | { t: "text"; text: string; bid?: string; at?: number }
+  | { t: "text_delta"; text: string; bid?: string; at?: number } // streamed token (includePartialMessages)
+  | { t: "thinking"; text: string; bid?: string; at?: number }
+  | { t: "thinking_delta"; text: string; bid?: string; at?: number } // streamed thinking token (when content is exposed)
   | { t: "thinking_progress"; tokens: number; bid?: string } // thinking is happening but text is redacted (subscription auth): show progress
   | { t: "tool_use"; id: string; name: string; input: unknown }
   // A tool call has STARTED (content_block_start), emitted the moment the model begins writing
@@ -112,7 +113,7 @@ export type AppEvent =
   | { t: "ask_done"; askId: string; answer: string } // an ask was answered (or cancelled)
   | { t: "widget"; widgetId: string; plugin: string; widget: string; props: Record<string, unknown>; title?: string } // a plug-in widget card waits for the person (show_widget or a plug-in tool)
   | { t: "widget_done"; widgetId: string; result: WidgetResult } // the widget was submitted or cancelled
-  | { t: "user"; text: string; cid?: string; midTurn?: boolean; uuid?: string; held?: boolean; ranOn?: { model: string; plan: PlanId } } // an echoed user turn; cid = the sender's client id, so it can match its own echo exactly; midTurn = sent while a turn was running (folded into it, not a turn of its own)
+  | { t: "user"; text: string; at?: number; cid?: string; midTurn?: boolean; uuid?: string; held?: boolean; ranOn?: { model: string; plan: PlanId } } // an echoed user turn; cid = the sender's client id, so it can match its own echo exactly; midTurn = sent while a turn was running (folded into it, not a turn of its own)
   // Real token accounting for the turn (from the SDK result message): output = tokens Claude
   // actually generated this turn (thinking + text + tool-call args); in/cacheRead = context read.
   | { t: "result"; subtype: string; sessionId: string; costUsd: number; usage?: TurnUsage; error?: string } // error: why a turn stopped, as its engine says it
@@ -789,7 +790,7 @@ export class Conversation {
   private tokenUsed?: string;     // the plan access token the live process was started with
   // Messages sent while a model or plan pick was waiting for the running turn to end. They are not
   // folded into that turn: they run as the next turn, on the new pick (releaseHeld).
-  private held: { text: string; cid?: string; uuid: string }[] = [];
+  private held: { text: string; cid?: string; uuid: string; at: number }[] = [];
   firstText?: string;             // a new chat's first message: its title until the transcript has one
   readonly startedAt = Date.now();
   private runModel?: string;      // the model the live query runs on; a pick waits in pendingModel
@@ -924,6 +925,7 @@ export class Conversation {
 
   private emit(e: AppEvent) {
     (e as any)._seq = this.seqCounter++;
+    if (e.t === "user" || e.t === "text" || e.t === "text_delta" || e.t === "thinking" || e.t === "thinking_delta") e.at ??= Date.now();
     if ((e.t === "text_delta" || e.t === "thinking_delta") && e.bid) {
       const kind = e.t === "text_delta" ? "text" : "thinking";
       const b = this.open.get(e.bid);
@@ -1033,16 +1035,17 @@ export class Conversation {
   // The held messages, for the restart record: a restart re-sends them after it wakes the chat.
   heldMessages(): { text: string; cid?: string }[] { return this.held.map(({ text, cid }) => ({ text, ...(cid ? { cid } : {}) })); }
   // The held messages as events, for a screen that opens the chat while they wait (they are in no transcript).
-  heldEvents(): AppEvent[] { return this.held.map(({ text, cid, uuid }) => ({ t: "user", text, uuid, ...(cid ? { cid } : {}), held: true })); }
+  heldEvents(): AppEvent[] { return this.held.map(({ text, cid, uuid, at }) => ({ t: "user", text, uuid, at, ...(cid ? { cid } : {}), held: true })); }
 
   // `release` is the uuid of a held message being run now: it is never held again.
   // `fromChat`: another chat's message (chats.ts).
   send(text: string, cid?: string, human = false, release?: string, fromChat = false) {
     if (human && !release && !this.closed && this.running && this.phase !== "idle" && this.pickWaiting()) {
       const uuid = messageId(cid);
-      this.held.push({ text, cid, uuid });
+      const at = Date.now();
+      this.held.push({ text, cid, uuid, at });
       tlog("held", { conv: this.id });
-      this.emit({ t: "user", text, uuid, ...(cid ? { cid } : {}), held: true });
+      this.emit({ t: "user", text, uuid, at, ...(cid ? { cid } : {}), held: true });
       return;
     }
     // A closed conversation can still be in the map: the reaper skips one that has a watcher, and a
@@ -2425,6 +2428,7 @@ async function parseTranscript(path: string, stats: { chars: number } = { chars:
     // timestamp at all, and treating those as "now" flushed every later turn's retries into this one.
     const rowTs = o.timestamp ? Date.parse(o.timestamp) : NaN;
     if (isFinite(rowTs)) seenTs = rowTs;
+    const at = isFinite(rowTs) ? { at: rowTs } : {};
     flushRetries(seenTs); // everything that failed before this record
     const msg = o.message;
     if (o.type === "user" && msg) {
@@ -2453,7 +2457,7 @@ async function parseTranscript(path: string, stats: { chars: number } = { chars:
       else if (v.kind === "user") {
         // New user turn -> reset the per-turn token/duration accumulators.
         turnOut = 0; turnThink = 0; apiErrors = 0; turnStartTs = o.timestamp ? Date.parse(o.timestamp) || 0 : 0;
-        out.push({ t: "user", text: txt, ...(o.uuid ? { uuid: String(o.uuid) } : {}) }); // uuid: edit/delete target this exact entry
+        out.push({ t: "user", text: txt, ...at, ...(o.uuid ? { uuid: String(o.uuid) } : {}) }); // uuid: edit/delete target this exact entry
       }
     } else if (o.type === "assistant" && msg) {
       // Same synthetic session-limit message as the live path. Replaying its text put "You've hit
@@ -2475,8 +2479,8 @@ async function parseTranscript(path: string, stats: { chars: number } = { chars:
       for (let bi = 0; bi < blocks.length; bi++) {
         const b = blocks[bi];
         const bid = `${o.uuid || msg.id || "r"}:${bi}`; // same shape as the live <message id>:<index>
-        if (b?.type === "text") out.push({ t: "text", text: String(b.text || "").replace(TITLE_TAG, ""), bid }); // drop the hidden <title> the first reply carries
-        else if (b?.type === "thinking") out.push({ t: "thinking", text: b.thinking || "", bid });
+        if (b?.type === "text") out.push({ t: "text", text: String(b.text || "").replace(TITLE_TAG, ""), bid, ...at }); // drop the hidden <title> the first reply carries
+        else if (b?.type === "thinking") out.push({ t: "thinking", text: b.thinking || "", bid, ...at });
         else if (b?.type === "tool_use" && b.name === "mcp__app-ui__ask_user") {
           // reconstruct the ask card from the tool input (askId = tool_use id); a matching
           // tool_result later becomes its ask_done. Avoids a raw, resultless tool card.
@@ -2512,7 +2516,7 @@ async function parseTranscript(path: string, stats: { chars: number } = { chars:
       // A wake or [auto] turn that landed mid-turn arrives here, not as a user row.
       const v = classifyUserRow(txt, a.origin ?? o.origin, !!(a.isMeta ?? o.isMeta), rowState);
       if (v.kind === "notice") out.push({ t: "notice", kind: "info", text: v.text, ...(v.full ? { full: v.full } : {}) });
-      else if (v.kind === "user") out.push({ t: "user", text: txt, midTurn: true, ...(a.source_uuid ? { uuid: String(a.source_uuid) } : {}) });
+      else if (v.kind === "user") out.push({ t: "user", text: txt, ...at, midTurn: true, ...(a.source_uuid ? { uuid: String(a.source_uuid) } : {}) });
     } else if (o.type === "system" && hookBlockNotice(o)) {
       // The blocked message first, then why. A grey line, not a bubble: the block record carries no
       // origin stamp, so nothing on disk proves a person typed it (user-rows.ts).

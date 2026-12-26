@@ -207,10 +207,10 @@ const modelAt = (m: Model, effort?: string): string => (m.efforts?.find((e) => e
 type Conv = { sessionId: string; title: string; cwd: string | null; mtime: number; pending?: boolean; queuedText?: string };
 type AppEvent =
   | { t: "init"; sessionId: string; model: string; plan?: string; cwd: string; _seq?: number }
-  | { t: "text"; text: string; bid?: string; _seq?: number }
-  | { t: "text_delta"; text: string; bid?: string; _seq?: number }
-  | { t: "thinking"; text: string; bid?: string; _seq?: number }
-  | { t: "thinking_delta"; text: string; bid?: string; _seq?: number }
+  | { t: "text"; text: string; bid?: string; at?: number; _seq?: number }
+  | { t: "text_delta"; text: string; bid?: string; at?: number; _seq?: number }
+  | { t: "thinking"; text: string; bid?: string; at?: number; _seq?: number }
+  | { t: "thinking_delta"; text: string; bid?: string; at?: number; _seq?: number }
   | { t: "thinking_progress"; tokens: number; bid?: string; _seq?: number }
   | { t: "tool_use"; id: string; name: string; input: unknown; _seq?: number }
   | { t: "tool_result"; id: string; content: unknown; isError: boolean; _seq?: number }
@@ -247,9 +247,9 @@ type SubscriptionWin = { utilization: number | null; resetsAt: string | null };
 type Subscription = { available: boolean; subscription: string | null; fiveHour: SubscriptionWin | null; sevenDay: SubscriptionWin | null } | null;
 
 type Item =
-  | { kind: "user"; text: string; copied?: boolean; midTurn?: boolean; uuid?: string; held?: boolean; ranOn?: { model: string; plan: string } } // held: waiting for the running answer to end, then runs on the new model or plan pick
-  | { kind: "assistant"; by?: string; text: string; usage?: TurnUsage; bid?: string; thought?: Extract<Item, { kind: "thinking" }> } // thought: view only, see showStatusThoughts
-  | { kind: "thinking"; text: string; tokens?: number; started?: number; elapsed?: number; _peak?: number; _base?: number; bid?: string }
+  | { kind: "user"; text: string; at?: number; copied?: boolean; midTurn?: boolean; uuid?: string; held?: boolean; ranOn?: { model: string; plan: string } } // held: waiting for the running answer to end, then runs on the new model or plan pick
+  | { kind: "assistant"; by?: string; text: string; at?: number; usage?: TurnUsage; bid?: string; thought?: Extract<Item, { kind: "thinking" }> } // thought: view only, see showStatusThoughts
+  | { kind: "thinking"; text: string; at?: number; tokens?: number; started?: number; elapsed?: number; _peak?: number; _base?: number; bid?: string }
   | { kind: "tool"; id: string; name: string; input: unknown; result?: unknown; isError?: boolean; progress?: { tokens?: number; toolUses?: number; durationMs?: number; lastTool?: string }; done?: "completed" | "failed" | "stopped" }
   | { kind: "ask"; askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean; code?: string; approval?: boolean; answered?: string }
   | { kind: "widget"; widgetId: string; plugin: string; widget: string; props: Record<string, unknown>; title?: string; result?: { data: unknown } | { cancelled: true } }
@@ -518,30 +518,31 @@ function applyEvent(items: Item[], e: AppEvent): Item[] {
   if (by && out.length > items.length && last.kind === "assistant") out[out.length - 1] = { ...last, by }; // not this chat's provider wrote it
   return out;
 }
+const when = (e: { at?: number }) => (e.at ? { at: e.at } : {});
 function foldEvent(items: Item[], e: AppEvent): Item[] {
   switch (e.t) {
     case "user": {
       // A loaded skill arrives as a user message that dumps the whole skill file. Render a compact card.
       const sk = skillLoadName(e.text);
       if (sk) return [...items, { kind: "notice", noticeKind: "skill", text: sk }];
-      return [...items, { kind: "user", text: sanitizeUserText(e.text), ...(e.midTurn ? { midTurn: true } : {}), ...(e.uuid ? { uuid: e.uuid } : {}), ...(e.held ? { held: true } : {}), ...(e.ranOn ? { ranOn: e.ranOn } : {}) }];
+      return [...items, { kind: "user", text: sanitizeUserText(e.text), ...when(e), ...(e.midTurn ? { midTurn: true } : {}), ...(e.uuid ? { uuid: e.uuid } : {}), ...(e.held ? { held: true } : {}), ...(e.ranOn ? { ranOn: e.ranOn } : {}) }];
     }
     case "text":
     case "text_delta": {
       if (e.bid) {
         const i = findBlock(items, e.bid);
-        if (i >= 0) { const c = items.slice(); const it = c[i] as Extract<Item, { kind: "assistant" }>; c[i] = { ...it, text: it.text + e.text }; return c; }
-        return [...freezeOpen(items), { kind: "assistant", text: e.text, bid: e.bid }];
+        if (i >= 0) { const c = items.slice(); const it = c[i] as Extract<Item, { kind: "assistant" }>; c[i] = { ...it, text: it.text + e.text, ...when(e) }; return c; }
+        return [...freezeOpen(items), { kind: "assistant", text: e.text, bid: e.bid, ...when(e) }];
       }
       // No block id (synthetic text, or an older producer): grow the last bubble if it is one.
       const last = items[items.length - 1];
-      if (e.t === "text_delta" && last && last.kind === "assistant") { const c = items.slice(); c[c.length - 1] = { ...last, text: last.text + e.text }; return c; }
-      return [...freezeOpen(items), { kind: "assistant", text: e.text }];
+      if (e.t === "text_delta" && last && last.kind === "assistant") { const c = items.slice(); c[c.length - 1] = { ...last, text: last.text + e.text, ...when(e) }; return c; }
+      return [...freezeOpen(items), { kind: "assistant", text: e.text, ...when(e) }];
     }
     case "thinking_delta": {
       const i = e.bid ? findBlock(items, e.bid) : (items[items.length - 1]?.kind === "thinking" ? items.length - 1 : -1);
-      if (i >= 0) { const c = items.slice(); const it = c[i] as Extract<Item, { kind: "thinking" }>; c[i] = { ...it, text: it.text + e.text }; return c; }
-      return [...freezeOpen(items), { kind: "thinking", text: e.text, started: Date.now(), bid: e.bid }];
+      if (i >= 0) { const c = items.slice(); const it = c[i] as Extract<Item, { kind: "thinking" }>; c[i] = { ...it, text: it.text + e.text, ...when(e) }; return c; }
+      return [...freezeOpen(items), { kind: "thinking", text: e.text, started: Date.now(), bid: e.bid, ...when(e) }];
     }
     case "thinking_progress": {
       // estimated_tokens resets across thinking sub-segments (goes up, then drops back on a new
@@ -557,7 +558,7 @@ function foldEvent(items: Item[], e: AppEvent): Item[] {
       }
       return [...freezeOpen(items), { kind: "thinking", text: "", tokens: v, _base: 0, _peak: v, started: Date.now(), bid: e.bid }];
     }
-    case "thinking": return [...freezeOpen(items), { kind: "thinking", text: e.text, bid: e.bid }];
+    case "thinking": return [...freezeOpen(items), { kind: "thinking", text: e.text, bid: e.bid, ...when(e) }];
     case "tool_use": return [...freezeOpen(items), { kind: "tool", id: e.id, name: e.name, input: e.input }];
     case "agent_progress": {
       // Attach live subagent progress to its Task tool card (matched by tool_use id).
@@ -818,7 +819,7 @@ class ConvStore {
         if (e.usage?.context) this.ctx = { used: e.usage.context, max: this.ctx?.max }; // replay has no context events; the result carries the same number
         this.mgr.hooks?.onResult(this); this.mgr.hooks?.onContext(this); return;
       case "error":
-        this.busy = false; this.items = [...freezeOpen(this.items), { kind: "assistant", text: "\n\n_error: " + e.message + "_" }]; this.touch(); return;
+        this.busy = false; this.items = [...freezeOpen(this.items), { kind: "assistant", text: "\n\n_error: " + e.message + "_", at: Date.now() }]; this.touch(); return;
       case "closed": this.items = freezeOpen(this.items); this.phase = "idle"; this.touch(); this.disconnect(); return;
       default: this.items = applyEvent(this.items, e); this.touch(); return;
     }
@@ -830,7 +831,7 @@ class ConvStore {
   // instead of splitting it. doEdit passes false, because a rewind cancels the running turn and its rerun
   // must appear under the edited bubble, not above it.
   // The server refused the turn (e.g. the session runs in a terminal tab): show its one line under the bubble.
-  sendRefused(message: string) { this.pendingEcho = []; this.busy = false; this.sendState = null; this.items = [...freezeOpen(this.items), { kind: "assistant", text: "\n\n_" + message + "_" }]; this.touch(); }
+  sendRefused(message: string) { this.pendingEcho = []; this.busy = false; this.sendState = null; this.items = [...freezeOpen(this.items), { kind: "assistant", text: "\n\n_" + message + "_", at: Date.now() }]; this.touch(); }
   // A refusal the owner can bypass keeps the message's body for the second send.
   refused(r: Refusal, body: SendBody) {
     this.sendRefused(String(r.error));
@@ -839,7 +840,7 @@ class ConvStore {
   }
   // The refused message goes out again: its bubble is already there.
   retrySend(it: Item, text: string, cid?: string) { this.items = this.items.filter((x) => x !== it); this.pendingEcho.push({ cid, text, at: Date.now() }); this.busy = true; this.setSendState("sending"); this.touch(); }
-  addOptimisticUser(text: string, cid?: string) { this.pendingEcho.push({ cid, text, at: Date.now() }); this.items = applyEvent(this.items, { t: "user", text, ...(cid ? { uuid: cid } : {}), ...(this.busy ? { midTurn: true } : {}) }); this.busy = true; this.setSendState("sending"); this.touch(); }
+  addOptimisticUser(text: string, cid?: string) { this.pendingEcho.push({ cid, text, at: Date.now() }); this.items = applyEvent(this.items, { t: "user", text, at: Date.now(), ...(cid ? { uuid: cid } : {}), ...(this.busy ? { midTurn: true } : {}) }); this.busy = true; this.setSendState("sending"); this.touch(); }
   // Edit-and-rerun: drop the edited user bubble + everything after it (the forked turn streams in
   // below), and restore the pre-edit view if the server rejects the edit.
   truncateFrom(index: number) { this.items = this.items.slice(0, Math.max(0, index)); this.pendingEcho = []; this.touch(); }
@@ -1676,7 +1677,7 @@ function tidyThought(it: Item): Item {
   return to;
 }
 function showStatusThoughts(items: Item[]): Item[] {
-  return promoteStatusThoughts(items.map(tidyThought), (it) => (it.kind === "thinking" ? { kind: "assistant", text: it.text, bid: it.bid, thought: it } : it));
+  return promoteStatusThoughts(items.map(tidyThought), (it) => (it.kind === "thinking" ? { kind: "assistant", text: it.text, bid: it.bid, at: it.at, thought: it } : it));
 }
 
 // Rough context-token estimate from the loaded transcript (~chars/4), for conversations that aren't
@@ -1946,6 +1947,14 @@ function UserAttachments({ images, files, convId }: { images: string[]; files: s
   );
 }
 
+// When a message was written: 24-hour time, with the date when it is not today.
+function messageTime(at: number): string {
+  const d = new Date(at), now = new Date(), two = (n: number) => String(n).padStart(2, "0"), time = `${two(d.getHours())}:${two(d.getMinutes())}`;
+  if (d.toDateString() === now.toDateString()) return time;
+  return `${d.getDate()} ${d.toLocaleString("en-US", { month: "short" })}${d.getFullYear() === now.getFullYear() ? "" : " " + d.getFullYear()} ${time}`;
+}
+const MessageTime = ({ at }: { at: number }) => <time dateTime={new Date(at).toISOString()} title={new Date(at).toLocaleString(undefined, { dateStyle: "full", timeStyle: "medium", hourCycle: "h23" })}>{messageTime(at)}</time>;
+
 function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact, sendStatus, reading, busy, note, onSendNow, role }: { items: Item[]; i: number; busy?: boolean; role?: string; note?: string; onSendNow?: () => void; onAnswer: (askId: string, answer: string) => void; convId: string | null; onMenu?: (x: number, y: number, text: string, kind: "user" | "assistant", i: number, extra?: { link?: string; code?: string }) => void; onOpenArtifact?: (a: Artifact) => void; sendStatus?: ConvStore["sendState"]; reading?: "generating" | "playing" }) {
   const it = items[i];
   // Read-aloud feedback for THIS message: a "generating voice…" spinner from the tap until the first
@@ -1981,6 +1990,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
             </div>
             <AssistantContent text={agent.body} convId={convId} onOpenArtifact={onOpenArtifact} v={i} />
           </div>
+          {it.at && <div className="msg-time"><MessageTime at={it.at} /></div>}
           {raPill}
         </div>
       );
@@ -1994,7 +2004,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
         </div>
         {note && <div className="user-note">{note}{it.held && onSendNow && <> <a href="#" onClick={(e) => { e.preventDefault(); onSendNow(); }}>Send now</a></>}</div>}
         {raPill}
-        {sendStatus && <div className="send-ticks-row"><SendTicks state={sendStatus} /></div>}
+        {(it.at || sendStatus) && <div className="msg-time mine">{it.at && <MessageTime at={it.at} />}{sendStatus && <SendTicks state={sendStatus} />}</div>}
       </div>
     );
   }
@@ -2064,7 +2074,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
       {showRole && <div className="role">{it.by || role || "Claude"}</div>}
       <AssistantContent text={answer} convId={convId} onOpenArtifact={onOpenArtifact} v={i} />
       {raPill}
-      {summary && <div className="turn-think" title={tip}>{summary}</div>}
+      {(it.at || summary) && <div className="msg-time">{it.at && <MessageTime at={it.at} />}{it.at && summary && " · "}{summary && <span title={tip}>{summary}</span>}</div>}
     </div>
   );
 }

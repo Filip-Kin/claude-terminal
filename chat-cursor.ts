@@ -8,7 +8,7 @@ type Ev = { t: string; [k: string]: unknown };
 export function countable(events: Ev[]): number { return events.length && events[events.length - 1].t === "model" ? events.length - 1 : events.length; }
 
 function print(events: Ev[], n: number): string {
-  const parts: string[] = [];
+  const parts: string[] = ["at"]; // "at": events carry their time since 2026-12-26; a cursor from before loads the chat in full once
   for (let i = 0; i < n; i++) { const e = events[i]; parts.push(`${e.t}|${e.uuid ?? e.bid ?? e.id ?? e.askId ?? e.widgetId ?? ""}|${typeof e.text === "string" ? e.text.length : ""}`); }
   return Bun.hash(parts.join("\n")).toString(36);
 }
