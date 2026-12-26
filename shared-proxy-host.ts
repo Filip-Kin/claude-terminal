@@ -46,10 +46,13 @@ const put = (file: string, text: string, mode: number): void => {
 // #region folders and tokens
 // guests/<user>  the socket a guest's container has (mounted read-only there), made by add-guest.sh
 // send/<user>    the socket between that guest's filter and the sender
-// token/         the access tokens: the sender's alone      facts/  what the filters may know of a login
+// token/d        the access tokens: the sender's alone      facts/d  what the filters may know of a login
 // usage/<user>   what each guest used                       control/revoked  shut-out guests, by hand
+// The containers run as users that exist nowhere on this box, so they own nothing on it. What they read
+// or write is open to all below a folder that only this server's user can enter.
+export const SENDER_UID = 64100, FILTER_UID = 64101;
 export function prepareDir(dir = sharedProxyDir()): void {
-  for (const [sub, mode] of [["", 0o755], ["guests", 0o755], ["send", 0o700], ["token", 0o700], ["facts", 0o700], ["control", 0o755], ["usage", 0o755]] as const) {
+  for (const [sub, mode] of [["", 0o755], ["guests", 0o755], ["send", 0o700], ["token", 0o700], ["token/d", 0o755], ["facts", 0o700], ["facts/d", 0o755], ["control", 0o755], ["usage", 0o700]] as const) {
     mkdirSync(join(dir, sub), { recursive: true });
     chmodSync(join(dir, sub), mode);
   }
@@ -66,8 +69,8 @@ export async function publishTokens(providers: HostProvider[], dir = sharedProxy
   for (const p of providers) {
     try {
       const c = await p.proxy.credential();
-      put(join(dir, "token", `${p.id}.json`), JSON.stringify({ authorization: c.authorization, expiresAt: c.expiresAt }), 0o600);
-      put(join(dir, "facts", `${p.id}.json`), JSON.stringify(c.facts), 0o600);
+      put(join(dir, "token", "d", `${p.id}.json`), JSON.stringify({ authorization: c.authorization, expiresAt: c.expiresAt }), 0o644);
+      put(join(dir, "facts", "d", `${p.id}.json`), JSON.stringify(c.facts), 0o644);
     } catch (e) { log(`[shared-proxy] no token for ${p.id}:`, (e as Error).message); }
   }
 }
@@ -108,13 +111,13 @@ ENTRYPOINT ["bun", "--no-install", "/app/shared-proxy-main.ts"]
   return hash.update(dockerfile).digest("hex").slice(0, 16);
 }
 
-export type RunSpec = { name: string; image: string; uid: number; gid: number; dir: string; rationDir: string; guestPoints: number; fiveHourStop: number; env?: Record<string, string> };
+export type RunSpec = { name: string; image: string; dir: string; rationDir: string; guestPoints: number; fiveHourStop: number; env?: Record<string, string> };
 const bind = (from: string, to: string, write = false) => ["--mount", `type=bind,source=${from},target=${to}${write ? "" : ",readonly"}`];
 // What both kinds share: no login, no docker socket, no port, nothing of the host but the folders named.
-const common = (s: RunSpec, name: string, memory: string, more: string[]): string[] => {
+const common = (s: RunSpec, name: string, uid: number, memory: string, more: string[]): string[] => {
   const args = [
     "--name", name, "--restart", "unless-stopped", "--label", `ct.shared-proxy=${s.name}`,
-    "--read-only", "--user", `${s.uid}:${s.gid}`, "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+    "--read-only", "--user", `${uid}:${uid}`, "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
     "--memory", memory, "--memory-swap", memory, "--cpus", "2", "--pids-limit", "128", "--log-opt", "max-size=10m", "--log-opt", "max-file=3",
     ...more, ...Object.entries(s.env ?? {}).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
   ];
@@ -123,11 +126,11 @@ const common = (s: RunSpec, name: string, memory: string, more: string[]): strin
   return ["run", "-d", "--label", `ct.spec=${spec}`, ...args, s.image];
 };
 // The only container with the token, and the only one with a network. No guest is on that network.
-export const senderArgs = (s: RunSpec): string[] => common(s, s.name, "768m", ["--network", `${s.name}-net`, ...bind(join(s.dir, "token"), "/data/token"), ...bind(join(s.dir, "send"), "/data/send", true)]);
-export const filterArgs = (s: RunSpec, user: string): string[] => common(s, `${s.name}-${user}`, "512m", [
+export const senderArgs = (s: RunSpec): string[] => common(s, s.name, SENDER_UID, "768m", ["--network", `${s.name}-net`, ...bind(join(s.dir, "token", "d"), "/data/token"), ...bind(join(s.dir, "send"), "/data/send", true)]);
+export const filterArgs = (s: RunSpec, user: string): string[] => common(s, `${s.name}-${user}`, FILTER_UID, "512m", [
   "--network", "none",
   ...bind(join(s.dir, "guests", user), "/data/guest", true), ...bind(join(s.dir, "send", user), "/data/send"),
-  ...bind(join(s.dir, "control"), "/data/control"), ...bind(join(s.dir, "facts"), "/data/facts"), ...bind(s.rationDir, "/ration"),
+  ...bind(join(s.dir, "control"), "/data/control"), ...bind(join(s.dir, "facts", "d"), "/data/facts"), ...bind(s.rationDir, "/ration"),
   ...bind(join(s.dir, "usage", user), `/data/usage/${user}`, true),
   "-e", `CT_SHARED_PROXY_USER=${user}`, "-e", `CT_GUEST_POINTS=${s.guestPoints}`, "-e", `CT_FIVE_HOUR_STOP=${s.fiveHourStop}`,
 ]);
@@ -145,8 +148,8 @@ const listed = async (name: string, d: Docker) => new Map((await must(d, ["ps", 
 // the names it started. A container of ours that should not be there is removed.
 export async function reconcile(image: string, cfg: HostConfig, dir = sharedProxyDir(), d: Docker = docker, env?: Record<string, string>): Promise<string[]> {
   const name = cfg.name ?? PROXY_NAME, users = proxiedGuests(dir);
-  const spec: RunSpec = { name, image, uid: process.getuid!(), gid: process.getgid!(), dir, rationDir: process.env.CT_RATION_DIR || RATION_DIR, guestPoints: cfg.guestPoints ?? GUEST_POINTS, fiveHourStop: cfg.fiveHourStop ?? FIVE_HOUR_STOP };
-  for (const u of users) for (const sub of ["send", "usage"]) mkdirSync(join(dir, sub, u), { recursive: true });
+  const spec: RunSpec = { name, image, dir, rationDir: process.env.CT_RATION_DIR || RATION_DIR, guestPoints: cfg.guestPoints ?? GUEST_POINTS, fiveHourStop: cfg.fiveHourStop ?? FIVE_HOUR_STOP };
+  for (const u of users) for (const sub of ["send", "usage"]) { mkdirSync(join(dir, sub, u), { recursive: true }); chmodSync(join(dir, sub, u), 0o777); }
   const want = [senderArgs({ ...spec, env }), ...users.map((u) => filterArgs(spec, u))], have = await listed(name, d), started: string[] = [];
   for (const n of have.keys()) if (!want.some((a) => nameOf(a) === n)) await must(d, ["rm", "-f", n]);
   if ((await d(["network", "inspect", `${name}-net`])).code !== 0) await must(d, ["network", "create", "-o", "com.docker.network.bridge.enable_icc=false", `${name}-net`]);

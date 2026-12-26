@@ -138,11 +138,13 @@ export type ProxyFacts = Record<string, string>; // what the host tells the prox
 // refuse: one short line. model: the call draws on the plan (rationed, limited and counted for the
 // guest). stream: a good answer is server-sent events, each passed through event(); any other answer
 // goes through clean().
-export type ProxyAdmit = { refuse: string; status: number } | { body: string; model?: string; stream?: boolean };
+// input: about how many tokens the request holds, for the guest's limit.
+export type ProxyAdmit = { refuse: string; status: number } | { body: string; model?: string; input?: number; stream?: boolean };
 export type ProxyUsage = { input: number; output: number; cacheRead: number }; // input without the cached part
 export type ProxySide = {
   upstream: string; // the only origin calls go to, https://host
   paths: readonly string[]; // the only paths, each with its exact query
+  small?: readonly string[]; // those of them whose request is never over 64 KB
   headers?: readonly string[]; // request headers that go upstream beside user-agent and accept
   admit: (req: ProxyRequest, facts: ProxyFacts) => ProxyAdmit; // the allow-list: refuse all it does not know
   clean: (path: string, status: number, answer: string, facts: ProxyFacts) => string; // allow-list of an answer, errors included

@@ -4,7 +4,7 @@
 // at every level of a request, and every field of an answer. The body that goes upstream is written
 // again from the checked values. The project is always the shared login's own; a guest never sees it.
 import type { ProxyAdmit, ProxyRequest, ProxySide, ProxyUsage } from "../../plugins";
-import { anyObject, arr, bool, check, lazy, map, num, obj, one, pick, str, type Schema } from "../../shared-proxy-schema";
+import { any, anyObject, arr, bool, check, lazy, map, num, obj, one, pick, str, type Schema } from "../../shared-proxy-schema";
 import { OFFERED } from "./models";
 
 export const UPSTREAM = "https://daily-cloudcode-pa.googleapis.com";
@@ -19,10 +19,10 @@ const MODEL_LINE = "Model not allowed on the shared plan";
 
 // #region requests
 const jsonSchema: Schema = lazy(() => obj({
-  type: str, description: str, title: str, format: str, pattern: str, nullable: bool, default: anyObject,
+  type: str, description: str, title: str, format: str, pattern: str, nullable: bool, default: any, example: any, additionalProperties: any,
   enum: arr(str), required: arr(str), propertyOrdering: arr(str),
   items: jsonSchema, properties: map(jsonSchema), anyOf: arr(jsonSchema),
-  minItems: str, maxItems: str, minLength: str, maxLength: str, minimum: num, maximum: num,
+  minItems: str, maxItems: str, minLength: str, maxLength: str, minProperties: str, maxProperties: str, minimum: num, maximum: num,
 }));
 // no fileData: a gs:// or Drive address in it would be read with the owner's login
 const part = obj({
@@ -34,7 +34,7 @@ const part = obj({
 const content = obj({ role: one("Content not allowed: role", ["user", "model"]), parts: arr(part) });
 // no retrieval: it reads the account's data stores
 const tool = obj({
-  functionDeclarations: arr(obj({ name: str, description: str, parameters: jsonSchema })),
+  functionDeclarations: arr(obj({ name: str, description: str, parameters: jsonSchema, response: jsonSchema, parametersJsonSchema: any, responseJsonSchema: any })),
   googleSearch: obj({ enhancedContent: obj({ imageSearch: obj({ maxResultCount: num }) }) }),
 });
 // no enabledCreditTypes: it spends bought credits
@@ -108,15 +108,20 @@ const ANSWERS: Record<string, Schema> = {
 
 // An address, plain or as it sits in a link's query.
 const ADDRESS = /[A-Za-z0-9._+-]+(?:@|%40)[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gi;
+const ERRORS: Record<number, string> = { 400: "Gemini did not accept the request", 403: "Gemini refused the request", 404: "Gemini model not found", 429: "Gemini is busy or its quota is used up", 500: "Gemini failed", 503: "Gemini is overloaded" };
 const scrub = (text: string, project: string): string => (project ? text.split(project).join(PROJECT_STAND_IN) : text).replace(ADDRESS, "[account]");
 
 export function cleanAnswer(path: string, status: number, text: string, facts: Record<string, string>): string {
   let body: unknown;
   try { body = JSON.parse(text); } catch { body = undefined; }
   if (status >= 300) {
-    // an error keeps its line only
-    const message = (body as { error?: { message?: unknown } } | undefined)?.error?.message;
-    return JSON.stringify({ error: { code: status, message: scrub(typeof message === "string" ? message : "Request failed", facts.project ?? "").replace(/https?:\/\/\S+/g, "[link]").slice(0, 300) } });
+    // Google's own line can name the account, a project number or a billing account: the guest gets one of
+    // ours, with the time the quota comes back. The host's log keeps the line.
+    const message = String((body as { error?: { message?: unknown } } | undefined)?.error?.message ?? "");
+    console.log(`[shared-proxy] gemini error ${status}: ${JSON.stringify(message.slice(0, 300))}`);
+    const after = /resets? (?:in|after) ((?:\d+(?:\.\d+)?[dhms]){1,4})/i.exec(message)?.[1];
+    const line = after ? `You have exhausted your capacity on this model. Your quota will reset after ${after}.` : ERRORS[status] ?? "Gemini request failed";
+    return JSON.stringify({ error: { code: status, message: line } });
   }
   const method = path.split(":").at(-1) ?? "";
   if (Object.hasOwn(INFERENCE, method)) return JSON.stringify(keep(body, answer) ?? {});
@@ -173,7 +178,23 @@ export function admit(req: ProxyRequest, facts: Record<string, string>): ProxyAd
   // loadCodeAssist is where agy learns the project; every other call names it
   if (method !== "loadCodeAssist" || b.project !== undefined) b.project = facts.project;
   if (b.cloudaicompanionProject !== undefined) b.cloudaicompanionProject = facts.project;
-  return infers ? { body: JSON.stringify(b), model: b.model as string, stream: method === "streamGenerateContent" } : { body: JSON.stringify(b) };
+  if (!infers) return { body: JSON.stringify(b) };
+  const stream = method === "streamGenerateContent", request = (b.request ?? {}) as Record<string, unknown>;
+  // an answer has a longest length; a whole one (search, titles) says its cost only at its end, so a short one
+  const config = (request.generationConfig ?? {}) as Record<string, unknown>, most = stream ? 65_536 : 16_000;
+  b.request = { ...request, generationConfig: { ...config, maxOutputTokens: Math.min(Math.max(1, Number(config.maxOutputTokens) || most), most) } };
+  const text = JSON.stringify(b);
+  return { body: text, model: b.model as string, input: tokensOf(b.request as Record<string, unknown>, text.length), stream };
+}
+// About how many tokens a request holds: four characters to one, and a file at what Google counts for an
+// image or a page, not at its size in base64.
+function tokensOf(request: Record<string, unknown>, length: number): number {
+  let files = 0, data = 0;
+  for (const c of (request.contents ?? []) as { parts?: { inlineData?: { data?: string } }[] }[]) for (const p of c.parts ?? []) {
+    const n = p.inlineData?.data?.length ?? 0;
+    if (n) { files += 1_500 + n / 400; data += n; }
+  }
+  return Math.ceil((length - data) / 4 + files);
 }
 
-export default { upstream: UPSTREAM, paths: PATHS, headers: HEADERS, admit, clean: cleanAnswer, event: cleanEvent, usage: usageOf, points: pointsOf, fiveHour: true } satisfies ProxySide;
+export default { upstream: UPSTREAM, paths: PATHS, small: PATHS.filter((p) => !/[gG]enerateContent/.test(p)), headers: HEADERS, admit, clean: cleanAnswer, event: cleanEvent, usage: usageOf, points: pointsOf, fiveHour: true } satisfies ProxySide;

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import type { ProxySide } from "./plugins.ts";
 
 const MAX_BODY = 17 << 20, CONCURRENT = 8, SCAN_MS = 2_000;
+const BYTES_EACH = 34 << 20, BYTES_ALL = 170 << 20; // of requests on their way, per guest and together
 const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 type Token = { authorization: string; expiresAt: number };
 export type SendOptions = { providers: Map<string, ProxySide>; tokenDir: string; socketsDir: string }; // <socketsDir>/<guest>/send.sock
@@ -34,10 +35,11 @@ export function redactor(secret: string): TransformStream<Uint8Array, Uint8Array
     flush(ctl) { const rest = held + dec.decode(); if (rest) ctl.enqueue(enc.encode(rest)); },
   });
 }
-const refuse = (status: number, message: string) => Response.json({ error: { code: status, message } }, { status, headers: { connection: "close" } });
+// x-ct-own: the line is ours, not the provider's (whose headers are not passed on), so the guest may read it
+const refuse = (status: number, message: string) => Response.json({ error: { code: status, message } }, { status, headers: { connection: "close", "x-ct-own": "1" } });
 
 export function startSender(o: SendOptions): { stop: () => void } {
-  const servers = new Map<string, ReturnType<typeof Bun.serve>>(), running = new Map<string, number>();
+  const servers = new Map<string, ReturnType<typeof Bun.serve>>(), running = new Map<string, number>(), bytes = new Map<string, number>();
 
   async function handle(user: string, req: Request): Promise<Response> {
     const url = new URL(req.url);
@@ -48,11 +50,14 @@ export function startSender(o: SendOptions): { stop: () => void } {
     const size = req.headers.get("content-length") ?? "";
     if (!/^\d{1,12}$/.test(size) || Number(size) > MAX_BODY) return refuse(413, "Request too large");
     if ((running.get(user) ?? 0) >= CONCURRENT) return refuse(429, "Too many requests at once");
+    const held = bytes.get(user) ?? 0, all = [...bytes.values()].reduce((a, b) => a + b, 0);
+    if (held + Number(size) > BYTES_EACH || all + Number(size) > BYTES_ALL) return refuse(429, "Too many requests at once");
     const authorization = tokenOf(o.tokenDir, m[1]);
     if (!authorization) return refuse(503, "Shared sign-in missing");
     running.set(user, (running.get(user) ?? 0) + 1);
+    bytes.set(user, held + Number(size));
     let released = false;
-    const release = () => { if (!released) { released = true; running.set(user, running.get(user)! - 1); } };
+    const release = () => { if (!released) { released = true; running.set(user, running.get(user)! - 1); bytes.set(user, bytes.get(user)! - Number(size)); } };
     try {
       const headers = new Headers({ "content-type": "application/json", "accept-encoding": "identity", authorization });
       for (const name of ["user-agent", "accept", ...(side.headers ?? [])]) { const v = req.headers.get(name); if (v) headers.set(name, v); }
@@ -84,7 +89,7 @@ export function startSender(o: SendOptions): { stop: () => void } {
       try {
         if (existsSync(file)) unlinkSync(file);
         const server: ReturnType<typeof Bun.serve> = Bun.serve({ unix: file, idleTimeout: 0, maxRequestBodySize: MAX_BODY, fetch: (req: Request) => handle(user, req) } as never);
-        chmodSync(file, 0o600); // the filters run as this same user
+        chmodSync(file, 0o666); // the filter has another uid; the folder decides who reaches it
         servers.set(user, server);
         console.log(`[shared-send] listening for ${user}`);
       } catch (e) { console.error(`[shared-send] ${user}:`, (e as Error).message); }

@@ -8,12 +8,14 @@ export type Schema =
   | { kind: "map"; of: Schema } // free keys
   | { kind: "array"; of: Schema }
   | { kind: "anyObject" } // a tool's own arguments or result: any JSON inside one plain object
+  | { kind: "any" } // plain data of any shape
   | { kind: "lazy"; get: () => Schema }; // a schema that holds itself
 
 export const str: Schema = { kind: "string" };
 export const num: Schema = { kind: "number" };
 export const bool: Schema = { kind: "boolean" };
 export const anyObject: Schema = { kind: "anyObject" };
+export const any: Schema = { kind: "any" };
 export const obj = (keys: Record<string, Schema>): Schema => ({ kind: "object", keys });
 export const map = (of: Schema): Schema => ({ kind: "map", of });
 export const arr = (of: Schema): Schema => ({ kind: "array", of });
@@ -25,6 +27,19 @@ const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v =
 const listed = (keys: Record<string, Schema>, k: string): Schema | undefined => (Object.hasOwn(keys, k) ? keys[k] : undefined);
 const MAX_DEPTH = 40;
 
+// Whether JSON text holds more than `max` values: 16 MB of "{},{}," is a gigabyte once parsed, while a
+// real request of that size is a few long strings. Counted on the bytes, before anything is parsed.
+export function tooManyValues(json: Uint8Array, max: number): boolean {
+  let n = 0, inString = false;
+  for (let i = 0; i < json.length; i++) {
+    const c = json[i];
+    if (inString) { if (c === 92) i++; else if (c === 34) inString = false; }
+    else if (c === 34) inString = true;
+    else if ((c === 44 || c === 123 || c === 91) && ++n > max) return true; // , { [
+  }
+  return false;
+}
+
 // The first thing that is not allowed, as one short line, or null.
 export function check(value: unknown, schema: Schema, at = "body", depth = 0): string | null {
   if (depth > MAX_DEPTH) return "Request nested too deep";
@@ -35,6 +50,7 @@ export function check(value: unknown, schema: Schema, at = "body", depth = 0): s
     case "boolean": return typeof value === "boolean" ? null : wrong;
     case "one": return (typeof value === "string" || typeof value === "number") && schema.of.includes(value) ? null : schema.label;
     case "anyObject": return isObject(value) ? null : wrong;
+    case "any": return null;
     case "lazy": return check(value, schema.get(), at, depth);
     case "array": {
       if (!Array.isArray(value)) return wrong;
@@ -66,6 +82,7 @@ export function pick(value: unknown, schema: Schema, dropped?: Set<string>, dept
     case "string": case "number": case "boolean": return typeof value === schema.kind ? value : undefined;
     case "one": return schema.of.includes(value as string) ? value : undefined;
     case "anyObject": return isObject(value) ? value : undefined;
+    case "any": return value;
     case "lazy": return pick(value, schema.get(), dropped, depth);
     case "array": return Array.isArray(value) ? value.map((v) => pick(v, schema.of, dropped, depth + 1)).filter((v) => v !== undefined) : undefined;
     case "object":

@@ -63,7 +63,7 @@ function fakeUpstream() {
       if (u.pathname.endsWith(":streamGenerateContent")) {
         const enc = new TextEncoder();
         const first = `data: ${JSON.stringify({ ...answer, response: { ...answer.response, usageMetadata: undefined } })}\r\n\r\n`, cut = first.indexOf(TOKEN) + 9;
-        const last = state.inStreamError ? { error: { code: 429, message: `quota of owner@example.com ${LINK}`, details: [account] } } : answer;
+        const last = state.inStreamError ? { error: { code: 429, message: `quota of owner@example.com projects/123456789012 ${LINK} will reset after 3h2m.`, details: [account] } } : answer;
         return new Response(new ReadableStream({
           async start(c) {
             try {
@@ -101,8 +101,8 @@ async function startProxy(home: string, upstream: string, more: Limits = {}) {
   const { startSharedProxy } = await import("./shared-proxy"), { startSender } = await import("./shared-proxy-send");
   for (const u of ["alice", "bob"]) for (const sub of ["guests", "send", "usage"]) mkdirSync(join(dir, sub, u), { recursive: true });
   const providers = new Map<string, ProxySide>([["gemini", { ...side, upstream }]]);
-  const sender = startSender({ providers, tokenDir: join(dir, "token"), socketsDir: join(dir, "send") });
-  const filter = (user: string, limits: Limits = more) => startSharedProxy({ user, providers, socket: join(dir, "guests", user, "api.sock"), sendSocket: join(dir, "send", user, "send.sock"), controlDir: join(dir, "control"), factsDir: join(dir, "facts"), guestPoints: 5, fiveHourStop: 50, ...limits });
+  const sender = startSender({ providers, tokenDir: join(dir, "token", "d"), socketsDir: join(dir, "send") });
+  const filter = (user: string, limits: Limits = more) => startSharedProxy({ user, providers, socket: join(dir, "guests", user, "api.sock"), sendSocket: join(dir, "send", user, "send.sock"), controlDir: join(dir, "control"), factsDir: join(dir, "facts", "d"), guestPoints: 5, fiveHourStop: 50, ...limits });
   const filters = { alice: filter("alice"), bob: filter("bob") };
   return { dir, spec, filter, filters, stop: () => { sender.stop(); filters.alice.stop(); filters.bob.stop(); } };
 }
@@ -135,7 +135,7 @@ if (!process.env.CT_PROXY_CHILD) {
     const text = typeof body === "string" ? body : JSON.stringify(body);
     const res = await send(sock(user), path, { "content-type": "application/json", ...extra }, text, method);
     expect(res.text + JSON.stringify(res.headers)).not.toContain(TOKEN); // never, in any answer
-    expect(res.text).not.toMatch(/owner@example|owner%40|owner-project|billingAccounts|one\.google\.com|creditAmount/); // nor the account
+    expect(res.text).not.toMatch(/owner@example|owner%40|owner-project|billingAccounts|123456789012|one\.google\.com|creditAmount/); // nor the account
     return res;
   };
   const gen = (extra: Record<string, unknown> = {}, request: Record<string, unknown> = {}) => ({ model: "gemini-4-neon-high", project: "guest-chosen-project", request: { contents: [{ role: "user", parts: [{ text: "hi" }] }], tools: [{ googleSearch: {} }], ...request }, ...extra });
@@ -244,7 +244,7 @@ if (!process.env.CT_PROXY_CHILD) {
     expect(up.seen.at(-1)).toMatchObject({ auth: `Bearer ${TOKEN}`, body: { cloudaicompanionProject: PROJECT } });
     for (const method of ["fetchAdminControls", "fetchUserInfo", "listExperiments", "fetchAvailableModels", "retrieveUserQuotaSummary"]) expect((await call(`/gemini/v1internal:${method}`)).status).toBe(200);
     up.state.status = 429;
-    expect(JSON.parse((await call("/gemini/v1internal:loadCodeAssist")).text)).toEqual({ error: { code: 429, message: "Bearer [hidden] shared-project [account] [link]" } });
+    expect(JSON.parse((await call("/gemini/v1internal:loadCodeAssist")).text)).toEqual({ error: { code: 429, message: "Gemini is busy or its quota is used up" } });
     expect((await call(STREAM, gen())).status).toBe(429);
     up.state.status = 401;
     expect(await call(STREAM, gen())).toMatchObject({ status: 502, message: "Shared sign-in failed" });
@@ -260,7 +260,7 @@ if (!process.env.CT_PROXY_CHILD) {
     expect(events).toEqual([{ response: { candidates }, traceId: "t" }, { response: { candidates, usageMetadata }, traceId: "t" }]);
     expect(JSON.parse((await call("/gemini/v1internal:generateContent", gen())).text)).toEqual({ response: { candidates, usageMetadata }, traceId: "t" });
     up.state.inStreamError = true;
-    expect((await call(STREAM, gen())).text).toContain('data: {"error":{"code":429,"message":"quota of [account] [link]"}}');
+    expect((await call(STREAM, gen())).text).toContain('data: {"error":{"code":429,"message":"You have exhausted your capacity on this model. Your quota will reset after 3h2m."}}');
     up.state.inStreamError = false;
   });
 
@@ -358,17 +358,54 @@ if (!process.env.CT_PROXY_CHILD) {
     // killed in the middle of a call: the estimate stays booked
     const { Ledger, ledgerFile } = await import("./shared-proxy");
     const file = ledgerFile("carol", "gemini"), first = new Ledger(file);
-    first.begin(3);
-    expect(new Ledger(file).used()).toBe(3);
+    const usage = { input: 9, output: 1, cacheRead: 0 }, lost: unknown[] = [];
+    first.begin(3, "m", usage);
+    expect(new Ledger(file, (model, u) => lost.push([model, u])).used()).toBe(3);
+    expect(lost).toEqual([["m", usage]]); // and it gets its usage row
     expect(new Ledger(file).used(Date.now() + 86_400_001)).toBe(0); // a day later
     // calls that run at the same time count against each other
-    const two = new Ledger(ledgerFile("dave", "gemini")), id = two.begin(4);
-    expect(two.used()).toBe(4);
+    const two = new Ledger(ledgerFile("dave", "gemini")), id = two.begin(4, "m", usage);
+    expect([two.used(), two.settled()]).toEqual([4, 0]);
+    two.raise(id, 6, usage);
+    expect(two.used()).toBe(6);
     two.settle(id, 0);
     expect(two.used()).toBe(0);
     writeFileSync(ledgerFile("alice", "gemini"), JSON.stringify({ done: [], open: [] }));
     px.filters.alice.stop();
     px.filters.alice = px.filter("alice");
+  });
+
+  test("many calls at once stay near the limit, and a running answer is stopped", async () => {
+    up.state.tokens = { promptTokenCount: 10, candidatesTokenCount: 65_536 };
+    const before = up.seen.length;
+    const all = await Promise.all(Array.from({ length: 8 }, () => call(STREAM, gen())));
+    expect(all.filter((r) => r.message === "Too many requests at once").length).toBeGreaterThanOrEqual(3);
+    expect(up.seen.length - before).toBeLessThanOrEqual(5);
+    expect(up.seen.at(-1)!.body.request.generationConfig.maxOutputTokens).toBe(65_536);
+    up.state.tokens = usageMetadata;
+    writeFileSync((await import("./shared-proxy")).ledgerFile("alice", "gemini"), JSON.stringify({ done: [], open: [] }));
+    px.filters.alice.stop();
+    px.filters.alice = px.filter("alice");
+    await call(STREAM, gen({}, { generationConfig: { maxOutputTokens: 9e9 } }));
+    expect(up.seen.at(-1)!.body.request.generationConfig.maxOutputTokens).toBe(65_536);
+    await call("/gemini/v1internal:generateContent", gen());
+    expect(up.seen.at(-1)!.body.request.generationConfig.maxOutputTokens).toBe(16_000);
+    // a file is not counted at its size
+    const { admit } = await import("./plugins/gemini/shared-proxy");
+    const of = (part: unknown) => (admit({ method: "POST", path: "/v1internal:generateContent", query: "", body: new TextEncoder().encode(JSON.stringify(gen({}, { contents: [{ role: "user", parts: [part] }] }))) }, { project: "p" }) as { input: number }).input;
+    expect(of({ inlineData: { mimeType: "image/png", data: "A".repeat(1_400_000) } })).toBeLessThan(6000);
+    expect(of({ text: "A".repeat(1_400_000) })).toBeGreaterThan(350_000);
+  });
+
+  test("a request that is small but huge once parsed is refused before it is parsed", async () => {
+    const { tooManyValues } = await import("./shared-proxy-schema");
+    const big = new TextEncoder().encode(`[${"{},".repeat(400_000)}{}]`);
+    expect(tooManyValues(big, 300_000)).toBe(true);
+    expect(tooManyValues(new TextEncoder().encode(JSON.stringify({ t: '{[,\\"'.repeat(400_000) })), 300_000)).toBe(false);
+    const roomy = px.filter("bob", { maxBodyBytes: 16 << 20, maxBytesAtOnce: 32 << 20 });
+    for (const path of ["loadCodeAssist", "streamGenerateContent?alt=sse"]) expect((await call(`/gemini/v1internal:${path}`, new TextDecoder().decode(big), "bob")).message).toMatch(/^Request too (large|complex)$/);
+    roomy.stop();
+    px.filters.bob = px.filter("bob");
   });
 
   test("a shut-out guest is refused at the next call, the other guest is not", async () => {
@@ -521,22 +558,24 @@ if (!process.env.CT_PROXY_CHILD) {
     const { filterArgs, senderArgs, prepareDir } = await import("./shared-proxy-host");
     const dir = join(HOME, "proxy");
     prepareDir(dir);
-    expect(["send", "token", "facts"].map((d) => statSync(join(dir, d)).mode & 0o777)).toEqual([0o700, 0o700, 0o700]);
-    const spec = { name: "n", image: "n:1", uid: 1000, gid: 1000, dir, rationDir: "/r", guestPoints: 5, fiveHourStop: 50 };
+    expect(["send", "token", "facts", "usage"].map((d) => statSync(join(dir, d)).mode & 0o777)).toEqual([0o700, 0o700, 0o700, 0o700]);
+    const spec = { name: "n", image: "n:1", dir, rationDir: "/r", guestPoints: 5, fiveHourStop: 50 };
     const filter = filterArgs(spec, "alice"), sender = senderArgs(spec), mounts = (a: string[]) => a.filter((x) => x.startsWith("type=bind"));
     for (const args of [filter, sender]) {
       const line = args.join(" ");
-      for (const want of ["--read-only", "--user 1000:1000", "--cap-drop ALL", "--security-opt no-new-privileges", "--restart unless-stopped"]) expect(line).toContain(want);
+      for (const want of ["--read-only", "--cap-drop ALL", "--security-opt no-new-privileges", "--restart unless-stopped"]) expect(line).toContain(want);
       expect(line).not.toMatch(/docker\.sock|\.gemini|--privileged|--cap-add|--network host| -p |--publish|UPSTREAM/);
     }
+    expect(filter.join(" ")).toContain("--user 64101:64101");
+    expect(sender.join(" ")).toContain("--user 64100:64100"); // users with nothing on the box
     expect(filter.join(" ")).toContain("--network none");
     expect(mounts(filter)).toEqual([
       `type=bind,source=${dir}/guests/alice,target=/data/guest`, `type=bind,source=${dir}/send/alice,target=/data/send,readonly`,
-      `type=bind,source=${dir}/control,target=/data/control,readonly`, `type=bind,source=${dir}/facts,target=/data/facts,readonly`, "type=bind,source=/r,target=/ration,readonly",
+      `type=bind,source=${dir}/control,target=/data/control,readonly`, `type=bind,source=${dir}/facts/d,target=/data/facts,readonly`, "type=bind,source=/r,target=/ration,readonly",
       `type=bind,source=${dir}/usage/alice,target=/data/usage/alice`,
     ]);
     expect(sender.join(" ")).toContain("--network n-net");
-    expect(mounts(sender)).toEqual([`type=bind,source=${dir}/token,target=/data/token,readonly`, `type=bind,source=${dir}/send,target=/data/send`]);
+    expect(mounts(sender)).toEqual([`type=bind,source=${dir}/token/d,target=/data/token,readonly`, `type=bind,source=${dir}/send,target=/data/send`]);
   });
 
   test("containers: one per guest, replaced on a change, removed when shut out or turned off", async () => {
@@ -618,11 +657,11 @@ if (!process.env.CT_PROXY_CHILD) {
     await publishTokens([{ id: "gemini", proxy: spec }], dir);
     await publishTokens([{ id: "gemini", proxy: spec }], dir);
     expect(renewed).toBe(1);
-    const file = join(dir, "token", "gemini.json"), text = readFileSync(file, "utf8");
-    expect(statSync(file).mode & 0o777).toBe(0o600);
+    const file = join(dir, "token", "d", "gemini.json"), text = readFileSync(file, "utf8");
+    expect(statSync(join(dir, "token")).mode & 0o777).toBe(0o700); // closed to everyone else on the box
     expect(text).not.toContain("fake-refresh");
     expect(Object.keys(JSON.parse(text))).toEqual(["authorization", "expiresAt"]);
-    expect(JSON.parse(readFileSync(join(dir, "facts", "gemini.json"), "utf8"))).toEqual({ project: PROJECT });
+    expect(JSON.parse(readFileSync(join(dir, "facts", "d", "gemini.json"), "utf8"))).toEqual({ project: PROJECT });
     signIn(HOME, -1000);
     await expect(hostSide(auth, { upstream: up.url, home: () => HOME, renew: async () => {} }).credential()).rejects.toThrow("expired");
     up.stop();
