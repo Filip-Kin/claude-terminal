@@ -4,6 +4,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "fs";
 import { join } from "path";
 import { arr, obj, str, type Json } from "./acp";
+import { whole } from "./long-message";
 
 type Row = Record<string, unknown>;
 export type MapTool = (name: string, args: Json) => { name: string; input: Json };
@@ -62,7 +63,7 @@ export function agentRows(steps: Json[], prompt: string, mapTool: MapTool, model
 export function agentReport(steps: Json[]): string {
   for (const s of [...steps].reverse()) {
     const sent = plannerCalls(s).find((c) => c.name === "send_message");
-    if (sent) return str(obj(sent.args).Message);
+    if (sent) return whole(str(obj(sent.args).Message));
   }
   return str(steps.at(-1)?.content);
 }

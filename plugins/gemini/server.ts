@@ -99,6 +99,7 @@ export default async function (ctx: PluginCtx) {
     setupModel: { id: "gemini-4-neon", effort: "low" }, // sorting, not deep reasoning
     setupLines: [
       "You have none of Claude Code's tools (Task, TodoWrite, AskUserQuestion, Monitor, background Bash). Claude's skills are loaded. A rule that depends on one applies reworded, or does not apply.",
+      "The command hooks of Claude's settings run on your prompts, tools, subagents and turn ends as they do for Claude: a hook that refuses tells you why. Verdict for each such hook: it runs for you, no rule needed. Write a rule only for one that depends on a tool you lack.",
     ],
     startupCommands,
     rewind: true,

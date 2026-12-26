@@ -7,6 +7,7 @@ import type { ProviderQuery, ProviderQueryArgs, GateAgent, GateCall } from "../.
 import { AcpClient, RpcError, arr, obj, str, type Json } from "./acp";
 import { chatDir, dropChatDir, signedIn, skillsDir, type AuthDeps, type Env, type HttpServer } from "./auth";
 import { openBridge } from "./hook-bridge";
+import { FIELD, longWords, shorten } from "./long-message";
 import { copyUpTo, lastPoint, pointRow, stepOf } from "./history";
 import { subagentUsage, toolRecord } from "./record";
 import { Subagents, logOf, readSteps } from "./subagents";
@@ -273,7 +274,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
   const asked = new Set<string>(); // tool ids that went through the permission gate
   const gated = new Map<string, Promise<Answer>>(); // the gate's answers, by tool id: agy's hook asks first, then ACP
   const notes = new Map<string, string[]>(); // hook text a conversation's model gets before its next call
-  const allowed = new Set<string>();
+  const allowed = new Map<string, Json | undefined>(); // the tools that may run, with the input a hook changed
   let compacting: null | { from: number; words: boolean; started: number } = null; // a /compact turn; from: the context before it
   let checkpoint = -1;             // agy's last compaction step that was told
   let commands: string[] | null = null; // the slash commands this session offers
@@ -419,8 +420,9 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
   // An allowed tool is done, as the hook or as ACP tells it first.
   let finishing: Promise<void> = Promise.resolve();
   const finish = (id: string, call: GateCall, result: string, failed: boolean): Promise<void> => {
+    const input = allowed.get(id) ?? call.input;
     if (allowed.delete(id)) finishing = finishing.then(async () => {
-      const r = await o.done({ ...call, agent: agentOf(id) }, result, failed || (call.name === "Bash" && /^Command exited with code [1-9]/.test(result)));
+      const r = await o.done({ ...call, input, agent: agentOf(id) }, result, failed || (call.name === "Bash" && /^Command exited with code [1-9]/.test(result)));
       note(Subagents.owns(id) ? id.split(":")[0] : gid, r?.context);
     }).catch((e) => deps.log("done:", e));
     return finishing;
@@ -438,8 +440,10 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     note(Subagents.owns(id) ? id.split(":")[0] : gid, r.context);
     if (!r.allow) { if (r.reason) deps.log(`${mapped.name} refused: ${r.reason}`); return { allow: false, reason: r.reason }; }
     if (closed || cancelled) return { allow: false };
-    allowed.add(id);
+    allowed.set(id, r.input);
     const overwrite = r.input ? agyInput(str(u.name), args, mapped.input, r.input) : {};
+    const field = FIELD[str(u.name)], short = field ? shorten(str(overwrite[field] ?? args[field]), join(own, "brain", gid, "messages")) : null;
+    if (short) overwrite[field] = short;
     return { allow: true, ...(Object.keys(overwrite).length ? { overwrite } : {}) };
   };
   const gate = (u: Json): Promise<Answer> => {
@@ -488,7 +492,9 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
         await chain;
         if (!sub) flush(); // the last words are in the transcript when the hooks read it
         const steps = readSteps(logOf(geminiDir, conversation));
-        const why = await o.stop({ text: str(steps.filter((s) => s.type === "PLANNER_RESPONSE").at(-1)?.content), again: e.continuationActive === true, agent: sub ? agents.known(conversation) : undefined });
+        const text = str(steps.filter((s) => s.type === "PLANNER_RESPONSE").at(-1)?.content);
+        const why = await o.stop({ text, again: e.continuationActive === true, agent: sub ? agents.known(conversation) : undefined });
+        if (sub && !why) note(gid, longWords(text, join(geminiDir, "antigravity-cli", "brain", gid, "messages")));
         if (!why || cancelled || closed) return {};
         if (!sub) line({ type: "user", isMeta: true, message: { role: "user", content: why } });
         return { decision: "continue", reason: why };
@@ -590,7 +596,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     for (const s of readSteps(logOf(geminiDir, gid))) step = Math.max(step, Number(s.step_index) || 0);
     if (step >= 0) line(pointRow({ session: gid, step }));
   };
-  const turn = async (content: unknown, origin: unknown, uuid: string | undefined, context = "") => {
+  const turn = async (content: unknown, origin: unknown, uuid: string | undefined, added = "") => {
     const started = Date.now();
     cancelled = false;
     busy = true;
@@ -647,7 +653,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
         const extra: Json[] = recap ? [{ type: "text", text: `<earlier-conversation>\n${recap}\n</earlier-conversation>\n` }] : [];
         prompting = true;
         sent = true;
-        res = await (client as AcpClient).request("session/prompt", { sessionId: gid, prompt: [...extra, ...(context && !command ? [{ type: "text", text: `${context}\n\n` }] : []), ...promptBlocks(command ?? content)] });
+        res = await (client as AcpClient).request("session/prompt", { sessionId: gid, prompt: [...extra, ...(added && !command ? [{ type: "text", text: `${added}\n\n` }] : []), ...promptBlocks(command ?? content)] });
         recap = "";
       }
       await chain;

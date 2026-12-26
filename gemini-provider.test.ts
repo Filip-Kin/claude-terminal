@@ -53,7 +53,7 @@ function chat(opts: Partial<ProviderQueryArgs["options"]> = {}) {
   const sessionId = opts.resume ?? opts.sessionId ?? crypto.randomUUID();
   const q = p.spec.query({
     prompt: prompt(),
-    options: { cwd: "/tmp", sessionId, systemPrompt: "APP-INSTRUCTIONS", mcpServers: {}, env: { ...process.env }, transcriptDir: p.transcriptDir, approve: async () => ({ allow: true }), done: async () => {}, skills: [], startup: async () => "", ...opts },
+    options: { cwd: "/tmp", sessionId, systemPrompt: "APP-INSTRUCTIONS", mcpServers: {}, env: { ...process.env }, transcriptDir: p.transcriptDir, approve: async () => ({ allow: true }), done: async () => {}, skills: [], startup: async () => "", stop: async () => null, agentStart: async () => null, ...opts },
   });
   const it = q[Symbol.asyncIterator]();
   const seen: M[] = [];

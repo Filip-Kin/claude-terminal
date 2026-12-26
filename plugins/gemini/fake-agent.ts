@@ -63,11 +63,26 @@ async function mcp(server: string, method: string, params: Json): Promise<Json> 
   return data ? (JSON.parse(data.slice(6)) as { result: Json }).result : { status: res.status };
 }
 
+// The app's hooks in the gemini dir ("app-permissions"), run as agy runs them. A subagent's call has the
+// ACP id "<conversation>:<call>" and runs its hooks under that conversation.
+let refusal = "";
+async function hook(event: string, sessionId: string, fields: Json, conversationId = sessionId): Promise<Json> {
+  const dir = join(geminiDir, "config");
+  if (!existsSync(join(dir, "hooks.json"))) return {};
+  const h = (JSON.parse(readFileSync(join(dir, "hooks.json"), "utf8")) as Record<string, Record<string, { command: string; hooks?: { command: string }[] }[]>>)["app-permissions"]?.[event]?.[0];
+  if (!h) return {};
+  const p = Bun.spawn(["sh", "-c", h.hooks?.[0].command ?? h.command], { cwd: dir, stdin: new Blob([JSON.stringify({ conversationId, rootConversationId: sessionId, hookEventName: event, terminationReason: "NO_TOOL_CALL", ...fields })]), stdout: "pipe" });
+  return JSON.parse(await new Response(p.stdout).text()) as Json;
+}
 // The permission hook of the gemini dir: with it every tool asks over ACP before it runs.
 let askId = 1000;
 const answers = new Map<number, (allow: boolean) => void>();
-function permit(sessionId: string, toolCallId: string, name: string, args: Json, kind: string): Promise<boolean> {
-  if (!existsSync(join(geminiDir, "config", "hooks.json"))) return Promise.resolve(true);
+async function permit(sessionId: string, toolCallId: string, name: string, args: Json, kind: string): Promise<boolean> {
+  if (!existsSync(join(geminiDir, "config", "hooks.json"))) return true;
+  refusal = `permission check failed: user denied permission for ${name}`;
+  const r = await hook("PreToolUse", sessionId, { toolCall: { id: toolCallId.split(":").at(-1), name, args } }, toolCallId.includes(":") ? toolCallId.split(":")[0] : sessionId);
+  if (r.decision === "deny") { refusal = `tool call denied by pre-tool hook: ${r.reason}`; return false; }
+  Object.assign(args, r.overwrite ?? {});
   const id = askId++;
   send({ id, method: "session/request_permission", params: { sessionId, toolCall: { toolCallId, name, rawInput: args, kind, status: "pending" }, options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] } });
   return new Promise((resolve) => answers.set(id, resolve));
@@ -108,7 +123,16 @@ async function prompt(id: unknown, sid: string, text: string) {
   if (text.includes("recall")) { chunk(sid, `recall: ${told(sid).join(" | ")}`); return send({ id, result: { stopReason: "end_turn", usage: { inputTokens: 6, outputTokens: 7 } } }); }
   const turnId = crypto.randomUUID().slice(0, 8); // agy's tool call ids never repeat
   const usage = { inputTokens: 6, outputTokens: 7, cachedReadTokens: 4, cachedWriteTokens: 0, thoughtTokens: 2, totalTokens: 17 };
-  const end = (stopReason = "end_turn") => send({ id, result: { stopReason, usage } });
+  const end = async (stopReason = "end_turn") => {
+    // before each model call the text hooks added; at the end the Stop hook, which can keep the turn going
+    for (let n = 0; stopReason === "end_turn" && n < 20; n++) {
+      for (const s of ((await hook("PreInvocation", sid, {})).injectSteps ?? []) as { systemMessage: { systemMessage: string } }[]) chunk(sid, `\n[added: ${s.systemMessage.systemMessage}]`);
+      const r = await hook("Stop", sid, { continuationActive: n > 0 });
+      if (r.decision !== "continue") break;
+      chunk(sid, `\n[told: ${r.reason}]`);
+    }
+    send({ id, result: { stopReason, usage } });
+  };
   const fail = (why: string) => { chunk(sid, `\n⚠ agent executor error: generating and executing: ${why}, Details: []\n`); send({ id, result: { stopReason: "end_turn" } }); };
   const tool = (_id: string, name: string, args: Json, status: string, output?: string) =>
     update(sid, { sessionUpdate: status === "in_progress" ? "tool_call" : "tool_call_update", toolCallId: `${_id}_${turnId}`, name, kind: KINDS[name] ?? "other", rawInput: args, status, ...(output === undefined ? {} : { rawOutput: output }) });
@@ -117,7 +141,7 @@ async function prompt(id: unknown, sid: string, text: string) {
     tool(_id, name, args, "in_progress");
     const ok = await permit(sid, `${_id}_${turnId}`, name, args, KINDS[name] ?? "other");
     note({ permission: name, allowed: ok });
-    if (!ok) tool(_id, name, args, "failed", `permission check failed: user denied permission for ${name}`);
+    if (!ok) tool(_id, name, args, "failed", refusal);
     return ok;
   };
   // the setup message is long prose that holds many of the words below
