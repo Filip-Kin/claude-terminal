@@ -56,9 +56,13 @@ const models = { availableModels: [{ modelId: "gemini-fake-pro", name: "Gemini F
 let cancel: (() => void) | undefined;
 const servers = new Map<string, { url: string; headers: Record<string, string> }>();
 
+const mcpSession = new Map<string, string>();
 async function mcp(server: string, method: string, params: Json): Promise<Json> {
   const s = servers.get(server)!;
-  const res = await fetch(s.url, { method: "POST", headers: { ...s.headers, "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+  const had = method === "initialize" ? undefined : mcpSession.get(server);
+  const res = await fetch(s.url, { method: "POST", headers: { ...s.headers, ...(had ? { "mcp-session-id": had } : {}), "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+  const session = res.headers.get("mcp-session-id");
+  if (session) mcpSession.set(server, session);
   const data = (await res.text()).split("\n").find((l) => l.startsWith("data: "));
   return data ? (JSON.parse(data.slice(6)) as { result: Json }).result : { status: res.status };
 }
@@ -146,8 +150,8 @@ async function prompt(id: unknown, sid: string, text: string) {
   };
   // the setup message is long prose that holds many of the words below
   if (text.startsWith("You are setting up")) { chunk(sid, "set up"); return end(); }
-  // `<<call TOOL {json}>>`: a tool of the app's `chats` server. `<<slow MS>>`: a turn that takes that long.
-  const call = /<<call (\w+) (\{.*?\})>>/.exec(text), slow = /<<slow (\d+)>>/.exec(text);
+  // `<<call TOOL {json}>>`: a tool of the app's `chats` server; `<<browser TOOL {json}>>`: one of the browser, with its card. `<<slow MS>>`: a turn that takes that long.
+  const call = /<<call (\w+) (\{.*?\})>>/.exec(text), slow = /<<slow (\d+)>>/.exec(text), browser = /<<browser (\w+) (\{.*?\})>>/.exec(text);
   const daemon = /<<daemon (\d+)>>/.exec(text); // a command that outlives the turn; agy then calls the model by itself
   if (daemon) {
     await start("call_1", "run_command", { CommandLine: "serve", toolSummary: "x", WaitMsBeforeAsync: 500 });
@@ -183,6 +187,16 @@ async function prompt(id: unknown, sid: string, text: string) {
     note({ chatTools: ((await mcp("chats", "tools/list", {})).tools as Json[]).map((t) => t.name) });
     const r = await mcp("chats", "tools/call", { name: call[1], arguments: JSON.parse(call[2]) });
     chunk(sid, `tool said: ${(r.content as { text: string }[])[0].text}`);
+    end();
+  } else if (browser) {
+    if (!mcpSession.has("browser")) await mcp("browser", "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake", version: "1" } });
+    const args = JSON.parse(browser[2]) as Json;
+    const call = { ServerName: "browser", ToolName: browser[1], Arguments: args };
+    await start("call_1", "call_mcp_tool", call);
+    const r = await mcp("browser", "tools/call", { name: browser[1], arguments: args });
+    const said = ((r.content as { text?: string }[] | undefined) ?? []).map((x) => x.text ?? "").join("\n");
+    tool("call_1", "call_mcp_tool", call, "completed", said);
+    chunk(sid, `browser said: ${said}`);
     end();
   } else if (slow) {
     // steps of half a second, each a model call: its usage first, then what the hooks added
@@ -294,7 +308,8 @@ function handle(m: Json) {
   note({ method: m.method, params });
   // like agy, the servers of the gemini dir's mcp_config.json are loaded with a session
   const open = () => {
-    servers.clear();
+    servers.clear(); mcpSession.clear();
+    for (const s of (params.mcpServers ?? []) as { type?: string; name: string; url: string; headers?: { name: string; value: string }[] }[]) if (s.type === "http") servers.set(s.name, { url: s.url, headers: Object.fromEntries((s.headers ?? []).map((h) => [h.name, h.value])) });
     const cfg = join(geminiDir, "config", "mcp_config.json");
     if (!existsSync(cfg)) return;
     const config = (JSON.parse(readFileSync(cfg, "utf8")) as { mcpServers: Record<string, { serverUrl: string; headers: Record<string, string> }> }).mcpServers;

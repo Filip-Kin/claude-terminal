@@ -6,6 +6,7 @@
 // Config-driven via config.json. Reads usage.db (written by collector.ts); never scrapes
 // transcripts itself. HOME-relative for the per-instance terminal bits (tab-registry, settings,
 // tmux), so the same binary runs for the host owner and inside each guest container.
+import { browserSocket, browserUpgrade, setupBrowser } from "./browser.ts";
 import { isWorkUser } from "./transcripts.ts";
 import { setHostUser } from "./plan.ts";
 import { mkdir, rename, chmod } from "node:fs/promises";
@@ -515,6 +516,9 @@ if (cfg.statusPush !== false) {
 }
 // #endregion
 
+// The browser that all chats and the person share (browser.ts). Before the first request: a chat gets its tools when it starts.
+try { await setupBrowser({ config: cfg.browser, stateDir: STATE_DIR, port: PORT, downloads: join(SPAWN_CWD, "Downloads") }); } catch (e) { console.error("[browser] not set up:", e); }
+
 const server = Bun.serve({
   hostname: HOST,
   port: PORT,
@@ -527,13 +531,17 @@ const server = Bun.serve({
   // Raised for the upload route only (1 GB + 1 MiB so a file of exactly the limit passes). That route
   // streams to disk; bodyGuard keeps every other route at Bun's old 128 MiB default.
   maxRequestBodySize: MAX_UPLOAD_BYTES + 1024 * 1024,
-  async fetch(req) {
+  websocket: browserSocket,
+  async fetch(req, server): Promise<Response | undefined> {
     const url = new URL(req.url);
     const path = url.pathname;
     const tooBig = bodyGuard(path, req.headers);
     if (tooBig) return Response.json({ error: tooBig.error }, { status: tooBig.status });
     // Battery diagnostics: the service worker tags its background delta pulls with src=sw.
     if (url.searchParams.get("src") === "sw") countEvent("sw:delta");
+
+    const socket = browserUpgrade(req, server);
+    if (socket !== null) return socket;
 
     // Chat-app front-end (/app*). Returns null for non-app paths so the rest still matches.
     const appRes = await appRoutes(req, path, appCtx);

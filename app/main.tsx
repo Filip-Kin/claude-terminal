@@ -22,6 +22,7 @@ import { ConnectionsModal, useMcpNeedsAuth } from "./connections";
 import { WrappedAnnounce } from "./wrapped-announce";
 import { UpdateDialog } from "./update-dialog";
 import { usePopout, usePopoutContent, popoutKind } from "./popout";
+import { BrowserCard, BrowserPanel, GlobeIcon, isBrowserTool, useBrowserReady, type BrowserView } from "./browser-panel";
 import { unseenUpdate } from "./updates";
 import updates from "../public/updates.json";
 import { UploadStore, xhrTransport, failLine, blocksReload, type Upload, type HeldSend } from "./uploads";
@@ -2356,11 +2357,16 @@ function App() {
   const netMiss = useRef(0);
   const seenConvIds = useRef<Set<string>>(new Set()); // conv ids the status poll has already reacted to, so an unknown one triggers ONE list refresh (new chat from another device) // consecutive failed status polls; the banner needs 2, so a lone blip does not flash "unstable"
   const [queued, setQueued] = useState(0);
-  const [artifact, setArtifact] = useState<Artifact | null>(null); // the artifact open in the split-screen / sheet viewer
+  // The side panel: an artifact or the browser, one at a time.
+  const [side, setSide] = useState<{ artifact: Artifact } | { browser: BrowserView } | null>(null);
+  const artifact = side && "artifact" in side ? side.artifact : null, browserView = side && "browser" in side ? side.browser : null;
+  const setArtifact = useCallback((a: Artifact | null) => setSide(a && { artifact: a }), []);
+  const browserReady = useBrowserReady();
   const [artifactW, setArtifactW] = useState<number>(() => { const v = Number(localStorage.getItem("ct-artifact-w")); return v >= 360 && v <= 1400 ? v : 560; }); // desktop split panel width (px), draggable + persisted
-  const artifactRef = useRef(artifact); artifactRef.current = artifact;
+  const sideRef = useRef(side); sideRef.current = side;
   // Sent back: it takes the panel. Its window was closed: only a free panel.
-  const popOutArtifact = usePopout<Artifact>("artifact", (a, asked) => { if (asked || !artifactRef.current) setArtifact(a); });
+  const popOutArtifact = usePopout<Artifact>("artifact", (a, asked) => { if (asked || !sideRef.current) setArtifact(a); });
+  const popOutBrowser = usePopout<BrowserView>("browser", (b, asked) => { if (asked || !sideRef.current) setSide({ browser: b }); });
   const artifactDrag = useRef<{ startX: number; startW: number } | null>(null);
   const onArtifactResizeDown = (e: React.PointerEvent) => { e.preventDefault(); try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* */ } artifactDrag.current = { startX: e.clientX, startW: artifactW }; };
   const onArtifactResizeMove = (e: React.PointerEvent) => { if (!artifactDrag.current) return; const dx = artifactDrag.current.startX - e.clientX; setArtifactW(Math.max(360, Math.min(window.innerWidth - 320, artifactDrag.current.startW + dx))); }; // drag left = wider right panel
@@ -4020,6 +4026,12 @@ function App() {
     // Only the tail is mounted. Blocks still read their neighbours out of the FULL array, so
     // the role label and turn-final footer stay correct at the window edge.
     const start = Math.max(0, view.length - visible);
+    const browserCard = (run: Item[], key: number) => {
+      const used = run.flatMap((x) => (x.kind === "tool" && isBrowserTool(x.name) ? [x] : []));
+      if (!used.length || !browserReady) return;
+      const url = used.map((x) => (x.input as { url?: unknown } | null)?.url).filter((u) => typeof u === "string").at(-1) as string | undefined;
+      nodes.push(<BrowserCard key={"br" + key} page={(url ?? "").replace(/^https?:\/\/(www\.)?/, "").slice(0, 80)} onOpen={() => setSide({ browser: { chat: activeId } })} />);
+    };
     for (let i = start; i < view.length; i++) {
       const cur = view[i];
       if (cur.kind === "tool" && isTodoTool((cur as Extract<Item, { kind: "tool" }>).name)) continue; // pinned checklist replaces the inline card
@@ -4036,6 +4048,7 @@ function App() {
         if (run.length >= 2) {
           const render = (k: number) => <MessageBlock items={view} i={k} busy={busy} role={roleLabel} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={setArtifact} />;
           nodes.push(<ToolGroup key={"tg" + i} entries={run} live={live} render={render} />);
+          browserCard(run.map((x) => x.it), i);
           i = j - 1; continue;
         }
       }
@@ -4043,9 +4056,10 @@ function App() {
       if (tr) { nodes.push(<ThinkingCard key={"th" + i} it={tr.merged} isLast={false} busy={busy} />); i = tr.end - 1; continue; }
       if (cur.kind === "user" && cur.copied && !view.slice(0, i).some((x) => x.kind === "user" && x.copied)) nodes.push(<div key="copied" className="copied-label">Copied</div>);
       nodes.push(<MessageBlock key={i} items={view} i={i} busy={busy} role={roleLabel} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={setArtifact} sendStatus={i === lastUserIdx ? sendState : null} reading={reading?.i === i ? reading.phase : undefined} note={cur.kind !== "user" ? undefined : cur.held ? heldNote : cur.ranOn ? ranNoteAt[i] : undefined} onSendNow={sendHeldNow} />);
+      browserCard([cur], i);
     }
     return nodes;
-  }, [items, visible, busy, activeId, sendState, reading, answerAsk, onMsgMenu, setArtifact, heldNote, ranNotes, sendHeldNow]);
+  }, [items, visible, busy, activeId, sendState, reading, answerAsk, onMsgMenu, setArtifact, heldNote, ranNotes, sendHeldNow, browserReady]);
 
   const ui = (
     <div className={"app" + (drawer ? " drawer-open" : "")} onTouchStart={onAppTouchStart} onTouchMove={onAppTouchMove} onTouchEnd={onAppTouchEnd}>
@@ -4282,6 +4296,7 @@ function App() {
               )}
             </div>
           )}
+          {browserReady && <button className="icon-btn browser-btn" aria-label="Browser" title="Browser" aria-pressed={!!browserView} onClick={() => setSide(browserView ? null : { browser: { chat: activeId } })}><GlobeIcon size={20} /></button>}
         </div>
         {loadingConv && <div className="load-bar" aria-label="Loading conversation" />}
 
@@ -4473,14 +4488,19 @@ function App() {
           </div>
         </div>
       </main>
-      {artifact && (
-        window.matchMedia("(max-width: 820px)").matches
-          ? <ArtifactViewer artifact={artifact} mode="sheet" onClose={() => setArtifact(null)} onOpen={setArtifact} />
-          : <div className="artifact-panel" style={{ flex: `0 0 ${artifactW}px` }}>
-              <div className="artifact-resizer" onPointerDown={onArtifactResizeDown} onPointerMove={onArtifactResizeMove} onPointerUp={onArtifactResizeUp} onPointerCancel={onArtifactResizeUp} title="Drag to resize" aria-label="Resize artifact panel" />
-              <ArtifactViewer artifact={artifact} mode="panel" onClose={() => setArtifact(null)} onOpen={setArtifact} onPopOut={() => { if (popOutArtifact(artifact, artifactW)) setArtifact(null); }} />
-            </div>
-      )}
+      {side && (() => {
+        const phone = window.matchMedia("(max-width: 820px)").matches, close = () => setSide(null), popped = (ok: boolean) => { if (ok) close(); };
+        const content = (mode: "sheet" | "panel") => artifact
+          ? <ArtifactViewer artifact={artifact} mode={mode} onClose={close} onOpen={setArtifact} onPopOut={phone ? undefined : () => popped(popOutArtifact(artifact, artifactW))} />
+          : browserView && <BrowserPanel view={{ chat: activeId }} mode={mode} onClose={close} onPopOut={phone ? undefined : () => popped(popOutBrowser({ chat: activeId }, artifactW))} />;
+        if (phone) return content("sheet");
+        return (
+          <div className="artifact-panel" style={{ flex: `0 0 ${artifactW}px` }}>
+            <div className="artifact-resizer" onPointerDown={onArtifactResizeDown} onPointerMove={onArtifactResizeMove} onPointerUp={onArtifactResizeUp} onPointerCancel={onArtifactResizeUp} title="Drag to resize" aria-label="Resize panel" />
+            {content("panel")}
+          </div>
+        );
+      })()}
       {msgMenu && (
         <>
           <div className="ctx-scrim" onClick={() => setMsgMenu(null)} onContextMenu={(e) => { e.preventDefault(); setMsgMenu(null); }} />
@@ -4527,10 +4547,18 @@ function App() {
 
 // A panel popped out to its own window (popout.tsx).
 function PopoutWindow({ kind }: { kind: string }) {
-  const { data, set, back } = usePopoutContent<Artifact>(kind);
+  return kind === "browser" ? <BrowserWindow /> : <ArtifactWindow />;
+}
+function ArtifactWindow() {
+  const { data, set, back } = usePopoutContent<Artifact>("artifact");
   useEffect(() => { document.title = data?.title || "Claude"; }, [data?.title]);
-  if (kind !== "artifact" || !data) return <div className="popout-empty">Panel content gone</div>;
+  if (!data) return <div className="popout-empty">Panel content gone</div>;
   return <><ArtifactViewer artifact={data} mode="window" onOpen={set} onBack={back} /><LightboxHost /></>;
+}
+function BrowserWindow() {
+  const { data, back } = usePopoutContent<BrowserView>("browser");
+  useEffect(() => { document.title = "Browser"; }, []);
+  return <BrowserPanel view={data ?? { chat: null }} mode="window" onBack={back} />;
 }
 
 initPlugins();

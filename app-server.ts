@@ -5,6 +5,7 @@
 // to this sidecar, and /_ct/app* strips to the same). Returns a Response for an app route,
 // or null to let server.ts keep matching its own routes.
 
+import { browserRoute } from "./browser.ts";
 import { dirname, join, resolve } from "path";
 import { homedir } from "os";
 import { readdirSync, statSync, unlinkSync, rmSync, readFileSync, writeFileSync, mkdirSync, truncateSync } from "fs";
@@ -1272,6 +1273,11 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     if (b.fav) f.add(id); else f.delete(id);
     await saveFavs(ctx.favoritesFile);
     return jsonRes({ favorites: [...f] }, ctx, req);
+  }
+
+  if (path === "/app/api/browser" && (req.method === "GET" || req.method === "POST")) {
+    const a = await browserRoute(req);
+    return jsonRes(a.body, ctx, req, a.status);
   }
 
   // The update dialog (app/updates.ts): the last version this person saw, on the server so that every device knows.
