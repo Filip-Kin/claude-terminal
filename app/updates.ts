@@ -1,5 +1,5 @@
 // The update dialog: one dialog for every announcement, compared by version. To announce something: add an entry
-// with the next version number (2.1, 2.2, 3.0) to public/updates.json, look at it with /app?update=<version> while it is a
+// with the next version number (2.0.1, 2.1.0) to public/updates.json, look at it with /app?update=<version> while it is a
 // `draft`, then take `draft` out and build. The server keeps the last version each person has seen
 // (/app/api/updates), so an entry shows once per person, on whichever device comes first.
 export type Item = { name: string; text: string };
