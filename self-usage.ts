@@ -212,6 +212,7 @@ export const armedNote = (chat: string): string => {
 // #region the tools
 export async function myUsage(c: Conversation): Promise<Answer> {
   if (!host) return refuse("Usage unavailable");
+  const b = c.turnBudget; // as the call came in
   const now = Date.now(), tz = zoneOf(c), m = await measure(c.id), turnAt = c.turnStartedAt ?? now, started = m.startedAt ?? c.startedAt;
   const all = m.between(0), turn = m.between(turnAt), out: string[] = [];
   out.push(`Time ${clock(now, tz)} ${tz}. Chat started ${clock(started, tz, now)}, ${span(now - started)} ago. This turn started ${clock(turnAt, tz, now)}, ${span(now - turnAt)} ago.`);
@@ -234,6 +235,7 @@ export async function myUsage(c: Conversation): Promise<Answer> {
     }
     out.push(`${head}, read ${span(now - l.at)} ago. ${parts.join(". ")}.`);
   }
+  if (b) out.push(`Setup chat: this turn is stopped after ${b.maxCalls} tool calls (${b.calls} used) or at ${clock(b.endsAt, tz, now)}, in ${span(b.endsAt - now)}.`);
   const armed = triggerLines(c.id, tz);
   out.push(armed.length ? `Triggers: ${armed.join("; ")}.` : "Triggers: none.");
   return say(out.join("\n"));

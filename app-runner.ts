@@ -942,6 +942,7 @@ export class Conversation {
     if (turnEnded && this.held.length) void this.releaseHeld();
   }
   private budget?: SetupBudget; // the running turn of a setup chat
+  get turnBudget(): { calls: number; maxCalls: number; endsAt: number } | undefined { return this.budget; }
   private stopOverBudget() {
     const budget = this.budget;
     tlog("setup-over", { conv: this.id });
@@ -1590,7 +1591,7 @@ export class Conversation {
           cwd: this.cwd, ...(this.model ? { model: this.model } : {}), ...(this.resume ? { resume: this.resume } : {}),
           ...(!this.resume && !this.inited && UUID_RE.test(this.id) ? { sessionId: this.id } : {}),
           systemPrompt: sys, mcpServers: bridge.servers as Record<string, McpServerConfig>,
-          env: { ...process.env, ...spawn.env, ...this.provider.spec.plans?.env?.(home), CT_PROVIDER_PLAN: this.plan }, transcriptDir: this.provider.transcriptDir,
+          env: { ...process.env, ...spawn.env, ...this.provider.spec.plans?.env?.(home), CT_PROVIDER_PLAN: this.plan, CT_CHAT: this.id }, transcriptDir: this.provider.transcriptDir,
           skills: claudeSkills(this.cwd).filter((s) => !Array.isArray(this.skills) || this.skills.includes(s.name)),
           planHome: home, ...forkOpts,
           approve: (call) => this.approveTool(call, hooks),

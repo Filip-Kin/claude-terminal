@@ -39,6 +39,8 @@ export function setupBudget(stop: () => void, maxCalls = SETUP_MAX_TOOL_CALLS, m
     tool: () => { if (++calls > maxCalls) trip(); },
     end: () => clearTimeout(timer),
     get over() { return over; },
+    maxCalls, endsAt: Date.now() + maxMs,
+    get calls() { return calls; },
   };
 }
 export type SetupBudget = ReturnType<typeof setupBudget>;
