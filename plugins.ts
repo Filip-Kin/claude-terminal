@@ -138,7 +138,7 @@ export type ProxyFacts = Record<string, string>; // what the host tells the prox
 // refuse: one short line. model: the call draws on the plan (rationed, limited and counted for the
 // guest). stream: a good answer is server-sent events, each passed through event(); any other answer
 // goes through clean().
-// input: about how many tokens the request holds, for the guest's limit.
+// input: about how many tokens the request holds, counted when its answer names no number.
 export type ProxyAdmit = { refuse: string; status: number } | { body: string; model?: string; input?: number; stream?: boolean };
 export type ProxyUsage = { input: number; output: number; cacheRead: number }; // input without the cached part
 export type ProxySide = {
@@ -151,8 +151,6 @@ export type ProxySide = {
   event: (path: string, event: unknown, facts: ProxyFacts) => unknown; // the same for one event of a stream; undefined drops it
   usage: (answer: unknown) => ProxyUsage | null; // of one event or one whole answer; the last one of a stream counts
   written?: (event: unknown) => number; // characters the model wrote in one event: a floor for the count while it runs
-  points: (model: string, usage: ProxyUsage) => number; // estimated points (percent) of the plan's weekly limit
-  fiveHour?: boolean; // the plan has a 5-hour limit: guests stop before it is used up
   limitGroup?: (model: string) => string;
 };
 export type ProxyCredential = { authorization: string; expiresAt: number; facts: ProxyFacts };

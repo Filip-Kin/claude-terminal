@@ -158,11 +158,6 @@ export function writtenIn(event: unknown): number {
   return Array.isArray(parts) ? parts.reduce((n, p) => n + (typeof p?.text === "string" ? p.text.length : 0) + (p?.functionCall ? JSON.stringify(p.functionCall).length : 0), 0) : 0;
 }
 
-// Estimated points of the weekly limit. Google publishes no rate, so this is two measured Carbon tasks
-// (2026-12-25: 13 and 15.2 points) over their list price of $4 in, $20 out, $0.20 cached per million:
-// $0.31 and $0.43 a point. Every model is counted at Carbon's rate and the lower of the two prices.
-export const pointsOf = (_model: string, u: ProxyUsage): number => (u.input * 4 + u.output * 20 + u.cacheRead * 0.2) / 1e6 / 0.31;
-
 const INFERENCE: Record<string, string> = { streamGenerateContent: "?alt=sse", generateContent: "" };
 const PATHS = [...Object.entries(INFERENCE), ...Object.keys(ANSWERS).map((m) => [m, ""])].map(([m, q]) => `/v1internal:${m}${q}`);
 const no = (refuse: string, status = 403): ProxyAdmit => ({ refuse, status });
@@ -204,4 +199,4 @@ function tokensOf(request: Record<string, unknown>, length: number): number {
   return Math.ceil((length - data) / 4 + files);
 }
 
-export default { upstream: UPSTREAM, paths: PATHS, small: PATHS.filter((p) => !/[gG]enerateContent/.test(p)), headers: HEADERS, admit, clean: cleanAnswer, event: cleanEvent, usage: usageOf, written: writtenIn, points: pointsOf, fiveHour: true } satisfies ProxySide;
+export default { upstream: UPSTREAM, paths: PATHS, small: PATHS.filter((p) => !/[gG]enerateContent/.test(p)), headers: HEADERS, admit, clean: cleanAnswer, event: cleanEvent, usage: usageOf, written: writtenIn } satisfies ProxySide;

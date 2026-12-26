@@ -88,7 +88,7 @@ function fakeUpstream() {
 }
 
 // the real sender and a real filter for each guest, their folders made by the real host code
-type Limits = { maxBodyBytes?: number; maxBytesAtOnce?: number; perMinute?: number; concurrent?: number; guestPoints?: number };
+type Limits = { maxBodyBytes?: number; maxBytesAtOnce?: number; perMinute?: number; concurrent?: number };
 async function startProxy(home: string, upstream: string, more: Limits = {}) {
   const host = await import("./shared-proxy-host");
   const dir = join(home, "proxy");
@@ -102,7 +102,7 @@ async function startProxy(home: string, upstream: string, more: Limits = {}) {
   for (const u of ["alice", "bob"]) for (const sub of ["guests", "send", "usage"]) mkdirSync(join(dir, sub, u), { recursive: true });
   const providers = new Map<string, ProxySide>([["gemini", { ...side, upstream }]]);
   const sender = startSender({ providers, tokenDir: join(dir, "token", "d"), factsDir: join(dir, "facts", "d"), socketsDir: join(dir, "send") });
-  const filter = (user: string, limits: Limits = more) => startSharedProxy({ user, providers, socket: join(dir, "guests", user, "api.sock"), sendSocket: join(dir, "send", user, "send.sock"), controlDir: join(dir, "control"), factsDir: join(dir, "facts", "d"), guestPoints: 5, fiveHourStop: 50, ...limits });
+  const filter = (user: string, limits: Limits = more) => startSharedProxy({ user, providers, socket: join(dir, "guests", user, "api.sock"), sendSocket: join(dir, "send", user, "send.sock"), controlDir: join(dir, "control"), factsDir: join(dir, "facts", "d"), ...limits });
   const filters = { alice: filter("alice"), bob: filter("bob") };
   return { dir, spec, filter, filters, stop: () => { sender.stop(); filters.alice.stop(); filters.bob.stop(); } };
 }
@@ -143,7 +143,7 @@ if (!process.env.CT_PROXY_CHILD) {
     const f = (await import("./providers")).sharedUsageFile(user, "gemini");
     return existsSync(f) ? readFileSync(f, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
   };
-  const points = async (user: string): Promise<{ done: { t: number; points: number }[]; open: unknown[] }> => JSON.parse(readFileSync((await import("./shared-proxy")).ledgerFile(user, "gemini"), "utf8"));
+  const openCalls = async (user: string): Promise<unknown[]> => JSON.parse(readFileSync((await import("./shared-proxy")).openCallsFile(user, "gemini"), "utf8"));
 
   test("setup", async () => {
     signIn(HOME);
@@ -305,35 +305,28 @@ if (!process.env.CT_PROXY_CHILD) {
   });
 
   test("a guest that hangs up on a stream is still counted, also when no count came", async () => {
-    const start = (await ledger("alice")).length, body = JSON.stringify(gen()), had = (await points("alice")).done.length;
+    const start = (await ledger("alice")).length, body = JSON.stringify(gen()), written = async () => (await ledger("alice")).at(-1).message.usage.output_tokens;
+    const hangUp = async () => { await send(sock("alice"), STREAM, { "content-type": "application/json" }, body, "POST", true); await Bun.sleep(900); };
     up.state.slow = true;
-    await send(sock("alice"), STREAM, { "content-type": "application/json" }, body, "POST", true);
-    await Bun.sleep(900);
+    await hangUp();
     expect(await ledger("alice")).toHaveLength(start + 1);
+    expect(await written()).toBeGreaterThanOrEqual(16_000); // no final count: what was set aside
     up.state.usage = false;
-    await send(sock("alice"), STREAM, { "content-type": "application/json" }, body, "POST", true);
-    await Bun.sleep(900);
-    Object.assign(up.state, { slow: false, usage: true });
-    const now = await points("alice");
-    expect([now.done.length, now.open.length]).toEqual([had + 2, 0]);
-    // each is booked at no less than was set aside for it, whatever count had come
-    for (const d of now.done.slice(-2)) expect(d.points).toBeGreaterThan(1);
-    Object.assign(up.state, { slow: true, tokens: { promptTokenCount: 10 } }); // a first count with no output in it, and the guest is gone
-    await send(sock("alice"), STREAM, { "content-type": "application/json" }, body, "POST", true);
-    await Bun.sleep(900);
+    await hangUp();
+    expect(await ledger("alice")).toHaveLength(start + 2);
+    Object.assign(up.state, { usage: true, tokens: { promptTokenCount: 10 } }); // a first count with no output in it, and the guest is gone
+    await hangUp();
+    expect(await written()).toBeGreaterThanOrEqual(16_000);
     up.state.slow = false;
-    expect((await points("alice")).done.at(-1)!.points).toBeGreaterThan(1);
     await call(STREAM, gen()); // to its end, with a count that leaves the output out: what was written counts
-    expect((await ledger("alice")).at(-1).message.usage.output_tokens).toBe(10);
+    expect(await written()).toBe(10);
     up.state.tokens = usageMetadata;
-    writeFileSync((await import("./shared-proxy")).ledgerFile("alice", "gemini"), JSON.stringify({ done: [], open: [] }));
-    px.filters.alice.stop();
-    px.filters.alice = px.filter("alice");
+    expect(await openCalls("alice")).toEqual([]);
   });
 
-  test("the ration: no fresh state, no call; the weekly line and the 5-hour line hold, also while the owner bypasses", async () => {
+  test("the ration: no fresh state, no call; over it, no call, also while the owner bypasses", async () => {
     const before = up.seen.length, closed = { status: 503, message: "Ration state unavailable" };
-    for (const more of [{ computedAt: new Date(Date.now() - 16 * 60_000).toISOString() }, { computedAt: new Date(Date.now() + 3_600_000).toISOString() }, { computedAt: "x" }, { groups: {} }, { fiveHour: undefined }, { fiveHour: { "": { utilization: null, resetsAt: null } } }]) {
+    for (const more of [{ computedAt: new Date(Date.now() - 16 * 60_000).toISOString() }, { computedAt: new Date(Date.now() + 3_600_000).toISOString() }, { computedAt: "x" }, { groups: {} }]) {
       rationState(HOME, 0, more);
       expect(await call(STREAM, gen())).toMatchObject(closed);
     }
@@ -349,66 +342,45 @@ if (!process.env.CT_PROXY_CHILD) {
     const over = await call(STREAM, gen());
     expect(over.status).toBe(429);
     expect(over.message).toMatch(/ration/i);
-    rationState(HOME, 0, { fiveHour: { "": { utilization: 50, resetsAt: inTwoHours() } } });
-    for (const path of [STREAM, "/gemini/v1internal:generateContent"]) {
-      const five = await call(path, gen());
-      expect([five.status, five.message]).toEqual([429, expect.stringMatching(/^5-hour limit held back for guests · next at \d\d:\d\d$/)]);
-    }
+    expect((await call("/gemini/v1internal:generateContent", gen())).message).toMatch(/ration/i);
     expect(up.seen.length).toBe(before);
-    rationState(HOME, 0, { fiveHour: { "": { utilization: 90, resetsAt: new Date(Date.now() - 1000).toISOString() } } }); // that window is over
+    rationState(HOME, 0, { fiveHour: { "": { utilization: 95, resetsAt: inTwoHours() } } }); // as for the owner and as on Claude: the week alone is rationed
     expect((await call(STREAM, gen())).status).toBe(200);
     expect((await call("/gemini/v1internal:retrieveUserQuotaSummary", { project: "x" })).status).toBe(200); // the bar still reads
     rationState(HOME);
   }, 30_000);
 
-  test("a guest's own limit: that guest only, kept over a restart, an unfinished call included", async () => {
-    up.state.tokens = { promptTokenCount: 500_000, candidatesTokenCount: 0 }; // $2 at Carbon's rate: over 6 points
-    expect((await call(STREAM, gen())).status).toBe(200);
-    up.state.tokens = usageMetadata;
-    const before = up.seen.length;
-    const full = async (user: string) => { const r = await call(STREAM, gen(), user); return [r.status, r.message ?? ""]; };
-    expect(await full("alice")).toEqual([429, expect.stringMatching(/^Guest limit reached · next at \d\d:\d\d$/)]);
-    expect(up.seen.length).toBe(before);
-    expect((await full("bob"))[0]).toBe(200);
-    px.filters.alice.stop();
-    px.filters.alice = px.filter("alice");
-    expect((await full("alice"))[0]).toBe(429);
-    // killed in the middle of a call: the estimate stays booked
-    const { Ledger, ledgerFile } = await import("./shared-proxy");
-    const file = ledgerFile("carol", "gemini"), first = new Ledger(file);
-    const usage = { input: 9, output: 1, cacheRead: 0 }, lost: unknown[] = [];
-    first.begin(3, "m", usage);
-    expect(new Ledger(file, (model, u) => lost.push([model, u])).used()).toBe(3);
-    expect(lost).toEqual([["m", usage]]); // and it gets its usage row
-    expect(new Ledger(file).used(Date.now() + 86_400_001)).toBe(0); // a day later
-    // calls that run at the same time count against each other
-    const two = new Ledger(ledgerFile("dave", "gemini")), id = two.begin(4, "m", usage);
-    expect([two.used(), two.settled()]).toEqual([4, 0]);
-    two.raise(id, 6, usage);
-    expect(two.used()).toBe(6);
-    two.settle(id, 0);
-    expect(two.used()).toBe(0);
-    writeFileSync(ledgerFile("alice", "gemini"), JSON.stringify({ done: [], open: [] }));
-    px.filters.alice.stop();
-    px.filters.alice = px.filter("alice");
+  test("the ration is one for all: the owner's line, the same for each guest", async () => {
+    const { trackOf } = await import("./provider-track"), { rationRefusal } = await import("./shared-proxy"), { providerRationRefusal } = await import("./provider-ration");
+    rmSync(join(HOME, "ration", "provider-gemini-bypass.json"), { force: true });
+    for (const used of [0, 5, 15, 20, 25, 30, 40, 60, 99]) {
+      rationState(HOME, used);
+      const state = JSON.parse(readFileSync(join(HOME, "ration", "provider-gemini.json"), "utf8"));
+      const owner = providerRationRefusal("gemini", "gemini-4-neon-high");
+      expect([used, rationRefusal("gemini", "")?.line ?? null]).toEqual([used, owner]);
+      expect(!!owner).toBe(!!trackOf(state, "", Date.now())?.spent);
+      for (const user of ["alice", "bob"]) expect((await call(STREAM, gen(), user)).status).toBe(owner ? 429 : 200);
+    }
+    rationState(HOME);
   });
 
-  test("many calls at once stay near the limit, and a running answer is stopped", async () => {
-    up.state.tokens = { promptTokenCount: 10, candidatesTokenCount: 65_536 };
-    const before = up.seen.length;
-    const all = await Promise.all(Array.from({ length: 8 }, () => call(STREAM, gen())));
-    expect(all.filter((r) => r.message === "Too many requests at once").length).toBeGreaterThanOrEqual(3);
-    expect(up.seen.length - before).toBeLessThanOrEqual(5);
-    expect(up.seen.at(-1)!.body.request.generationConfig.maxOutputTokens).toBe(65_536);
-    up.state.tokens = usageMetadata;
-    writeFileSync((await import("./shared-proxy")).ledgerFile("alice", "gemini"), JSON.stringify({ done: [], open: [] }));
-    px.filters.alice.stop();
-    px.filters.alice = px.filter("alice");
+  test("a call that a killed proxy left running is recorded by the next one", async () => {
+    const { OpenCalls, openCallsFile } = await import("./shared-proxy");
+    const file = openCallsFile("carol", "gemini"), usage = { input: 9, output: 1, cacheRead: 0 }, lost: unknown[] = [];
+    const first = new OpenCalls(file, () => {}), id = first.begin("m", usage);
+    first.end(first.begin("done", usage));
+    first.raise(id, 9000);
+    new OpenCalls(file, (model, u) => lost.push([model, u]));
+    expect(lost).toEqual([["m", { ...usage, output: 9000 }]]);
+    new OpenCalls(file, () => lost.push("twice"));
+    expect(lost).toHaveLength(1);
+  });
+
+  test("the longest answer is bounded, and a file is not counted at its size", async () => {
     await call(STREAM, gen({}, { generationConfig: { maxOutputTokens: 9e9 } }));
     expect(up.seen.at(-1)!.body.request.generationConfig.maxOutputTokens).toBe(65_536);
     await call("/gemini/v1internal:generateContent", gen());
     expect(up.seen.at(-1)!.body.request.generationConfig.maxOutputTokens).toBe(16_000);
-    // a file is not counted at its size
     const { admit } = await import("./plugins/gemini/shared-proxy");
     const of = (part: unknown) => (admit({ method: "POST", path: "/v1internal:generateContent", query: "", body: new TextEncoder().encode(JSON.stringify(gen({}, { contents: [{ role: "user", parts: [part] }] }))) }, { project: "p" }) as { input: number }).input;
     expect(of({ inlineData: { mimeType: "image/png", data: "A".repeat(1_400_000) } })).toBeLessThan(6000);
@@ -581,7 +553,7 @@ if (!process.env.CT_PROXY_CHILD) {
     const dir = join(HOME, "proxy");
     prepareDir(dir);
     expect(["send", "token", "facts", "usage"].map((d) => statSync(join(dir, d)).mode & 0o777)).toEqual([0o700, 0o700, 0o700, 0o700]);
-    const spec = { name: "n", image: "n:1", dir, rationDir: "/r", guestPoints: 5, fiveHourStop: 50 };
+    const spec = { name: "n", image: "n:1", dir, rationDir: "/r" };
     const filter = filterArgs(spec, "alice"), sender = senderArgs(spec), mounts = (a: string[]) => a.filter((x) => x.startsWith("type=bind"));
     for (const args of [filter, sender]) {
       const line = args.join(" ");
@@ -615,10 +587,10 @@ if (!process.env.CT_PROXY_CHILD) {
     expect(await reconcile("p:1", { name: "p" }, dir, docker)).toEqual(["p", "p-alice", "p-bob"]);
     expect([...running.keys()]).toEqual(["p", "p-alice", "p-bob"]);
     expect(await reconcile("p:1", { name: "p" }, dir, docker)).toEqual([]);
-    expect(await reconcile("p:1", { name: "p", guestPoints: 2 }, dir, docker)).toEqual(["p-alice", "p-bob"]);
+    expect(await reconcile("p:1", { name: "p" }, dir, docker, { X: "1" })).toEqual(["p"]); // a changed setting replaces its container
     writeFileSync(join(dir, "control", "revoked"), "alice\n");
-    await reconcile("p:1", { name: "p", guestPoints: 2 }, dir, docker);
-    expect([...running.keys()]).toEqual(["p", "p-bob"]);
+    await reconcile("p:1", { name: "p" }, dir, docker);
+    expect([...running.keys()].sort()).toEqual(["p", "p-bob"]);
     await removeAll({ name: "p" }, docker);
     expect(running.size).toBe(0);
   });
@@ -637,7 +609,7 @@ if (!process.env.CT_PROXY_CHILD) {
     const root = join(HOME, "data"), start = (env: Record<string, string>) => Bun.spawn([process.execPath, "--no-install", join(out, "shared-proxy-main.ts")], { cwd: out, stdout: "ignore", stderr: "inherit", env: { PATH: process.env.PATH!, CT_RATION_DIR: join(HOME, "ration"), ...env } });
     for (const d of ["guest", "send/alice", "control", "facts", "token", "usage/alice", "usage/bob"]) mkdirSync(join(root, d), { recursive: true });
     const sender = start({ CT_SHARED_PROXY_DIR: root });
-    const filter = start({ CT_SHARED_PROXY_DIR: root, CT_SHARED_PROXY_USER: "alice", CT_GUEST_POINTS: "5", CT_FIVE_HOUR_STOP: "50" });
+    const filter = start({ CT_SHARED_PROXY_DIR: root, CT_SHARED_PROXY_USER: "alice" });
     const up2 = async (s: string) => { for (let i = 0; i < 100; i++) { if (await host.healthy(join(root, s))) return true; await Bun.sleep(100); } return false; };
     expect(await Promise.all([up2("guest/api.sock"), up2("send/alice/send.sock")])).toEqual([true, true]);
     sender.kill(); filter.kill();

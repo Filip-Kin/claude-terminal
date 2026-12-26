@@ -12,12 +12,9 @@ import { RATION_DIR } from "./ration.ts";
 import { USER_RE, revokedIn } from "./shared-proxy.ts";
 
 export const PROXY_NAME = "ct-shared-proxy";
-export const GUEST_POINTS = 5, FIVE_HOUR_STOP = 50;
 export type HostConfig = {
   name?: string; // image and sender name; a filter is <name>-<guest>
   baseImage?: string; // bun, without a shell
-  guestPoints?: number; // estimated points of the weekly limit each guest may use in 24 hours
-  fiveHourStop?: number; // percent of the 5-hour limit at which guests stop
 };
 export type HostProvider = { id: string; proxy: SharedProxy };
 export type Docker = (args: string[]) => Promise<{ code: number; out: string; err: string }>;
@@ -111,7 +108,7 @@ ENTRYPOINT ["bun", "--no-install", "/app/shared-proxy-main.ts"]
   return hash.update(dockerfile).digest("hex").slice(0, 16);
 }
 
-export type RunSpec = { name: string; image: string; dir: string; rationDir: string; guestPoints: number; fiveHourStop: number; env?: Record<string, string> };
+export type RunSpec = { name: string; image: string; dir: string; rationDir: string; env?: Record<string, string> };
 const bind = (from: string, to: string, write = false) => ["--mount", `type=bind,source=${from},target=${to}${write ? "" : ",readonly"}`];
 // What both kinds share: no login, no docker socket, no port, nothing of the host but the folders named.
 const common = (s: RunSpec, name: string, uid: number, memory: string, more: string[]): string[] => {
@@ -132,7 +129,7 @@ export const filterArgs = (s: RunSpec, user: string): string[] => common(s, `${s
   ...bind(join(s.dir, "guests", user), "/data/guest", true), ...bind(join(s.dir, "send", "d", user), "/data/send"),
   ...bind(join(s.dir, "control"), "/data/control"), ...bind(join(s.dir, "facts", "d"), "/data/facts"), ...bind(s.rationDir, "/ration"),
   ...bind(join(s.dir, "usage", user), `/data/usage/${user}`, true),
-  "-e", `CT_SHARED_PROXY_USER=${user}`, "-e", `CT_GUEST_POINTS=${s.guestPoints}`, "-e", `CT_FIVE_HOUR_STOP=${s.fiveHourStop}`,
+  "-e", `CT_SHARED_PROXY_USER=${user}`,
 ]);
 const specOf = (args: string[]): string => args[args.indexOf("--label") + 1].slice("ct.spec=".length);
 const nameOf = (args: string[]): string => args[args.indexOf("--name") + 1];
@@ -148,7 +145,7 @@ const listed = async (name: string, d: Docker) => new Map((await must(d, ["ps", 
 // the names it started. A container of ours that should not be there is removed.
 export async function reconcile(image: string, cfg: HostConfig, dir = sharedProxyDir(), d: Docker = docker, env?: Record<string, string>): Promise<string[]> {
   const name = cfg.name ?? PROXY_NAME, users = proxiedGuests(dir);
-  const spec: RunSpec = { name, image, dir, rationDir: process.env.CT_RATION_DIR || RATION_DIR, guestPoints: cfg.guestPoints ?? GUEST_POINTS, fiveHourStop: cfg.fiveHourStop ?? FIVE_HOUR_STOP };
+  const spec: RunSpec = { name, image, dir, rationDir: process.env.CT_RATION_DIR || RATION_DIR };
   for (const u of users) for (const sub of ["send/d", "usage"]) { mkdirSync(join(dir, sub, u), { recursive: true }); chmodSync(join(dir, sub, u), 0o777); }
   const want = [senderArgs({ ...spec, env }), ...users.map((u) => filterArgs(spec, u))], have = await listed(name, d), started: string[] = [];
   for (const n of have.keys()) if (!want.some((a) => nameOf(a) === n)) await must(d, ["rm", "-f", n]);

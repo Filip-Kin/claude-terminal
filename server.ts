@@ -77,7 +77,7 @@ const PWA_DIR = join(import.meta.dir, "pwa");
 try { await loadPlugins(cfg, import.meta.dir, pluginStateRoot(cfg), IN_GUEST); } catch (e) { console.error("[plugin] loader failed", e); }
 // Guests use a shared provider plan through a proxy in its own containers (shared-proxy-host.ts): only
 // an owner's install with guests, never a guest's own. config.json sharedProxy: false turns it off, or
-// sets guestPoints, fiveHourStop, name, baseImage.
+// sets name, baseImage.
 const proxied = providerList().flatMap((p) => (p.spec.plans?.sharedProxy ? [{ id: p.spec.id, proxy: p.spec.plans.sharedProxy }] : []));
 if (!IN_GUEST && !process.env.GUEST_USER && cfg.guestsFile) {
   if (cfg.sharedProxy === false) removeAll().catch((e) => console.error("[shared-proxy] not removed:", (e as Error).message));

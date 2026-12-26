@@ -117,7 +117,6 @@ never leaves the host. A guest still has the "Shared" plan, through the host
 | Paths | `v1internal:` `loadCodeAssist`, `listExperiments`, `fetchAdminControls`, `fetchUserInfo`, `fetchAvailableModels`, `retrieveUserQuotaSummary`, `streamGenerateContent?alt=sse`, `generateContent` |
 | Requests | every key at every level is listed, with its type. Refused: `enabledCreditTypes` (spends bought credits), `retrieval` tools, `fileData` parts, any model id not listed |
 | Answers | only the listed fields, of control calls and of model answers alike. No project id (`shared-project` instead), address, link or credit balance. Model text is passed as it is |
-| Points | `pointsOf`: tokens at Carbon's list price over $0.31 a point, from two measured tasks. An estimate |
 | Token renewal | in the owner's server: `agy login --status`, then `agy usage --json`, with the owner's home, from 15 minutes before the end |
 | Subagents | the tiered model ids are listed; which of them agy picks for flash and pro subagents is not verified |
 

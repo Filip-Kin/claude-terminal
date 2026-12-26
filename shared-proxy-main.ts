@@ -12,11 +12,10 @@ for (const id of readdirSync(join(import.meta.dir, "providers")).sort()) {
   providers.set(id, ((await import(join(import.meta.dir, "providers", id, "shared-proxy.ts"))) as { default: ProxySide }).default);
 }
 const user = process.env.CT_SHARED_PROXY_USER, data = process.env.CT_SHARED_PROXY_DIR || "/data";
-const number = (name: string): number => { const n = Number(process.env[name]); if (!(n >= 0) || process.env[name] === undefined) throw new Error(`${name} not set`); return n; };
 if (user) {
   startSharedProxy({
     user, providers, socket: join(data, "guest", "api.sock"), sendSocket: join(data, "send", "send.sock"),
-    controlDir: join(data, "control"), factsDir: join(data, "facts"), guestPoints: number("CT_GUEST_POINTS"), fiveHourStop: number("CT_FIVE_HOUR_STOP"),
+    controlDir: join(data, "control"), factsDir: join(data, "facts"),
   });
 } else {
   // a test run of the image against a fake upstream; the host never sets it

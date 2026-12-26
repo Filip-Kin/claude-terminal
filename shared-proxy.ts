@@ -12,15 +12,13 @@ import type { ProxySide, ProxyUsage } from "./plugins.ts";
 import { tooManyValues } from "./shared-proxy-schema.ts";
 import { STALE_MS, trackOf, type ProviderState } from "./provider-track.ts";
 import { sharedUsageFile } from "./providers.ts";
-import { RATION_DIR, hhmmDetroit, rationLine } from "./ration.ts";
+import { RATION_DIR, rationLine } from "./ration.ts";
 
 export const USER_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 export const MAX_BODY = 16 << 20;
 export const SMALL_BODY = 64 << 10, MAX_VALUES = 300_000;
-const DAY_MS = 86_400_000;
 const STREAM_IDLE_MS = 5 * 60_000, BODY_MS = 60_000;
-const RESERVED_OUTPUT = 16_000; // tokens a call is booked for before its answer says what it wrote
-const OVER = 1.5; // times the guest's limit: where a call is not started, and a running answer is stopped
+const RESERVED_OUTPUT = 16_000; // tokens a call is written down for before its answer says what it wrote
 const MAX_EVENT = 32 << 20; // one event of an answer, and what may wait for a guest that does not read
 
 export type ProxyOptions = {
@@ -30,8 +28,6 @@ export type ProxyOptions = {
   sendSocket: string; // the sender's socket for this guest
   controlDir: string; // revoked
   factsDir: string; // <provider>.json
-  guestPoints: number; // estimated points of the weekly limit this guest may use in 24 hours
-  fiveHourStop: number; // percent of the 5-hour limit at which guests stop
   maxBodyBytes?: number;
   maxBytesAtOnce?: number;
   perMinute?: number;
@@ -61,7 +57,7 @@ export function factsOf(dir: string, provider: string): Record<string, string> |
 }
 type Refusal = { line: string; status: number };
 // For a guest the ration fails closed: no fresh state, no call. (The owner's own chats do not.)
-export function rationRefusal(provider: string, group: string, fiveHour: boolean, fiveHourStop: number, now = Date.now()): Refusal | null {
+export function rationRefusal(provider: string, group: string, now = Date.now()): Refusal | null {
   const closed = { line: "Ration state unavailable", status: 503 };
   let state: ProviderState;
   try { state = JSON.parse(readFileSync(join(process.env.CT_RATION_DIR || RATION_DIR, `provider-${provider}.json`), "utf8")) as ProviderState; }
@@ -70,74 +66,47 @@ export function rationRefusal(provider: string, group: string, fiveHour: boolean
   if (!(age <= STALE_MS && age >= -60_000) || typeof week?.utilization !== "number") return closed;
   const track = trackOf(state, group, now);
   if (track?.spent) return { line: rationLine(track), status: 429 };
-  if (!fiveHour) return null;
-  const w = state.fiveHour?.[group];
-  if (typeof w?.utilization !== "number") return closed;
-  const resets = w.resetsAt ? Date.parse(w.resetsAt) : NaN;
-  if (w.utilization < fiveHourStop || resets <= now) return null;
-  return { line: `5-hour limit held back for guests${resets ? ` · next at ${hhmmDetroit(new Date(resets))}` : ""}`, status: 429 };
+  return null;
 }
 // #endregion
 
-// #region this guest's own limit
-type Spent = { t: number; points: number };
-type Open = Spent & { model: string; usage: ProxyUsage };
-// What this guest used in the last 24 hours, in estimated points. A call is written down before it is
-// sent, at what its request alone could cost, and corrected by its answer: a guest that kills this
-// process in the middle of a call has paid the estimate.
-export class Ledger {
-  private done: Spent[] = [];
+// #region usage
+type Open = { model: string; usage: ProxyUsage };
+// The calls that are running, on disk. A call is written down before it is sent, at what it could cost, and
+// taken off when its answer is recorded: a guest that kills this process in the middle of a call still has it
+// recorded, by the next process.
+export class OpenCalls {
   private open = new Map<string, Open>();
-  // unfinished: called for each call the process before this one did not live to finish
-  constructor(private file: string, unfinished: (model: string, usage: ProxyUsage) => void = () => {}) {
+  private unsaved = 0;
+  constructor(private file: string, unfinished: (model: string, usage: ProxyUsage) => void) {
     const text = read(file);
     if (!text) return;
-    const old = JSON.parse(text) as { done: Spent[]; open: Open[] }; // unreadable: do not start, do not forget
-    this.done = [...old.done, ...old.open.map(({ t, points }) => ({ t, points }))].sort((a, b) => a.t - b.t);
+    for (const o of JSON.parse(text) as Open[]) unfinished(o.model, o.usage); // unreadable: do not start
     this.save();
-    for (const o of old.open) unfinished(o.model, o.usage);
   }
   private save(): void {
     mkdirSync(dirname(this.file), { recursive: true });
-    writeFileSync(`${this.file}.tmp`, JSON.stringify({ done: this.done, open: [...this.open.values()] }), { mode: 0o644 });
+    writeFileSync(`${this.file}.tmp`, JSON.stringify([...this.open.values()]), { mode: 0o644 });
     renameSync(`${this.file}.tmp`, this.file);
   }
-  used(now = Date.now()): number {
-    this.done = this.done.filter((s) => now - s.t < DAY_MS);
-    return [...this.done, ...this.open.values()].reduce((n, s) => n + s.points, 0);
-  }
-  // Only what is over: calls still running can turn out cheaper.
-  settled(now = Date.now()): number { return this.used(now) - [...this.open.values()].reduce((n, s) => n + s.points, 0); }
-  // A running call that has cost more than it was booked for.
-  raise(id: string, points: number, usage: ProxyUsage): void {
-    const s = this.open.get(id);
-    if (!s || points <= s.points) return;
-    const step = points - s.points;
-    Object.assign(s, { points, usage });
-    if ((this.unsaved += step) > 0.1) { this.unsaved = 0; try { this.save(); } catch (e) { console.error("[shared-proxy] ledger not written:", (e as Error).message); } }
-  }
-  private unsaved = 0;
-  // When enough of it is a day old, or now.
-  nextAt(cap: number, now = Date.now()): number {
-    let used = this.used(now);
-    for (const s of this.done) { if (used < cap) break; used -= s.points; if (used < cap) return s.t + DAY_MS; }
-    return now;
-  }
-  begin(points: number, model: string, usage: ProxyUsage, now = Date.now()): string {
+  begin(model: string, usage: ProxyUsage): string {
     const id = crypto.randomUUID();
-    this.open.set(id, { t: now, points, model, usage });
+    this.open.set(id, { model, usage });
     try { this.save(); } catch (e) { this.open.delete(id); throw e; }
     return id;
   }
-  settle(id: string, points: number | null): void {
-    const s = this.open.get(id);
-    if (!s) return;
-    this.open.delete(id);
-    if (points !== 0) this.done.push({ t: s.t, points: points ?? s.points });
-    try { this.save(); } catch (e) { console.error("[shared-proxy] ledger not written:", (e as Error).message); }
+  // a running answer that is longer than it was written down for
+  raise(id: string, output: number): void {
+    const o = this.open.get(id);
+    if (!o || output <= o.usage.output) return;
+    this.unsaved += output - o.usage.output;
+    o.usage = { ...o.usage, output };
+    if (this.unsaved > 4000) { this.unsaved = 0; this.saveOrLog(); }
   }
+  end(id: string): void { if (this.open.delete(id)) this.saveOrLog(); }
+  private saveOrLog(): void { try { this.save(); } catch (e) { console.error("[shared-proxy] open calls not written:", (e as Error).message); } }
 }
-export const ledgerFile = (user: string, provider: string): string => join(dirname(sharedUsageFile(user, provider)), `${provider}.ledger.json`);
+export const openCallsFile = (user: string, provider: string): string => join(dirname(sharedUsageFile(user, provider)), `${provider}.open.json`);
 
 function record(user: string, provider: string, model: string, u: ProxyUsage): void {
   const file = sharedUsageFile(user, provider);
@@ -181,7 +150,7 @@ export type SharedProxyServer = { stop: () => void };
 export function startSharedProxy(o: ProxyOptions): SharedProxyServer {
   if (!USER_RE.test(o.user)) throw new Error("no guest name");
   const { user } = o, maxBody = o.maxBodyBytes ?? MAX_BODY, maxAtOnce = o.maxBytesAtOnce ?? 2 * MAX_BODY, perMinute = o.perMinute ?? 240, concurrent = o.concurrent ?? 8;
-  const ledgers = new Map([...o.providers.keys()].map((id) => [id, new Ledger(ledgerFile(user, id), (model, usage) => record(user, id, model, usage))]));
+  const openCalls = new Map([...o.providers.keys()].map((id) => [id, new OpenCalls(openCallsFile(user, id), (model, usage) => record(user, id, model, usage))]));
   let recent: number[] = [], running = 0, bytes = 0;
   const log = (what: string) => console.log(`[shared-proxy] ${user} ${what}`);
 
@@ -198,25 +167,20 @@ export function startSharedProxy(o: ProxyOptions): SharedProxyServer {
     if ("refuse" in admitted) { log(`${id} ${path} refused: ${JSON.stringify(admitted.refuse)}`); return { res: refuse(admitted.status, admitted.refuse) }; }
 
     // #region may this guest use the plan now
-    const { model } = admitted, ledger = ledgers.get(id)!;
+    const { model } = admitted, calls = openCalls.get(id)!;
     const estimate: ProxyUsage = { input: admitted.input ?? Math.ceil(admitted.body.length / 4), output: RESERVED_OUTPUT, cacheRead: 0 };
     let entry: string | undefined;
     if (model) {
-      const spent = rationRefusal(id, side.limitGroup?.(model) ?? "", !!side.fiveHour, o.fiveHourStop);
+      const spent = rationRefusal(id, side.limitGroup?.(model) ?? "");
       if (spent) return { res: refuse(spent.status, spent.line) };
-      if (ledger.settled() >= o.guestPoints) return { res: refuse(429, `Guest limit reached · next at ${hhmmDetroit(new Date(ledger.nextAt(o.guestPoints)))}`) };
-      if (ledger.used() >= o.guestPoints) return { res: refuse(429, "Too many requests at once") };
-      // none of it from the cache, and a long answer
-      const booked = side.points(model, estimate);
-      if (ledger.used() + booked > o.guestPoints * OVER) return { res: refuse(429, ledger.settled() < ledger.used() ? "Too many requests at once" : "Request too large for the guest limit") };
-      try { entry = ledger.begin(booked, model, estimate); }
-      catch (e) { console.error("[shared-proxy] ledger not written:", (e as Error).message); return { res: refuse(503, "Usage not recorded") }; }
+      try { entry = calls.begin(model, estimate); }
+      catch (e) { console.error("[shared-proxy] open calls not written:", (e as Error).message); return { res: refuse(503, "Usage not recorded") }; }
     }
     const book = (usage: ProxyUsage | null) => {
       if (!model || !entry) return;
       if (!usage) console.error(`[shared-proxy] ${user} ${id}: an answer with no usage count, booked at its estimate`);
       record(user, id, model, usage ?? estimate);
-      ledger.settle(entry, usage ? side.points(model, usage) : null);
+      calls.end(entry);
     };
     // #endregion
 
@@ -234,7 +198,7 @@ export function startSharedProxy(o: ProxyOptions): SharedProxyServer {
     const retry = res.headers.get("retry-after"), out: Record<string, string> = retry && /^\d{1,6}$/.test(retry) ? { "retry-after": retry } : {};
     if (!res.ok || !admitted.stream || !res.body) {
       const text = await res.text();
-      if (!res.ok) { if (entry) ledger.settle(entry, 0); } // refused by the API: nothing was used
+      if (!res.ok) { if (entry) calls.end(entry); } // refused by the API: nothing was used
       else if (model) { let answer: unknown = null; try { answer = JSON.parse(text); } catch { /* counted at the estimate */ } book(side.usage(answer)); }
       if (res.headers.get("x-ct-own")) return { res: new Response(text, { status: res.status, headers: { "content-type": "application/json" } }) };
       return { res: new Response(side.clean(path, res.status, text, facts), { status: res.status, headers: { ...out, "content-type": "application/json" } }) };
@@ -262,20 +226,13 @@ export function startSharedProxy(o: ProxyOptions): SharedProxyServer {
           for (const e of events.push(done ? undefined : value)) {
             usage = side.usage(e.data) ?? usage;
             written += side.written?.(e.data) ?? 0;
-            if (model && entry) { const now = sofar({ input: estimate.input, output: 0, cacheRead: 0 }); ledgers.get(id)!.raise(entry, side.points(model, now), now); }
+            if (model && entry) calls.raise(entry, Math.max(usage?.output ?? 0, Math.ceil(written / 4)));
             const kept = gone ? undefined : side.event(path, e.data, facts);
             if (kept === undefined) continue;
             try { sink!.enqueue(enc.encode(`${e.name ? `event: ${e.name}\n` : ""}data: ${JSON.stringify(kept)}\n\n`)); } catch { gone = true; }
             if ((sink!.desiredSize ?? 0) < -MAX_EVENT) { gone = true; sink!.error(new Error("not read")); }
           }
           if (done) { ended = true; break; }
-          // an answer that runs far past the limit is stopped, not only the next one
-          if (model && ledgers.get(id)!.used() >= o.guestPoints * OVER) {
-            log(`${id} stopped at the guest limit`);
-            upstream.abort();
-            if (!gone) sink!.enqueue(enc.encode(`data: ${JSON.stringify({ error: { code: 429, message: "Guest limit reached" } })}\n\n`));
-            break;
-          }
         }
         if (!gone) sink!.close();
       } catch (e) {
