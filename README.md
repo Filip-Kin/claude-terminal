@@ -211,6 +211,25 @@ bundle; an already-open tab or installed PWA polls `/app/api/version` every 60s 
 toast (which clears Cache Storage and reloads — it does not touch the shared push service worker).
 This is FTA-Buddy's version-poll + reload-toast pattern, without its cache-first shell precache.
 
+### Update dialog (`public/updates.json`)
+
+One dialog announces every update, compared by version number. To announce something:
+
+1. Add an entry to `public/updates.json` with the next `version`, `"draft": true`, and one item per change
+   (`name`, `text`). `until` (optional) is the date after which it is too old to show.
+2. Run `bun run build:app`, ship it, and look at `/app?update=<version>`. A draft shows nowhere else.
+3. Take `draft` out, build and ship. No restart is needed.
+
+Each person sees it once, on whichever device they open first (`claude-app-update-seen.json` in the state
+folder). A person who missed several versions gets them in one dialog.
+
+### Memory limit (`memory.ts`)
+
+All chats of one instance share one limit: `MemoryMax` of the service or `--memory` of a container. The chat
+prompt names it and `my_usage` gives the current use. At 85% the running chats that use the most are told.
+After a kill, the chat that lost a process is told, and a killed chat is started again. What a chat starts
+gets `oom_score_adj` 800, so the system kills it before the chat itself.
+
 ### Wrapped (`/app?wrapped=1`, drawer item "Wrapped <year>")
 
 A Stories-style yearly recap. `GET /app/api/wrapped?year=` returns the cached result, or starts
