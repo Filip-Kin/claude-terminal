@@ -82,7 +82,11 @@ export type ProviderQueryArgs = {
     env: Record<string, string | undefined>; // includes plans.env(planHome)
     transcriptDir: string;
     planHome?: string | null; // the chat's plan: a connected plan's home, or null for the shared login
-    resumeSessionAt?: string; forkSession?: boolean; // an edit and rerun, for a provider with `rewind`
+    // An edit and rerun, for a provider with `rewind`: continue the history of `resume` up to and with the
+    // transcript row whose uuid is resumeSessionAt, under a new session id (send it in init) and in a new
+    // transcript that starts with the kept rows. A copied row holds its counts in `copiedUsage`, not
+    // message.usage: they are counted already. The old session stays as it is.
+    resumeSessionAt?: string; forkSession?: boolean;
     // The permission gate. A provider asks approve() before every tool runs and runs it only on allow;
     // it calls done() after an allowed tool finished. Missing or failed answers count as a refusal.
     approve: (call: GateCall) => Promise<{ allow: boolean; reason?: string }>;
@@ -154,6 +158,9 @@ export type ProviderSpec = {
   // Its history can be cut at a message: options.resumeSessionAt and forkSession are honoured. Without
   // it the message menu has no Edit or Delete on this provider's chats.
   rewind?: boolean;
+  // Delete: the core stopped this chat and cut its transcript. The next query() that resumes it must
+  // continue from what the transcript holds now, not from the engine's longer history.
+  cut?: (sessionId: string) => void;
 };
 export type LoadedProvider = { plugin: string; spec: ProviderSpec; transcriptDir: string };
 export type RouteHandler = (req: Request, info: { sub: string; url: URL }) => Promise<Response> | Response;

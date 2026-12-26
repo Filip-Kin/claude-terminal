@@ -47,7 +47,10 @@ const store = join(own, "conversations");
 const record = (sid: string) => join(store, `${sid}.db`);
 const send = (m: Json) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
 const update = (sessionId: string, u: Json) => send({ method: "session/update", params: { sessionId, update: u } });
-const chunk = (sid: string, text: string, kind = "agent_message_chunk") => update(sid, { sessionUpdate: kind, content: { type: "text", text } });
+// What each session was told: two steps a turn (the prompt, the answer), as in agy's log.
+const told = (sid: string): string[] => { try { return JSON.parse(readFileSync(`${record(sid)}.turns`, "utf8")) as string[]; } catch { return []; } };
+const tell = (sid: string, turns: string[]) => writeFileSync(`${record(sid)}.turns`, JSON.stringify(turns));
+const chunk = (sid: string, text: string, kind = "agent_message_chunk") => update(sid, { sessionUpdate: kind, content: { type: "text", text }, messageId: `step-${told(sid).length * 2 - 1}` });
 const models = { availableModels: [{ modelId: "gemini-fake-pro", name: "Gemini Fake Pro" }, { modelId: "gemini-fake-flash", name: "Gemini Fake Flash" }, { modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" }], currentModelId: "gemini-fake-pro" };
 
 let cancel: (() => void) | undefined;
@@ -72,6 +75,8 @@ function permit(sessionId: string, toolCallId: string, name: string, args: Json,
 const KINDS: Record<string, string> = { run_command: "execute", call_mcp_tool: "execute", write_file: "edit", read_file: "read", search_web: "search" };
 
 async function prompt(id: unknown, sid: string, text: string) {
+  tell(sid, [...told(sid), text]);
+  if (text.includes("recall")) { chunk(sid, `recall: ${told(sid).join(" | ")}`); return send({ id, result: { stopReason: "end_turn", usage: { inputTokens: 6, outputTokens: 7 } } }); }
   const turnId = crypto.randomUUID().slice(0, 8); // agy's tool call ids never repeat
   const usage = { inputTokens: 6, outputTokens: 7, cachedReadTokens: 4, cachedWriteTokens: 0, thoughtTokens: 2, totalTokens: 17 };
   const end = (stopReason = "end_turn") => send({ id, result: { stopReason, usage } });
@@ -90,7 +95,15 @@ async function prompt(id: unknown, sid: string, text: string) {
   if (text.startsWith("You are setting up")) { chunk(sid, "set up"); return end(); }
   // `<<call TOOL {json}>>`: a tool of the app's `chats` server. `<<slow MS>>`: a turn that takes that long.
   const call = /<<call (\w+) (\{.*?\})>>/.exec(text), slow = /<<slow (\d+)>>/.exec(text);
-  if (call) {
+  const write = /<<write (\S+) (.*?)>>/.exec(text); // `<<write PATH TEXT>>`: a file write
+  if (write) {
+    const args = { Path: write[1], Content: write[2] };
+    if (!(await start("call_1", "write_file", args))) { chunk(sid, "refused"); return end(); }
+    writeFileSync(write[1], write[2]);
+    tool("call_1", "write_file", args, "completed", "written");
+    chunk(sid, "written");
+    end();
+  } else if (call) {
     await mcp("chats", "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake", version: "1" } });
     note({ chatTools: ((await mcp("chats", "tools/list", {})).tools as Json[]).map((t) => t.name) });
     const r = await mcp("chats", "tools/call", { name: call[1], arguments: JSON.parse(call[2]) });
@@ -221,6 +234,16 @@ function handle(m: Json) {
       if (!existsSync(record(sid))) return send({ id: m.id, error: { code: -32603, message: `Failed to read session ${sid}` } });
       open();
       return send({ id: m.id, result: { sessionId: sid, models } });
+    }
+    case "session/fork": {
+      const at = /^step-(\d+)$/.exec(String(((params._meta as { jetbrains?: { air?: { fork?: { messageId?: string } } } })?.jetbrains?.air?.fork?.messageId) ?? ""));
+      const turns = told(sid);
+      if (!existsSync(record(sid)) || !at || Number(at[1]) >= turns.length * 2) return send({ id: m.id, error: { code: -32602, message: `conversation ${sid} has no such step to fork at` } });
+      const sessionId = crypto.randomUUID();
+      writeFileSync(record(sessionId), sessionId);
+      tell(sessionId, turns.slice(0, Math.floor(Number(at[1]) / 2) + 1));
+      open();
+      return send({ id: m.id, result: { sessionId, models } });
     }
     case "session/set_model": return send({ id: m.id, result: {} });
     case "session/cancel": return cancel?.();

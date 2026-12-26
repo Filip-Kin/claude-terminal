@@ -8,7 +8,7 @@ import { geminiDirOf, planEnv, prepare, signedIn, signinFlow, usage, type AuthDe
 import { GEMINI_ICON } from "./icons";
 import { modelRows, OFFERED } from "./models";
 import { quietDir, startupCommands } from "./startup";
-import { INIT, acpArgs, appId, childEnv, geminiQuery, type ChatDeps } from "./chat";
+import { INIT, acpArgs, appId, childEnv, geminiQuery, sessionMapFile, type ChatDeps } from "./chat";
 
 const MODELS_TTL = 10 * 60_000, EMPTY_TTL = 60_000;
 
@@ -99,6 +99,8 @@ export default async function (ctx: PluginCtx) {
       "You have none of Claude Code's tools (Skill, Task, TodoWrite, AskUserQuestion, Monitor, background Bash) and Claude's skills are not loaded. A rule that depends on one applies reworded, or does not apply.",
     ],
     startupCommands,
+    rewind: true,
+    cut: (sid) => rmSync(sessionMapFile(ctx.stateDir, sid), { force: true }),
     owns: (m) => m.startsWith("gemini-") || m.startsWith("agy-"),
     query: (args) => geminiQuery(args, deps),
   });

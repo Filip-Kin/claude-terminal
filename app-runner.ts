@@ -10,11 +10,13 @@
 import { query, createSdkMcpServer, tool, type SDKMessage, type SDKUserMessage, type Query, type McpServerConfig, type McpServerStatus, type EffortLevel } from "@anthropic-ai/claude-agent-sdk";
 import { mkdirSync, readdirSync, readFileSync, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { armResume, cancelResume } from "./subscription-resume.ts";
 import { mcpServersForQuery } from "./app-mcp.ts";
 import { copyHandoff, pendingContext, setDelivered } from "./provider-handoff.ts";
+import { copyCheckpoints, restoreFiles, saveBefore } from "./provider-checkpoints.ts";
 import { instructionFiles, providerInstructions, type MemoryAccess } from "./provider-instructions.ts";
 import { SETUP_MAX_MS, SETUP_MAX_TOOL_CALLS, SETUP_OVER, setupBudget, type SetupBudget } from "./provider-setup.ts";
 import { classifyUserRow, HIDDEN_STRIP, noticeBody, noticeOf, RESUME_PROMPT_RE, skillLoadName, textOfContent, type RowState } from "./user-rows.ts";
@@ -760,6 +762,7 @@ export class Conversation {
   // get this turn's events, not the whole multi-turn history (which the client already has
   // from the transcript). Otherwise reopening a live conversation replays every prior turn.
   private seqCounter = 0; // stable per-conversation sequence so a reconnect can dedupe
+  private turnUuid = ""; // id of the user message the engine works on
   private currentTurnText = ""; // text of the in-flight user turn — re-sent if the limit cuts it off
   private currentTurnHuman = false; // whether a person typed it, kept for the re-send
   private lastAuthRetry = 0; // when a turn was last retried after a renewed plan token
@@ -1242,12 +1245,21 @@ export class Conversation {
       this.budget?.tool(); // here, not from the messages: a subagent's calls count too
       if (this.budget?.over) return { allow: false, reason: SETUP_OVER };
       if (this.closed) return { allow: false };
-      if (!approvalCards() || !needsApproval(call, this.cwd, this.memory)) return { allow: true };
-      return { allow: await this.askApproval(call.name, approvalTarget(call)) };
+      const allow = !approvalCards() || !needsApproval(call, this.cwd, this.memory) || (await this.askApproval(call.name, approvalTarget(call)));
+      if (allow) this.checkpoint(call);
+      return { allow };
     } catch (e) {
       console.error("[approval]", call.name, e);
       return { allow: false };
     }
+  }
+
+  // The file as it is before this turn first writes it, for an edit-and-rerun.
+  private checkpoint(call: GateCall): void {
+    const path = call.input.file_path;
+    if ((call.name !== "Write" && call.name !== "Edit") || typeof path !== "string" || !path) return;
+    try { saveBefore(this.id, this.turnUuid, resolve(this.cwd, path.startsWith("file:///") ? fileURLToPath(path) : path)); }
+    catch (e) { console.error("[checkpoint]", path, e); }
   }
 
   // Live status of every MCP server connected to this conversation (connected / failed /
@@ -1321,9 +1333,16 @@ export class Conversation {
   // turn -> start a fresh session). rewindToUuid = the edited user message's uuid (files restore to
   // its pre-turn state). The forked session's new id arrives on the next init event, which re-keys
   // the map and rebinds the client automatically.
-  async editTurn(forkAtUuid: string | null, rewindToUuid: string | null, text: string, cid?: string): Promise<RewindInfo> {
+  // dropped: the ids of the turns the edit removes, for a provider chat (provider-checkpoints.ts).
+  async editTurn(forkAtUuid: string | null, rewindToUuid: string | null, text: string, cid?: string, dropped: string[] = []): Promise<RewindInfo> {
     let rewind: RewindInfo = {};
-    if (rewindToUuid && this.q) {
+    if (this.provider) {
+      // the running turn must not write after its files went back
+      try { this.q?.close(); } catch { /* gone */ }
+      const r = restoreFiles(this.id, dropped);
+      if (r.error) this.emit({ t: "notice", kind: "error", text: r.error });
+      rewind = { canRewind: r.canRewind, error: r.error, filesChanged: r.filesChanged };
+    } else if (rewindToUuid && this.q) {
       try {
         const r = await (this.q as any).rewindFiles?.(rewindToUuid);
         if (r) rewind = { canRewind: r.canRewind, error: r.error, filesChanged: r.filesChanged, insertions: r.insertions, deletions: r.deletions };
@@ -1468,11 +1487,13 @@ export class Conversation {
       const ask = this.provider ? "" : TITLE_DIRECTIVE + "\n\n";
       const msg = userMsg(this.carry(first) + first + "\n\n" + ask + this.turnContext(), human, uuid, fromChat);
       // A setup chat's built-in message is stamped as the app's, so it reopens as a notice, not as typed.
+      this.turnUuid = uuid;
       yield !human && setupChatOf(this.id) ? { ...msg, origin: { kind: "channel" as const, server: "setup" } } : msg;
     }
     while (!this.closed) {
       const next = this.queue.shift() ?? (await new Promise<SDKUserMessage | null>((res) => { this.waiter = res; }));
       if (next === null || this.closed) return;
+      this.turnUuid = next.uuid ?? "";
       yield next;
     }
   }
@@ -1654,7 +1675,7 @@ export class Conversation {
     // The query is alive: any message clears the hung-query watchdog until the next send arms it.
     this.lastMsgAt = Date.now();
     if (this.hungWatch) { clearTimeout(this.hungWatch); this.hungWatch = undefined; }
-    if (anyM.session_id && anyM.session_id !== this.id) { copyHandoff(this.id, anyM.session_id); this.id = anyM.session_id; }
+    if (anyM.session_id && anyM.session_id !== this.id) { copyHandoff(this.id, anyM.session_id); copyCheckpoints(this.id, anyM.session_id); this.id = anyM.session_id; }
     switch (m.type) {
       case "system":
         if (anyM.subtype === "title" && this.takeTitle) {
@@ -2277,7 +2298,7 @@ async function parseTranscript(path: string, stats: { chars: number } = { chars:
       }
       // Stamp the turn's token usage from the transcript so historical turns show the same footer as
       // live ones (last usage before the next user turn wins, i.e. the turn total).
-      const u = msg.usage;
+      const u = msg.usage ?? o.copiedUsage; // copiedUsage: a row a provider copied into an edited chat, counted in its first file
       if (u && (u.output_tokens || u.input_tokens)) {
         const input = u.input_tokens || 0;
         const cacheCreate = u.cache_creation_input_tokens || 0, cacheRead = u.cache_read_input_tokens || 0;
@@ -2483,7 +2504,7 @@ export function getSubscriptionUsage(): SubscriptionUsage | null {
 // Fork points for editing or deleting the user message with this id (the transcript entry's uuid,
 // which every message carries on client and server). rewindTo = that entry; forkAt = the last main-
 // chain entry before it (null for the first message).
-export async function resolveEditPoints(path: string, uuid: string): Promise<{ rewindToUuid: string; forkAtUuid: string | null; promptText: string } | null> {
+export async function resolveEditPoints(path: string, uuid: string): Promise<{ rewindToUuid: string; forkAtUuid: string | null; promptText: string; dropped: string[] } | null> {
   let lines: string[];
   try { lines = (await transcriptLines(path)).lines; } catch { return null; }
   const entries: { uuid: string; isSidechain: boolean }[] = [];
@@ -2499,5 +2520,5 @@ export async function resolveEditPoints(path: string, uuid: string): Promise<{ r
   if (hit < 0) return null;
   let forkAtUuid: string | null = null;
   for (let i = hit - 1; i >= 0; i--) if (!entries[i].isSidechain) { forkAtUuid = entries[i].uuid; break; }
-  return { rewindToUuid: uuid, forkAtUuid, promptText: prompt };
+  return { rewindToUuid: uuid, forkAtUuid, promptText: prompt, dropped: entries.slice(hit).map((e) => e.uuid) };
 }

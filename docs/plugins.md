@@ -134,7 +134,8 @@ provider. A call with another id, or a second call, fails that plug-in's load wi
 | `query({ prompt, options })` | one chat, as below |
 | `icon` | optional; the provider's mark. A model's own `icon` (in `models()`) is its maker's mark; without one it takes the provider's. Inline SVG, one colour, `viewBox` set and `xmlns="http://www.w3.org/2000/svg"`: the page uses it as a mask and paints it in the text colour, so its own colours and scripts do nothing. |
 | `plans` | optional; absent means one login and no plan selector |
-| `rewind` | optional; the history can be cut at a message (`options.resumeSessionAt`, `forkSession`). Without it Edit and Delete are hidden and refused |
+| `rewind` | optional; the history can be cut at a message (`options.resumeSessionAt`, `forkSession`, see Edit and Delete). Without it Edit and Delete are hidden and refused |
+| `cut(sessionId)` | with `rewind`: Delete stopped this chat and cut its transcript; the next `query` that resumes it continues from what the transcript holds now |
 
 One row of the model menu is one `models()` entry. A model with reasoning levels carries
 `efforts: [{id, label, model}]` and `effort` (the default level's id); the menu shows one row and an
@@ -174,6 +175,19 @@ in `message.model` and the turn's counts in `message.usage` (`input_tokens` with
 `output_tokens`, `cache_read_input_tokens`). The chat list, reopening, search and delete read it
 there. So do the usage collectors, which find the folder through `pluginStateRoot(config)`
 (providers.ts): the server writes to the same root. A saved chat keeps its provider. A plug-in implements nothing for a change of provider (below).
+
+### Edit and Delete
+
+Edit calls `query` with `resume` (the old session), `forkSession: true` and `resumeSessionAt` (the uuid
+of the last transcript row to keep). The provider answers under a new session id (in `init`), with a new
+transcript that starts with the kept rows; the old session and file stay as they are. A copied row holds
+its counts in `copiedUsage` instead of `message.usage`, since the collectors counted them already. An edit
+of the first message is a plain new session. Delete cuts the transcript in place and calls `cut`.
+
+An edit also puts files back, as for Claude. The core does that (`provider-checkpoints.ts`): each `Write`
+or `Edit` call that `approve` lets through saves the file (50 MB at most) as it was before that turn, in
+`claude-app-checkpoints/` beside the app's other state, for 30 days. What a shell command changes is not
+put back, the same as in Claude. Delete leaves files alone.
 
 ### A new provider id
 
