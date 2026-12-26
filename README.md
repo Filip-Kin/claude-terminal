@@ -180,7 +180,7 @@ curl -s -X POST http://127.0.0.1:7682/sessions/spawn \
 An optional Claude-app-style chat interface that drives Claude Code through the
 [Claude Agent SDK](https://www.npmjs.com/package/@anthropic-ai/claude-agent-sdk) in headless
 streaming mode, sitting alongside the raw terminal. The terminal stays one click away (a chat
-button in the tab bar opens `/app`; the app has a "Terminal" link back). It is owner-only.
+button in the tab bar opens `/app`; the app no longer links back; the old terminal is at `/terminal` until its removal). It is owner-only.
 
 What it does: a sidebar of past conversations (read from the same `.jsonl` transcript store the
 terminal history uses), a bubble transcript with markdown and collapsible tool cards, a bottom

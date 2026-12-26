@@ -3185,8 +3185,9 @@ function App() {
       }
       s.reconcile(serverItems, { busy: !!d.busy, cwd: d.cwd || defaultCwd, cur: d.cur, epoch: d.epoch, seq: d.seq, partial: !!d.partial });
       if (d.live) s.connect(true); // stream follow-up events; connect() is a no-op if already connected
-    } catch {
-      if (!s.items.length && activeStoreRef.current === s) s.showItems([{ kind: "assistant", text: "_This conversation isn't cached for offline viewing._" }]);
+    } catch (e) {
+      console.error("[load] conversation", id, e);
+      if (!s.items.length && activeStoreRef.current === s) s.showItems([{ kind: "assistant", text: navigator.onLine ? `_Load failed: ${(e as Error)?.message || e}_` : "_This conversation isn't cached for offline viewing._" }]);
     } finally { if (activeStoreRef.current === s) setLoadingConv(false); }
   }, [defaultCwd]);
 
@@ -4275,10 +4276,6 @@ function App() {
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M12 3l2.6 5.6 6.1.7-4.5 4.2 1.2 6L12 16.5 6.6 19.5l1.2-6L3.300 9.300l6.100-.7z" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" /></svg>
             Wrapped{wrappedYear ? " " + wrappedYear : ""}
           </button>
-          <a className="term-link" href="/terminal">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M4 5h16v14H4z" stroke="currentColor" strokeWidth="1.6" /><path d="M8 10l2.5 2L8 14M12.5 14H16" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" /></svg>
-            Terminal
-          </a>
           <PluginPanelButtons onOpen={() => setDrawer(false)} />
           <a className="term-link" href="/_phone/">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M6.5 3.5h3l1.5 4-2 1.500a11 11 0 0 0 6 6l1.5-2 4 1.500v3a2 2 0 0 1-2.200 2A16 16 0 0 1 4.500 5.700a2 2 0 0 1 2-2.200z" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" /></svg>
