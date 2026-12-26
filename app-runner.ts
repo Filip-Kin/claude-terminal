@@ -22,7 +22,7 @@ import { copyHandoff, pendingContext, setDelivered } from "./provider-handoff.ts
 import { claudeSkills } from "./provider-claude-config.ts";
 import { ChatHooks, contextBlock, type HookAnswer } from "./provider-hooks.ts";
 import { copyCheckpoints, restoreFiles, saveBefore } from "./provider-checkpoints.ts";
-import { instructionFiles, providerInstructions, type MemoryAccess } from "./provider-instructions.ts";
+import { configDir, instructionFiles, providerInstructions, type MemoryAccess } from "./provider-instructions.ts";
 import { SETUP_MAX_MS, SETUP_MAX_TOOL_CALLS, SETUP_OVER, setupBudget, type SetupBudget } from "./provider-setup.ts";
 import { classifyUserRow, HIDDEN_STRIP, noticeBody, noticeOf, RESUME_PROMPT_RE, skillLoadName, textOfContent, type RowState } from "./user-rows.ts";
 import { sessionHolders, heldMessage } from "./session-lock.ts";
@@ -1311,6 +1311,25 @@ export class Conversation {
       return { allow: false };
     }
   }
+
+  // #region the terminal's commands go through the person's Bash hooks (terminal.ts), in a chat of any provider
+  private shellHooks?: ChatHooks;
+  private bashHook(event: "PreToolUse" | "PostToolUse", command: string, more: Record<string, unknown>): Promise<HookAnswer> {
+    const transcript = () => (this.provider ? this.transcript() : join(configDir(), "projects", this.cwd.replace(/[^A-Za-z0-9]/g, "-"), `${this.id}.jsonl`));
+    this.shellHooks ??= new ChatHooks({ cwd: this.cwd, env: { ...process.env, CLAUDECODE: "1", CLAUDE_CODE_ENTRYPOINT: "sdk-ts", CT_PLAN: this.plan }, session: () => ({ id: this.id, transcript: transcript() }), wake: () => {} });
+    const input = { command };
+    return this.shellHooks.run(event, "Bash", { tool_name: "Bash", tool_input: input, tool_use_id: `term_${crypto.randomUUID().slice(0, 8)}`, ...more }, { tool: "Bash", input });
+  }
+  async beforeCommand(command: string): Promise<{ refused?: string; command: string; context: string }> {
+    const r = await this.bashHook("PreToolUse", command, {}), now = typeof r.input?.command === "string" ? r.input.command : command;
+    const no = r.decision === "deny" || r.halt !== undefined ? r.reason || r.halt || "Refused by a hook" : r.decision === "ask" && !(await this.askApproval(r.reason || "Terminal", now)) ? "Denied by the user" : undefined;
+    return { ...(no !== undefined ? { refused: no } : {}), command: now, context: contextBlock("PreToolUse:Bash", r.context) };
+  }
+  async afterCommand(command: string, output: string): Promise<string> {
+    const r = await this.bashHook("PostToolUse", command, { tool_response: { stdout: output, stderr: "", interrupted: false } });
+    return [contextBlock("PostToolUse:Bash", r.context), r.block ? `<system-reminder>\nPostToolUse:Bash hook blocking error: ${r.block}\n</system-reminder>` : ""].filter(Boolean).join("\n");
+  }
+  // #endregion
 
   // #region hooks of a provider chat
   private toolHook(event: "PreToolUse" | "PostToolUse" | "PostToolUseFailure", call: GateCall, more: Record<string, unknown>): Promise<HookAnswer> {

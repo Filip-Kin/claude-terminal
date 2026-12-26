@@ -48,6 +48,22 @@ test("a command that asks: still running, send answers, read waits", async () =>
   expect(await run("echo next")).toBe("next\n[exit code 0]");
 });
 
+test("the Bash checks: a refused command is not typed, send cannot enter one at the prompt", async () => {
+  const seen: string[] = [];
+  const c = { id: "77777777-test", cwd: home,
+    beforeCommand: async (command: string) => { seen.push(command); return command.includes("push") ? { refused: "No push", command, context: "" } : { command, context: "noted" }; },
+    afterCommand: async (command: string, output: string) => `after ${command}: ${output}` };
+  const no = await T.runTool(c, { command: "git push" });
+  expect([no.isError, text(no)]).toEqual([true, "No push"]);
+  expect((await T.runTool(c, { command: "echo ok" })).content.map((x) => x.text)).toEqual(["ok\n[exit code 0]", "noted", "after echo ok: ok"]);
+  for (const a of [{ text: "git push", enter: true }, { text: "git push\n" }, { text: "git push", keys: ["Enter"] }, { keys: ["C-m"] }]) expect((await T.sendTool(c, a)).isError).toBe(true);
+  expect(text(await T.readTool(c, {}))).not.toContain("push");
+  await T.runTool(c, { command: "bash --norc", timeout: 1 });
+  expect(text(await T.sendTool(c, { text: "git push", enter: true }))).toBe("No push"); // a shell in the shell
+  expect(seen.at(-1)).toBe("git push");
+  await T.closeShell("ct-77777777");
+});
+
 test("C-c interrupts", async () => {
   expect(await run("sleep 30", 1)).toContain("still running");
   expect(await run("echo no")).toContain("busy");

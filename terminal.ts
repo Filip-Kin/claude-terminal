@@ -162,7 +162,14 @@ type Answer = { content: { type: "text"; text: string }[]; isError?: boolean };
 const say = (text: string): Answer => ({ content: [{ type: "text", text }] });
 const refuse = (text: string): Answer => ({ content: [{ type: "text", text }], isError: true });
 const KEY_RE = /^(([CMS]-)*([!-~]|Enter|Escape|Tab|BTab|Space|BSpace|DC|IC|Up|Down|Left|Right|Home|End|PageUp|PageDown|F([1-9]|1[0-2])))$/;
-export type Caller = { readonly id: string; readonly cwd: string };
+// beforeCommand, afterCommand: what the person's Bash hooks say before and after a command (app-runner.ts). A command here is a
+// Bash command to them: without this a chat would get past them by typing it in the terminal.
+export type Caller = {
+  readonly id: string; readonly cwd: string;
+  beforeCommand?(command: string): Promise<{ refused?: string; command: string; context: string }>;
+  afterCommand?(command: string, output: string): Promise<string>;
+};
+const withContext = (a: Answer, ...context: string[]): Answer => { const said = context.filter(Boolean); return said.length ? { ...a, content: [...a.content, ...said.map((text) => ({ type: "text" as const, text }))] } : a; };
 
 async function report(s: Shell, r: RunResult, seconds: number): Promise<Answer> {
   if (r.state === "done") return say(`${r.output ? r.output + "\n" : ""}[exit code ${r.exit}]`);
@@ -172,15 +179,18 @@ async function report(s: Shell, r: RunResult, seconds: number): Promise<Answer> 
 }
 
 export async function runTool(c: Caller, a: { command: string; timeout?: number }): Promise<Answer> {
-  const command = a.command.replace(/\r\n?/g, "\n").replace(/\n+$/, "");
+  let command = a.command.replace(/\r\n?/g, "\n").replace(/\n+$/, "");
   if (!command.trim()) return refuse("Empty command");
   if (/[\x00-\x08\x0b-\x1f\x7f]/.test(command)) return refuse("Control characters in the command: use send");
   if (command.length > 50_000) return refuse("Command over 50000 characters: write it to a file");
   const seconds = Math.max(1, Math.min(600, a.timeout ?? 30));
+  const asked = await c.beforeCommand?.(command);
+  if (asked?.refused !== undefined) return refuse(asked.refused);
+  if (asked) command = asked.command;
   const s = await shellOf(c.id, c.cwd);
   const r = await s.run(command, seconds * 1000);
   if (r.state === "busy") return refuse(`The terminal is busy: a program is running in it. Use read, or send to talk to it. Screen:\n${capText(await s.screen())}`);
-  return report(s, r, seconds);
+  return withContext(await report(s, r, seconds), asked?.context ?? "", r.state === "done" ? (await c.afterCommand?.(command, r.output)) ?? "" : "");
 }
 export async function readTool(c: Caller, a: { lines?: number; wait?: number }): Promise<Answer> {
   const s = await shellOf(c.id, c.cwd);
@@ -198,6 +208,11 @@ export async function sendTool(c: Caller, a: { text?: string; keys?: string[]; e
   if (bad !== undefined) return refuse(`Unknown key: ${bad}`);
   if (!a.text && !a.keys?.length && !a.enter) return refuse("Nothing to send");
   const s = await shellOf(c.id, c.cwd);
+  // At the prompt a line that is entered is a command: run has the checks for it, and its exit code.
+  const enters = a.enter || /[\r\n]/.test(a.text ?? "") || a.keys?.some((k) => /(^|-)Enter$|^C-[jmoJMO]$/.test(k));
+  if (enters && !s.busy) return refuse("At the prompt: use run for a command");
+  const asked = a.text?.trim() ? await c.beforeCommand?.(a.text) : undefined; // the program can be a shell
+  if (asked?.refused !== undefined) return refuse(asked.refused);
   if (a.text) await s.paste(a.text);
   if (a.keys?.length) await s.keys(a.keys);
   if (a.enter) await s.keys(["Enter"]);
