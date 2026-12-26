@@ -1,7 +1,6 @@
 [
   {
-    "version": 1,
-    "draft": true,
+    "version": "2.0.0",
     "until": "2027-02-01T05:00:00Z",
     "items": [
       { "name": "Gemini", "text": "Google's Gemini models, in the model menu next to Claude. One plan shared by everyone, with its own weekly ration." },
@@ -9,6 +8,7 @@
       { "name": "Another model, same conversation", "text": "Pick a Gemini model in a Claude chat: the conversation is copied into a new Gemini chat. The other way works too." },
       { "name": "A second opinion", "text": "\"Ask Gemini about this\" in a Claude chat: Claude starts a Gemini chat and reports its answer." },
       { "name": "Browser", "text": "One browser for you and your chats, live in a panel beside the chat. Sign in to a site once, and every chat can use it. Copy and paste work as on your own computer." },
+      { "name": "Terminal", "text": "A terminal in the same panel. Claude and Gemini run commands in it while you watch, and you can type in it too." },
       { "name": "Budgets and deadlines", "text": "\"Use up to 5% of the week\" or \"stop after 45 minutes\": a chat now sees its own usage and time, and keeps to them." },
       { "name": "Effort", "text": "How long Claude thinks, in a box next to the model: Low to Max, or Auto." }
     ]
