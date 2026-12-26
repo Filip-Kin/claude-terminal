@@ -16,6 +16,7 @@ import { armResume, cancelResume } from "./subscription-resume.ts";
 import { mcpServersForQuery } from "./app-mcp.ts";
 import { copyHandoff, pendingContext, setDelivered } from "./provider-handoff.ts";
 import { instructionFiles, providerInstructions, type MemoryAccess } from "./provider-instructions.ts";
+import { SETUP_MAX_MS, SETUP_MAX_TOOL_CALLS, SETUP_OVER, setupBudget, type SetupBudget } from "./provider-setup.ts";
 import { classifyUserRow, HIDDEN_STRIP, noticeBody, noticeOf, RESUME_PROMPT_RE, skillLoadName, textOfContent, type RowState } from "./user-rows.ts";
 import { sessionHolders, heldMessage } from "./session-lock.ts";
 import { transcriptLines } from "./transcript-lines.ts";
@@ -582,9 +583,9 @@ function sessionLimitResetAt(text: string, now = Date.now()): number | null {
   if (d.getTime() <= now) d.setDate(d.getDate() + 1); // a bare wall clock that has passed means tomorrow
   return d.getTime();
 }
-function limitNoticeText(resumeAt: number | null): string {
+export function limitNoticeText(resumeAt: number | null, now = Date.now()): string {
   if (!resumeAt) return "Subscription limit reached. This turn will auto-resume when the limit resets.";
-  const when = new Date(resumeAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const when = new Date(resumeAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", ...(resumeAt - now > 20 * 3600_000 ? { weekday: "short" } : {}) }); // a weekly limit
   return `Subscription limit reached. This turn will auto-resume around ${when} when the limit resets.`;
 }
 
@@ -627,6 +628,11 @@ export function setStartupStore(store: StartupStore) { startupStore = store; }
 // Which chats are a provider's setup chat (provider-setup.ts): the provider, or undefined.
 let setupChatOf: (id: string) => string | undefined = () => undefined;
 export function setSetupChats(fn: typeof setupChatOf) { setupChatOf = fn; }
+// The one file each setup chat reads without a card (setup-digest.ts).
+let setupDigestOf: (id: string) => string | undefined = () => undefined;
+export function setSetupDigests(fn: typeof setupDigestOf) { setupDigestOf = fn; }
+// A setup chat's turn caps (provider-setup.ts); tests lower them.
+export const setupLimits = { calls: SETUP_MAX_TOOL_CALLS, ms: SETUP_MAX_MS, graceMs: 15_000 };
 let planChoiceHook: ((id: string, plan: PlanId) => void) | null = null;
 export function onPlanChoice(fn: (id: string, plan: PlanId) => void) { planChoiceHook = fn; }
 let providerTitleHook: ((id: string, title: string) => void) | null = null;
@@ -919,10 +925,21 @@ export class Conversation {
   setPhase(phase: Phase, detail?: string) {
     if (phase === this.phase && detail === this.phaseDetail) return;
     const wasBusy = this.busy, turnEnded = phase === "idle" && this.phase !== "idle";
+    if (this.phase === "idle" && phase !== "idle" && setupChatOf(this.id)) this.budget = setupBudget(() => this.stopOverBudget(), setupLimits.calls, setupLimits.ms);
+    if (turnEnded) { this.budget?.end(); this.budget = undefined; }
     this.phase = phase; this.phaseDetail = detail; this.phaseSince = Date.now();
     this.emit({ t: "status", phase, since: this.phaseSince, ...(detail ? { detail } : {}) });
     if (wasBusy !== this.busy) this.emit({ t: "busy", busy: this.busy });
     if (turnEnded && this.held.length) void this.releaseHeld();
+  }
+  private budget?: SetupBudget; // the running turn of a setup chat
+  private stopOverBudget() {
+    const budget = this.budget;
+    tlog("setup-over", { conv: this.id });
+    this.emit({ t: "notice", kind: "error", text: SETUP_OVER });
+    void this.interrupt();
+    // an engine that does not end the turn is closed
+    setTimeout(() => { if (this.budget === budget && this.midTurn) this.close(); }, setupLimits.graceMs).unref?.();
   }
   statusEvent(): AppEvent { return { t: "status", phase: this.phase, since: this.phaseSince, ...(this.phaseDetail ? { detail: this.phaseDetail } : {}) }; }
 
@@ -1222,6 +1239,8 @@ export class Conversation {
     try {
       const denial = await preToolDenial(hooks, call, this.cwd);
       if (denial !== null) return { allow: false, reason: denial };
+      this.budget?.tool(); // here, not from the messages: a subagent's calls count too
+      if (this.budget?.over) return { allow: false, reason: SETUP_OVER };
       if (this.closed) return { allow: false };
       if (!approvalCards() || !needsApproval(call, this.cwd, this.memory)) return { allow: true };
       return { allow: await this.askApproval(call.name, approvalTarget(call)) };
@@ -1511,7 +1530,8 @@ export class Conversation {
       // Its CLI cannot call into this process, so the in-process servers go behind a loopback bridge.
       // read at each launch, so an edit applies to the next chat or reopen
       const own = providerInstructions(this.provider.spec.id, this.cwd);
-      this.memory = setupChatOf(this.id) === this.provider.spec.id ? { ...own.access, writable: instructionFiles(this.provider.spec.id) } : own.access;
+      const digest = setupDigestOf(this.id);
+      this.memory = setupChatOf(this.id) === this.provider.spec.id ? { ...own.access, readOnly: [...own.access.readOnly, ...(digest ? [digest] : [])], writable: instructionFiles(this.provider.spec.id) } : own.access;
       const sys = APP_UI_SYSTEM_APPEND + pluginPrompt() + own.text;
       bridge = await bridgeMcp({ ...BUILTIN_MCP, ...this.pluginServers, ...stored, "app-ui": this.askServer!, chats: this.chatsServer });
       const home = planHome(this.plan);
@@ -1786,6 +1806,11 @@ export class Conversation {
           if (this.plan !== "shared" && (anyM.error === "authentication_failed" || (!this.provider && OWN_AUTH_RE.test(t)))) {
             this.ownPlanAuthFailed(t);
             break;
+          }
+          // A provider's plan is used up (`limit`): the same notice and the same resume as Claude's.
+          if (this.provider && anyM.limit) {
+            const at = Number(anyM.limit.resetsAt);
+            if (at > 0) { this.pendingRateLimit = { resumeAt: at }; this.setPhase("limited"); break; }
           }
           if (!this.provider && SESSION_LIMIT_RE.test(t)) {
             if (!this.pendingRateLimit) {
@@ -2222,6 +2247,7 @@ async function parseTranscript(path: string, stats: { chars: number } = { chars:
       // conversation disagreed with the one that was open when the limit hit.
       if (msg.model === "<synthetic>") {
         const t = textOfContent(msg.content);
+        if (o.limit?.resetsAt > 0) { out.push({ t: "notice", kind: "info", text: limitNoticeText(Number(o.limit.resetsAt), rowTs) }); continue; } // a provider's
         if (SESSION_LIMIT_RE.test(t)) {
           const at = sessionLimitResetAt(t, o.timestamp ? Date.parse(o.timestamp) || Date.now() : Date.now());
           out.push({ t: "notice", kind: "info", text: limitNoticeText(at) });

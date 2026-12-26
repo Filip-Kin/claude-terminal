@@ -153,7 +153,15 @@ id to the transcript; `owns` accepts both forms. A change of level applies from 
 - `assistant` messages carry `tool_use` blocks; `user` messages carry `tool_result` blocks
 - `result` ends each turn; optional `context: {used, max}` when `usage` sums several model calls
 - an error is an `assistant` message with `model: "<synthetic>"` and one line of text. A dead login
-  adds `error: "authentication_failed"`: a chat on a connected plan then shows the sign-in card
+  adds `error: "authentication_failed"`: a chat on a connected plan then shows the sign-in card. A
+  used-up plan adds `limit: {resetsAt}` (unix ms, or null when unknown), on the transcript row too: the
+  chat shows Claude's limit notice and the turn is sent again at the reset
+- a subagent is a `tool_use` named `Agent` (`{description, subagent_type, prompt}`) whose result starts
+  `Async agent launched`, then `system` / `task_progress` and `task_notification` messages with its
+  `tool_use_id`. Its own calls stay out of the chat: its transcript goes to
+  `<project>/<session>/subagents/agent-<id>.jsonl` with `agent-<id>.meta.json`
+  (`{agentType, description, toolUseId}`), without `usage` when the main transcript counts it. The end is
+  also a transcript row holding a `<task-notification>` block (`plugins/gemini/subagents.ts`)
 
 `options`: `cwd`, `model`, `resume`, `sessionId`, `systemPrompt` (append it natively), `mcpServers`
 (stdio and http only: the app's own tools arrive as loopback http servers `app-ui` and `plugin-<id>`
@@ -229,7 +237,17 @@ a chat that reads Claude's rules and hooks and writes them. Start and Skip are r
 (`claude-app-provider-setup.json`); closing the dialog is no answer. Settings > Plans has a Setup button
 per provider. The first message is core's template (`provider-setup.ts`); with cards on, that chat alone
 writes the two files without one. A plug-in implements nothing. It may set `setupModel: {id, effort?}`
-(default: its first model) and `setupLines` (what its engine has or lacks, e.g. its subagent tool).
+(default: its first model) and `setupLines` (what its engine has or lacks). The job is sorting, so name
+a light model.
+
+The chat reads one file. Before it starts, `setup-digest.ts` writes
+`claude-app-setup/<provider>-<time>.md` beside the other `claude-app-*` state, from the config folder of
+the person who asked (a guest's own): `CLAUDE.md`, what it includes and points to, every `rules/*.md`,
+one table row per hook with the script's leading comment (600 characters, no code), and the project rule
+folders by path. It is capped at 120,000 bytes and names what was cut. The chat reads it with no card.
+Each turn of a setup chat has a budget: 25 tool calls and 10 minutes (`provider-setup.ts`). Past either,
+the server interrupts the turn and shows "Setup stopped: over its budget". Calls an engine does not
+report (a subagent's inner calls, for one) count only against the time.
 Every provider chat is also told that a new rule goes into the shared file when it fits any model, else
 into the provider's file.
 

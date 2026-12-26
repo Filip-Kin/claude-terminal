@@ -289,7 +289,8 @@ if (!process.env.CT_CHATS_CHILD) {
     const { setupMessage } = await import("./provider-setup");
     const { providerById } = await import("./plugins");
     const gemini = providerById("gemini")!.spec;
-    const whole = setupMessage("gemini", gemini.label, gemini.setupLines);
+    const digests = join(HOME, ".claude", "claude-app-setup");
+    const whole = setupMessage("gemini", gemini.label, join(digests, readdirSync(digests)[0]), gemini.setupLines);
     expect(noticeRows(seen)).toEqual([{ kind: "info", text: expect.stringMatching(/^Automated: You are setting up Gemini/), full: whole }]);
     const root = providerById("gemini")!.transcriptDir;
     const file = readdirSync(root).map((d) => join(root, d, `${made.id}.jsonl`)).find(existsSync)!;
