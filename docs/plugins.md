@@ -157,6 +157,10 @@ id to the transcript; `owns` accepts both forms. A change of level applies from 
   adds `error: "authentication_failed"`: a chat on a connected plan then shows the sign-in card. A
   used-up plan adds `limit: {resetsAt}` (unix ms, or null when unknown), on the transcript row too: the
   chat shows Claude's limit notice and the turn is sent again at the reset
+- the core sends `/compact` (the button) as a message without `origin`; a typed one arrives with the app's hidden
+  blocks around it. The engine compacts and sends `system` / `status` with `status: "compacting"`, then
+  `system` / `compact_boundary` with `compact_metadata: {trigger, pre_tokens?, post_tokens?, duration_ms?}`
+  (transcript row: `compactMetadata`, camelCase), or `status` with `compact_result: "failed", compact_error`
 - a subagent is a `tool_use` named `Agent` (`{description, subagent_type, prompt}`) whose result starts
   `Async agent launched`, then `system` / `task_progress` and `task_notification` messages with its
   `tool_use_id`. Its own calls stay out of the chat: its transcript goes to

@@ -141,4 +141,37 @@ if (!process.env.CT_PARITY_CHILD) {
     expect(sent).toContain("alpha");
     expect(sent).not.toContain("beta");
   }, 30_000);
+
+  test("compact: the button and the typed command give Claude's card, live and on reload, and no answer", async () => {
+    const c = open();
+    await c.turn("hello");
+    const id = c.conv.id, of = (t: string) => c.events.filter((e) => e.t === t);
+    let n = c.results();
+    expect((await post("/app/api/compact", { id })).status).toBe(200);
+    await c.until(() => c.results() > n, "result");
+    expect(of("compacting").map((e) => e.active)).toEqual([true, false]);
+    expect(of("compact")).toMatchObject([{ trigger: "manual", preTokens: 12 }]);
+    expect(of("user").length).toBe(1); // the button is no message
+    const said = reply(c.events);
+    await c.turn("/compact keep the names");
+    expect(reply(c.events)).toBe(said); // agy would answer "keep the names"
+    expect(of("compact").length).toBe(2);
+    expect(trace().filter((x) => x.compact).map((x) => x.compact)).toEqual(["/compact", "/compact keep the names"]); // without the app's hidden blocks
+    // one agy makes by itself in a turn
+    await c.turn("fillup");
+    expect(of("compact").at(-1)).toMatchObject({ trigger: "auto", preTokens: 800, postTokens: 90 });
+    const shown = (await runner.replayTranscript(pathOf(id))) as Ev[];
+    expect(shown.filter((e) => e.t === "compact").map((e) => e.trigger)).toEqual(["manual", "manual", "auto"]);
+    expect(shown.filter((e) => e.t === "user").map((e) => String(e.text).trim())).toEqual(["hello", "/compact keep the names", "fillup"]);
+    // an engine that takes the command as words: said, not shown as done
+    process.env.FAKE_COMPACT = "fails";
+    const d = open();
+    await d.turn("hello");
+    n = d.results();
+    await post("/app/api/compact", { id: d.conv.id });
+    await d.until(() => d.results() > n, "result");
+    delete process.env.FAKE_COMPACT;
+    expect(d.events.filter((e) => e.t === "compact")).toEqual([]);
+    expect(d.events.filter((e) => e.t === "notice").map((e) => e.text)).toEqual(["Compaction failed: no summary"]);
+  }, 30_000);
 }

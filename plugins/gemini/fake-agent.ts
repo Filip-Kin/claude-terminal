@@ -76,6 +76,25 @@ const KINDS: Record<string, string> = { run_command: "execute", call_mcp_tool: "
 
 async function prompt(id: unknown, sid: string, text: string) {
   tell(sid, [...told(sid), text]);
+  // a compaction: a CHECKPOINT step in the log and a token count, no words; agy answers what follows the command
+  const checkpoint = () => {
+    const log = join(own, "brain", sid, ".system_generated", "logs");
+    mkdirSync(log, { recursive: true });
+    appendFileSync(join(log, "transcript_full.jsonl"), JSON.stringify({ step_index: told(sid).length * 2 - 1, type: "CHECKPOINT", content: "summary" }) + "\n");
+  };
+  const used = (n: number) => update(sid, { sessionUpdate: "usage_update", used: n, size: 1000 });
+  if (/^\/compact(\s|$)/.test(text)) {
+    note({ compact: text });
+    if (process.env.FAKE_COMPACT === "fails") { chunk(sid, "What do you mean?"); return send({ id, result: { stopReason: "end_turn" } }); }
+    checkpoint();
+    let stopped = false;
+    cancel = () => { stopped = true; };
+    used(700);
+    await Bun.sleep(60);
+    if (text !== "/compact" && !stopped) chunk(sid, `answer to ${text}`);
+    return send({ id, result: { stopReason: stopped ? "cancelled" : "end_turn", usage: { inputTokens: 700, outputTokens: 9 } } });
+  }
+  if (text.includes("fillup")) { used(800); chunk(sid, "full "); checkpoint(); used(90); chunk(sid, "again"); return send({ id, result: { stopReason: "end_turn", usage: { inputTokens: 890, outputTokens: 9 } } }); }
   if (text.includes("recall")) { chunk(sid, `recall: ${told(sid).join(" | ")}`); return send({ id, result: { stopReason: "end_turn", usage: { inputTokens: 6, outputTokens: 7 } } }); }
   const turnId = crypto.randomUUID().slice(0, 8); // agy's tool call ids never repeat
   const usage = { inputTokens: 6, outputTokens: 7, cachedReadTokens: 4, cachedWriteTokens: 0, thoughtTokens: 2, totalTokens: 17 };

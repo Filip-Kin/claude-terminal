@@ -113,6 +113,14 @@ function promptBlocks(content: unknown): Json[] {
   return out;
 }
 
+// "/compact" as agy takes it: the command first and nothing after it but the person's own words, since
+// agy answers whatever follows. Null: another message. The app puts hidden blocks around a message.
+export function compactCommand(content: unknown): string | null {
+  const text = (typeof content === "string" ? content : arr(content).map(obj).map((b) => str(b.text)).join("\n"))
+    .replace(/<(turn-context|prior-conversation|system-reminder)\b[^>]*>[\s\S]*?<\/\1>/g, "").trim();
+  return /^\/compact(?=\s|$)/.test(text) ? text : null;
+}
+
 // agy reports a model API failure as reply text, not as a protocol error.
 const AGENT_ERROR_RE = /^\s*⚠ (?:agent (?:executor )?error:\s*|(?=Individual quota reached))/;
 // The plan's limit is used up: "Individual quota reached. … Resets in 27m24s." or "You have exhausted
@@ -239,6 +247,9 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
   let chain: Promise<void> = Promise.resolve(); // a tool without ACP output waits on agy's log; updates stay in order
   const asked = new Set<string>(); // tool ids that went through the permission gate
   const allowed = new Set<string>();
+  let compacting: null | { from: number; words: boolean; started: number } = null; // a /compact turn; from: the context before it
+  let checkpoint = -1;             // agy's last compaction step that was told
+  let commands: string[] | null = null; // the slash commands this session offers
   let ungated = "";                // a tool that ran without asking: the gate is not working
 
 
@@ -303,6 +314,20 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     push({ type: "user", message, parent_tool_use_id: null, session_id: sid });
   };
 
+  // A compaction shows as Claude's card, live and in the transcript.
+  const lastCheckpoint = (): number => Math.max(-1, ...readSteps(logOf(geminiDir, gid)).filter((s) => s.type === "CHECKPOINT").map((s) => Number(s.step_index)));
+  const boundary = (trigger: "manual" | "auto", pre?: number, post?: number, ms?: number) => {
+    line({ type: "system", subtype: "compact_boundary", compactMetadata: { trigger, preTokens: pre, postTokens: post, durationMs: ms } });
+    push({ type: "system", subtype: "compact_boundary", compact_metadata: { trigger, pre_tokens: pre, post_tokens: post, duration_ms: ms }, session_id: sid });
+  };
+  // agy compacts by itself near the model's limit; ACP only shows the context getting smaller.
+  const compactedMidTurn = (pre: number, post: number) => {
+    const at = lastCheckpoint();
+    if (at <= checkpoint) return;
+    checkpoint = at;
+    boundary("auto", pre, post);
+  };
+
   const apply = async (u: Json) => {
     const kind = str(u.sessionUpdate);
     if (kind === "agent_message_chunk") {
@@ -347,6 +372,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     } else if (kind === "usage_update") {
       const turn = obj(obj(obj(u._meta).antigravity).turnUsage);
       if (Object.keys(turn).length) turnUsage = turn;
+      if (Number(u.used) > 0 && context && Number(u.used) < context.used) compactedMidTurn(context.used, Number(u.used));
       if (Number(u.used) > 0) context = { used: Number(u.used), max: Number(u.size) || 0 };
     }
   };
@@ -372,7 +398,14 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
       if (str(u.title)) push({ type: "system", subtype: "title", title: str(u.title), session_id: sid });
       return;
     }
+    if (str(u.sessionUpdate) === "available_commands_update") commands = arr(u.availableCommands).map((c) => str(obj(c).name));
     if (!prompting) return;
+    // `/compact <words>`: the summary is done with its token count; agy would now answer the words
+    if (compacting && str(u.sessionUpdate) === "usage_update" && client) {
+      compacting.from ||= Number(u.used) || 0;
+      if (compacting.words) client.notify("session/cancel", { sessionId: gid });
+      return;
+    }
     chain = chain.then(() => apply(u)).catch((e) => deps.log("update:", e instanceof Error ? e.stack : e));
   };
   // #endregion
@@ -429,6 +462,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
       saveMap();
     }
     agents.open(geminiDir, gid);
+    checkpoint = lastCheckpoint();
     const models = obj(res.models);
     deps.onModels(planHome, models.availableModels);
     liveModel = str(models.currentModelId) ? appId(str(models.currentModelId)) : "";
@@ -460,9 +494,12 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     tools = new Map();
     ungated = "";
     sent = false;
+    compacting = null;
+    const command = compactCommand(content);
     init(); // every turn, like the CLI: it also clears the app's hung-query watchdog
     const beat = setInterval(() => push({ type: "system", subtype: "heartbeat", session_id: sid }), deps.heartbeatMs);
     let failure = "";
+    let compactDone = false;
     let limit: { resetsAt: number | null } | null = null;
     let auth = false;
     let res: Json = {};
@@ -470,6 +507,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     const logUser = () => {
       if (logged) return;
       logged = true;
+      if (command && !origin) return; // the app's compact button: no message of the person's
       line({ type: "user", message: { role: "user", content }, ...(origin ? { origin } : {}) }, uuid);
     };
     const fail = (e: unknown) => {
@@ -494,17 +532,25 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
       } finally { logUser(); } // after ensureSession: the recap must not hold this turn
       if (refused) failure = "Folder hooks denied";
       if (!cancelled && !refused) {
+        if (command) {
+          if (commands && !commands.includes("compact")) throw new Error("this Antigravity CLI session offers no /compact");
+          compacting = { from: context?.used ?? 0, words: command !== "/compact", started: Date.now() };
+          push({ type: "system", subtype: "status", status: "compacting", session_id: sid });
+        }
         const extra: Json[] = recap ? [{ type: "text", text: `<earlier-conversation>\n${recap}\n</earlier-conversation>\n` }] : [];
         prompting = true;
         sent = true;
-        res = await (client as AcpClient).request("session/prompt", { sessionId: gid, prompt: [...extra, ...promptBlocks(content)] });
+        res = await (client as AcpClient).request("session/prompt", { sessionId: gid, prompt: [...extra, ...promptBlocks(command ?? content)] });
         recap = "";
       }
       await chain;
       if (ungated) throw new Error(ungated);
       const reason = str(res.stopReason);
-      if (reason === "cancelled") cancelled = true;
-      if (cancelled || refused) { /* nothing more to report */ }
+      const at = compacting ? lastCheckpoint() : -1;
+      compactDone = !!compacting && at > checkpoint;
+      if (compactDone) checkpoint = at;
+      else if (reason === "cancelled") cancelled = true;
+      if (compactDone || cancelled || refused) { /* nothing more to report */ }
       else if (agentError) fail(new Error(agentError));
       else if (reason === "max_tokens") fail("token limit reached");
       else if (reason === "max_turn_requests") fail("turn limit or tool loop reached");
@@ -541,6 +587,12 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     if (subs.length) { mkdirSync(mapDir, { recursive: true }); writeFileSync(counted, JSON.stringify(steps)); }
     const total = subs.reduce((t, s) => ({ ...t, input_tokens: t.input_tokens + s.input, output_tokens: t.output_tokens + s.output, cache_read_input_tokens: t.cache_read_input_tokens + s.cacheRead }), usage);
     flush(undefined, Object.keys(counts).length ? usage : undefined);
+    if (compacting) {
+      const c = compacting;
+      compacting = null;
+      if (compactDone) { boundary("manual", c.from || undefined, undefined, Date.now() - c.started); context = undefined; }
+      else push({ type: "system", subtype: "status", status: null, compact_result: "failed", compact_error: failure.replace(/^Gemini error: /, "") || (cancelled ? "cancelled" : "no summary"), session_id: sid });
+    }
     mark(); // after the turn's last reply row
     if (failure) {
       const message = { id: `msg_${crypto.randomUUID()}`, role: "assistant", model: "<synthetic>", content: [{ type: "text", text: failure }] };
