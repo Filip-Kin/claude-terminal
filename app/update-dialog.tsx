@@ -2,7 +2,7 @@
 import React, { useEffect, useRef } from "react";
 import type { Item } from "./updates";
 
-export function UpdateDialog({ items, onClose }: { items: Item[]; onClose: () => void }) {
+export function UpdateDialog({ version, items, onClose }: { version: string; items: Item[]; onClose: () => void }) {
   const card = useRef<HTMLDivElement>(null), done = useRef<HTMLButtonElement>(null), close = useRef(onClose);
   close.current = onClose;
   useEffect(() => {
@@ -20,8 +20,8 @@ export function UpdateDialog({ items, onClose }: { items: Item[]; onClose: () =>
   }, []);
   return (
     <div className="modal-scrim" onClick={onClose}>
-      <div className="modal update-dialog" ref={card} role="dialog" aria-modal="true" aria-label="What's new" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-head">What's new<button className="modal-x" onClick={onClose} aria-label="Close">×</button></div>
+      <div className="modal update-dialog" ref={card} role="dialog" aria-modal="true" aria-label={`What's new in ${version}`} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head">What's new in {version}<button className="modal-x" onClick={onClose} aria-label="Close">×</button></div>
         <dl tabIndex={-1}>{items.map((i) => <div key={i.name}><dt>{i.name}</dt><dd>{i.text}</dd></div>)}</dl>
         <div className="handoff-actions"><button className="primary" ref={done} onClick={onClose}>Got it</button></div>
       </div>

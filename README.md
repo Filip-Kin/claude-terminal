@@ -215,7 +215,7 @@ This is FTA-Buddy's version-poll + reload-toast pattern, without its cache-first
 
 One dialog announces every update, compared by version number. To announce something:
 
-1. Add an entry to `public/updates.json` with the next `version`, `"draft": true`, and one item per change
+1. Add an entry to `public/updates.json` with the next `version` (2.1, 2.2, 3.0), `"draft": true`, and one item per change
    (`name`, `text`). `until` (optional) is the date after which it is too old to show.
 2. Run `bun run build:app`, ship it, and look at `/app?update=<version>`. A draft shows nowhere else.
 3. Take `draft` out, build and ship. No restart is needed.

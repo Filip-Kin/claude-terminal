@@ -2229,10 +2229,10 @@ function App() {
   const [update, setUpdate] = useState<ReturnType<typeof unseenUpdate>>(null);
   const [updateShow, setUpdateShow] = useState(false);
   useEffect(() => {
-    const preview = Number(new URLSearchParams(location.search).get("update"));
+    const preview = new URLSearchParams(location.search).get("update") ?? undefined;
     if (preview) { setUpdate(unseenUpdate(updates, null, Date.now(), preview)); return; }
-    if (!unseenUpdate(updates, 0, Date.now())) return; // nothing published: nothing to ask
-    fetch("/app/api/updates").then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json() as Promise<{ seen: number | null }>; })
+    if (!unseenUpdate(updates, "0", Date.now())) return; // nothing published: nothing to ask
+    fetch("/app/api/updates").then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json() as Promise<{ seen: string | null }>; })
       .then((d) => setUpdate(unseenUpdate(updates, d.seen, Date.now())))
       .catch((e) => console.error("[updates] seen version not read:", e)); // not shown: it could not be recorded either
   }, []);
@@ -4073,7 +4073,7 @@ function App() {
       {wrapPrompt && wrapShow && !wrappedOpen && wrappedYear && (
         <WrappedAnnounce year={wrappedYear} onOpen={() => setWrappedOpen(true)} onDismiss={() => recordWrappedSeen("dismissed")} onLater={() => { wrapSeenHere.current = true; setWrapPrompt(false); setWrapShow(false); }} />
       )}
-      {update && updateShow && !wrapPrompt && !wrappedOpen && <UpdateDialog items={update.items} onClose={closeUpdate} />}
+      {update && updateShow && !wrapPrompt && !wrappedOpen && <UpdateDialog version={update.version} items={update.items} onClose={closeUpdate} />}
       {phone && chatSettings && <ChatSettings errors={modelErrors} onClose={closeChatSettings} settings={chatSettingsList()} />}
       {setup && <ProviderSetup row={setup.row} first={!!setup.pick} busy={!!setup.sending} onAnswer={(a) => void answerSetup(a)} onClose={closeSetup} />}
       {handoff && (

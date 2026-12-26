@@ -6,6 +6,7 @@
 // or null to let server.ts keep matching its own routes.
 
 import { browserRoute } from "./browser.ts";
+import { compareVersions } from "./app/updates.ts";
 import { dirname, join, resolve } from "path";
 import { homedir } from "os";
 import { readdirSync, statSync, unlinkSync, rmSync, readFileSync, writeFileSync, mkdirSync, truncateSync } from "fs";
@@ -1283,13 +1284,13 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   // The update dialog (app/updates.ts): the last version this person saw, on the server so that every device knows.
   if (path === "/app/api/updates" && (req.method === "GET" || req.method === "POST")) {
     const file = join(dirname(ctx.mcpFile), "claude-app-update-seen.json");
-    let seen: number | null = null;
-    try { const v = (JSON.parse(readFileSync(file, "utf8")) as { version?: unknown }).version; if (typeof v === "number") seen = v; }
+    let seen: string | null = null;
+    try { const v = (JSON.parse(readFileSync(file, "utf8")) as { version?: unknown }).version; if (typeof v === "string") seen = v; }
     catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") console.error("[updates] seen version not read:", e); }
     if (req.method === "POST") {
       const b = await req.json().catch(() => null) as { version?: unknown } | null, v = b?.version;
-      if (typeof v !== "number" || !Number.isInteger(v) || v < 1) return jsonRes({ error: "version required" }, ctx, req, 400);
-      if (v > (seen ?? 0)) { seen = v; writeFileSync(file, JSON.stringify({ version: v })); } // an old page never moves it back
+      if (typeof v !== "string" || !/^\d+(\.\d+){1,2}$/.test(v)) return jsonRes({ error: "version required" }, ctx, req, 400);
+      if (compareVersions(v, seen ?? "0") > 0) { seen = v; writeFileSync(file, JSON.stringify({ version: v })); } // an old page never moves it back
     }
     return jsonRes({ seen }, ctx, req);
   }
