@@ -318,11 +318,14 @@ if (!process.env.CT_PROXY_CHILD) {
     expect([now.done.length, now.open.length]).toEqual([had + 2, 0]);
     // each is booked at no less than was set aside for it, whatever count had come
     for (const d of now.done.slice(-2)) expect(d.points).toBeGreaterThan(1);
-    up.state.tokens = { promptTokenCount: 10 }; // a first count with no output in it, and the guest is gone
+    Object.assign(up.state, { slow: true, tokens: { promptTokenCount: 10 } }); // a first count with no output in it, and the guest is gone
     await send(sock("alice"), STREAM, { "content-type": "application/json" }, body, "POST", true);
-    await Bun.sleep(300);
-    up.state.tokens = usageMetadata;
+    await Bun.sleep(900);
+    up.state.slow = false;
     expect((await points("alice")).done.at(-1)!.points).toBeGreaterThan(1);
+    await call(STREAM, gen()); // to its end, with a count that leaves the output out: what was written counts
+    expect((await ledger("alice")).at(-1).message.usage.output_tokens).toBe(10);
+    up.state.tokens = usageMetadata;
     writeFileSync((await import("./shared-proxy")).ledgerFile("alice", "gemini"), JSON.stringify({ done: [], open: [] }));
     px.filters.alice.stop();
     px.filters.alice = px.filter("alice");

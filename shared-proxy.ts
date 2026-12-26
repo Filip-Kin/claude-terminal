@@ -284,7 +284,7 @@ export function startSharedProxy(o: ProxyOptions): SharedProxyServer {
         if (!gone) sink!.error(e);
       } finally {
         clearTimeout(idle);
-        book(ended && usage ? usage : sofar(estimate));
+        book(ended && usage ? { ...usage, output: Math.max(usage.output, Math.ceil(written / 4)) } : sofar(estimate));
         release();
       }
     })();
