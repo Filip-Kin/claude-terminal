@@ -950,6 +950,7 @@ export class Conversation {
     if (turnEnded && this.held.length) void this.releaseHeld();
   }
   private budget?: SetupBudget; // the running turn of a setup chat
+  get turnBudget(): { calls: number; maxCalls: number; endsAt: number } | undefined { return this.budget; }
   private stopOverBudget() {
     const budget = this.budget;
     tlog("setup-over", { conv: this.id });
@@ -1691,7 +1692,7 @@ export class Conversation {
       const sys = APP_UI_SYSTEM_APPEND + pluginPrompt() + own.text;
       bridge = await bridgeMcp({ ...BUILTIN_MCP, ...this.pluginServers, ...stored, "app-ui": this.askServer!, chats: this.chatsServer });
       const home = planHome(this.plan), known = !this.resume && !this.inited && UUID_RE.test(this.id);
-      const env = { ...process.env, ...spawn.env, ...this.provider.spec.plans?.env?.(home), CT_PROVIDER_PLAN: this.plan };
+      const env = { ...process.env, ...spawn.env, ...this.provider.spec.plans?.env?.(home), CT_PROVIDER_PLAN: this.plan, CT_CHAT: this.id };
       this.claudeHooks?.close();
       // as Claude Code's own; the ration hook must not take this chat for one on the shared Claude plan
       // the setup chat is the app's own job, on a budget

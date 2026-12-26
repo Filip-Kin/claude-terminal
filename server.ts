@@ -25,7 +25,7 @@ import { MAX_UPLOAD_BYTES, MAX_UPLOAD_LABEL } from "./app/limits.ts";
 import { bodyGuard } from "./upload-stream.ts";
 import { initSubscriptionResume } from "./subscription-resume.ts";
 import { installRestartWake } from "./restart-wake.ts";
-import { startSelfUsage } from "./self-usage.ts";
+import { noteStarted, startSelfUsage } from "./self-usage.ts";
 import { startClaudeRate } from "./limit-rate.ts";
 import { startStatusPush, type StatusPayload } from "./status-push.ts";
 import { liveActivity, IN_GUEST, get as openChat, peekPlanUsage } from "./app-runner.ts";
@@ -840,6 +840,9 @@ const server = Bun.serve({
       const refused = spawnRefusal(runs);
       if (refused) return new Response(refused.error, { status: refused.status });
       const res = startSpawned(appCtx, { prompt, cwd, name, model: runs });
+      // the chat whose command this was: the new one counts for it (self-usage.ts)
+      const parent = String(body.parent ?? "");
+      if (openChat(parent) || (/^[0-9a-f-]{36}$/i.test(parent) && findTranscript(appCtx, parent))) noteStarted(parent, res.id);
       // id = the spawn name (what claude-spawn prints and the parent's spawn card links by).
       return Response.json({ id: res.name, sessionId: res.id }, { headers: cors(req) });
     }
