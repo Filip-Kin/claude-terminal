@@ -148,6 +148,19 @@ async function prompt(id: unknown, sid: string, text: string) {
   if (text.startsWith("You are setting up")) { chunk(sid, "set up"); return end(); }
   // `<<call TOOL {json}>>`: a tool of the app's `chats` server. `<<slow MS>>`: a turn that takes that long.
   const call = /<<call (\w+) (\{.*?\})>>/.exec(text), slow = /<<slow (\d+)>>/.exec(text);
+  const daemon = /<<daemon (\d+)>>/.exec(text); // a command that outlives the turn; agy then calls the model by itself
+  if (daemon) {
+    await start("call_1", "run_command", { CommandLine: "serve", toolSummary: "x", IsDaemon: true });
+    chunk(sid, "started");
+    await end();
+    await Bun.sleep(Number(daemon[1]));
+    await hook("PreInvocation", sid, {});
+    chunk(sid, "it ended");
+    const log = join(own, "brain", sid, ".system_generated", "logs");
+    mkdirSync(log, { recursive: true });
+    appendFileSync(join(log, "transcript_full.jsonl"), JSON.stringify({ step_index: 90, type: "PLANNER_RESPONSE", content: "it ended", input_tokens: 21, output_tokens: 3, cache_read_tokens: 2 }) + "\n");
+    return void (await hook("Stop", sid, { fullyIdle: true }));
+  }
   const skill = /<<skill (\S+)>>/.exec(text); // the model loads a skill the way agy's does
   if (skill) {
     const args = { Path: join(geminiDir, "config", "skills", skill[1], "SKILL.md") };
