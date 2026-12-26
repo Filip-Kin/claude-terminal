@@ -95,79 +95,111 @@ if (!process.env.CT_CHATS_CHILD) {
     expect(claude.servers).toContain("chats"); // a Claude chat is given the tools
   }, 30_000);
 
-  test("spawn_chat starts a chat on a provider model and wait returns its first reply", async () => {
-    const r = await chats.spawnChatTool(asker.c, { model: "gemini-fake-pro", prompt: "newest version please", name: "helper", wait: true });
+  const promptText = () => claude.prompts.map((p) => p.message.content);
+  const saidBy = (seen: import("./app-runner").AppEvent[], from = 0) => seen.slice(from).map((e) => (e.t === "text_delta" ? e.text : "")).join("");
+  const LATER = "Its answer arrives here as a new message: do not wait or poll for it.";
+
+  test("spawn_chat returns at once; the new chat is told who asked and how to answer", async () => {
+    const r = await chats.spawnChatTool(asker.c, { model: "gemini-fake-pro", prompt: "newest version please", name: "helper", as: "alpha" });
     expect(r.isError).toBeUndefined();
-    expect(textOf(r)).toContain('echo: From chat "Alpha work": newest version please');
+    const helper = runner.openChats().find((c) => c.spawnName === "helper")!;
+    expect(textOf(r)).toBe(`Started "helper" (${helper.id}). ${LATER}`);
     const row = (await registry()).find((x) => x.name === "helper")!;
     expect(row).toMatchObject({ provider: "gemini", model: "gemini-fake-pro", title: "newest version please" });
+    const dir = (await import("./plugins")).providerById("gemini")!.transcriptDir;
+    const find = () => readdirSync(dir).map((d) => join(dir, d, `${helper.id}.jsonl`)).find(existsSync);
+    await until(() => !!find() && !helper.midTurn);
+    const file = find()!;
+    expect(readFileSync(file, "utf8")).toContain(`with message_chat, chat \\"${asker.c.id}\\".]`);
+    expect(notices(await runner.replayTranscript(file))).toContain('From chat "alpha": newest version please');
     expect(textOf(await chats.spawnChatTool(asker.c, { model: "gemini-fake-pro", prompt: "x", name: "helper" }))).toBe("Name in use: helper");
+    expect(textOf(await chats.spawnChatTool(asker.c, { model: "gemini-fake-pro", prompt: "x", name: "alpha" }))).toBe("Name in use: alpha");
     expect(textOf(await chats.spawnChatTool(asker.c, { model: "gemini-nope", prompt: "x" }))).toBe("Unknown model: gemini-nope");
   }, 30_000);
 
-  test("ask_chat returns the reply; the target shows a notice naming the asker, also after a reload", async () => {
-    const r = await chats.askChat(asker.c, { chat: "helper", message: "and the one before?" });
-    expect([r.isError, textOf(r)]).toEqual([undefined, expect.stringContaining('echo: From chat "Alpha work": and the one before?')]);
-    const helper = runner.openChats().find((c) => c.spawnName === "helper")!;
-    const { readdirSync } = await import("fs");
-    const root = join(HOME, "state", "gemini", "transcripts");
-    const dir = existsSync(root) ? root : (await import("./plugins")).providerById("gemini")!.transcriptDir;
-    const file = readdirSync(dir).map((d) => join(dir, d, `${helper.id}.jsonl`)).find(existsSync)!;
-    const replay = await runner.replayTranscript(file);
-    expect(replay.filter((e) => e.t === "user")).toEqual([]);
-    expect(notices(replay)).toContain('From chat "Alpha work": and the one before?');
-    // a Claude target: the final text only, what came before its tool call is left out
-    const back = await chats.askChat(gemini.c, { chat: asker.c.id, message: "what is the number?" });
-    expect(textOf(back)).toBe("Claude says 42");
+  test("a chat names itself once; names, the default name and the id all reach it", async () => {
+    expect((await registry()).find((r) => r.id === asker.c.id)!.name).toBe("alpha");
+    const short = `gemini-${gemini.c.id.slice(0, 8)}`; // what claude-agents shows; refused on 2026-12-25
+    expect((await registry()).find((r) => r.id === gemini.c.id)!.name).toBe(short);
+    expect(textOf(await chats.messageChat(asker.c, { chat: short, message: "one" }))).toStartWith(`Delivered to "${short}"`);
+    expect(textOf(await chats.messageChat(gemini.c, { chat: "alpha", message: "x", as: "alpha" }))).toBe("Name in use: alpha");
+    expect(textOf(await chats.messageChat(gemini.c, { chat: "alpha", message: "x", as: "No spaces" }))).toBe("Name: 3 to 32 of a-z, 0-9 and -");
+    expect(textOf(await chats.messageChat(gemini.c, { chat: "alpha", message: "two", as: "beta" }))).toStartWith('Delivered to "alpha"');
+    await until(() => promptText().some((p) => p.startsWith('From chat "beta": two\n\n[Sent by another chat.')));
     expect(claude.prompts.at(-1)).toMatchObject({ origin: { kind: "channel", server: "chats" } });
-    expect(notices(asker.seen)).toContain('From chat "Beta work": what is the number?');
+    await chats.messageChat(gemini.c, { chat: "alpha", message: "three", as: "gamma" }); // the first name stays
+    await until(() => notices(asker.seen).includes('From chat "beta": three'));
+    for (const ref of ["beta", short, gemini.c.id]) expect(textOf(await chats.messageChat(asker.c, { chat: ref, message: "hi" }))).toStartWith('Delivered to "beta"');
     expect(asker.seen.filter((e) => e.t === "user")).toHaveLength(1); // only what was typed
+    expect(JSON.parse(readFileSync(join(HOME, ".claude", "claude-app-chat-names.json"), "utf8"))).toEqual({ [asker.c.id]: "alpha", [gemini.c.id]: "beta" });
+    await until(() => !asker.c.midTurn && !gemini.c.midTurn);
   }, 30_000);
 
-  test("a busy chat takes messages one turn at a time, each asker gets its own reply", async () => {
-    gemini.c.send("<<slow 500>>", undefined, true);
-    const [a, b] = await Promise.all([
-      chats.askChat(asker.c, { chat: gemini.c.id, message: "q-one" }),
-      chats.askChat(asker.c, { chat: gemini.c.id, message: "q-two" }),
-    ]);
-    expect(textOf(a)).toContain('echo: From chat "Alpha work": q-one');
-    expect(textOf(a)).not.toContain("q-two");
-    expect(textOf(b)).toContain('echo: From chat "Alpha work": q-two');
-    expect(textOf(b)).not.toContain("slow answer");
+  test("a message to a busy chat returns at once and runs after its turn; a reload shows one notice", async () => {
+    const seen = gemini.seen.length;
+    gemini.c.send("<<slow 600>>", undefined, true);
+    const t0 = Date.now(), r = await chats.messageChat(asker.c, { chat: "beta", message: "three ideas" });
+    expect(Date.now() - t0).toBeLessThan(300);
+    expect([r.isError, textOf(r)]).toEqual([undefined, `Delivered to "beta". It is busy and reads it after its turn. ${LATER}`]);
+    await until(() => saidBy(gemini.seen, seen).includes("three ideas") && !gemini.c.midTurn);
+    expect(saidBy(gemini.seen, seen)).toContain(`with message_chat, chat "${asker.c.id}".]`);
+    const dir = (await import("./plugins")).providerById("gemini")!.transcriptDir;
+    const file = readdirSync(dir).map((d) => join(dir, d, `${gemini.c.id}.jsonl`)).find(existsSync)!;
+    const replay = await runner.replayTranscript(file);
+    expect(notices(replay)).toContain('From chat "alpha": three ideas');
+    expect(replay.filter((e) => e.t === "user").every((e) => !JSON.stringify(e).includes("From chat"))).toBe(true);
   }, 30_000);
 
-  test("a timeout says the chat is still working; an empty message fetches the reply later", async () => {
-    const r = await chats.askChat(asker.c, { chat: gemini.c.id, message: "<<slow 900>>", timeout_s: 0.2 });
-    expect(textOf(r)).toStartWith('Still working: "Beta work"');
-    expect(textOf(await chats.askChat(asker.c, { chat: gemini.c.id }))).toBe("slow answer");
-    expect(textOf(await chats.askChat(asker.c, { chat: gemini.c.id }))).toBe(`No reply pending from "${gemini.c.id}"`);
+  test("two chats that message each other at the same moment both get it", async () => {
+    const n = claude.prompts.length, seen = gemini.seen.length;
+    gemini.c.send(`<<call message_chat {"chat":"alpha","message":"I like the second"}>>`, undefined, true);
+    const back = await chats.messageChat(asker.c, { chat: "beta", message: "which one?" });
+    expect(back.isError).toBeUndefined();
+    await until(() => claude.prompts.length > n && saidBy(gemini.seen, seen).includes("which one?") && !asker.c.midTurn && !gemini.c.midTurn);
+    expect(promptText().slice(n).some((p) => p.startsWith('From chat "beta": I like the second'))).toBe(true);
+    expect(trace().filter((x) => x.chatTools).at(-1)!.chatTools).toEqual(["list_chats", "spawn_chat", "message_chat"]);
   }, 30_000);
 
-  test("itself, a loop, an unknown chat and a closed chat are refused in one line", async () => {
-    expect(textOf(await chats.askChat(asker.c, { chat: asker.c.id, message: "hi" }))).toBe("A chat cannot ask itself");
-    expect(textOf(await chats.askChat(asker.c, { chat: "nobody", message: "hi" }))).toBe('No running chat "nobody"');
-    const third = await open("gemini-fake-pro", "Gamma work");
-    // asker waits on gemini, gemini waits on third: neither may be asked back
-    const one = chats.askChat(asker.c, { chat: gemini.c.id, message: "<<slow 1500>>" });
-    await Bun.sleep(50);
-    const two = chats.askChat(gemini.c, { chat: third.c.id, message: "<<slow 400>>" });
-    await Bun.sleep(50);
-    expect(textOf(await chats.askChat(gemini.c, { chat: asker.c.id, message: "hi" }))).toBe("Refused: that chat is waiting on this one");
-    expect(textOf(await chats.askChat(third.c, { chat: asker.c.id, message: "hi" }))).toBe("Refused: that chat is waiting on this one");
-    expect([textOf(await one), textOf(await two)]).toEqual(["slow answer", "slow answer"]);
-    // once nobody waits, the other direction is fine
-    expect((await chats.askChat(third.c, { chat: asker.c.id, message: "hi" })).isError).toBeUndefined();
-    runner.discard(third.c.id);
-    expect(textOf(await chats.askChat(asker.c, { chat: third.c.id, message: "hi" }))).toBe(`No running chat "${third.c.id}"`);
+  test("a closed chat is reopened by a message, under its own name and session", async () => {
+    const helper = runner.openChats().find((c) => c.spawnName === "helper")!, id = helper.id;
+    runner.discard(id);
+    expect((await registry()).some((r) => r.id === id)).toBe(false);
+    expect(textOf(await chats.messageChat(asker.c, { chat: "helper", message: "still there?" }))).toBe(`Delivered to "helper". It was closed and starts on it now. ${LATER}`);
+    const again = runner.openChats().find((c) => c.id === id)!;
+    const seen = events(again);
+    await until(() => !again.midTurn && seen.some((e) => e.t === "result"));
+    expect([again.spawnName, again.model]).toEqual(["helper", "gemini-fake-pro"]);
+    expect(saidBy(seen)).toContain('From chat "alpha": still there?');
   }, 30_000);
 
-  test("a provider chat has the tools through the bridge and can ask a Claude chat", async () => {
-    const before = claude.prompts.length;
-    const turn = chats.turnReply(gemini.c);
-    gemini.c.send(`<<call ask_chat {"chat":"${asker.c.id}","message":"number?"}>>`, undefined, true);
-    expect(await turn).toEqual({ ok: true, text: "tool said: Claude says 42" });
-    expect(trace().filter((x) => x.chatTools).at(-1)!.chatTools).toEqual(["list_chats", "spawn_chat", "ask_chat"]);
-    expect(claude.prompts.length).toBe(before + 1);
+  test("the sender hears of a turn that failed on its message, and of nothing else", async () => {
+    const heard = () => notices(asker.seen).filter((t) => t.includes("its turn stopped"));
+    await chats.messageChat(asker.c, { chat: "beta", message: "fine" });
+    await until(() => !gemini.c.midTurn);
+    expect(heard()).toEqual([]);
+    for (const [i, bad] of ["authfail", "die"].entries()) {
+      await chats.messageChat(asker.c, { chat: "beta", message: bad });
+      await until(() => heard().length > i);
+      await until(() => !asker.c.midTurn && !gemini.c.midTurn);
+      expect(heard()).toHaveLength(i + 1);
+    }
+    expect(heard()[0]).toContain("its turn stopped: Gemini error: Request had invalid authentication");
+    expect(heard()[1]).toContain("out of fake memory");
+    await until(() => !asker.c.midTurn && !gemini.c.midTurn);
+  }, 30_000);
+
+  test("itself, an unknown chat and an empty message are refused in one line", async () => {
+    expect(textOf(await chats.messageChat(asker.c, { chat: asker.c.id, message: "x" }))).toBe("A chat cannot message itself");
+    expect(textOf(await chats.messageChat(asker.c, { chat: "nobody", message: "x" }))).toBe('No chat "nobody"');
+    expect(textOf(await chats.messageChat(asker.c, { chat: crypto.randomUUID(), message: "x" }))).toStartWith("No chat ");
+    expect(textOf(await chats.messageChat(asker.c, { chat: "beta", message: " " }))).toBe("Empty message");
+  }, 30_000);
+
+  test("two chats cannot message each other without end", async () => {
+    let last = "";
+    for (let i = 0; i <= chats.PAIR_MAX && !last.startsWith("Refused"); i++) last = textOf(await chats.messageChat(i % 2 ? asker.c : gemini.c, { chat: i % 2 ? "beta" : "alpha", message: "thanks" }));
+    expect(last).toBe(`Refused: ${chats.PAIR_MAX} messages between these chats in an hour`);
+    await until(() => !asker.c.midTurn && !gemini.c.midTurn);
   }, 30_000);
 
   test("a spent ration comes back as the tool's error text and starts nothing", async () => {
@@ -178,7 +210,7 @@ if (!process.env.CT_CHATS_CHILD) {
     state.groups[""] = { utilization: 99, resetsAt: new Date(Date.now() + 4 * 86_400_000).toISOString() };
     writeFileSync(file, JSON.stringify(state));
     const open = runner.openChats().length;
-    for (const r of [await chats.spawnChatTool(asker.c, { model: "gemini-fake-pro", prompt: "x" }), await chats.askChat(asker.c, { chat: gemini.c.id, message: "x" })]) {
+    for (const r of [await chats.spawnChatTool(asker.c, { model: "gemini-fake-pro", prompt: "x" }), await chats.messageChat(asker.c, { chat: "beta", message: "x" })]) {
       expect(r.isError).toBe(true);
       expect(textOf(r)).toStartWith("Ration spent");
       expect(textOf(r).split("\n")).toHaveLength(1);

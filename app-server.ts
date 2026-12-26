@@ -27,7 +27,7 @@ import { setupMessage, setupNeeded, setupStore } from "./provider-setup";
 import { writeDigest } from "./setup-digest";
 import { configDir } from "./provider-instructions";
 import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, setSetupDigests, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, hookBlockedPrompt, onAppSession, onProviderTitle, openChats, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier, type Conversation } from "./app-runner";
-import { setChatsHost, type ChatModel, type ChatRow, type SpawnRequest } from "./chats";
+import { chatName, setChatsHost, type ChatModel, type ChatRow, type SpawnRequest } from "./chats";
 import { sessionHolders, heldMessage } from "./session-lock";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { MAX_UPLOAD_BYTES, FILE_TOO_LARGE } from "./app/limits";
@@ -283,7 +283,17 @@ function loadSpawned(ctx: AppCtx): Record<string, string> {
   catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") console.error("[app-spawned] read failed:", e); }
   return spawned;
 }
-export function startSpawned(ctx: AppCtx, o: { prompt: string; cwd: string; name?: unknown; model?: string; fromChat?: boolean; onCreated?: (conv: Conversation) => void }): { id: string; name: string } {
+// id -> the name a chat chose for itself (chats.ts). Apart from the spawn names: those set CLAUDE_SPAWNED_TAB.
+let chosen: Record<string, string> | null = null;
+const chosenFile = (ctx: AppCtx) => join(dirname(ctx.mcpFile), "claude-app-chat-names.json");
+function chosenNames(ctx: AppCtx): Record<string, string> {
+  if (chosen) return chosen;
+  chosen = {};
+  try { const o: unknown = JSON.parse(readFileSync(chosenFile(ctx), "utf8")); if (o && typeof o === "object" && !Array.isArray(o)) chosen = o as Record<string, string>; }
+  catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") console.error("[chat-names] read failed:", e); }
+  return chosen;
+}
+export function startSpawned(ctx: AppCtx, o: { prompt: string; cwd: string; name?: unknown; model?: string; fromChat?: boolean }): { id: string; name: string } {
   loadAppSessions(ctx); // registers the hook that lists this chat
   ensureModelChoices(ctx);
   registerChats(ctx); // a spawned chat can be the first one after a restart
@@ -294,7 +304,6 @@ export function startSpawned(ctx: AppCtx, o: { prompt: string; cwd: string; name
   try { writeFileSync(spawnedFile(ctx), JSON.stringify(m)); } catch (e) { console.error("[app-spawned] write failed:", e); }
   tlog("accept", { route: "spawn", conv: conv.id, name, chars: o.prompt.length, cwd: o.cwd });
   conv.brief = o.prompt;
-  o.onCreated?.(conv);
   void conv.run(o.prompt, undefined, false, o.fromChat); // a brief is not a person typing: it renders as a notice
   notifyListChanged();
   return { id: conv.id, name };
@@ -327,7 +336,7 @@ async function chatTitle(ctx: AppCtx, c: Conversation): Promise<string> {
 export async function chatRows(ctx: AppCtx): Promise<ChatRow[]> {
   return Promise.all(openChats().reverse().map(async (c) => {
     const s = c.statusInfo();
-    return { id: c.id, title: await chatTitle(ctx, c), provider: c.providerId(), model: c.model || "default", busy: s.busy, waiting: s.waiting, cwd: c.cwd, name: c.spawnName ?? null };
+    return { id: c.id, title: await chatTitle(ctx, c), provider: c.providerId(), model: c.model || "default", busy: s.busy, waiting: s.waiting, cwd: c.cwd, name: chatName(c) };
   }));
 }
 async function chatModels(ctx: AppCtx): Promise<ChatModel[]> {
@@ -365,15 +374,39 @@ async function spawnForChat(ctx: AppCtx, o: SpawnRequest): Promise<{ id: string;
   const provider = providerForModel(model)?.spec.id ?? "claude";
   const refused = messageRefusal(provider, model, undefined);
   if (refused) return { error: refused.body.error };
-  return startSpawned(ctx, { prompt: o.prompt, cwd: o.cwd, name: o.name, model, fromChat: true, onCreated: o.onCreated });
+  return startSpawned(ctx, { prompt: o.prompt, cwd: o.cwd, name: o.name, model, fromChat: true });
+}
+// A message to a chat that is not open: resumed as a typed message resumes it (/app/api/start).
+async function wakeForChat(ctx: AppCtx, ref: string, text: string): Promise<{ conv: Conversation } | { error: string } | null> {
+  const named = Object.entries({ ...loadSpawned(ctx), ...chosenNames(ctx) }).filter(([, name]) => name === ref).at(-1)?.[0];
+  const id = named ?? (/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(ref) ? ref : null);
+  const found = id ? findTranscript(ctx, id) : null;
+  if (!id || !found) return null;
+  const held = sessionHolders(id);
+  if (held.length) return { error: heldMessage(held[0]) };
+  const provider = providerForSession(id)?.spec.id ?? "claude";
+  const [meta, choices] = [await convMeta(found.path), await loadModelChoices(modelChoicesFile)];
+  const model = choices[id], refused = messageRefusal(provider, model ?? "", planChoices[id]);
+  if (refused) return { error: refused.body.error };
+  const open = get(id); // reopened by someone else meanwhile
+  if (open) { open.send(text, undefined, false, undefined, true); return { conv: open }; }
+  const conv = getOrCreate(id, { cwd: startCwd({ resume: true, transcriptCwd: meta.cwd || null, defaultCwd: ctx.defaultCwd }), model, plan: planChoices[id], effort: effortChoice(id), resume: id, spawnName: loadSpawned(ctx)[id], notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile });
+  tlog("accept", { route: "chat-message", conv: id, chars: text.length, mode: "resume" });
+  void conv.run(text, undefined, false, true);
+  return { conv };
 }
 function registerChats(ctx: AppCtx) {
   setChatsHost({
     list: () => chatRows(ctx),
     open: openChats,
-    title: (c) => chatTitle(ctx, c),
+    names: () => chosenNames(ctx),
+    setName: (id, name) => {
+      chosenNames(ctx)[id] = name;
+      try { writeFileSync(chosenFile(ctx), JSON.stringify(chosenNames(ctx))); } catch (e) { console.error("[chat-names] write failed:", e); }
+    },
     models: () => chatModels(ctx),
     spawn: (o) => spawnForChat(ctx, o),
+    wake: (ref, text) => wakeForChat(ctx, ref, text),
     refusal: (c) => messageRefusal(c.providerId(), c.model ?? "", c.planChoice)?.body.error ?? null,
   });
 }

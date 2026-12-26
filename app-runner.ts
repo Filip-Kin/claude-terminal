@@ -106,7 +106,7 @@ export type AppEvent =
   | { t: "user"; text: string; cid?: string; midTurn?: boolean; uuid?: string; held?: boolean; ranOn?: { model: string; plan: PlanId } } // an echoed user turn; cid = the sender's client id, so it can match its own echo exactly; midTurn = sent while a turn was running (folded into it, not a turn of its own)
   // Real token accounting for the turn (from the SDK result message): output = tokens Claude
   // actually generated this turn (thinking + text + tool-call args); in/cacheRead = context read.
-  | { t: "result"; subtype: string; sessionId: string; costUsd: number; usage?: TurnUsage }
+  | { t: "result"; subtype: string; sessionId: string; costUsd: number; usage?: TurnUsage; error?: string } // error: why a turn stopped, as its engine says it
   // A background/peer event surfaced in the thread: a subagent task settling, or a message from
   // another of Filip's running sessions (peer-send-message). kind drives how it renders.
   | { t: "notice"; kind: "task" | "peer" | "info" | "skill" | "error"; text: string; full?: string; from?: string; status?: string } // full: the whole text, when text shows only part
@@ -724,7 +724,7 @@ export class Conversation {
   private resume?: string;
   readonly spawnName?: string;
   brief?: string; // a spawned chat's first message: its title until the transcript has one
-  private chatsServer?: McpServerConfig; // list_chats / spawn_chat / ask_chat, bound to this chat
+  private chatsServer?: McpServerConfig; // list_chats / spawn_chat / message_chat, bound to this chat
   private currentTurnFromChat = false;
   private notifier?: AskNotifier;
   private mcpFile?: string;
@@ -1905,7 +1905,7 @@ export class Conversation {
         this.lastUsage = usage;
         // the engine has the copied turns once a turn succeeded; a failed one sends them again
         if (this.carried) { if (anyM.subtype === "success") setDelivered(this.id, true); else this.carried = false; }
-        this.emit({ t: "result", subtype: anyM.subtype, sessionId: anyM.session_id || this.id, costUsd: usage.costUsd, usage });
+        this.emit({ t: "result", subtype: anyM.subtype, sessionId: anyM.session_id || this.id, costUsd: usage.costUsd, usage, ...(typeof anyM.errors?.[0] === "string" ? { error: anyM.errors[0] } : {}) });
         this.open.clear(); // the turn is over: every block is in the transcript
         if (context > 0) this.emit({ t: "context", used: context, ...(this.ctxMax ? { max: this.ctxMax } : {}) });
         break;
