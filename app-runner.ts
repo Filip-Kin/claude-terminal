@@ -16,7 +16,7 @@ import { armResume, cancelResume } from "./subscription-resume.ts";
 import { mcpServersForQuery } from "./app-mcp.ts";
 import { copyHandoff, pendingContext, setDelivered } from "./provider-handoff.ts";
 import { instructionFiles, providerInstructions, type MemoryAccess } from "./provider-instructions.ts";
-import { classifyUserRow, HIDDEN_STRIP, noticeText, RESUME_PROMPT_RE, skillLoadName, textOfContent, type RowState } from "./user-rows.ts";
+import { classifyUserRow, HIDDEN_STRIP, noticeBody, noticeOf, RESUME_PROMPT_RE, skillLoadName, textOfContent, type RowState } from "./user-rows.ts";
 import { sessionHolders, heldMessage } from "./session-lock.ts";
 import { transcriptLines } from "./transcript-lines.ts";
 import { chatPlanEnv, recordSessionPlan, refreshExpiringPlans, isLoginPlan, loginDir, planName, planHome, planToken, planTokenStale, planTokenExpiry, readPlan, readPlans, setPlan, usablePlan, usableProviderPlan, type PlanId } from "./plan.ts";
@@ -52,6 +52,12 @@ export function hookBlockNotice(o: { subtype?: unknown; content?: unknown }): st
   if (!m) return null;
   const reason = m[1].trim().slice(0, 200);
   return `Not sent: ${reason || "blocked by a hook"}`;
+}
+// The same as a notice event, with the whole reason behind it when the line is cut.
+function hookBlockBody(o: { subtype?: unknown; content?: unknown }): { text: string; full?: string } {
+  const reason = String(o.content).replace(/^[^\n]*\n/, "").split("\n\nOriginal prompt: ")[0].trim();
+  const text = hookBlockNotice(o)!;
+  return noticeBody(text, reason ? `Not sent: ${reason}` : text);
 }
 // The prompt such a record says was blocked, without the hidden directives, else null. The CLI writes
 // no user row for it, so this record is the only place the message survives.
@@ -102,7 +108,7 @@ export type AppEvent =
   | { t: "result"; subtype: string; sessionId: string; costUsd: number; usage?: TurnUsage }
   // A background/peer event surfaced in the thread: a subagent task settling, or a message from
   // another of Filip's running sessions (peer-send-message). kind drives how it renders.
-  | { t: "notice"; kind: "task" | "peer" | "info" | "skill" | "error"; text: string; from?: string; status?: string }
+  | { t: "notice"; kind: "task" | "peer" | "info" | "skill" | "error"; text: string; full?: string; from?: string; status?: string } // full: the whole text, when text shows only part
   | { t: "busy"; busy: boolean }
   | { t: "error"; message: string }
   // This chat's plan needs a sign-in (token dead and not renewable): the client shows a sign-in card.
@@ -537,7 +543,7 @@ export function cronNext(expr: string, from: number): number | null {
 // automated turns, which render as one grey line.
 const WAKE_TEXT_RE = /^The service hosting this conversation restarted/;
 const WAKE_NOTICE = "Resumed after a service restart.";
-const machineNotice = (t: string) => (WAKE_TEXT_RE.test(t.trim()) ? WAKE_NOTICE : "Automated: " + noticeText(t));
+const machineNotice = (t: string) => noticeBody(WAKE_TEXT_RE.test(t.trim()) ? WAKE_NOTICE : "Automated: " + noticeOf(t).text, t);
 // A person's turn carries origin {kind:"human"} into the transcript row, which is what replay trusts.
 // Another chat's message (chats.ts) is stamped too. A provider's transcript keeps that stamp; the Claude
 // CLI drops it, so user-rows.ts also knows the message by its first line.
@@ -559,10 +565,10 @@ const API_ERROR_RE = /^API Error:/i;
 const OWN_AUTH_RE = /Invalid API key|authentication_error|Please run \/login|OAuth token has expired|Invalid bearer token|API Error: 401/i;
 // One line for a retried API failure. The SDK reports every attempt as a system/api_error message
 // with a `formatted` summary; `attempt` lets a long outage say so without repeating itself.
-function apiErrorNotice(err: any, attempt: number): string {
-  const raw = String(err?.formatted || err?.message || "").replace(/\s+/g, " ").slice(0, 160).trim();
-  const what = raw || "an error";
-  return attempt <= 1 ? `Anthropic's API returned ${what}. Retrying.` : `Still retrying: ${attempt} API errors so far (${what}).`;
+function apiErrorNotice(err: any, attempt: number): { text: string; full?: string } {
+  const raw = String(err?.formatted || err?.message || "").replace(/\s+/g, " ").trim();
+  const line = (what: string) => (attempt <= 1 ? `Anthropic's API returned ${what}. Retrying.` : `Still retrying: ${attempt} API errors so far (${what}).`);
+  return noticeBody(line(raw.slice(0, 160).trim() || "an error"), line(raw || "an error"));
 }
 // The clock time out of that sentence, as a fallback for when no structured resetsAt arrived. The
 // message states its own zone, which on this box is the server's zone, so a local-time reading is
@@ -1035,7 +1041,7 @@ export class Conversation {
     const midTurn = this.running; // folded into the running turn by the SDK, not a turn of its own
     this.runStart = this.log.length; // a new turn begins here (replay boundary for late subscribers)
     const uuid = release ?? messageId(cid);
-    if (!human) this.emit({ t: "notice", kind: "info", text: fromChat ? noticeText(text) : machineNotice(text) });
+    if (!human) this.emit({ t: "notice", kind: "info", ...(fromChat ? noticeOf(text) : machineNotice(text)) });
     else this.emit({ t: "user", text, uuid, ...(cid ? { cid } : {}), ...(midTurn ? { midTurn } : {}), ...(release ? { ranOn: { model: this.turnModel || "default", plan: this.plan } } : {}) });
     this.setPhase(this.inited ? "waiting" : "starting");
     const msg = userMsg(this.carry(text) + text + "\n\n" + this.turnContext(), human, uuid, fromChat);
@@ -1435,7 +1441,7 @@ export class Conversation {
       this.currentTurnFromChat = fromChat;
       this.runStart = this.log.length; // first turn's replay boundary
       const uuid = messageId(cid);
-      if (!human) this.emit({ t: "notice", kind: "info", text: fromChat ? noticeText(first) : machineNotice(first) });
+      if (!human) this.emit({ t: "notice", kind: "info", ...(fromChat ? noticeOf(first) : machineNotice(first)) });
       else this.emit({ t: "user", text: first, uuid, ...(cid ? { cid } : {}) });
       this.setPhase("starting");
       // the conversation's first turn: a Claude chat is asked for a title, a provider's plug-in supplies one
@@ -1676,7 +1682,7 @@ export class Conversation {
         // terminal "API Error: 529 Overloaded". Report the first, then every fifth.
         else if (anyM.subtype === "api_error") {
           this.apiErrors++;
-          if (this.apiErrors === 1 || this.apiErrors % 5 === 0) this.emit({ t: "notice", kind: "info", text: apiErrorNotice(anyM.error, this.apiErrors) });
+          if (this.apiErrors === 1 || this.apiErrors % 5 === 0) this.emit({ t: "notice", kind: "info", ...apiErrorNotice(anyM.error, this.apiErrors) });
           this.setPhase("retrying", `${this.apiErrors} \u00d7 ${String(anyM.error?.formatted || anyM.error?.message || "API error").slice(0, 60)}`);
         }
         else if (anyM.subtype === "compact_boundary") {
@@ -1731,7 +1737,7 @@ export class Conversation {
           }
         }
         else if (anyM.subtype === "informational" && hookBlockNotice(anyM)) {
-          this.emit({ t: "notice", kind: "error", text: hookBlockNotice(anyM)! });
+          this.emit({ t: "notice", kind: "error", ...hookBlockBody(anyM) });
           tlog("hook-blocked", { conv: this.id, text: hookBlockNotice(anyM) });
         }
         else if (anyM.subtype === "notification") {
@@ -1793,7 +1799,7 @@ export class Conversation {
           // a reload replayed the transcript. Surface it now: failures as a notice, the rest as text.
           if (t.trim()) {
             // Synthetic text is never Claude's own words, so it is never rendered as Claude's reply.
-            this.emit({ t: "notice", kind: "info", text: API_ERROR_RE.test(t.trim()) ? t.trim() : noticeText(t) });
+            this.emit({ t: "notice", kind: "info", ...(API_ERROR_RE.test(t.trim()) ? { text: t.trim() } : noticeOf(t)) });
             break;
           }
         }
@@ -2171,7 +2177,7 @@ async function parseTranscript(path: string, stats: { chars: number } = { chars:
   const flushRetries = (until: number) => {
     while (ri < retries.length && retries[ri].ts <= until) {
       apiErrors++;
-      if (apiErrors === 1 || apiErrors % 5 === 0) out.push({ t: "notice", kind: "info", text: apiErrorNotice(retries[ri].o.error, apiErrors) });
+      if (apiErrors === 1 || apiErrors % 5 === 0) out.push({ t: "notice", kind: "info", ...apiErrorNotice(retries[ri].o.error, apiErrors) });
       ri++;
     }
   };
@@ -2202,9 +2208,9 @@ async function parseTranscript(path: string, stats: { chars: number } = { chars:
       const txt = textOfContent(c).replace(HIDDEN_STRIP, ""); // hide the appended voice-mode directive
       const sk = skillLoadName(txt);
       if (sk) { out.push({ t: "notice", kind: "skill", text: sk }); continue; } // loaded skill -> compact card, not the raw file
-      if (o.isMeta && RESUME_PROMPT_RE.test(txt.trim())) { out.push({ t: "notice", kind: "info", text: "Resumed after a service restart. The interrupted turn was picked up automatically." }); continue; }
+      if (o.isMeta && RESUME_PROMPT_RE.test(txt.trim())) { out.push({ t: "notice", kind: "info", ...noticeBody("Resumed after a service restart. The interrupted turn was picked up automatically.", txt) }); continue; }
       const v = classifyUserRow(txt, o.origin, !!o.isMeta, rowState);
-      if (v.kind === "notice") out.push({ t: "notice", kind: "info", text: v.text });
+      if (v.kind === "notice") out.push({ t: "notice", kind: "info", text: v.text, ...(v.full ? { full: v.full } : {}) });
       else if (v.kind === "user") {
         // New user turn -> reset the per-turn token/duration accumulators.
         turnOut = 0; turnThink = 0; apiErrors = 0; turnStartTs = o.timestamp ? Date.parse(o.timestamp) || 0 : 0;
@@ -2222,7 +2228,7 @@ async function parseTranscript(path: string, stats: { chars: number } = { chars:
           continue;
         }
         // Any other synthetic text is not Claude's words either: one grey line, never a reply.
-        if (t.trim()) { out.push({ t: "notice", kind: "info", text: API_ERROR_RE.test(t.trim()) ? t.trim() : noticeText(t) }); continue; }
+        if (t.trim()) { out.push({ t: "notice", kind: "info", ...(API_ERROR_RE.test(t.trim()) ? { text: t.trim() } : noticeOf(t)) }); continue; }
       }
       if (msg.model && msg.model !== "<synthetic>") lastModel = String(msg.model);
       const blocks = (msg.content as any[]) || [];
@@ -2265,14 +2271,14 @@ async function parseTranscript(path: string, stats: { chars: number } = { chars:
       const txt = textOfContent(a.prompt).replace(HIDDEN_STRIP, "");
       // A wake or [auto] turn that landed mid-turn arrives here, not as a user row.
       const v = classifyUserRow(txt, a.origin ?? o.origin, !!(a.isMeta ?? o.isMeta), rowState);
-      if (v.kind === "notice") out.push({ t: "notice", kind: "info", text: v.text });
+      if (v.kind === "notice") out.push({ t: "notice", kind: "info", text: v.text, ...(v.full ? { full: v.full } : {}) });
       else if (v.kind === "user") out.push({ t: "user", text: txt, midTurn: true, ...(a.source_uuid ? { uuid: String(a.source_uuid) } : {}) });
     } else if (o.type === "system" && hookBlockNotice(o)) {
       // The blocked message first, then why. A grey line, not a bubble: the block record carries no
       // origin stamp, so nothing on disk proves a person typed it (user-rows.ts).
       const txt = hookBlockedPrompt(o);
-      if (txt && !txt.startsWith("<")) out.push({ t: "notice", kind: "info", text: noticeText(txt) });
-      out.push({ t: "notice", kind: "error", text: hookBlockNotice(o)! });
+      if (txt && !txt.startsWith("<")) out.push({ t: "notice", kind: "info", ...noticeOf(txt) });
+      out.push({ t: "notice", kind: "error", ...hookBlockBody(o) });
     } else if (o.type === "system" && o.subtype === "task_notification" && o.tool_use_id) {
       out.push({ t: "agent_done", id: String(o.tool_use_id), status: o.status || "completed", summary: o.summary ? String(o.summary).slice(0, 400) : undefined });
     } else if (o.type === "system" && o.subtype === "compact_boundary") {

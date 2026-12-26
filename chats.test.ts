@@ -2,7 +2,7 @@
 // os.homedir(), fixed at process start, so the tests run in a child process with a temporary HOME.
 // Provider chats run the fake agy; Claude chats run a stand-in for the SDK's query().
 import { test, expect, mock } from "bun:test";
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from "fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync, existsSync } from "fs";
 import { join } from "path";
 import { tmpTracker } from "./tmpdirs";
 
@@ -271,5 +271,56 @@ if (!process.env.CT_CHATS_CHILD) {
     expect(await listed(id)).toBe("Old Tagged Chat");
     expect((await runner.replayTranscript(file)).flatMap((e) => (e.t === "text" ? [e.text] : []))).toEqual(["The answer."]);
   }, 30_000);
+  // #region notices carry the whole text they were cut from
+  type Notice = Extract<import("./app-runner").AppEvent, { t: "notice" }>;
+  const noticeRows = (seen: import("./app-runner").AppEvent[]) => seen.filter((e): e is Notice => e.t === "notice").map((e) => ({ kind: e.kind, text: e.text, ...(e.full ? { full: e.full } : {}) }));
+  const replayed = async (rows: object[]) => {
+    const file = join(HOME, `replay-${crypto.randomUUID()}.jsonl`);
+    writeFileSync(file, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    return noticeRows(await runner.replayTranscript(file));
+  };
+
+  test("a setup message opens in full, live and reopened, without the app's appended blocks", async () => {
+    // the route, as the dialog's Start button calls it
+    const made = (await (await app.appRoutes(new Request("http://x/app/api/setup", { method: "POST", headers: { "remote-user": "tester" }, body: JSON.stringify({ provider: "gemini", answer: "start" }) }), "/app/api/setup", ctx))!.json()) as { id: string };
+    const seen: import("./app-runner").AppEvent[] = [];
+    runner.get(made.id)!.subscribe((e) => seen.push(e)); // what a page that opens it is streamed
+    await until(() => seen.some((e) => e.t === "result"));
+    const { setupMessage } = await import("./provider-setup");
+    const { providerById } = await import("./plugins");
+    const gemini = providerById("gemini")!.spec;
+    const whole = setupMessage("gemini", gemini.label, gemini.setupLines);
+    expect(noticeRows(seen)).toEqual([{ kind: "info", text: expect.stringMatching(/^Automated: You are setting up Gemini/), full: whole }]);
+    const root = providerById("gemini")!.transcriptDir;
+    const file = readdirSync(root).map((d) => join(root, d, `${made.id}.jsonl`)).find(existsSync)!;
+    expect(noticeRows(await runner.replayTranscript(file))).toEqual([{ kind: "info", text: expect.stringMatching(/^You are setting up Gemini/), full: whole }]);
+  }, 30_000);
+
+  test("another chat's message is a notice that opens to every line of it", async () => {
+    const message = 'From chat "Alpha": first line\n\nsecond line';
+    const c = runner.getOrCreate(null, { cwd: "/usr", model: "gemini-fake-pro" });
+    const seen = events(c);
+    void c.run(message, undefined, false, true);
+    await until(() => seen.some((e) => e.t === "result"));
+    c.send("From chat \"Alpha\": again\nand more", undefined, false, undefined, true);
+    await until(() => seen.filter((e) => e.t === "result").length === 2);
+    const want = [{ kind: "info", text: 'From chat "Alpha": first line', full: message }, { kind: "info", text: 'From chat "Alpha": again', full: 'From chat "Alpha": again\nand more' }];
+    expect(noticeRows(seen)).toEqual(want as Notice[]);
+    const file = join((await import("./plugins")).providerById("gemini")!.transcriptDir, "-usr", `${c.id}.jsonl`);
+    expect(noticeRows(await runner.replayTranscript(file))).toEqual(want as Notice[]);
+  }, 30_000);
+
+  test("replay keeps the whole text behind a peer, synthetic, hook and cut notice", async () => {
+    const long = "x".repeat(300);
+    const user = (content: string, origin?: object) => ({ type: "user", message: { role: "user", content: `${content}\n\n<turn-context>now</turn-context>` }, ...(origin ? { origin } : {}) });
+    expect(await replayed([user("the body\nof it", { kind: "peer", name: "Beta" })])).toEqual([{ kind: "info", text: "Message from Beta", full: "the body\nof it" }]);
+    expect(await replayed([user("one short line", { kind: "channel" })])).toEqual([{ kind: "info", text: "one short line" }]);
+    expect((await replayed([user(long, { kind: "channel" })]))[0]!.full).toBe(long);
+    expect(await replayed([{ type: "assistant", message: { model: "<synthetic>", content: [{ type: "text", text: "Report\ndetail" }] } }])).toEqual([{ kind: "info", text: "Report", full: "Report\ndetail" }]);
+    const [prompt, why] = await replayed([{ type: "system", subtype: "informational", content: `UserPromptSubmit operation blocked by hook:\n${long}\nmore\n\nOriginal prompt: asked\nin two lines` }]);
+    expect(prompt).toEqual({ kind: "info", text: "asked", full: "asked\nin two lines" });
+    expect(why).toEqual({ kind: "error", text: `Not sent: ${"x".repeat(200)}`, full: `Not sent: ${long}\nmore` });
+  });
+  // #endregion
   // #endregion
 }

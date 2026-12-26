@@ -15,7 +15,7 @@
 
 export type RowVerdict =
   | { kind: "user" }                 // a person typed it: render as their bubble
-  | { kind: "notice"; text: string } // automated: one grey line
+  | { kind: "notice"; text: string; full?: string } // automated: one grey line; full: what the line leaves out
   | { kind: "skip" };                // automated and has its own rendering elsewhere, or is noise
 
 export type RowState = { stamped: boolean };
@@ -38,9 +38,17 @@ export function noticeText(raw: string): string {
   return t.length > 140 ? t.slice(0, 139) + "…" : t;
 }
 
-function peerNotice(origin: Origin): string {
-  const who = origin?.name || "another session";
-  return `Message from ${who}`;
+// A notice's line and, when the line does not show all of it, the whole message, which the reader can
+// open. Only the blocks this app appends to a turn are left out of it.
+const APP_BLOCKS = /\s*<(title-request|turn-context)>[\s\S]*?<\/\1>/g;
+export function noticeBody(text: string, raw: string): { text: string; full?: string } {
+  const full = raw.replace(APP_BLOCKS, "").trim();
+  return full && !text.endsWith(full) ? { text, full } : { text };
+}
+export const noticeOf = (raw: string) => noticeBody(noticeText(raw), raw);
+
+function peerNotice(origin: Origin, body: string) {
+  return noticeBody(`Message from ${origin?.name || "another session"}`, body);
 }
 
 // `txt` is the row's text with hidden directives already stripped. `origin` and `isMeta` come from
@@ -52,23 +60,23 @@ export function classifyUserRow(txt: string, origin: Origin, isMeta: boolean, st
     return t ? { kind: "user" } : { kind: "skip" };
   }
   if (!t) return { kind: "skip" };
-  if (origin?.kind === "peer") return { kind: "notice", text: peerNotice(origin) };
+  if (origin?.kind === "peer") return { kind: "notice", ...peerNotice(origin, t) };
   // Task notifications render from their own system rows and tool cards.
-  if (origin?.kind === "task-notification") return t === HOOK_HOLD_TEXT || t.startsWith("<") ? { kind: "skip" } : { kind: "notice", text: noticeText(t) };
-  if (origin) return { kind: "notice", text: noticeText(t) };
+  if (origin?.kind === "task-notification") return t === HOOK_HOLD_TEXT || t.startsWith("<") ? { kind: "skip" } : { kind: "notice", ...noticeOf(t) };
+  if (origin) return { kind: "notice", ...noticeOf(t) };
   if (isMeta) {
     if (IMAGE_NOTE_RE.test(t) || t === HOOK_HOLD_TEXT) return { kind: "skip" };
     if (t.startsWith("<")) return { kind: "skip" };
-    return { kind: "notice", text: noticeText(t) };
+    return { kind: "notice", ...noticeOf(t) };
   }
   // No origin, not meta.
   if (t.startsWith("<")) return { kind: "skip" }; // CLI wrappers: task notifications, slash-command echoes
   // Another chat's message (chats.ts). The Claude CLI drops the stamp it is sent with, and in a chat
   // another chat started no row is human-stamped. A typed row never gets here: it has origin "human".
-  if (FROM_CHAT_RE.test(t)) return { kind: "notice", text: noticeText(t) };
-  if (state.stamped) return { kind: "notice", text: noticeText(t) };
+  if (FROM_CHAT_RE.test(t)) return { kind: "notice", ...noticeOf(t) };
+  if (state.stamped) return { kind: "notice", ...noticeOf(t) };
   // Legacy transcript: nothing on disk says who wrote it. Keep the old rendering for history.
-  if (LEGACY_MACHINE_RE.test(t)) return { kind: "notice", text: "Resumed after a service restart." };
+  if (LEGACY_MACHINE_RE.test(t)) return { kind: "notice", ...noticeBody("Resumed after a service restart.", t) };
   return { kind: "user" };
 }
 

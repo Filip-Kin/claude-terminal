@@ -86,6 +86,8 @@ async function prompt(id: unknown, sid: string, text: string) {
     if (!ok) tool(_id, name, args, "failed", `permission check failed: user denied permission for ${name}`);
     return ok;
   };
+  // the setup message is long prose that holds many of the words below
+  if (text.startsWith("You are setting up")) { chunk(sid, "set up"); return end(); }
   // `<<call TOOL {json}>>`: a tool of the app's `chats` server. `<<slow MS>>`: a turn that takes that long.
   const call = /<<call (\w+) (\{.*?\})>>/.exec(text), slow = /<<slow (\d+)>>/.exec(text);
   if (call) {
@@ -148,7 +150,7 @@ async function prompt(id: unknown, sid: string, text: string) {
     chunk(sid, `answer: ${answer}`);
     end();
   } else {
-    chunk(sid, "**Thinking**\nhm", "agent_thought_chunk");
+    chunk(sid, "**Thinking**\nhm\n\n", "agent_thought_chunk"); // agy ends some in a blank line
     chunk(sid, "echo: ");
     chunk(sid, text);
     update(sid, { sessionUpdate: "usage_update", used: 12, size: 1000, _meta: { antigravity: { turnUsage: usage } } });

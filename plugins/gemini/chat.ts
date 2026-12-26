@@ -279,7 +279,10 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     if (kind === "agent_message_chunk") {
       const text = str(obj(u.content).text);
       if (AGENT_ERROR_RE.test(text)) agentError = text; else delta("text", text);
-    } else if (kind === "agent_thought_chunk") delta("thinking", `${str(obj(u.content).text)}\n\n`);
+    } else if (kind === "agent_thought_chunk") {
+      const thought = str(obj(u.content).text).replace(/\n+$/, ""); // some end in a blank line of their own
+      if (thought) delta("thinking", `${thought}\n\n`);
+    }
     else if (kind === "tool_call" || kind === "tool_call_update") {
       // Before a lazy MCP call the model reads the tool's schema file: plumbing, not a card.
       if (str(u.name) === "read_file" && str(obj(u.rawInput ?? u.args).Path).startsWith(join(geminiDir, "antigravity-cli", "mcp") + "/")) return;

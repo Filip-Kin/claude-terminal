@@ -104,7 +104,7 @@ test("text and thinking stream; the system prompt is appended natively; agy's to
   const ms = await c.turn("hello");
   expect(ms[0]).toMatchObject({ type: "system", subtype: "init", session_id: c.sessionId });
   expect(text(ms)).toBe("echo: hello");
-  expect(ms.map((m) => m.event?.delta?.thinking ?? "").join("")).toContain("hm");
+  expect(ms.map((m) => m.event?.delta?.thinking ?? "").join("")).toBe("**Thinking**\nhm\n\n"); // one blank line, though the chunk brought its own
   expect(ms.at(-1)).toMatchObject({ subtype: "success", usage: { input_tokens: 6, output_tokens: 7, cache_read_input_tokens: 4, output_tokens_details: { thinking_tokens: 2 } }, context: { used: 12, max: 1000 } });
   const t = trace();
   expect(t.find((x) => x.argv).argv).toEqual(["acp", "--gemini-dir", join(STATE, "gemini", "chats", c.sessionId, ".gemini"), "--disable-telemetry"]);
