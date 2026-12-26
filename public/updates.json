@@ -8,6 +8,7 @@
       { "name": "Your own Gemini plan", "text": "Google sign-in: Settings, Connect a plan." },
       { "name": "Another model, same conversation", "text": "Pick a Gemini model in a Claude chat: the conversation is copied into a new Gemini chat. The other way works too." },
       { "name": "A second opinion", "text": "\"Ask Gemini about this\" in a Claude chat: Claude starts a Gemini chat and reports its answer." },
+      { "name": "Browser", "text": "One browser for you and your chats, live in a panel beside the chat. Sign in to a site once, and every chat can use it. Copy and paste work as on your own computer." },
       { "name": "Budgets and deadlines", "text": "\"Use up to 5% of the week\" or \"stop after 45 minutes\": a chat now sees its own usage and time, and keeps to them." },
       { "name": "Effort", "text": "How long Claude thinks, in a box next to the model: Low to Max, or Auto." }
     ]
