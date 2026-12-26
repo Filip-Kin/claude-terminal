@@ -1,72 +1,115 @@
-// The host side of the Gemini shared plan for guests (core: shared-proxy.ts). agy in a guest container
-// sends its Cloud Code calls here; the owner's access token is added on the way out. The token has the
-// cloud-platform scope, so this is an allow-list: paths, body fields and part kinds agy 1.6.4 sends.
-// The project is always the shared login's own, and the guest never sees it.
-import { readFileSync } from "fs";
-import { homedir } from "os";
-import { join } from "path";
-import type { ProxyAdmit, ProxyRequest, ProxyUsage, SharedProxy } from "../../plugins";
-import { arr, obj, str, type Json } from "./acp";
-import { AGY_HEADERS, statusOf, tokenFileOf, usage, type AuthDeps } from "./auth";
+// The proxy half of the Gemini shared plan for guests: it runs in the shared plan proxy's container
+// (core: shared-proxy.ts) and imports nothing from the server. The token it sends has the
+// cloud-platform scope, so both directions are allow-lists of what agy 1.6.4 sends and needs: every key
+// at every level of a request, and every field of an answer. The body that goes upstream is written
+// again from the checked values. The project is always the shared login's own; a guest never sees it.
+import type { ProxyAdmit, ProxyRequest, ProxySide, ProxyUsage } from "../../plugins";
+import { anyObject, arr, bool, check, lazy, map, num, obj, one, pick, str, type Schema } from "../../shared-proxy-schema";
+import { OFFERED } from "./models";
 
 export const UPSTREAM = "https://daily-cloudcode-pa.googleapis.com";
-const PROJECT_STAND_IN = "shared-project";
-const MODEL_RE = /^(chat-)?gemini-[a-z0-9.-]+$/; // the ration and the quota bar weigh the Gemini group only
+export const HEADERS = ["x-aicode-account-track", "x-goog-api-client"] as const;
+export const PROJECT_STAND_IN = "shared-project";
 
-// Read-only calls agy makes at start and for `agy usage`.
-const CONTROL = new Set(["loadCodeAssist", "listExperiments", "fetchAdminControls", "fetchUserInfo", "fetchAvailableModels", "retrieveUserQuotaSummary"]);
-const INFERENCE: Record<string, string> = { streamGenerateContent: "?alt=sse", generateContent: "" };
-const CONTROL_KEYS = ["project", "metadata", "cloudaicompanionProject", "mode"];
-const BODY_KEYS = ["model", "project", "request", "requestId", "requestType", "userAgent"]; // not enabledCreditTypes: it spends bought credits
-const REQUEST_KEYS = ["contents", "systemInstruction", "generationConfig", "tools", "toolConfig", "sessionId", "safetySettings", "labels"];
-const TOOL_KEYS = ["functionDeclarations", "googleSearch", "codeExecution", "urlContext"]; // no retrieval: it reads the account's data stores
-// no fileData: a gs:// or Drive URI would be read with the owner's login
-const PART_KEYS = ["text", "inlineData", "functionCall", "functionResponse", "thought", "thoughtSignature", "executableCode", "codeExecutionResult", "videoMetadata", "mediaResolution"];
-const RESPONSE_KEYS = ["id", "name", "response", "willContinue", "scheduling"];
+// The models a guest may run: the ones the app offers, and the one agy itself uses for chat titles,
+// context checkpoints and web search. The ration and the quota bar weigh the Gemini group only.
+// The tiered ids are the ones agy names for its subagents.
+export const MODELS: readonly string[] = [...OFFERED.map((m) => m.id), "gemini-3.5-flash-lite", "gemini-3.8-flash-tiered", "gemini-helium-tiered-high", "gemini-helium-tiered-xhigh", "gemini-4-hydrogen-tiered-high", "gemini-4-hydrogen-tiered-xhigh"];
+const MODEL_LINE = "Model not allowed on the shared plan";
 
-const unknown = (o: Json, allowed: string[]): string | undefined => Object.keys(o).find((k) => !allowed.includes(k));
+// #region requests
+const jsonSchema: Schema = lazy(() => obj({
+  type: str, description: str, title: str, format: str, pattern: str, nullable: bool, default: anyObject,
+  enum: arr(str), required: arr(str), propertyOrdering: arr(str),
+  items: jsonSchema, properties: map(jsonSchema), anyOf: arr(jsonSchema),
+  minItems: str, maxItems: str, minLength: str, maxLength: str, minimum: num, maximum: num,
+}));
+// no fileData: a gs:// or Drive address in it would be read with the owner's login
+const part = obj({
+  text: str, thought: bool, thoughtSignature: str,
+  inlineData: obj({ mimeType: str, data: str }),
+  functionCall: obj({ id: str, name: str, args: anyObject }),
+  functionResponse: obj({ id: str, name: str, response: anyObject }),
+});
+const content = obj({ role: one("Content not allowed: role", ["user", "model"]), parts: arr(part) });
+// no retrieval: it reads the account's data stores
+const tool = obj({
+  functionDeclarations: arr(obj({ name: str, description: str, parameters: jsonSchema })),
+  googleSearch: obj({ enhancedContent: obj({ imageSearch: obj({ maxResultCount: num }) }) }),
+});
+// no enabledCreditTypes: it spends bought credits
+const inference = obj({
+  model: one(MODEL_LINE, MODELS), project: str, requestId: str, requestType: str, userAgent: str,
+  request: obj({
+    contents: arr(content), systemInstruction: content, tools: arr(tool), sessionId: str, labels: map(str),
+    toolConfig: obj({ functionCallingConfig: obj({ mode: str, allowedFunctionNames: arr(str) }) }),
+    generationConfig: obj({
+      maxOutputTokens: num, temperature: num, topP: num, topK: num, stopSequences: arr(str),
+      candidateCount: one("One answer per call", [1]),
+      thinkingConfig: obj({ includeThoughts: bool, thinkingLevel: str, thinkingBudget: num }),
+    }),
+  }),
+});
+const control = obj({ project: str, cloudaicompanionProject: str, metadata: obj({ ideType: str }) });
+// #endregion
 
-// The first thing in an inference body that is not allowed, or null.
-export function checkInference(body: Json): string | null {
-  let bad = unknown(body, BODY_KEYS);
-  if (bad) return `Request field not allowed: ${bad}`;
-  if (!MODEL_RE.test(str(body.model))) return "Model not allowed on the shared plan";
-  const request = obj(body.request);
-  bad = unknown(request, REQUEST_KEYS);
-  if (bad) return `Request field not allowed: ${bad}`;
-  for (const tool of arr(request.tools)) {
-    bad = unknown(obj(tool), TOOL_KEYS);
-    if (bad) return `Tool not allowed: ${bad}`;
+// #region answers: what agy needs of each read-only call, nothing about the account
+const tier = obj({ id: str, name: str, isDefault: bool });
+const model = obj({
+  displayName: str, model: str, apiProvider: str, modelProvider: str, vertexModelId: str, toolFormatterType: str,
+  maxTokens: num, maxOutputTokens: num, thinkingLevel: num, supportedMimeTypes: map(bool),
+  supportsImages: bool, supportsThinking: bool, supportsVideo: bool, supportsAdaptiveThinking: bool,
+  supportsCumulativeContext: bool, supportsEstimateTokenCounter: bool, recommended: bool,
+  requiresLeadInGeneration: bool, requiresNoXmlToolExamples: bool, tabJumpPrintLineRange: bool, addCursorToFindReplaceTarget: bool,
+  quotaInfo: obj({ remainingFraction: num, resetTime: str }),
+});
+const ids = arr(str);
+const flagValue: Record<string, Schema> = { name: str, boolValue: bool, stringValue: str, intValue: str, floatValue: num, doubleValue: num, int32ListValue: obj({ values: arr(num) }), stringListValue: obj({ values: arr(str) }) };
+const ANSWERS: Record<string, Schema> = {
+  loadCodeAssist: obj({ currentTier: tier, paidTier: tier, allowedTiers: arr(tier), cloudaicompanionProject: str, gcpManaged: bool }),
+  fetchAdminControls: obj({}),
+  fetchUserInfo: obj({ userSettings: obj({ telemetryEnabled: bool }) }),
+  listExperiments: obj({ experimentIds: arr(num), flags: arr(obj(flagValue)) }),
+  fetchAvailableModels: obj({
+    models: map(model), defaultAgentModelId: str,
+    agentModelSorts: arr(obj({ displayName: str, groups: arr(obj({ modelIds: ids })) })),
+    commandModelIds: ids, imageGenerationModelIds: ids, mqueryModelIds: ids, webSearchModelIds: ids, commitMessageModelIds: ids,
+    tieredModelIds: obj({ flashLite: ids, flash: ids, pro: ids }),
+    experimentIds: arr(num),
+  }),
+  retrieveUserQuotaSummary: obj({
+    description: str,
+    groups: arr(obj({ displayName: str, description: str, buckets: arr(obj({ bucketId: str, displayName: str, description: str, window: str, remainingFraction: num, resetTime: str })) })),
+  }),
+};
+// #endregion
+
+// An address, plain or as it sits in a link's query.
+const ADDRESS = /[A-Za-z0-9._+-]+(?:@|%40)[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gi;
+const scrub = (text: string, project: string): string => (project ? text.split(project).join(PROJECT_STAND_IN) : text).replace(ADDRESS, "[account]");
+
+export function cleanAnswer(path: string, status: number, text: string, facts: Record<string, string>): string {
+  let body: unknown;
+  try { body = JSON.parse(text); } catch { body = undefined; }
+  if (status >= 300) {
+    // an error keeps its line only
+    const message = (body as { error?: { message?: unknown } } | undefined)?.error?.message;
+    return JSON.stringify({ error: { code: status, message: scrub(typeof message === "string" ? message : "Request failed", facts.project ?? "").replace(/https?:\/\/\S+/g, "[link]").slice(0, 300) } });
   }
-  const config = obj(request.generationConfig);
-  if (Number(config.candidateCount ?? 1) > 1 || config.candidate_count !== undefined) return "One answer per call";
-  for (const content of [request.systemInstruction, ...arr(request.contents)]) {
-    for (const part of arr(obj(content).parts).map(obj)) {
-      bad = unknown(part, PART_KEYS) ?? (part.functionResponse === undefined ? undefined : unknown(obj(part.functionResponse), RESPONSE_KEYS));
-      if (bad) return `Content not allowed: ${bad}`;
-    }
-  }
-  return null;
-}
-
-// What an answer from the shared login may tell a guest: no project, address or credit balance.
-export function cleanAnswer(text: string, project: string): string {
-  let out = text;
-  try {
-    out = JSON.stringify(JSON.parse(out, (key, value) => (key === "availableCredits" || key === "manageSubscriptionUri" ? undefined : value)));
-  } catch { /* an error page: the text rules below still apply */ }
-  if (project) out = out.split(project).join(PROJECT_STAND_IN);
-  return out.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[account]");
+  const method = path.split(":").at(-1) ?? "";
+  const schema = Object.hasOwn(ANSWERS, method) ? ANSWERS[method] : undefined;
+  return scrub(JSON.stringify((schema ? pick(body, schema) : undefined) ?? {}), facts.project ?? "");
 }
 
 // The token counts of one answer: the last usageMetadata it holds (each SSE event repeats it).
 export function usageOf(answer: string): ProxyUsage | null {
   const chunks = answer.startsWith("data:") ? answer.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5)) : [answer];
-  let meta: Json | undefined;
+  let meta: Record<string, unknown> | undefined;
   for (const chunk of chunks) {
     try {
-      const d = obj(JSON.parse(chunk)), m = obj(obj(d.response ?? d).usageMetadata);
-      if (Object.keys(m).length) meta = m;
+      const d = JSON.parse(chunk) as { response?: { usageMetadata?: Record<string, unknown> }; usageMetadata?: Record<string, unknown> };
+      const m = (d.response ?? d).usageMetadata;
+      if (m && Object.keys(m).length) meta = m;
     } catch { /* a cut last event */ }
   }
   if (!meta) return null;
@@ -75,73 +118,25 @@ export function usageOf(answer: string): ProxyUsage | null {
   return { input: Math.max(0, n(meta.promptTokenCount) - cacheRead), output: n(meta.candidatesTokenCount) + n(meta.thoughtsTokenCount), cacheRead };
 }
 
-export type HostDeps = { upstream?: string; home?: () => string };
+const INFERENCE: Record<string, string> = { streamGenerateContent: "?alt=sse", generateContent: "" };
+const no = (refuse: string, status = 403): ProxyAdmit => ({ refuse, status });
 
-export function hostProxy(auth: AuthDeps, deps: HostDeps = {}): Omit<SharedProxy, "guest"> {
-  const upstream = deps.upstream ?? UPSTREAM;
-  const home = deps.home ?? (() => process.env.HOME || homedir());
-
-  // #region the shared login
-  type Login = { access: string; expiry: number };
-  const read = (): Login => {
-    const t = obj(obj(JSON.parse(readFileSync(tokenFileOf(home()), "utf8"))).token);
-    return { access: str(t.access_token), expiry: Date.parse(str(t.expiry)) };
-  };
-  const fresh = (l: Login) => !!l.access && l.expiry - Date.now() > 60_000;
-  // agy refreshes its own token file when it uses the login: ask it to, never refresh here
-  let renewing: Promise<void> | null = null;
-  const renew = async () => {
-    const env = { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", DBUS_SESSION_BUS_ADDRESS: "unix:path=/nonexistent" };
-    if (!(await statusOf(auth, home(), env))) auth.log("shared login: agy login --status failed");
-    if (!fresh(read())) await usage(null, auth);
-  };
-  const authorization = async (): Promise<string> => {
-    let l = read();
-    if (!fresh(l)) {
-      renewing ??= renew().finally(() => { renewing = null; });
-      await renewing;
-      l = read();
-    }
-    if (!l.access || !(l.expiry > Date.now())) throw new Error("shared access token expired and agy did not renew it");
-    return `Bearer ${l.access}`;
-  };
-  let project = "";
-  // Asked with the calling agy's headers; a caller that is not agy gets AGY_HEADERS.
-  const projectId = async (calling: Record<string, string>): Promise<string> => {
-    if (project) return project;
-    const res = await fetch(`${upstream}/v1internal:loadCodeAssist`, { method: "POST", headers: { ...(calling["user-agent"]?.startsWith("antigravity/") ? calling : AGY_HEADERS), authorization: await authorization(), "content-type": "application/json" }, body: JSON.stringify({ metadata: { ideType: "ANTIGRAVITY" } }) });
-    if (!res.ok) throw new Error(`loadCodeAssist answered ${res.status}`);
-    project = str(obj(await res.json()).cloudaicompanionProject);
-    if (!project) throw new Error("loadCodeAssist named no project");
-    return project;
-  };
-  // #endregion
-
-  const no = (refuse: string, status = 403): ProxyAdmit => ({ refuse, status });
-  const admit = async (req: ProxyRequest): Promise<ProxyAdmit> => {
-    const method = /^\/v1internal:([A-Za-z]+)$/.exec(req.path)?.[1] ?? "";
-    const inference = Object.hasOwn(INFERENCE, method) && INFERENCE[method] === req.query;
-    if (req.method !== "POST" || (!inference && !(CONTROL.has(method) && req.query === ""))) return no("Path not allowed");
-    let body: unknown;
-    try { body = JSON.parse(new TextDecoder().decode(req.body) || "{}"); } catch { return no("Request not JSON", 400); }
-    if (!body || typeof body !== "object" || Array.isArray(body)) return no("Request not JSON", 400);
-    const b = body as Json;
-    const bad = inference ? checkInference(b) : unknown(b, CONTROL_KEYS);
-    if (bad) return no(inference ? bad : `Request field not allowed: ${bad}`);
-    const own = await projectId(req.headers);
-    // loadCodeAssist is where agy learns the project; every other call names it
-    if (method !== "loadCodeAssist" || b.project !== undefined) b.project = own;
-    if (b.cloudaicompanionProject !== undefined) b.cloudaicompanionProject = own;
-    return inference ? { body: JSON.stringify(b), model: str(b.model) } : { body: JSON.stringify(b), clean: true };
-  };
-
-  return {
-    upstream,
-    headers: ["x-aicode-account-track", "x-goog-api-client"],
-    authorization,
-    admit,
-    clean: (text) => cleanAnswer(text, project),
-    usage: usageOf,
-    blockHosts: ["www.googleapis.com", "oauth2.googleapis.com", "aicode.googleapis.com", "play.googleapis.com", "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com"],
-  };
+export function admit(req: ProxyRequest, facts: Record<string, string>): ProxyAdmit {
+  const method = /^\/v1internal:([A-Za-z]+)$/.exec(req.path)?.[1] ?? "";
+  const infers = Object.hasOwn(INFERENCE, method) && INFERENCE[method] === req.query;
+  if (req.method !== "POST" || (!infers && !(Object.hasOwn(ANSWERS, method) && req.query === ""))) return no("Path not allowed");
+  let body: unknown;
+  try { body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(req.body) || "{}"); } catch { return no("Request not JSON", 400); }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return no("Request not JSON", 400);
+  const bad = check(body, infers ? inference : control);
+  if (bad) return no(bad);
+  const b = body as Record<string, unknown>;
+  if (infers && !b.model) return no(MODEL_LINE);
+  if (!facts.project) return no("Shared plan not ready", 503);
+  // loadCodeAssist is where agy learns the project; every other call names it
+  if (method !== "loadCodeAssist" || b.project !== undefined) b.project = facts.project;
+  if (b.cloudaicompanionProject !== undefined) b.cloudaicompanionProject = facts.project;
+  return infers ? { body: JSON.stringify(b), model: b.model as string } : { body: JSON.stringify(b), clean: true };
 }
+
+export default { upstream: UPSTREAM, headers: HEADERS, admit, clean: cleanAnswer, usage: usageOf } satisfies ProxySide;

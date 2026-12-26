@@ -5,7 +5,7 @@ import { join } from "path";
 import type { PluginCtx, ProviderModel } from "../../plugins";
 import { AcpClient, arr, obj, str } from "./acp";
 import { geminiDirOf, linkShared, planEnv, prepare, signedIn, signinFlow, unlinkShared, usage, type AuthDeps } from "./auth";
-import { hostProxy } from "./shared-proxy";
+import { hostSide } from "./shared-host";
 import { GEMINI_ICON } from "./icons";
 import { modelRows, OFFERED } from "./models";
 import { quietDir, startupCommands } from "./startup";
@@ -91,7 +91,7 @@ export default async function (ctx: PluginCtx) {
       env: (home) => planEnv(home),
       sharedInGuests: false, // the box's Google login never goes into a guest's container
       // a guest uses the shared plan through the host, which holds the login
-      sharedProxy: { ...hostProxy(auth), guest: (link) => linkShared(link, ctx.stateDir) },
+      sharedProxy: { ...hostSide(auth), guest: (link) => linkShared(link, ctx.stateDir) },
       limits: (home) => usage(home, auth),
     },
     models,

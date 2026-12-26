@@ -5,12 +5,13 @@
 // (provider_limit_samples, db.ts). Also the one cache of providers' plan limits.
 import { accessSync, constants, existsSync, readFileSync, renameSync, writeFileSync } from "fs";
 import { join } from "path";
-import { RATION_DIR, blockBudget, computeTrack, rationLine } from "./ration";
+import { RATION_DIR, blockBudget, rationLine } from "./ration";
+import { STALE_MS, trackOf, type ProviderState } from "./provider-track";
 import { inGuest } from "./plan.ts";
 import { openDb, type LimitSample } from "./db.ts";
 import { providerList, providerModels, type LimitWindow, type LoadedProvider, type ProviderLimits } from "./plugins";
 
-const SAMPLE_MS = 5 * 60_000, STALE_MS = 15 * 60_000, LIMITS_TTL = 60_000, FIRST_MS = 20_000;
+const SAMPLE_MS = 5 * 60_000, LIMITS_TTL = 60_000, FIRST_MS = 20_000;
 // a test run never touches the box's ration folder
 const dir = () => process.env.CT_RATION_DIR || (process.env.NODE_ENV === "test" ? join(RATION_DIR, "test-off") : RATION_DIR);
 const fileOf = (provider: string) => join(dir(), `provider-${provider}.json`);
@@ -38,7 +39,7 @@ export function dropLimits(plan: string): void {
 }
 // #endregion
 
-type State = { computedAt: string; groups: Record<string, LimitWindow> };
+type State = ProviderState;
 
 // #region sample history
 let sampleDb: string | undefined; // the server's usage database; unset: no history is kept
@@ -93,13 +94,6 @@ function readState(provider: string, now: number): State | null {
     return now - Date.parse(state.computedAt) <= STALE_MS ? state : null;
   } catch (e) { console.error(`[ration] ${fileOf(provider)}:`, (e as Error).message); return null; }
 }
-// The track of one group's weekly window, or null when it has none to ration.
-function trackOf(state: State, group: string, now: number) {
-  const w = state.groups[group];
-  if (!w || w.utilization === null || !w.resetsAt || Date.parse(w.resetsAt) <= now) return null;
-  return { ...computeTrack({ util: w.utilization, resetAt: w.resetsAt }, 0, null, now), resetAt: w.resetsAt };
-}
-
 // #region owner bypass: one provider's ration off until the next block starts
 const bypassFile = (provider: string) => join(dir(), `provider-${provider}-bypass.json`);
 // Only the owner's server: never a guest container, and only where the ration folder is its own to write.
@@ -138,10 +132,9 @@ export function startBypass(provider: string, model: string | undefined, now = D
 
 // The refusal for a message on a provider's shared plan, or null. Missing or old state, or a plan
 // with no weekly window, means no ration.
-// bypass: false for a request made for someone else than the owner (shared-proxy.ts).
-export function providerRationRefusal(provider: string, model: string, now = Date.now(), { bypass = true } = {}): string | null {
+export function providerRationRefusal(provider: string, model: string, now = Date.now()): string | null {
   const p = providerList().find((x) => x.spec.id === provider);
-  const state = p && !(bypass && bypassUntil(provider, now)) ? readState(provider, now) : null;
+  const state = p && !bypassUntil(provider, now) ? readState(provider, now) : null;
   const track = p && state ? trackOf(state, groupOf(p, model), now) : null;
   return track?.spent ? rationLine(track) : null;
 }

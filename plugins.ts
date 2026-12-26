@@ -126,24 +126,34 @@ export type ProviderSignin = {
   | { finish: (code: string) => Promise<SigninResult>; status?: never }
   | { status: () => Promise<{ pending: true } | SigninResult>; finish?: never }
 );
-// A shared plan that guest containers use without its login (docs/plugins.md, Shared plan proxy). On
-// the owner's server the core forwards their API calls (shared-proxy.ts) and adds the token there; in
-// a guest the plug-in runs its engine against a loopback address with no credential.
-export type ProxyRequest = { method: string; path: string; query: string; headers: Record<string, string>; body: Uint8Array }; // headers: those that go upstream
+// A shared plan that guest containers use without its login (docs/plugins.md, Shared plan proxy). Two
+// halves. The host half (this spec, in the owner's server) keeps the login and hands out short-lived
+// credentials. The proxy half (`module`, a file that imports nothing from the server) runs in the
+// proxy's own container: it decides what a guest may send and what it may see.
+export type ProxyRequest = { method: string; path: string; query: string; body: Uint8Array };
+export type ProxyFacts = Record<string, string>; // what the host tells the proxy about the login, for example a project
 // refuse: one short line. model: the call draws on the plan (rationed and counted for the guest).
-// clean: the answer can name the account, so it goes through clean() too (errors always do).
+// clean: the answer can name the account, so it goes through clean() (errors always do).
 export type ProxyAdmit = { refuse: string; status: number } | { body: string; model?: string; clean?: boolean };
 export type ProxyUsage = { input: number; output: number; cacheRead: number }; // input without the cached part
+// The default export of `module`.
+export type ProxySide = {
+  upstream: string; // the only origin calls go to, https://host
+  headers?: readonly string[]; // request headers that go upstream beside user-agent and accept
+  admit: (req: ProxyRequest, facts: ProxyFacts) => ProxyAdmit; // the allow-list: refuse all it does not know
+  clean: (path: string, status: number, answer: string, facts: ProxyFacts) => string; // allow-list of an answer
+  usage?: (answer: string) => ProxyUsage | null;
+  limitGroup?: (model: string) => string;
+};
+export type ProxyCredential = { authorization: string; expiresAt: number; facts: ProxyFacts };
 export type SharedProxyLink = { url: string; connectProxy: string };
 export type SharedProxy = {
   // host side
-  upstream: string; // the only origin calls go to, https://host
-  headers?: string[]; // request headers that go upstream beside content-type, user-agent and accept
-  authorization: () => Promise<string>; // the Authorization header of the shared login
-  admit: (req: ProxyRequest) => Promise<ProxyAdmit> | ProxyAdmit; // the allow-list: refuse all it does not know
-  clean?: (text: string) => string;
-  usage?: (answer: string) => ProxyUsage | null;
+  module: string; // absolute path of the proxy half
+  files?: string[]; // other files of the plug-in's folder the module imports
+  credential: () => Promise<ProxyCredential>; // the shared login's current access token, renewed before it ends
   // guest side
+  headers?: readonly string[]; // request headers the guest's forwarder passes on beside user-agent and accept
   blockHosts?: string[]; // hosts the engine would call directly with no credential: refused by the forward proxy
   // Called at load in a linked guest: from then on the shared plan runs on link.url, with the engine's
   // HTTPS proxy set to link.connectProxy, and signedIn(null) is true.

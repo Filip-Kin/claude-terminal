@@ -108,8 +108,9 @@ function promptBlocks(content: unknown): Json[] {
   return out;
 }
 
-// agy reports a model API failure as reply text, not as a protocol error.
-const AGENT_ERROR_RE = /^\s*⚠ agent (?:executor )?error:\s*/;
+// agy reports a model API failure as reply text, not as a protocol error: its own failures, and a
+// refused call (the shared plan proxy's ration or limit line comes this way).
+const AGENT_ERROR_RE = /^\s*⚠ (?:agent (?:executor )?error|request failed \(code \d+\)):\s*/;
 export const isAuthFailure = (text: string): boolean => /\b401\b|UNAUTHENTICATED|invalid_grant|not logged into|Authentication required|sign-?in missing/i.test(text);
 
 // One short line with the provider's own reason.

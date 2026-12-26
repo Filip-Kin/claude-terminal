@@ -230,6 +230,14 @@ test("a dead child, a quota error and a dead login each end the turn with one li
   c.q.close();
 });
 
+test("a refusal from the shared plan proxy is an error line, not reply text", async () => {
+  const c = chat();
+  const r = await c.turn("refused-by-proxy");
+  expect(notice(r).message!.content[0].text).toBe("Gemini error: Ration spent · next at 15:00");
+  expect(text(r)).toBe("");
+  c.q.close();
+});
+
 test("errorLine takes the API message", () => {
   expect(errorLine(new Error("\n⚠ agent executor error: x: Error 400, Message: API key not valid., Status: INVALID_ARGUMENT, Details: []\n"))).toBe("Gemini error: API key not valid.");
 });

@@ -28,7 +28,7 @@ import { installRestartWake } from "./restart-wake.ts";
 import { startStatusPush, type StatusPayload } from "./status-push.ts";
 import { liveActivity, IN_GUEST } from "./app-runner.ts";
 import { loadPlugins, pluginOverlayJs, providerList } from "./plugins.ts";
-import { startSharedProxy } from "./shared-proxy.ts";
+import { startSharedProxyHost } from "./shared-proxy-host.ts";
 import { pluginStateRoot } from "./providers.ts";
 import { initBstats, recordSample, countEvent, buildReport } from "./battery-stats.ts";
 import { importUserFor, applyImport } from "./claudeai-import.ts";
@@ -75,9 +75,11 @@ const PWA_DIR = join(import.meta.dir, "pwa");
 // Plug-ins (plugins.ts): <repo>/plugins plus cfg.pluginDirs. A plug-in that fails to load is reported
 // at /app/api/plugins and skipped; it never stops the server.
 try { await loadPlugins(cfg, import.meta.dir, pluginStateRoot(cfg), IN_GUEST); } catch (e) { console.error("[plugin] loader failed", e); }
-// Guests use a shared provider plan through this server (shared-proxy.ts): only an owner's install with
-// guests, never a guest's own. config.json sharedProxy: false turns it off, or sets port, hosts, allow.
-if (!IN_GUEST && !process.env.GUEST_USER && cfg.guestsFile && cfg.sharedProxy !== false && providerList().some((p) => p.spec.plans?.sharedProxy)) startSharedProxy(cfg.sharedProxy || {});
+// Guests use a shared provider plan through a proxy in its own container (shared-proxy-host.ts): only
+// an owner's install with guests, never a guest's own. config.json sharedProxy: false turns it off, or
+// sets name, port, bridge, baseImage.
+const proxied = providerList().flatMap((p) => (p.spec.plans?.sharedProxy ? [{ id: p.spec.id, proxy: p.spec.plans.sharedProxy }] : []));
+if (!IN_GUEST && !process.env.GUEST_USER && cfg.guestsFile && cfg.sharedProxy !== false && proxied.length) startSharedProxyHost(proxied, cfg.sharedProxy || {}, join(pluginStateRoot(cfg), "_shared-proxy-image"));
 const swPath = join(import.meta.dir, "sw.js");
 const PWA_MIME: Record<string, string> = { ".png": "image/png", ".svg": "image/svg+xml", ".ico": "image/x-icon" };
 // #endregion

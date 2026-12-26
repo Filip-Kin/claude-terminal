@@ -104,7 +104,8 @@ async function prompt(id: unknown, sid: string, text: string) {
     chunk(sid, "partial");
     process.stderr.write("fatal error: out of fake memory\n");
     setTimeout(() => process.exit(3), 30);
-  } else if (text.includes("quota")) fail("Error 429, Message: You have exhausted your capacity on this model. Your quota will reset after 3h2m., Status: RESOURCE_EXHAUSTED");
+  } else if (text.includes("refused-by-proxy")) { chunk(sid, "\n⚠ request failed (code 429): Ration spent · next at 15:00\n"); end(); }
+  else if (text.includes("quota")) fail("Error 429, Message: You have exhausted your capacity on this model. Your quota will reset after 3h2m., Status: RESOURCE_EXHAUSTED");
   else if (text.includes("authfail")) fail("Error 401, Message: Request had invalid authentication credentials., Status: UNAUTHENTICATED");
   else if (text.includes("hang")) {
     const sleeper = spawn("sleep", ["60"], { stdio: "ignore", detached: true });
