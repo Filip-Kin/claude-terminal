@@ -1,6 +1,6 @@
 // Fixture provider for plugins.test.ts: answers "echo: <prompt>" and writes a Claude-format transcript.
 import type { PluginCtx, ProviderQueryArgs } from "../../plugins";
-import { appendFileSync, mkdirSync } from "fs";
+import { appendFileSync, mkdirSync, readFileSync } from "fs";
 import { join } from "path";
 
 export default function (ctx: PluginCtx) {
@@ -17,7 +17,7 @@ export default function (ctx: PluginCtx) {
       mkdirSync(dir, { recursive: true });
       const file = join(dir, `${sid}.jsonl`);
       const line = (o2: Record<string, unknown>) => appendFileSync(file, JSON.stringify({ ...o2, sessionId: sid, cwd: o.cwd, timestamp: new Date().toISOString(), uuid: crypto.randomUUID(), entrypoint: "sdk-ts" }) + "\n");
-      let closed = false;
+      let closed = false, stopped = false;
       async function* run() {
         yield { type: "system", subtype: "init", session_id: sid, cwd: o.cwd, model: o.model || "fake-1", tools: [], mcp_servers: [] };
         for await (const u of args.prompt) {
@@ -26,7 +26,23 @@ export default function (ctx: PluginCtx) {
           const text = typeof c === "string" ? c : c.map((b) => ("text" in b ? b.text : "")).join("");
           line({ type: "user", message: { role: "user", content: text } });
           await new Promise((r) => setTimeout(r, Number(ctx.config.delayMs ?? 1500))); // a real model takes a while
-          const reply = `echo: ${text}`;
+          stopped = false;
+          // A setup message names one file: read it. With config.loopTools, keep calling that many times.
+          const named = /Everything you need is in one file: (\S+\.md)\. /.exec(text)?.[1];
+          let read = "";
+          for (let n = 0; named && !stopped && !closed && n < Number(ctx.config.loopTools ?? 1); n++) {
+            const call = { id: `toolu_${crypto.randomUUID()}`, name: "Read", kind: "read", input: { file_path: named } };
+            const use = { id: `msg_${crypto.randomUUID()}`, role: "assistant", model: o.model || "fake-1", content: [{ type: "tool_use", id: call.id, name: call.name, input: call.input }] };
+            line({ type: "assistant", message: use });
+            yield { type: "assistant", message: use, parent_tool_use_id: null, session_id: sid };
+            const { allow } = await o.approve(call);
+            const content = allow ? readFileSync(named, "utf8") : "Refused";
+            const result = { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content, is_error: !allow }] };
+            line({ type: "user", message: result });
+            yield { type: "user", message: result, parent_tool_use_id: null, session_id: sid };
+            if (allow) read = `read ${Buffer.byteLength(content)} bytes`;
+          }
+          const reply = named ? (stopped ? "stopped" : read || "not read") : `echo: ${text}`;
           const id = `msg_${crypto.randomUUID()}`;
           yield { type: "stream_event", event: { type: "message_start", message: { id } }, parent_tool_use_id: null };
           yield { type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }, parent_tool_use_id: null };
@@ -39,7 +55,7 @@ export default function (ctx: PluginCtx) {
         }
       }
       const it = run();
-      return { [Symbol.asyncIterator]: () => it, close: () => { closed = true; void it.return(undefined); } };
+      return { [Symbol.asyncIterator]: () => it, close: () => { closed = true; void it.return(undefined); }, interrupt: async () => { stopped = true; } };
     },
   });
 }

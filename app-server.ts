@@ -24,7 +24,9 @@ applyPlanEnv(); // new Claude children inherit the active plan's token
 setInterval(() => { void refreshLoginPlans().then(() => applyPlanEnv()).catch(() => {}); }, 5 * 60_000);
 import { cursorOf, eventsAfter } from "./chat-cursor";
 import { setupMessage, setupNeeded, setupStore } from "./provider-setup";
-import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, hookBlockedPrompt, onAppSession, onProviderTitle, openChats, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier, type Conversation } from "./app-runner";
+import { writeDigest } from "./setup-digest";
+import { configDir } from "./provider-instructions";
+import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, setSetupDigests, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, hookBlockedPrompt, onAppSession, onProviderTitle, openChats, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier, type Conversation } from "./app-runner";
 import { setChatsHost, type ChatModel, type ChatRow, type SpawnRequest } from "./chats";
 import { sessionHolders, heldMessage } from "./session-lock";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
@@ -224,6 +226,7 @@ function ensureModelChoices(ctx: AppCtx) {
   setHandoffDir(join(dirname(ctx.mcpFile), "claude-app-handoffs"));
   setups = setupStore(join(dirname(ctx.mcpFile), "claude-app-provider-setup.json"));
   setSetupChats(setups.chatProvider);
+  setSetupDigests(setups.chatDigest);
   const startupFile = join(dirname(ctx.mcpFile), "claude-app-folder-hooks.json");
   let startup: Record<string, string> = {};
   try { const o = JSON.parse(readFileSync(startupFile, "utf8")); if (o && typeof o === "object") startup = o; } catch { /* none yet */ }
@@ -855,16 +858,21 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     if (refusal) return jsonRes(rationBody(id, model.id, refusal), ctx, req, 429);
     const connect = noPlan(id, undefined);
     if (connect) return jsonRes({ error: connect, code: "plan", provider: id }, ctx, req, 409);
+    // built by code before the chat starts, so the model reads one file instead of walking the tree
+    let digest: ReturnType<typeof writeDigest>;
+    try { digest = writeDigest(join(dirname(ctx.mcpFile), "claude-app-setup"), id, configDir()); }
+    catch (e) { console.error("[setup] digest not written:", e); return jsonRes({ error: `Setup file not written: ${(e as Error).message}`.slice(0, 200) }, ctx, req, 500); }
+    if (digest.cut.length) console.warn(`[setup] digest cut: ${digest.cut.join("; ")}`);
     loadAppSessions(ctx); // lists the chat
     const conv = getOrCreate(null, { cwd: ctx.defaultCwd, model: model.id, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile });
-    setups.addChat(conv.id, id); // before the run: it reads this to open the two files for writing
+    setups.addChat(conv.id, id, digest.file); // before the run: it reads this to open the two files for writing
     setups.answer(id, "start");
     const titles = await loadTitles(ctx.titlesFile);
     titles[conv.id] = `${p.spec.label} setup`;
     await saveTitles(ctx.titlesFile);
     tlog("accept", { route: "setup", conv: conv.id, provider: id });
     conv.setClientTz(b.tz);
-    void conv.run(setupMessage(id, p.spec.label, p.spec.setupLines), undefined, false); // not typed by the person: a notice
+    void conv.run(setupMessage(id, p.spec.label, digest.file, p.spec.setupLines), undefined, false); // not typed by the person: a notice
     notifyListChanged();
     return jsonRes({ id: conv.id, model: model.id }, ctx, req);
   }

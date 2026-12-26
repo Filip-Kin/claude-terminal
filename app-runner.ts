@@ -16,6 +16,7 @@ import { armResume, cancelResume } from "./subscription-resume.ts";
 import { mcpServersForQuery } from "./app-mcp.ts";
 import { copyHandoff, pendingContext, setDelivered } from "./provider-handoff.ts";
 import { instructionFiles, providerInstructions, type MemoryAccess } from "./provider-instructions.ts";
+import { SETUP_MAX_MS, SETUP_MAX_TOOL_CALLS, SETUP_OVER, setupBudget, type SetupBudget } from "./provider-setup.ts";
 import { classifyUserRow, HIDDEN_STRIP, noticeBody, noticeOf, RESUME_PROMPT_RE, skillLoadName, textOfContent, type RowState } from "./user-rows.ts";
 import { sessionHolders, heldMessage } from "./session-lock.ts";
 import { transcriptLines } from "./transcript-lines.ts";
@@ -627,6 +628,11 @@ export function setStartupStore(store: StartupStore) { startupStore = store; }
 // Which chats are a provider's setup chat (provider-setup.ts): the provider, or undefined.
 let setupChatOf: (id: string) => string | undefined = () => undefined;
 export function setSetupChats(fn: typeof setupChatOf) { setupChatOf = fn; }
+// The one file each setup chat reads without a card (setup-digest.ts).
+let setupDigestOf: (id: string) => string | undefined = () => undefined;
+export function setSetupDigests(fn: typeof setupDigestOf) { setupDigestOf = fn; }
+// A setup chat's turn caps (provider-setup.ts); tests lower them.
+export const setupLimits = { calls: SETUP_MAX_TOOL_CALLS, ms: SETUP_MAX_MS, graceMs: 15_000 };
 let planChoiceHook: ((id: string, plan: PlanId) => void) | null = null;
 export function onPlanChoice(fn: (id: string, plan: PlanId) => void) { planChoiceHook = fn; }
 let providerTitleHook: ((id: string, title: string) => void) | null = null;
@@ -919,10 +925,21 @@ export class Conversation {
   setPhase(phase: Phase, detail?: string) {
     if (phase === this.phase && detail === this.phaseDetail) return;
     const wasBusy = this.busy, turnEnded = phase === "idle" && this.phase !== "idle";
+    if (this.phase === "idle" && phase !== "idle" && setupChatOf(this.id)) this.budget = setupBudget(() => this.stopOverBudget(), setupLimits.calls, setupLimits.ms);
+    if (turnEnded) { this.budget?.end(); this.budget = undefined; }
     this.phase = phase; this.phaseDetail = detail; this.phaseSince = Date.now();
     this.emit({ t: "status", phase, since: this.phaseSince, ...(detail ? { detail } : {}) });
     if (wasBusy !== this.busy) this.emit({ t: "busy", busy: this.busy });
     if (turnEnded && this.held.length) void this.releaseHeld();
+  }
+  private budget?: SetupBudget; // the running turn of a setup chat
+  private stopOverBudget() {
+    const budget = this.budget;
+    tlog("setup-over", { conv: this.id });
+    this.emit({ t: "notice", kind: "error", text: SETUP_OVER });
+    void this.interrupt();
+    // an engine that does not end the turn is closed
+    setTimeout(() => { if (this.budget === budget && this.midTurn) this.close(); }, setupLimits.graceMs).unref?.();
   }
   statusEvent(): AppEvent { return { t: "status", phase: this.phase, since: this.phaseSince, ...(this.phaseDetail ? { detail: this.phaseDetail } : {}) }; }
 
@@ -1222,6 +1239,7 @@ export class Conversation {
     try {
       const denial = await preToolDenial(hooks, call, this.cwd);
       if (denial !== null) return { allow: false, reason: denial };
+      if (this.budget?.over) return { allow: false, reason: SETUP_OVER };
       if (this.closed) return { allow: false };
       if (!approvalCards() || !needsApproval(call, this.cwd, this.memory)) return { allow: true };
       return { allow: await this.askApproval(call.name, approvalTarget(call)) };
@@ -1511,7 +1529,8 @@ export class Conversation {
       // Its CLI cannot call into this process, so the in-process servers go behind a loopback bridge.
       // read at each launch, so an edit applies to the next chat or reopen
       const own = providerInstructions(this.provider.spec.id, this.cwd);
-      this.memory = setupChatOf(this.id) === this.provider.spec.id ? { ...own.access, writable: instructionFiles(this.provider.spec.id) } : own.access;
+      const digest = setupDigestOf(this.id);
+      this.memory = setupChatOf(this.id) === this.provider.spec.id ? { ...own.access, readOnly: [...own.access.readOnly, ...(digest ? [digest] : [])], writable: instructionFiles(this.provider.spec.id) } : own.access;
       const sys = APP_UI_SYSTEM_APPEND + pluginPrompt() + own.text;
       bridge = await bridgeMcp({ ...BUILTIN_MCP, ...this.pluginServers, ...stored, "app-ui": this.askServer!, chats: this.chatsServer });
       const home = planHome(this.plan);
@@ -1817,6 +1836,7 @@ export class Conversation {
         const blocks = (anyM.message?.content as any[]) || [];
         for (const b of blocks) {
           if (b?.type !== "tool_use") continue;
+          this.budget?.tool(); // a subagent's calls count too
           if (b.name === "mcp__app-ui__ask_user" || b.name === "mcp__app-ui__show_widget") { this.askToolUseIds.add(b.id); continue; } // the ask/widget card renders this, not a raw tool card
           this.noteScheduling(b.name, b.input);
           if (!anyM.parent_tool_use_id) { const i = b.input || {}; this.lastToolDesc = `${b.name}: ${String(i.description || i.command || i.prompt || i.file_path || i.url || "").replace(/\s+/g, " ")}`.slice(0, 120); }
