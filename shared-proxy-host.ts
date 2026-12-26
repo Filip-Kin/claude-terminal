@@ -45,14 +45,14 @@ const put = (file: string, text: string, mode: number): void => {
 
 // #region folders and tokens
 // guests/<user>  the socket a guest's container has (mounted read-only there), made by add-guest.sh
-// send/<user>    the socket between that guest's filter and the sender
+// send/d/<user>  the socket between that guest's filter and the sender
 // token/d        the access tokens: the sender's alone      facts/d  what the filters may know of a login
 // usage/<user>   what each guest used                       control/revoked  shut-out guests, by hand
 // The containers run as users that exist nowhere on this box, so they own nothing on it. What they read
 // or write is open to all below a folder that only this server's user can enter.
 export const SENDER_UID = 64100, FILTER_UID = 64101;
 export function prepareDir(dir = sharedProxyDir()): void {
-  for (const [sub, mode] of [["", 0o755], ["guests", 0o755], ["send", 0o700], ["token", 0o700], ["token/d", 0o755], ["facts", 0o700], ["facts/d", 0o755], ["control", 0o755], ["usage", 0o700]] as const) {
+  for (const [sub, mode] of [["", 0o755], ["guests", 0o755], ["send", 0o700], ["send/d", 0o755], ["token", 0o700], ["token/d", 0o755], ["facts", 0o700], ["facts/d", 0o755], ["control", 0o755], ["usage", 0o700]] as const) {
     mkdirSync(join(dir, sub), { recursive: true });
     chmodSync(join(dir, sub), mode);
   }
@@ -126,10 +126,10 @@ const common = (s: RunSpec, name: string, uid: number, memory: string, more: str
   return ["run", "-d", "--label", `ct.spec=${spec}`, ...args, s.image];
 };
 // The only container with the token, and the only one with a network. No guest is on that network.
-export const senderArgs = (s: RunSpec): string[] => common(s, s.name, SENDER_UID, "768m", ["--network", `${s.name}-net`, ...bind(join(s.dir, "token", "d"), "/data/token"), ...bind(join(s.dir, "send"), "/data/send", true)]);
+export const senderArgs = (s: RunSpec): string[] => common(s, s.name, SENDER_UID, "768m", ["--network", `${s.name}-net`, ...bind(join(s.dir, "token", "d"), "/data/token"), ...bind(join(s.dir, "send", "d"), "/data/send", true)]);
 export const filterArgs = (s: RunSpec, user: string): string[] => common(s, `${s.name}-${user}`, FILTER_UID, "512m", [
   "--network", "none",
-  ...bind(join(s.dir, "guests", user), "/data/guest", true), ...bind(join(s.dir, "send", user), "/data/send"),
+  ...bind(join(s.dir, "guests", user), "/data/guest", true), ...bind(join(s.dir, "send", "d", user), "/data/send"),
   ...bind(join(s.dir, "control"), "/data/control"), ...bind(join(s.dir, "facts", "d"), "/data/facts"), ...bind(s.rationDir, "/ration"),
   ...bind(join(s.dir, "usage", user), `/data/usage/${user}`, true),
   "-e", `CT_SHARED_PROXY_USER=${user}`, "-e", `CT_GUEST_POINTS=${s.guestPoints}`, "-e", `CT_FIVE_HOUR_STOP=${s.fiveHourStop}`,
@@ -149,7 +149,7 @@ const listed = async (name: string, d: Docker) => new Map((await must(d, ["ps", 
 export async function reconcile(image: string, cfg: HostConfig, dir = sharedProxyDir(), d: Docker = docker, env?: Record<string, string>): Promise<string[]> {
   const name = cfg.name ?? PROXY_NAME, users = proxiedGuests(dir);
   const spec: RunSpec = { name, image, dir, rationDir: process.env.CT_RATION_DIR || RATION_DIR, guestPoints: cfg.guestPoints ?? GUEST_POINTS, fiveHourStop: cfg.fiveHourStop ?? FIVE_HOUR_STOP };
-  for (const u of users) for (const sub of ["send", "usage"]) { mkdirSync(join(dir, sub, u), { recursive: true }); chmodSync(join(dir, sub, u), 0o777); }
+  for (const u of users) for (const sub of ["send/d", "usage"]) { mkdirSync(join(dir, sub, u), { recursive: true }); chmodSync(join(dir, sub, u), 0o777); }
   const want = [senderArgs({ ...spec, env }), ...users.map((u) => filterArgs(spec, u))], have = await listed(name, d), started: string[] = [];
   for (const n of have.keys()) if (!want.some((a) => nameOf(a) === n)) await must(d, ["rm", "-f", n]);
   if ((await d(["network", "inspect", `${name}-net`])).code !== 0) await must(d, ["network", "create", "-o", "com.docker.network.bridge.enable_icc=false", `${name}-net`]);
@@ -191,7 +191,7 @@ export function startSharedProxyHost(providers: HostProvider[], cfg: HostConfig,
       if (fresh.length) console.log(`[shared-proxy] started ${fresh.join(", ")}`);
       const users = proxiedGuests(), dir = sharedProxyDir();
       const sockets: [string, string][] = users.flatMap((u) => [[`${name}-${u}`, join(dir, "guests", u, "api.sock")]] as [string, string][]);
-      if (users[0]) sockets.push([name, join(dir, "send", users[0], "send.sock")]);
+      if (users[0]) sockets.push([name, join(dir, "send", "d", users[0], "send.sock")]);
       for (const [container, socket] of sockets) {
         const n = fresh.includes(container) || (await healthy(socket)) ? 0 : (failures.get(container) ?? 0) + 1;
         failures.set(container, n);

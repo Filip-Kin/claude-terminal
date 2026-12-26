@@ -570,12 +570,12 @@ if (!process.env.CT_PROXY_CHILD) {
     expect(sender.join(" ")).toContain("--user 64100:64100"); // users with nothing on the box
     expect(filter.join(" ")).toContain("--network none");
     expect(mounts(filter)).toEqual([
-      `type=bind,source=${dir}/guests/alice,target=/data/guest`, `type=bind,source=${dir}/send/alice,target=/data/send,readonly`,
+      `type=bind,source=${dir}/guests/alice,target=/data/guest`, `type=bind,source=${dir}/send/d/alice,target=/data/send,readonly`,
       `type=bind,source=${dir}/control,target=/data/control,readonly`, `type=bind,source=${dir}/facts/d,target=/data/facts,readonly`, "type=bind,source=/r,target=/ration,readonly",
       `type=bind,source=${dir}/usage/alice,target=/data/usage/alice`,
     ]);
     expect(sender.join(" ")).toContain("--network n-net");
-    expect(mounts(sender)).toEqual([`type=bind,source=${dir}/token/d,target=/data/token,readonly`, `type=bind,source=${dir}/send,target=/data/send`]);
+    expect(mounts(sender)).toEqual([`type=bind,source=${dir}/token/d,target=/data/token,readonly`, `type=bind,source=${dir}/send/d,target=/data/send`]);
   });
 
   test("containers: one per guest, replaced on a change, removed when shut out or turned off", async () => {

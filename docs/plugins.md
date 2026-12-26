@@ -317,13 +317,13 @@ calls leave the container, and the proxy adds the credential. The guest containe
 | Part | Does |
 |---|---|
 | Plug-in, `plans.sharedProxy` (host half) | `module` (the proxy half, absolute path), `files` (what it imports from the plug-in), `credential()` returns `{authorization, expiresAt, facts}`, `headers`, `blockHosts`, `engine()`, `guest(link)` |
-| Plug-in, proxy half (`export default`) | `upstream` (one https origin), `paths` (the only ones, with their query), `headers`, `admit(request, facts)` (allow-list: the body to send, written again from the checked values), `event(path, event, facts)` and `clean(path, status, answer, facts)` (allow-lists of a streamed and a whole answer), `usage(answer)`, `points(model, usage)`, `fiveHour`, `limitGroup(model)` |
+| Plug-in, proxy half (`export default`) | `upstream` (one https origin), `paths` (the only ones, with their query), `small` (those with a request under 64 KB), `headers`, `admit(request, facts)` (allow-list: the body to send, written again from the checked values), `event(path, event, facts)` and `clean(path, status, answer, facts)` (allow-lists of a streamed and a whole answer), `usage(answer)`, `points(model, usage)`, `fiveHour`, `limitGroup(model)` |
 | Owner's server (`shared-proxy-host.ts`) | on an install with `guestsFile`: makes the folders, writes the current access token every minute, builds the image, and every 10 s starts, checks and replaces the containers |
 | Container `ct-shared-proxy-<guest>` (`shared-proxy.ts`) | one per guest: every check, limit and count. `--network none`; it never has the token |
 | Container `ct-shared-proxy` (`shared-proxy-send.ts`) | the token, on a network of its own (`ct-shared-proxy-net`). Answers only the filters' sockets, sends only to `upstream` + `paths`, cuts the token out of answers |
 | Guest's server (`shared-proxy-guest.ts`) | on when `GUEST_USER` is set and `/run/shared-proxy` is mounted: a loopback forwarder onto the socket (`link.url`) and a loopback HTTPS forward proxy that refuses `blockHosts` to the engine alone (`link.connectProxy`) |
 
-All containers: read-only root, the server's uid, no capability, no new privileges, memory, CPU and
+All containers: read-only root, a uid that exists nowhere on the box (sender 64100, filter 64101), no capability, no new privileges, memory, CPU and
 process limits, no published port, no docker socket.
 
 config.json `sharedProxy`: `false` turns it off and removes the containers, or
@@ -339,16 +339,18 @@ Folders in `/var/lib/claude-terminal/shared-proxy`:
 | Folder | Content | Mounted in |
 |---|---|---|
 | `guests/<user>/api.sock` | the guest's way in; the folder is made by the guest script and is the guest's identity | that guest (read-only), its filter |
-| `send/<user>/send.sock` | the filter's way to the sender | that filter (read-only), the sender |
-| `token/<provider>.json` | current access token; folder 0700 | the sender, read-only |
-| `facts/<provider>.json` | what `credential()` tells about the login; folder 0700 | the filters, read-only |
+| `send/d/<user>/send.sock` | the filter's way to the sender | that filter (read-only), the sender |
+| `token/d/<provider>.json` | current access token; folder 0700 | the sender, read-only |
+| `facts/d/<provider>.json` | what `credential()` tells about the login; folder 0700 | the filters, read-only |
 | `control/revoked` | shut-out guests, one per line, written by hand: refused at the next call, the filter is removed within 10 s | the filters, read-only |
 | `usage/<user>/<provider>.jsonl`, `.ledger.json` | one transcript-shaped line per call; the points of the last 24 hours | that filter |
 
 Checks in the filter, in order: shut out, rate (240 a minute), `Content-Type` JSON, size known before it
-is read (16 MB; 32 MB and 8 calls at once), path, `admit`, ration (the owner's bypass does not apply; no
-fresh ration state means no call), 5-hour line, the guest's own limit. A call is booked at an estimate
-before it is sent and corrected by its answer, so a killed proxy or a hang-up is still counted.
+is read (16 MB; 32 MB and 8 calls at once), path, 64 KB for the `small` paths, 300,000 JSON values, `admit`, ration (the owner's bypass does not apply; no
+fresh ration state means no call), 5-hour line, the guest's own limit. A call is booked before it is sent, at
+its input plus 16,000 output tokens, and corrected by its answer, so a killed proxy or a hang-up is still
+counted. No call starts that would take the guest past 1.5 times its limit, and a running answer is stopped
+there. An error of the provider reaches the guest as a fixed line; its own text is in the filter's log.
 
 No network carries the guest's calls, so its VPN, Tailscale or `HTTPS_PROXY` settings do not change
 them, and other guests cannot see them. The forward proxy passes the engine's other hosts on through the
