@@ -117,6 +117,18 @@ CREATE TABLE IF NOT EXISTS external_meta (
   fetched_at    TEXT,
   PRIMARY KEY (peer, user)
 );
+-- Each reading of a provider's shared-plan limits, one row per window, the history a weight fit needs
+-- (subscription_samples is Claude's). Written by provider-ration.ts on the owner's server only.
+CREATE TABLE IF NOT EXISTS provider_limit_samples (
+  ts_utc       TEXT NOT NULL,  -- ISO 8601, when the sample was taken
+  provider     TEXT NOT NULL,
+  plan         TEXT NOT NULL,  -- "shared"
+  limit_group  TEXT NOT NULL,  -- the provider's limitGroup(); "" when it has one limit
+  limit_window TEXT NOT NULL,  -- "weekly" or "5h"
+  utilization  REAL,           -- percent used 0-100
+  resets_at    TEXT,
+  PRIMARY KEY (ts_utc, provider, plan, limit_group, limit_window)
+);
 -- A peer's non-Claude output per hour, from the growth of its monthly model totals between two pulls
 -- (its export has no per-model hours). Starts with the first pull that has a previous one.
 CREATE TABLE IF NOT EXISTS external_provider_hourly (
@@ -136,6 +148,13 @@ CREATE TABLE IF NOT EXISTS external_model_usage (
   PRIMARY KEY (peer, user, mk, model)
 );
 `;
+
+export type LimitSample = { ts_utc: string; provider: string; plan: string; limit_group: string; limit_window: "weekly" | "5h"; utilization: number | null; resets_at: string | null };
+
+// One provider's samples since a time, oldest first.
+export function providerLimitSamples(db: Database, provider: string, sinceUtc = ""): LimitSample[] {
+  return db.query<LimitSample, [string, string]>("SELECT * FROM provider_limit_samples WHERE provider = ? AND ts_utc >= ? ORDER BY ts_utc, limit_group, limit_window").all(provider, sinceUtc);
+}
 
 export function openDb(path: string): Database {
   const db = new Database(path, { create: true });

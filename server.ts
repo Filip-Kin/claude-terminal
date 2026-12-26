@@ -17,6 +17,7 @@ import webpush from "web-push";
 import { buildCostReport } from "./cost.ts";
 import { Connections } from "./connections.ts";
 import { readRation } from "./ration.ts";
+import { setProviderSampleDb } from "./provider-ration.ts";
 import { currentModel } from "./tab-model.ts";
 import { createUsageBoard } from "./usage-board.ts";
 import { appRoutes, runnableModel, spawnRefusal, startSpawned, type AppCtx } from "./app-server.ts";
@@ -37,6 +38,7 @@ const cfg = JSON.parse(await Bun.file(CONFIG_PATH).text());
 const OWNER: string = cfg.owner;
 setHostUser(OWNER); // the host owner's plan mirror lives under HOST_PLAN_DIR/<owner>
 const DB_PATH: string = cfg.db;
+setProviderSampleDb(DB_PATH);
 const PORT = Number(process.env.PORT || cfg.port || 7682);
 // 127.0.0.1 on the host (nginx is local); guests set "0.0.0.0" so docker port
 // publishing can reach the in-container sidecar.

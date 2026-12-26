@@ -1,11 +1,13 @@
 // The ration on a model provider's shared plan: the Claude one's weekly track (ration.ts) applied to
 // the weekly window the provider reports. The owner's server samples it into
 // <ration dir>/provider-<id>.json, the folder guests already mount read-only; every server reads it
-// when a message is sent on the shared plan. Also the one cache of providers' plan limits.
+// when a message is sent on the shared plan. Each sample is also kept in the usage database
+// (provider_limit_samples, db.ts). Also the one cache of providers' plan limits.
 import { accessSync, constants, existsSync, readFileSync, renameSync, writeFileSync } from "fs";
 import { join } from "path";
 import { RATION_DIR, blockBudget, computeTrack, rationLine } from "./ration";
 import { inGuest } from "./plan.ts";
+import { openDb, type LimitSample } from "./db.ts";
 import { providerList, providerModels, type LimitWindow, type LoadedProvider, type ProviderLimits } from "./plugins";
 
 const SAMPLE_MS = 5 * 60_000, STALE_MS = 15 * 60_000, LIMITS_TTL = 60_000, FIRST_MS = 20_000;
@@ -38,6 +40,22 @@ export function dropLimits(plan: string): void {
 
 type State = { computedAt: string; groups: Record<string, LimitWindow> };
 
+// #region sample history
+let sampleDb: string | undefined; // the server's usage database; unset: no history is kept
+export function setProviderSampleDb(path: string | undefined): void { sampleDb = path; }
+// A failure is logged and goes no further: the ration file does not depend on the history.
+function keepSamples(rows: LimitSample[]): void {
+  if (!sampleDb || !rows.length) return;
+  try {
+    const db = openDb(sampleDb);
+    try {
+      const add = db.query("INSERT OR REPLACE INTO provider_limit_samples (ts_utc, provider, plan, limit_group, limit_window, utilization, resets_at) VALUES (?, ?, ?, ?, ?, ?, ?)");
+      db.transaction(() => { for (const r of rows) add.run(r.ts_utc, r.provider, r.plan, r.limit_group, r.limit_window, r.utilization, r.resets_at); })();
+    } finally { db.close(); }
+  } catch (e) { console.error("[ration] provider sample history not written:", (e as Error).message); }
+}
+// #endregion
+
 // One sample of every provider's shared plan. Only the box that owns the ration folder writes: in a
 // guest it is mounted read-only.
 export async function sampleProviderRation(now = Date.now()): Promise<void> {
@@ -49,11 +67,16 @@ export async function sampleProviderRation(now = Date.now()): Promise<void> {
     const groups = new Map<string, string>([[groupOf(p, ""), ""]]);
     for (const m of known) if (m.provider === p.spec.id && !groups.has(groupOf(p, m.id))) groups.set(groupOf(p, m.id), m.id);
     const state: State = { computedAt: new Date(now).toISOString(), groups: {} };
+    const history: LimitSample[] = [];
     for (const [group, model] of groups) {
       const e = cachedLimits(p, "shared", null, model);
       await e.running;
       if (e.value?.sevenDay) state.groups[group] = e.value.sevenDay;
+      for (const [limit_window, w] of [["weekly", e.value?.sevenDay], ["5h", e.value?.fiveHour]] as const) {
+        if (w) history.push({ ts_utc: state.computedAt, provider: p.spec.id, plan: "shared", limit_group: group, limit_window, utilization: w.utilization, resets_at: w.resetsAt });
+      }
     }
+    keepSamples(history);
     // nothing read: the last file ages out, so a broken probe never locks anyone out
     if (!Object.keys(state.groups).length) continue;
     try {

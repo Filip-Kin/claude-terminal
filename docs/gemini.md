@@ -31,8 +31,17 @@ No binary or no login: no Gemini models in the selector.
 | Effort | a change applies to the next turn of the same chat (`session/set_model`) |
 | Not offered | the Orchestrators, and the Claude and GPT models the plan serves (`plugins/gemini/models.ts`). The plug-in still owns their ids (`agy-` prefix for non-Gemini ones), so an old chat opens |
 | Limits | `agy usage --json`, the "Gemini Models" group only. The shared plan is rationed on its weekly window |
+| Chat title | agy's own name for the conversation (ACP `session_info_update`); the prompt asks for none |
 | Usage | each turn's transcript line holds `input_tokens` (without cache), `output_tokens` (with thinking), `cache_read_input_tokens` |
 | Errors | agy's model API error is shown as one line; a 401 offers the plan's sign-in card |
+
+## Limit samples
+
+Every 5 minutes the owner's server reads the shared plan's limits and appends one row per window (weekly,
+5h) to `provider_limit_samples` in the usage database (`db.ts`; read with `providerLimitSamples`). The
+token counts to set them against are in `provider_model_usage`. `agy usage --json` states that "Quota is
+consumed proportionally to the cost of the tokens" (`command.data.description`, read 2026-12-25), so a
+Gemini weight fit has to regress on input, cache-read and output tokens, not on output alone.
 
 ## Instructions and memory
 

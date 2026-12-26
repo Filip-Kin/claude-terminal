@@ -1,8 +1,9 @@
 import { test, expect, afterAll } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { loadPlugins, providerById } from "./plugins";
-import { bypassUntil, providerRationRefusal, sampleProviderRation, startBypass } from "./provider-ration";
+import { bypassUntil, providerRationRefusal, sampleProviderRation, setProviderSampleDb, startBypass } from "./provider-ration";
+import { openDb, providerLimitSamples } from "./db";
 import { rationLine, computeTrack, blockBudget, PERIOD_MS } from "./ration";
 import { tmpTracker } from "./tmpdirs";
 
@@ -22,7 +23,7 @@ test("a provider's shared plan is rationed on its weekly window, per model group
   ctx.provider({ id: "metered", label: "Metered", owns: (m) => m.startsWith("metered-"), models: async () => [], query: () => { throw new Error("unused"); },
     plans: { signedIn: () => true, signin: { start: async () => ({ error: "no" }), finish: async () => ({ error: "no" }), cancel: () => {} },
       limitGroup: (m) => (m === "metered-b" ? "b" : "a"),
-      limits: async (_home, model) => ({ sevenDay: { utilization: used[model === "metered-b" ? "b" : "a"], resetsAt: "${RESET}" } }) } });
+      limits: async (_home, model) => ({ sevenDay: { utilization: used[model === "metered-b" ? "b" : "a"], resetsAt: "${RESET}" }, fiveHour: { utilization: 7, resetsAt: "${RESET}" } }) } });
 }
 `);
     mkdirSync(plug2, { recursive: true });
@@ -35,7 +36,21 @@ test("a provider's shared plan is rationed on its weekly window, per model group
     await loadPlugins({}, repo, tmp.dir("ct-pration-state-"));
     expect(providerById("metered")).toBeDefined();
     expect(providerRationRefusal("metered", "metered-a", NOW)).toBeNull(); // no sample yet
+    const db = join(tmp.dir("ct-pration-db-"), "usage.db");
+    setProviderSampleDb(db);
     await sampleProviderRation(NOW);
+    const kept = openDb(db), at0 = new Date(NOW).toISOString();
+    const row = (limit_window: "weekly" | "5h", utilization: number, provider = "metered", limit_group = "a") => ({ ts_utc: at0, provider, plan: "shared", limit_group, limit_window, utilization, resets_at: RESET });
+    expect(providerLimitSamples(kept, "metered")).toEqual([row("5h", 7), row("weekly", 20)]);
+    expect(providerLimitSamples(kept, "unmetered")).toEqual([row("5h", 100, "unmetered", "")]); // kept though never rationed
+    expect(providerLimitSamples(kept, "metered", new Date(NOW + 1).toISOString())).toEqual([]);
+    kept.close();
+    // a database that cannot be written: one logged line, the ration file is still made
+    setProviderSampleDb(DIR);
+    rmSync(join(DIR, "provider-metered.json"));
+    await sampleProviderRation(NOW);
+    expect(existsSync(join(DIR, "provider-metered.json"))).toBe(true);
+    setProviderSampleDb(undefined);
     expect(existsSync(join(DIR, "provider-unmetered.json"))).toBe(false); // no weekly window
     expect(providerRationRefusal("unmetered", "x", NOW)).toBeNull();
     expect(providerRationRefusal("metered", "metered-a", NOW)).toBeNull(); // under the line
