@@ -174,4 +174,30 @@ if (!process.env.CT_PARITY_CHILD) {
     expect(d.events.filter((e) => e.t === "compact")).toEqual([]);
     expect(d.events.filter((e) => e.t === "notice").map((e) => e.text)).toEqual(["Compaction failed: no summary"]);
   }, 30_000);
+
+  test("skills: the person's, the project's and the enabled plug-ins' reach the chat; a turned-off one does not", async () => {
+    const put = (dir: string, file = "SKILL.md") => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, file), `---\nname: x\ndescription: d\n---\nbody of ${dir}`); };
+    const config = join(HOME, ".claude"), repo = join(HOME, "repo"), sub = join(repo, "sub"), plug = join(HOME, "plug"), off = join(HOME, "plug-off");
+    put(join(config, "skills", "mine"));
+    put(join(config, "skills", "both"));
+    put(join(config, "skills", "turned-off"), "SKILL.md.disabled");
+    put(join(config, "skills", ".trash"));
+    put(join(repo, ".claude", "skills", "of-repo"));
+    put(join(sub, ".claude", "skills", "both"));
+    put(join(HOME, "outside", ".claude", "skills", "outside"));
+    put(join(plug, "skills", "of-plugin"));
+    put(join(off, "skills", "of-disabled-plugin"));
+    mkdirSync(join(repo, ".git"));
+    mkdirSync(join(config, "plugins"), { recursive: true });
+    writeFileSync(join(config, "settings.json"), JSON.stringify({ enabledPlugins: { "plug@x": true, "off@x": false } }));
+    writeFileSync(join(config, "plugins", "installed_plugins.json"), JSON.stringify({ version: 2, plugins: { "plug@x": [{ scope: "user", installPath: plug }], "off@x": [{ scope: "user", installPath: off }] } }));
+    const { claudeSkills } = await import("./provider-claude-config");
+    const found = claudeSkills(sub, config);
+    expect(found.map((s) => s.name).sort()).toEqual(["both", "mine", "of-plugin", "of-repo"]);
+    expect(found.find((s) => s.name === "both")!.dir).toBe(join(config, "skills", "both")); // the person's own wins
+    const c = open();
+    await c.turn("<<skill mine>>");
+    expect(c.events.filter((e) => e.t === "tool_use")).toMatchObject([{ name: "Skill", input: { skill: "mine" } }]);
+    expect(JSON.stringify(c.events.filter((e) => e.t === "tool_result"))).toContain("body of " + join(config, "skills", "mine"));
+  }, 30_000);
 }

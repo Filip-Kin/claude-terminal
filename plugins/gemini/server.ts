@@ -96,7 +96,7 @@ export default async function (ctx: PluginCtx) {
     offlineModels: () => modelRows(OFFERED),
     setupModel: { id: "gemini-4-neon", effort: "low" }, // sorting, not deep reasoning
     setupLines: [
-      "You have none of Claude Code's tools (Skill, Task, TodoWrite, AskUserQuestion, Monitor, background Bash) and Claude's skills are not loaded. A rule that depends on one applies reworded, or does not apply.",
+      "You have none of Claude Code's tools (Task, TodoWrite, AskUserQuestion, Monitor, background Bash). Claude's skills are loaded. A rule that depends on one applies reworded, or does not apply.",
     ],
     startupCommands,
     rewind: true,

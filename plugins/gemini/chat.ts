@@ -5,7 +5,7 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, writ
 import { join } from "path";
 import type { ProviderQuery, ProviderQueryArgs, GateCall } from "../../plugins";
 import { AcpClient, RpcError, arr, obj, str, type Json } from "./acp";
-import { chatDir, dropChatDir, signedIn, type AuthDeps, type Env, type HttpServer } from "./auth";
+import { chatDir, dropChatDir, signedIn, skillsDir, type AuthDeps, type Env, type HttpServer } from "./auth";
 import { copyUpTo, lastPoint, pointRow, stepOf } from "./history";
 import { subagentUsage, toolRecord } from "./record";
 import { Subagents, logOf, readSteps } from "./subagents";
@@ -47,7 +47,11 @@ export function chatTool(name: string, raw: Json, servers: string[]): { name: st
   switch (name) {
     case "search_web": return { name: "WebSearch", input: { query: str(a.query) } };
     case "run_command": return { name: "Bash", input: { command: str(a.CommandLine), ...(str(raw.toolSummary) ? { description: str(raw.toolSummary) } : {}) } };
-    case "read_file": return { name: "Read", input: { file_path: str(a.Path) } };
+    case "read_file": {
+      const skill = /\/config\/skills\/([^/]+)\/SKILL\.md$/.exec(str(a.Path))?.[1]; // how agy loads a skill
+      if (skill) return { name: "Skill", input: { skill } };
+      return { name: "Read", input: { file_path: str(a.Path) } };
+    }
     case "write_file": return { name: "Write", input: { file_path: str(a.Path), content: str(a.Content) } };
     case "edit_file": return { name: "Edit", input: { file_path: str(a.Path), ...(str(a.Target) ? { old_string: str(a.Target), new_string: str(a.Replacement) } : { edits: a.Edits }) } };
     // the name and fields of Claude's subagent tool: the chat draws the same card
@@ -384,7 +388,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     const mapped = chatTool(str(u.name) || str(u.title) || "tool", obj(u.rawInput ?? u.args), serverNames);
     // agy's own files: MCP tool schemas, its bundled skills, and this chat's saved tool output.
     const own = join(geminiDir, "antigravity-cli");
-    const r = await o.approve({ id, ...mapped, kind: toolKind(u), readRoots: [join(own, "mcp"), join(own, "builtin"), join(own, "brain", gid)] });
+    const r = await o.approve({ id, ...mapped, kind: toolKind(u), readRoots: [join(own, "mcp"), join(own, "builtin"), join(own, "brain", gid), skillsDir(geminiDir), ...o.skills.map((s) => s.dir)] });
     if (!r.allow) { if (r.reason) deps.log(`${mapped.name} refused: ${r.reason}`); return false; }
     if (closed || cancelled) return false;
     allowed.add(id);
@@ -420,7 +424,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     const bin = deps.auth.bin();
     if (!bin) throw new Error("Antigravity CLI not found");
     if (!signedIn(planHome)) throw new Error(planHome ? "Google sign-in missing" : "Shared sign-in missing");
-    geminiDir = chatDir(planHome, chatId, split.app, deps.auth); // always: it carries the permission hook
+    geminiDir = chatDir(planHome, chatId, split.app, deps.auth, o.skills); // always: it carries the permission hook
     const c = new AcpClient({ bin, cwd: o.cwd, env: childEnv(o.env, deps.modelRetries), args: acpArgs(geminiDir), onUpdate, onPermission, log: deps.log });
     client = c;
     const wait = deps.startTimeoutMs;

@@ -114,6 +114,13 @@ async function prompt(id: unknown, sid: string, text: string) {
   if (text.startsWith("You are setting up")) { chunk(sid, "set up"); return end(); }
   // `<<call TOOL {json}>>`: a tool of the app's `chats` server. `<<slow MS>>`: a turn that takes that long.
   const call = /<<call (\w+) (\{.*?\})>>/.exec(text), slow = /<<slow (\d+)>>/.exec(text);
+  const skill = /<<skill (\S+)>>/.exec(text); // the model loads a skill the way agy's does
+  if (skill) {
+    const args = { Path: join(geminiDir, "config", "skills", skill[1], "SKILL.md") };
+    if (await start("call_1", "read_file", args)) tool("call_1", "read_file", args, "completed", readFileSync(args.Path, "utf8"));
+    chunk(sid, "loaded");
+    return end();
+  }
   const write = /<<write (\S+) (.*?)>>/.exec(text); // `<<write PATH TEXT>>`: a file write
   if (write) {
     const args = { Path: write[1], Content: write[2] };

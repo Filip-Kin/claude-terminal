@@ -16,6 +16,7 @@ import { z } from "zod";
 import { armResume, cancelResume } from "./subscription-resume.ts";
 import { mcpServersForQuery } from "./app-mcp.ts";
 import { copyHandoff, pendingContext, setDelivered } from "./provider-handoff.ts";
+import { claudeSkills } from "./provider-claude-config.ts";
 import { copyCheckpoints, restoreFiles, saveBefore } from "./provider-checkpoints.ts";
 import { instructionFiles, providerInstructions, type MemoryAccess } from "./provider-instructions.ts";
 import { SETUP_MAX_MS, SETUP_MAX_TOOL_CALLS, SETUP_OVER, setupBudget, type SetupBudget } from "./provider-setup.ts";
@@ -1547,7 +1548,7 @@ export class Conversation {
       return;
     }
     if (this.provider) {
-      // A plug-in provider: same message loop, its own engine. No Claude preset, token or skills.
+      // A plug-in provider: same message loop, its own engine. No Claude preset or token.
       // Its CLI cannot call into this process, so the in-process servers go behind a loopback bridge.
       // read at each launch, so an edit applies to the next chat or reopen
       const own = providerInstructions(this.provider.spec.id, this.cwd);
@@ -1563,6 +1564,7 @@ export class Conversation {
           ...(!this.resume && !this.inited && UUID_RE.test(this.id) ? { sessionId: this.id } : {}),
           systemPrompt: sys, mcpServers: bridge.servers as Record<string, McpServerConfig>,
           env: { ...process.env, ...spawn.env, ...this.provider.spec.plans?.env?.(home), CT_PROVIDER_PLAN: this.plan }, transcriptDir: this.provider.transcriptDir,
+          skills: claudeSkills(this.cwd).filter((s) => !Array.isArray(this.skills) || this.skills.includes(s.name)),
           planHome: home, ...forkOpts,
           approve: (call) => this.approveTool(call, hooks),
           startup: () => this.startupGate(),

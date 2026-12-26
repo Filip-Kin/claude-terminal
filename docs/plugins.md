@@ -171,7 +171,8 @@ id to the transcript; `owns` accepts both forms. A change of level applies from 
 `options`: `cwd`, `model`, `resume`, `sessionId`, `systemPrompt` (append it natively), `mcpServers`
 (stdio and http only: the app's own tools arrive as loopback http servers `app-ui` and `plugin-<id>`
 with a bearer header, from `mcp-bridge.ts`; a question can wait for hours, so raise the CLI's tool
-timeout), `env` (includes `plans.env(planHome)`), `transcriptDir`, `planHome`.
+timeout), `env` (includes `plans.env(planHome)`), `transcriptDir`, `planHome`,
+`skills` (`[{name, dir}]`, below).
 
 Write the transcript to `options.transcriptDir/<project>/<session id>.jsonl` in Claude Code's JSONL
 format (`type: user|assistant`, `message`, `sessionId`, `cwd`, `timestamp`, `uuid`). Put the model id
@@ -246,6 +247,14 @@ Claude chats are unchanged, but note what Claude Code does itself: with no proje
 working folder or above, it reads every `.claude/AGENTS.md` up the tree, so a chat under the home folder
 reads `<config>/AGENTS.md` (seen on Haiku; https://code.claude.com/docs/en/memory). Where a project
 `CLAUDE.md` exists, add `@AGENTS.md` to `<config>/CLAUDE.md` to have Claude read it too.
+
+### Skills
+
+`options.skills` holds what a Claude chat in that folder has (`provider-claude-config.ts`): `<config>/skills`,
+`.claude/skills` of the working folder and each folder above it up to the checkout's root, and the skills of
+the enabled Claude plug-ins, without a namespace. The person's own wins over another of the same name. One
+turned off in Settings is left out. The provider makes them known to its engine and shows a use as a
+`tool_use` named `Skill` with `{skill}`. They are read when a chat's process starts.
 
 ### Setup chat
 
