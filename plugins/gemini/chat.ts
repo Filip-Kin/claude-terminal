@@ -1,13 +1,14 @@
 // One /app chat on Gemini: the ProviderQuery the core drives like the Agent SDK. ACP session/update
 // notifications from `agy acp` become SDK messages, and each finished block goes into a Claude-format
 // transcript.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import type { ProviderQuery, ProviderQueryArgs, GateCall } from "../../plugins";
 import { AcpClient, RpcError, arr, obj, str, type Json } from "./acp";
-import { chatDir, dropChatDir, signedIn, type AuthDeps, type Env, type HttpServer } from "./auth";
+import { chatDir, dropChatDir, signedIn, skillsDir, type AuthDeps, type Env, type HttpServer } from "./auth";
+import { copyUpTo, lastPoint, pointRow, stepOf } from "./history";
 import { subagentUsage, toolRecord } from "./record";
-import { Subagents } from "./subagents";
+import { Subagents, logOf, readSteps } from "./subagents";
 
 export type ChatDeps = {
   auth: AuthDeps;
@@ -46,7 +47,11 @@ export function chatTool(name: string, raw: Json, servers: string[]): { name: st
   switch (name) {
     case "search_web": return { name: "WebSearch", input: { query: str(a.query) } };
     case "run_command": return { name: "Bash", input: { command: str(a.CommandLine), ...(str(raw.toolSummary) ? { description: str(raw.toolSummary) } : {}) } };
-    case "read_file": return { name: "Read", input: { file_path: str(a.Path) } };
+    case "read_file": {
+      const skill = /\/config\/skills\/([^/]+)\/SKILL\.md$/.exec(str(a.Path))?.[1]; // how agy loads a skill
+      if (skill) return { name: "Skill", input: { skill } };
+      return { name: "Read", input: { file_path: str(a.Path) } };
+    }
     case "write_file": return { name: "Write", input: { file_path: str(a.Path), content: str(a.Content) } };
     case "edit_file": return { name: "Edit", input: { file_path: str(a.Path), ...(str(a.Target) ? { old_string: str(a.Target), new_string: str(a.Replacement) } : { edits: a.Edits }) } };
     // the name and fields of Claude's subagent tool: the chat draws the same card
@@ -112,6 +117,14 @@ function promptBlocks(content: unknown): Json[] {
   return out;
 }
 
+// "/compact" as agy takes it: the command first and nothing after it but the person's own words, since
+// agy answers whatever follows. Null: another message. The app puts hidden blocks around a message.
+export function compactCommand(content: unknown): string | null {
+  const text = (typeof content === "string" ? content : arr(content).map(obj).map((b) => str(b.text)).join("\n"))
+    .replace(/<(turn-context|prior-conversation|system-reminder)\b[^>]*>[\s\S]*?<\/\1>/g, "").trim();
+  return /^\/compact(?=\s|$)/.test(text) ? text : null;
+}
+
 // agy reports a model API failure as reply text, not as a protocol error.
 const AGENT_ERROR_RE = /^\s*⚠ (?:agent (?:executor )?error:\s*|(?=Individual quota reached))/;
 // The plan's limit is used up: "Individual quota reached. … Resets in 27m24s." or "You have exhausted
@@ -168,14 +181,19 @@ export function claudeUsage(u: Json): Usage {
 }
 // #endregion
 
+// app session id -> agy session id. Without the file a chat continues from what its transcript names.
+export const sessionMapFile = (stateDir: string, sid: string): string => join(stateDir, "sessions", `${sid.replace(/[^A-Za-z0-9-]/g, "_")}.json`);
+
 export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQuery {
   const o = args.options;
   const planHome = o.planHome ?? null;
-  const sid = o.resume || o.sessionId || crypto.randomUUID();
+  const forked = !!(o.resume && o.forkSession); // an edit: the history of `resume` up to a row, under a new id
+  const sid = (forked ? "" : o.resume) || o.sessionId || crypto.randomUUID();
   const dir = join(o.transcriptDir, o.cwd.replace(/[^A-Za-z0-9]/g, "-"));
   const file = join(dir, `${sid}.jsonl`);
   const mapDir = join(deps.stateDir, "sessions");
-  const mapFile = join(mapDir, `${sid.replace(/[^A-Za-z0-9-]/g, "_")}.json`);
+  const mapOf = (id: string) => sessionMapFile(deps.stateDir, id);
+  const mapFile = mapOf(sid);
   const split = splitServers(o.mcpServers);
   const servers = mcpForAcp(split.acp);
   const serverNames = [...servers.map((s) => str(s.name)), ...split.app.map((s) => s.name)];
@@ -204,6 +222,8 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
   let liveModel = "";           // what the session runs
   let recap = "";               // earlier chat, when the session could not be resumed
   let busy = false;
+  let step = -1;                // agy's last step of this turn
+  let sent = false;             // this turn reached agy
   let prompting = false;        // updates count only during a prompt
   let cancelled = false;
   let cancelTimer: ReturnType<typeof setTimeout> | undefined;
@@ -231,6 +251,9 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
   let chain: Promise<void> = Promise.resolve(); // a tool without ACP output waits on agy's log; updates stay in order
   const asked = new Set<string>(); // tool ids that went through the permission gate
   const allowed = new Set<string>();
+  let compacting: null | { from: number; words: boolean; started: number } = null; // a /compact turn; from: the context before it
+  let checkpoint = -1;             // agy's last compaction step that was told
+  let commands: string[] | null = null; // the slash commands this session offers
   let ungated = "";                // a tool that ran without asking: the gate is not working
 
 
@@ -295,6 +318,20 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     push({ type: "user", message, parent_tool_use_id: null, session_id: sid });
   };
 
+  // A compaction shows as Claude's card, live and in the transcript.
+  const lastCheckpoint = (): number => Math.max(-1, ...readSteps(logOf(geminiDir, gid)).filter((s) => s.type === "CHECKPOINT").map((s) => Number(s.step_index)));
+  const boundary = (trigger: "manual" | "auto", pre?: number, post?: number, ms?: number) => {
+    line({ type: "system", subtype: "compact_boundary", compactMetadata: { trigger, preTokens: pre, postTokens: post, durationMs: ms } });
+    push({ type: "system", subtype: "compact_boundary", compact_metadata: { trigger, pre_tokens: pre, post_tokens: post, duration_ms: ms }, session_id: sid });
+  };
+  // agy compacts by itself near the model's limit; ACP only shows the context getting smaller.
+  const compactedMidTurn = (pre: number, post: number) => {
+    const at = lastCheckpoint();
+    if (at <= checkpoint) return;
+    checkpoint = at;
+    boundary("auto", pre, post);
+  };
+
   const apply = async (u: Json) => {
     const kind = str(u.sessionUpdate);
     if (kind === "agent_message_chunk") {
@@ -339,6 +376,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     } else if (kind === "usage_update") {
       const turn = obj(obj(obj(u._meta).antigravity).turnUsage);
       if (Object.keys(turn).length) { turnUsage = turn; reportUsage(); }
+      if (Number(u.used) > 0 && context && Number(u.used) < context.used) compactedMidTurn(context.used, Number(u.used));
       if (Number(u.used) > 0) context = { used: Number(u.used), max: Number(u.size) || 0 };
     }
   };
@@ -361,7 +399,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     const mapped = chatTool(str(u.name) || str(u.title) || "tool", obj(u.rawInput ?? u.args), serverNames);
     // agy's own files: MCP tool schemas, its bundled skills, and this chat's saved tool output.
     const own = join(geminiDir, "antigravity-cli");
-    const r = await o.approve({ id, ...mapped, kind: toolKind(u), readRoots: [join(own, "mcp"), join(own, "builtin"), join(own, "brain", gid)] });
+    const r = await o.approve({ id, ...mapped, kind: toolKind(u), readRoots: [join(own, "mcp"), join(own, "builtin"), join(own, "brain", gid), skillsDir(geminiDir), ...o.skills.map((s) => s.dir)] });
     if (!r.allow) { if (r.reason) deps.log(`${mapped.name} refused: ${r.reason}`); return false; }
     if (closed || cancelled) return false;
     allowed.add(id);
@@ -369,12 +407,20 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
   };
   const onUpdate = (u: Json, session: string) => {
     if (session !== gid) return;
+    if (prompting) step = Math.max(step, stepOf(u.messageId));
     // agy's own name for the conversation. It can arrive after the reply, so it is not tied to the prompt.
     if (str(u.sessionUpdate) === "session_info_update") {
       if (str(u.title)) push({ type: "system", subtype: "title", title: str(u.title), session_id: sid });
       return;
     }
+    if (str(u.sessionUpdate) === "available_commands_update") commands = arr(u.availableCommands).map((c) => str(obj(c).name));
     if (!prompting) return;
+    // `/compact <words>`: the summary is done with its token count; agy would now answer the words
+    if (compacting && str(u.sessionUpdate) === "usage_update" && client) {
+      compacting.from ||= Number(u.used) || 0;
+      if (compacting.words) client.notify("session/cancel", { sessionId: gid });
+      return;
+    }
     chain = chain.then(() => apply(u)).catch((e) => deps.log("update:", e instanceof Error ? e.stack : e));
   };
   // #endregion
@@ -382,13 +428,14 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
   // #region session
   const stop = () => { agents.stop(); client?.kill(); client = undefined; liveModel = ""; dropChatDir(chatId, deps.auth); };
 
+  const saveMap = () => { mkdirSync(mapDir, { recursive: true }); writeFileSync(mapFile, JSON.stringify({ geminiSessionId: gid, cwd: o.cwd })); };
   const ensureSession = async () => {
     if (client && !client.dead) return;
     stop();
     const bin = deps.auth.bin();
     if (!bin) throw new Error("Antigravity CLI not found");
     if (!signedIn(planHome)) throw new Error(planHome ? "Google sign-in missing" : "Shared sign-in missing");
-    geminiDir = chatDir(planHome, chatId, split.app, deps.auth); // always: it carries the permission hook
+    geminiDir = chatDir(planHome, chatId, split.app, deps.auth, o.skills); // always: it carries the permission hook
     const c = new AcpClient({ bin, cwd: o.cwd, env: childEnv(o.env, deps.modelRetries), args: acpArgs(geminiDir), onUpdate, onPermission, log: deps.log });
     client = c;
     const wait = deps.startTimeoutMs;
@@ -400,6 +447,19 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     // The same _meta on resume: passing the append again replaces it, it does not stack.
     const session = { cwd: o.cwd, mcpServers: servers, _meta: { antigravity: { systemPrompt: { append: appendedPrompt(o.systemPrompt, split.app) } } } };
     let res: Json | undefined;
+    const point = saved ? null : lastPoint(file); // the chat was edited or cut: continue from there
+    if (point) {
+      try {
+        res = await c.request("session/fork", { sessionId: point.session, ...session, _meta: { ...session._meta, jetbrains: { air: { fork: { messageId: `step-${point.step}` } } } } }, wait);
+        gid = str(res.sessionId);
+        if (!gid) throw new Error("no session id");
+        saveMap();
+      } catch (e) {
+        if (c.dead || (e instanceof RpcError && e.code === -32000)) throw e;
+        res = undefined;
+        deps.log(`session/fork ${point.session} at step ${point.step} failed, replaying the transcript:`, e instanceof Error ? e.message : e);
+      }
+    }
     if (saved) {
       try {
         res = await c.request("session/resume", { sessionId: saved, ...session }, wait);
@@ -414,10 +474,10 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
       gid = str(res.sessionId);
       if (!gid) throw new Error("Antigravity CLI returned no session id");
       recap = transcriptRecap(file);
-      mkdirSync(mapDir, { recursive: true });
-      writeFileSync(mapFile, JSON.stringify({ geminiSessionId: gid, cwd: o.cwd }));
+      saveMap();
     }
     agents.open(geminiDir, gid);
+    checkpoint = lastCheckpoint();
     const models = obj(res.models);
     deps.onModels(planHome, models.availableModels);
     liveModel = str(models.currentModelId) ? appId(str(models.currentModelId)) : "";
@@ -431,18 +491,30 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
   // #endregion
 
   // #region turns
+  // Names the point this turn ended at, for an edit or a delete later (history.ts). A turn cut short
+  // before any words has its steps in agy's log only.
+  const mark = () => {
+    if (!sent) return;
+    for (const s of readSteps(logOf(geminiDir, gid))) step = Math.max(step, Number(s.step_index) || 0);
+    if (step >= 0) line(pointRow({ session: gid, step }));
+  };
   const turn = async (content: unknown, origin: unknown, uuid: string | undefined) => {
     const started = Date.now();
     cancelled = false;
     busy = true;
     said = false;
     agentError = "";
+    step = -1;
     turnUsage = undefined;
     tools = new Map();
     ungated = "";
+    sent = false;
+    compacting = null;
+    const command = compactCommand(content);
     init(); // every turn, like the CLI: it also clears the app's hung-query watchdog
     const beat = setInterval(() => { push({ type: "system", subtype: "heartbeat", session_id: sid }); reportUsage(); }, deps.heartbeatMs);
     let failure = "";
+    let compactDone = false;
     let limit: { resetsAt: number | null } | null = null;
     let auth = false;
     let res: Json = {};
@@ -450,6 +522,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     const logUser = () => {
       if (logged) return;
       logged = true;
+      if (command && !origin) return; // the app's compact button: no message of the person's
       line({ type: "user", message: { role: "user", content }, ...(origin ? { origin } : {}) }, uuid);
     };
     const fail = (e: unknown) => {
@@ -474,16 +547,25 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
       } finally { logUser(); } // after ensureSession: the recap must not hold this turn
       if (refused) failure = "Folder hooks denied";
       if (!cancelled && !refused) {
+        if (command) {
+          if (commands && !commands.includes("compact")) throw new Error("this Antigravity CLI session offers no /compact");
+          compacting = { from: context?.used ?? 0, words: command !== "/compact", started: Date.now() };
+          push({ type: "system", subtype: "status", status: "compacting", session_id: sid });
+        }
         const extra: Json[] = recap ? [{ type: "text", text: `<earlier-conversation>\n${recap}\n</earlier-conversation>\n` }] : [];
         prompting = true;
-        res = await (client as AcpClient).request("session/prompt", { sessionId: gid, prompt: [...extra, ...promptBlocks(content)] });
+        sent = true;
+        res = await (client as AcpClient).request("session/prompt", { sessionId: gid, prompt: [...extra, ...promptBlocks(command ?? content)] });
         recap = "";
       }
       await chain;
       if (ungated) throw new Error(ungated);
       const reason = str(res.stopReason);
-      if (reason === "cancelled") cancelled = true;
-      if (cancelled || refused) { /* nothing more to report */ }
+      const at = compacting ? lastCheckpoint() : -1;
+      compactDone = !!compacting && at > checkpoint;
+      if (compactDone) checkpoint = at;
+      else if (reason === "cancelled") cancelled = true;
+      if (compactDone || cancelled || refused) { /* nothing more to report */ }
       else if (agentError) fail(new Error(agentError));
       else if (reason === "max_tokens") fail("token limit reached");
       else if (reason === "max_turn_requests") fail("turn limit or tool loop reached");
@@ -505,7 +587,7 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     }
     for (const t of tools.values()) endTool(t, cancelled || closed ? "Cancelled" : "No result", true); // transcript too
     if (cancelled || failure) agents.stop();
-    if (closed) return;
+    if (closed) return mark();
     const counts = obj(res.usage ?? turnUsage);
     const usage = claudeUsage(counts);
     // Subagents' calls are not in agy's turn counts: one line per model they ran on, before the main one.
@@ -518,6 +600,13 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     if (subs.length) { mkdirSync(mapDir, { recursive: true }); writeFileSync(countedFile, JSON.stringify(steps)); }
     const total = subs.reduce((t, s) => ({ ...t, input_tokens: t.input_tokens + s.input, output_tokens: t.output_tokens + s.output, cache_read_input_tokens: t.cache_read_input_tokens + s.cacheRead }), usage);
     flush(undefined, Object.keys(counts).length ? usage : undefined);
+    if (compacting) {
+      const c = compacting;
+      compacting = null;
+      if (compactDone) { boundary("manual", c.from || undefined, undefined, Date.now() - c.started); context = undefined; }
+      else push({ type: "system", subtype: "status", status: null, compact_result: "failed", compact_error: failure.replace(/^Gemini error: /, "") || (cancelled ? "cancelled" : "no summary"), session_id: sid });
+    }
+    mark(); // after the turn's last reply row
     if (failure) {
       const message = { id: `msg_${crypto.randomUUID()}`, role: "assistant", model: "<synthetic>", content: [{ type: "text", text: failure }] };
       line({ type: "assistant", message, ...(limit ? { limit } : {}) });
@@ -543,9 +632,14 @@ export function geminiQuery(args: ProviderQueryArgs, deps: ChatDeps): ProviderQu
     wake?.();
   };
 
-  init();
   void (async () => {
     try {
+      if (forked) {
+        const from = join(dir, `${o.resume}.jsonl`), counted = `${mapOf(o.resume!)}.subagents`;
+        copyUpTo(from, file, o.resumeSessionAt ?? "", sid);
+        if (existsSync(counted)) { mkdirSync(mapDir, { recursive: true }); copyFileSync(counted, `${mapFile}.subagents`); }
+      }
+      init();
       for await (const m of args.prompt) {
         if (closed) break;
         await turn(m.message.content, (m as { origin?: unknown }).origin, m.uuid);

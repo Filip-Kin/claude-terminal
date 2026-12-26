@@ -14,6 +14,7 @@ import { listMemory, readMemory, writeMemory, listSkills, readSkill, writeSkill,
 import { listSpawned, getSpawnedTranscript, type SpawnedCtx } from "./spawned";
 import { wrappedApi } from "./wrapped";
 import { HIDDEN_STRIP, shortTitle } from "./user-rows";
+import { dropCheckpoints, setCheckpointDir } from "./provider-checkpoints";
 import { createHandoff, deleteHandoff, listHandoffs, readHandoff, setHandoffDir } from "./provider-handoff";
 import { readRation, rationLine } from "./ration";
 import { bypassUntil, cachedLimits, canBypass, dropLimits, providerRationRefusal, startBypass, startProviderRation } from "./provider-ration";
@@ -224,6 +225,7 @@ function ensureModelChoices(ctx: AppCtx) {
   try { const o = JSON.parse(readFileSync(effortChoicesFile, "utf8")); if (o && typeof o === "object") effortChoices = o; } catch { /* none yet */ }
   onEffortChoice(saveEffortChoice);
   setHandoffDir(join(dirname(ctx.mcpFile), "claude-app-handoffs"));
+  setCheckpointDir(join(dirname(ctx.mcpFile), "claude-app-checkpoints"));
   setups = setupStore(join(dirname(ctx.mcpFile), "claude-app-provider-setup.json"));
   setSetupChats(setups.chatProvider);
   setSetupDigests(setups.chatDigest);
@@ -1370,6 +1372,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     try { unlinkSync(t.path); } catch {}
     try { rmSync(join(pdir, id), { recursive: true, force: true }); } catch {} // subagents/<id> sidecar dir
     deleteHandoff(id);
+    dropCheckpoints(id);
     const favs = await loadFavs(ctx.favoritesFile); if (favs.delete(id)) await saveFavs(ctx.favoritesFile);
     const titles = await loadTitles(ctx.titlesFile); if (titles[id]) { delete titles[id]; await saveTitles(ctx.titlesFile); }
     return jsonRes({ ok: true }, ctx, req);
@@ -1565,7 +1568,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const text = b.voice ? decorateVoiceTurn(rawText, b.voice) : rawText;
     tlog("accept", { route: "edit", conv: conv.id, cid: shortCid(b.cid), chars: text.length, uuid });
     conv.setClientTz(b.tz);
-    const rewind = await conv.editTurn(points.forkAtUuid, points.rewindToUuid, text, typeof b.cid === "string" ? b.cid : undefined);
+    const rewind = await conv.editTurn(points.forkAtUuid, points.rewindToUuid, text, typeof b.cid === "string" ? b.cid : undefined, points.dropped);
     dedupRecord(b.cid, conv.id);
     return jsonRes({ ok: true, id: conv.id, rewind }, ctx, req);
   }
@@ -1599,6 +1602,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     if (cut < 0) return jsonRes({ error: "could not find the cut point (reload and retry)" }, ctx, req, 409);
     try { mkdirSync(DELETED_DIR, { recursive: true }); writeFileSync(join(DELETED_DIR, `${id}-${Date.now()}.jsonl.cut`), buf.subarray(cut)); } catch { /* the cut still goes ahead */ }
     truncateSync(found.path, cut);
+    providerForSession(id)?.spec.cut?.(id);
     tlog("accept", { route: "delete-from", conv: id, uuid, cutBytes: buf.length - cut });
     return jsonRes({ ok: true, id }, ctx, req);
   }

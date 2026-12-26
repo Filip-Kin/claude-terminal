@@ -25,6 +25,9 @@ No binary or no login: no Gemini models in the selector.
 | App tools timeout | agy gives an MCP call 3 minutes unless `mcp_config.json` says otherwise, so a chat runs on its own gemini dir (`<stateDir>/chats/<id>/.gemini`) with the bridged servers at 24 h |
 | App instructions | `_meta.antigravity.systemPrompt.append` on session new and resume |
 | Resume | `session/resume`; app id to agy id in `<stateDir>/sessions/`. If it fails, the transcript is sent as context |
+| Edit, Delete | after each turn the transcript gets a row with agy's session and its last step (`history.ts`). An edited chat is a new agy session, forked after the last kept turn (`session/fork` with `_meta.jetbrains.air.fork.messageId`); a cut chat is forked the same way at its next message, under its own id. Without a row (chats from before 2026-12-26) or when agy cannot fork, the kept transcript is sent as context |
+| Skills | each skill of `options.skills` is linked into the chat's `config/skills`, where agy finds it, lists it to the model and takes `/<name>`; the person's own agy skills (`~/.gemini/config/skills`) come too. agy loads one by reading its `SKILL.md`, shown as Claude's Skill card with no approval card. agy caps all customizations at 20,000 tokens (its default) |
+| Compact | `/compact` and the context ring's button send agy's own `/compact`; the card shows when its log has a new `CHECKPOINT` step. Words after the command steer the summary; the turn is cancelled when the summary is done, since agy would answer them. A compaction agy makes by itself in a turn shows the same card |
 | Plan change | same agy session: each plan's gemini dir links `conversations/` and `brain/` of the default one |
 | Web search results | ACP sends none: read from agy's log (`brain/<id>/.system_generated/logs/transcript_full.jsonl`) |
 | Models | from `session/new`, cached 10 minutes. One row per Gemini model (Neon, Carbon, Helium, Hydrogen); agy's one id per level (`gemini-4-neon-high`) is what the Effort box picks and what the transcript records |
@@ -115,6 +118,6 @@ Config (`plugins.gemini`): `bin`, `startTimeoutMs` (60000), `heartbeatMs` (20000
 
 ## Not supported
 
-- Edit-and-rerun and Delete from here (an agy session cannot be cut at a message), file rewind, `/compact`, skills.
+- The size of the context right after `/compact`: agy gives it with the next model call, so the card shows no freed tokens.
 - A plug-in hook that rewrites a tool's input: agy cannot take the rewrite, so the call is refused.
 - agy titles each new conversation with a small extra model call that is not in the turn's usage.

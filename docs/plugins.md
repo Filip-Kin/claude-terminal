@@ -134,7 +134,8 @@ provider. A call with another id, or a second call, fails that plug-in's load wi
 | `query({ prompt, options })` | one chat, as below |
 | `icon` | optional; the provider's mark. A model's own `icon` (in `models()`) is its maker's mark; without one it takes the provider's. Inline SVG, one colour, `viewBox` set and `xmlns="http://www.w3.org/2000/svg"`: the page uses it as a mask and paints it in the text colour, so its own colours and scripts do nothing. |
 | `plans` | optional; absent means one login and no plan selector |
-| `rewind` | optional; the history can be cut at a message (`options.resumeSessionAt`, `forkSession`). Without it Edit and Delete are hidden and refused |
+| `rewind` | optional; the history can be cut at a message (`options.resumeSessionAt`, `forkSession`, see Edit and Delete). Without it Edit and Delete are hidden and refused |
+| `cut(sessionId)` | with `rewind`: Delete stopped this chat and cut its transcript; the next `query` that resumes it continues from what the transcript holds now |
 
 One row of the model menu is one `models()` entry. A model with reasoning levels carries
 `efforts: [{id, label, model}]` and `effort` (the default level's id); the menu shows one row and an
@@ -156,6 +157,10 @@ id to the transcript; `owns` accepts both forms. A change of level applies from 
   adds `error: "authentication_failed"`: a chat on a connected plan then shows the sign-in card. A
   used-up plan adds `limit: {resetsAt}` (unix ms, or null when unknown), on the transcript row too: the
   chat shows Claude's limit notice and the turn is sent again at the reset
+- the core sends `/compact` (the button) as a message without `origin`; a typed one arrives with the app's hidden
+  blocks around it. The engine compacts and sends `system` / `status` with `status: "compacting"`, then
+  `system` / `compact_boundary` with `compact_metadata: {trigger, pre_tokens?, post_tokens?, duration_ms?}`
+  (transcript row: `compactMetadata`, camelCase), or `status` with `compact_result: "failed", compact_error`
 - a subagent is a `tool_use` named `Agent` (`{description, subagent_type, prompt}`) whose result starts
   `Async agent launched`, then `system` / `task_progress` and `task_notification` messages with its
   `tool_use_id`. Its own calls stay out of the chat: its transcript goes to
@@ -166,7 +171,8 @@ id to the transcript; `owns` accepts both forms. A change of level applies from 
 `options`: `cwd`, `model`, `resume`, `sessionId`, `systemPrompt` (append it natively), `mcpServers`
 (stdio and http only: the app's own tools arrive as loopback http servers `app-ui` and `plugin-<id>`
 with a bearer header, from `mcp-bridge.ts`; a question can wait for hours, so raise the CLI's tool
-timeout), `env` (includes `plans.env(planHome)`), `transcriptDir`, `planHome`.
+timeout), `env` (includes `plans.env(planHome)`), `transcriptDir`, `planHome`,
+`skills` (`[{name, dir}]`, below).
 
 Write the transcript to `options.transcriptDir/<project>/<session id>.jsonl` in Claude Code's JSONL
 format (`type: user|assistant`, `message`, `sessionId`, `cwd`, `timestamp`, `uuid`). Put the model id
@@ -174,6 +180,19 @@ in `message.model` and the turn's counts in `message.usage` (`input_tokens` with
 `output_tokens`, `cache_read_input_tokens`). The chat list, reopening, search and delete read it
 there. So do the usage collectors, which find the folder through `pluginStateRoot(config)`
 (providers.ts): the server writes to the same root. A saved chat keeps its provider. A plug-in implements nothing for a change of provider (below).
+
+### Edit and Delete
+
+Edit calls `query` with `resume` (the old session), `forkSession: true` and `resumeSessionAt` (the uuid
+of the last transcript row to keep). The provider answers under a new session id (in `init`), with a new
+transcript that starts with the kept rows; the old session and file stay as they are. A copied row holds
+its counts in `copiedUsage` instead of `message.usage`, since the collectors counted them already. An edit
+of the first message is a plain new session. Delete cuts the transcript in place and calls `cut`.
+
+An edit also puts files back, as for Claude. The core does that (`provider-checkpoints.ts`): each `Write`
+or `Edit` call that `approve` lets through saves the file (50 MB at most) as it was before that turn, in
+`claude-app-checkpoints/` beside the app's other state, for 30 days. What a shell command changes is not
+put back, the same as in Claude. Delete leaves files alone.
 
 ### A new provider id
 
@@ -228,6 +247,14 @@ Claude chats are unchanged, but note what Claude Code does itself: with no proje
 working folder or above, it reads every `.claude/AGENTS.md` up the tree, so a chat under the home folder
 reads `<config>/AGENTS.md` (seen on Haiku; https://code.claude.com/docs/en/memory). Where a project
 `CLAUDE.md` exists, add `@AGENTS.md` to `<config>/CLAUDE.md` to have Claude read it too.
+
+### Skills
+
+`options.skills` holds what a Claude chat in that folder has (`provider-claude-config.ts`): `<config>/skills`,
+`.claude/skills` of the working folder and each folder above it up to the checkout's root, and the skills of
+the enabled Claude plug-ins, without a namespace. The person's own wins over another of the same name. One
+turned off in Settings is left out. The provider makes them known to its engine and shows a use as a
+`tool_use` named `Skill` with `{skill}`. They are read when a chat's process starts.
 
 ### Setup chat
 

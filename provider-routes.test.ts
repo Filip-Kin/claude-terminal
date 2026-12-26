@@ -173,11 +173,14 @@ export default function (ctx) {
     expect((await call("POST", "/app/api/send", { id: conv.id, text: "own plan", cid: "r2" })).status).toBe(200);
     rmSync(rationFile);
 
-    // another provider's model, edit and delete are refused with one line
+    // another provider's model, and edit and delete for an engine that cannot cut its history, are refused with one line
+    const engine = (await import("./plugins")).providerById("gemini")!.spec;
+    engine.rewind = false;
     expect(await call("POST", "/app/api/model", { id: conv.id, model: "claude-opus-5-5" })).toEqual({ status: 409, body: { error: "Model from another provider: new chat needed", code: "provider" } });
     expect((await call("POST", "/app/api/model", { id: "22222222-2222-2222-2222-222222222222", model: "gemini-fake-pro" })).body.code).toBe("provider");
     expect(await call("POST", "/app/api/edit", { id: conv.id, uuid: "u", text: "x" })).toEqual({ status: 400, body: { error: "Edit not supported for this model" } });
     expect(await call("POST", "/app/api/delete-from", { id: conv.id, uuid: "u" })).toEqual({ status: 400, body: { error: "Delete not supported for this model" } });
+    engine.rewind = true;
 
     // limits of the plan, by model group
     const usage = () => call("GET", `/app/api/plan/usage?plan=${id}&provider=gemini&model=gemini-fake-pro`);

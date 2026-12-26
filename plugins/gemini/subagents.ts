@@ -9,7 +9,7 @@ type Row = Record<string, unknown>;
 export type MapTool = (name: string, args: Json) => { name: string; input: Json };
 const ID = /^[A-Za-z0-9-]+$/;
 const brainOf = (geminiDir: string, id: string) => join(geminiDir, "antigravity-cli", "brain", id, ".system_generated");
-const logOf = (geminiDir: string, id: string) => join(brainOf(geminiDir, id), "logs", "transcript_full.jsonl");
+export const logOf = (geminiDir: string, id: string) => join(brainOf(geminiDir, id), "logs", "transcript_full.jsonl");
 // spawned.ts takes letters and digits only
 export const agentIdOf = (conversation: string): string => conversation.replace(/-/g, "");
 

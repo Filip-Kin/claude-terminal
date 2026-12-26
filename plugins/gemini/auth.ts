@@ -6,10 +6,10 @@
 // plus its empty "-session" marker; agy counts as signed out without both.
 // Saved conversations are not per plan: each plan's gemini dir links them to the default one, so a
 // chat keeps its history when its plan changes.
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from "fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
-import type { ProviderLimits } from "../../plugins";
+import type { ProviderLimits, ProviderSkill } from "../../plugins";
 import { arr, obj, str } from "./acp";
 import { quietDir } from "./startup";
 
@@ -92,7 +92,8 @@ export const TOOL_TIMEOUT_S = 86_400; // a question card waits for the person
 const INBOX_HOOK = `id=$(sed -n 's/.*"conversationId": *"\\([A-Za-z0-9-]*\\)".*/\\1/p' | head -n 1); f="inbox-$id.json"; if [ -n "$id" ] && mv "$f" "$f.sent" 2>/dev/null; then cat "$f.sent"; else echo '{}'; fi`;
 const CHAT_HOOKS = { "app-inbox": { PreInvocation: [{ type: "command", command: INBOX_HOOK, timeout: 10 }] }, "app-permissions": { PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: `cat >/dev/null; echo '{"decision":"force_ask"}'`, timeout: 30 }] }] } };
 
-export function chatDir(home: string | null, id: string, servers: HttpServer[], d: AuthDeps): string {
+export const skillsDir = (geminiDir: string): string => join(geminiDir, "config", "skills"); // where agy finds a person's skills
+export function chatDir(home: string | null, id: string, servers: HttpServer[], d: AuthDeps, skills: ProviderSkill[] = []): string {
   const from = geminiDirOf(prepare(home, d)), shared = geminiDirOf(userHome());
   const dir = join(d.stateDir, "chats", id, ".gemini"), own = join(dir, "antigravity-cli");
   mkdirSync(own, { recursive: true, mode: 0o700 });
@@ -107,6 +108,15 @@ export function chatDir(home: string | null, id: string, servers: HttpServer[], 
   ]) {
     rmSync(dst, { force: true });
     if (existsSync(src)) symlinkSync(src, dst);
+  }
+  // one link per skill; the person's agy skills come too
+  rmSync(skillsDir(dir), { recursive: true, force: true }); // links are removed, not followed
+  mkdirSync(skillsDir(dir), { mode: 0o700 });
+  let theirs: string[] = [];
+  try { theirs = readdirSync(skillsDir(shared)); } catch { /* none */ }
+  for (const s of [...skills, ...theirs.map((name) => ({ name, dir: join(skillsDir(shared), name) }))]) {
+    const link = join(skillsDir(dir), s.name);
+    if (/^[^/]+$/.test(s.name) && !s.name.startsWith(".") && !existsSync(link)) symlinkSync(s.dir, link);
   }
   let mine: Record<string, unknown> = {};
   try { mine = obj(obj(JSON.parse(readFileSync(join(shared, "config", "mcp_config.json"), "utf8"))).mcpServers); } catch { /* none set up */ }
