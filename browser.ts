@@ -10,7 +10,7 @@
 // Managed: Xvnc (a screen with a VNC server), openbox (keeps windows full size) and Chromium run as children
 // of this server. Attached: config.json `browser: {cdp, vnc}` names a browser that something else runs.
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -52,6 +52,13 @@ function findChrome(): string | null {
     if (v) for (const sub of ["chrome-linux64/chrome", "chrome-linux/chrome"]) if (existsSync(join(root!, v, sub))) return join(root!, v, sub);
   } catch { /* no such folder */ }
   return null;
+}
+// WebGL on the graphics card, when this machine gives one (a guest container gets the node from add-guest.sh) and has
+// a Vulkan driver. Vulkan, because Xvnc before 1.14 has no DRI3 and OpenGL falls back to software there.
+export function gpuFlags(node = "/dev/dri/renderD128", drivers = "/usr/share/vulkan/icd.d"): string[] {
+  try { accessSync(node, constants.R_OK | constants.W_OK); if (!readdirSync(drivers).some((f) => f.endsWith(".json"))) return []; }
+  catch { return []; }
+  return ["--use-angle=vulkan", "--ignore-gpu-blocklist"];
 }
 const MCP_LIB = join(import.meta.dir, "node_modules/@playwright/mcp/index.js");
 export async function setupBrowser(o: { config?: BrowserConfig | false; stateDir: string; port: number; downloads: string }): Promise<void> {
@@ -145,6 +152,7 @@ async function launch(p: Paths): Promise<void> {
   // In a container Chromium cannot start its own sandbox; the container is the wall there.
   run(p.chrome, [
     `--user-data-dir=${profile}`, "--remote-debugging-port=0", ...(existsSync("/.dockerenv") ? ["--no-sandbox", "--test-type"] : []), "--no-first-run", "--no-default-browser-check", "--disable-dev-shm-usage", "--password-store=basic",
+    ...gpuFlags(),
     "--start-maximized", "--restore-last-session", "--hide-crash-restore-bubble", // restore: a login that ends with the session stays
     "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling", // a chat's window is drawn behind another
   ], env);
