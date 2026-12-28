@@ -244,10 +244,11 @@ function countUp(el, to){
 // [timestamp, value] pairs for a user's 48h sparkline from the shared hour axis.
 // Stacked series: Shared (total minus every plan's output, clamped at 0) then one per connected plan
 // in spark_plans. A person with no plan output gets the Shared series alone.
+// An external peer is not on this box's shared plan: the first series is that peer's Claude output.
 const sparkData = (d,u) => { const ms=d.hour_ms.slice(-u.spark.length); const plans=u.spark_plans||[];
   const pair = f => u.spark.map((y,j)=>[ms[j], f(y, j)]);
   const planSum = j => plans.reduce((a,p)=>a+(p.data[j]||0), 0);
-  return [{ name:"Shared", data:pair((y,j)=>Math.max(0,y-planSum(j))) },
+  return [{ name:u.external ? "Claude" : "Shared", data:pair((y,j)=>Math.max(0,y-planSum(j))) },
     ...plans.map(p=>({ name:esc(p.name), data:pair((y,j)=>p.data[j]||0) }))]; };
 
 function sparkOpts(user, data){
