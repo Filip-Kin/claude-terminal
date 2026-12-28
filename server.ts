@@ -22,7 +22,7 @@ import { readRation } from "./ration.ts";
 import { setProviderSampleDb } from "./provider-ration.ts";
 import { currentModel } from "./tab-model.ts";
 import { createUsageBoard } from "./usage-board.ts";
-import { appRoutes, findTranscript, tellChat, runnableModel, spawnRefusal, startSpawned, type AppCtx } from "./app-server.ts";
+import { appRoutes, findTranscript, tellChat, runnableModel, spawnRefusal, startSpawned, startSearch, type AppCtx } from "./app-server.ts";
 import { MAX_UPLOAD_BYTES, MAX_UPLOAD_LABEL } from "./app/limits.ts";
 import { bodyGuard } from "./upload-stream.ts";
 import { initSubscriptionResume } from "./subscription-resume.ts";
@@ -432,6 +432,7 @@ const appCtx: AppCtx = {
   titlesFile: join(STATE_DIR, "claude-app-titles.json"),
   readsFile: join(STATE_DIR, "claude-app-reads.json"),
   autoTitlesFile: join(STATE_DIR, "claude-app-autotitles.json"),
+  searchDb: join(STATE_DIR, "claude-app-search.db"),
   mcpFile: join(STATE_DIR, "claude-app-mcp.json"),
   claudeDir: join(HOME, ".claude"),
   configPath: CONFIG_PATH,
@@ -481,6 +482,7 @@ const appCtx: AppCtx = {
     });
   },
 };
+try { startSearch(appCtx); } catch (e) { console.error("[search] not set up:", e); }
 // Status push: one coalesced, silently-updating notification while agents work, which is also the
 // service worker's wake-up to pull transcript deltas into the offline cache. Android-only by design
 // (see the `cadence` flag above). Cadence is a battery-vs-freshness dial: at 15s the cache is never

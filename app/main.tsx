@@ -32,6 +32,7 @@ import { pickRationTrack, type RationTrack, type RationTracks } from "./ration-p
 import { usageNotesLine } from "./usage-notes";
 import usageNotes from "../public/usage-notes.json";
 import { promoteStatusThoughts } from "./status-thought";
+import { findHitIndex, mergeTitleMatches } from "./search-match";
 import { stripLeadingTitle, thoughtText } from "./thought-text";
 import { initPlugins, WidgetCard, PluginToolCard, isPluginTool, cachedPluginThemes, usePluginThemes, setHostBridge, PluginPanelButtons, PluginComposerButtons, PluginSettings, PluginManager, PluginFrame, transformPrompt } from "./pluginhost";
 const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
@@ -426,7 +427,11 @@ const api = {
     fetch("/app/api/plan/" + id, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ name }) }).then(J),
   planDisconnect: (id: string) => fetch("/app/api/plan/" + id, { method: "DELETE" }).then(J),
   statuses: () => withTimeout(fetch("/app/api/statuses").then(J)),
-  search: (q: string) => withTimeout(fetch(`/app/api/search?q=${encodeURIComponent(q)}`).then(J)),
+  search: (q: string): Promise<SearchResult> => withTimeout(fetch(`/app/api/search?q=${encodeURIComponent(q)}`).then(async (r) => {
+    const d = (await r.json().catch(() => null)) as SearchResult | null;
+    if (!r.ok || !d || d.error) throw new Error(d?.error || `HTTP ${r.status}`);
+    return d;
+  })),
   answerAsk: (id: string, askId: string, answer: string) =>
     fetch("/app/api/ask-answer", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id, askId, answer }) }).then(J),
 };
@@ -434,6 +439,8 @@ const api = {
 
 // #region search
 type SearchHit = { sessionId: string; title: string; snippet: string; count: number; mtime: number; cwd: string | null };
+// `titles`: chats found by title among all of them; a server from before 2026-12-28 sends none.
+type SearchResult = { results?: SearchHit[]; titles?: Conv[]; indexing?: boolean; progress?: number; error?: string };
 // #endregion
 
 // Strip machine-added noise from a user turn before it's shown or compared: the hidden voice-mode
@@ -2360,6 +2367,9 @@ function App() {
   const [search, setSearch] = useState("");
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
   const [searching, setSearching] = useState(false);
+  const [searchTitles, setSearchTitles] = useState<Conv[]>([]);
+  const [searchError, setSearchError] = useState("");
+  const [indexBuild, setIndexBuild] = useState<number | null>(null); // percent while the server builds its word index
   const [online, setOnline] = useState(typeof navigator === "undefined" ? true : navigator.onLine);
   // navigator.onLine lies on flaky mobile (says "online" with no working link). `reachable` is the
   // truth from an actual 4s request heartbeat: false when requests are failing, which lets the banner
@@ -2899,9 +2909,10 @@ function App() {
   useLayoutEffect(() => {
     const el = scrollRef.current; if (!el) return;
     if (highlightRef.current) {
-      const q = highlightRef.current.toLowerCase();
-      let found: Element | null = null;
-      for (const n of Array.from(el.querySelectorAll(".thread > *"))) { if ((n.textContent || "").toLowerCase().includes(q)) { found = n; break; } }
+      const blocks = Array.from(el.querySelectorAll(".thread > *"));
+      const found: Element | null = blocks[findHitIndex(blocks.map((n) => n.textContent || ""), highlightRef.current)] ?? null;
+      // The chat is still on its way (nothing cached, or a cached copy without the hit): keep the jump pending.
+      if (!found && (!items.length || loadingConv)) return;
       // A search hit can live above the mounted window. Mount the rest and let this effect run again
       // (keeping the pending highlight) rather than silently falling through to the bottom.
       if (!found && visible < items.length) { setVisible(items.length); return; }
@@ -2914,7 +2925,7 @@ function App() {
     // The first upward input turns the trail off (app/trail.ts) and this stops moving the view.
     trail.pin(el, items.length);
     syncJump(el);
-  }, [items, busy, compacting, visible, heldHere]);
+  }, [items, busy, compacting, visible, heldHere, loadingConv]);
 
   // Every scroll: update the trail and the jump-to-latest button.
   const onThreadScroll = useCallback(() => {
@@ -3133,7 +3144,7 @@ function App() {
     activeIdRef.current = id;
     if (switching) setInput(loadDraft(id)); // swap the composer to this conversation's saved draft
     if (!resync) {
-      setSearch(""); setSearchHits([]); // opening a result clears the search so the full list is back
+      setSearch(""); setSearchHits([]); setSearchTitles([]); // opening a result clears the search so the full list is back
       stopReadAloud(); setReading(null); // don't keep reading a message from the conversation you just left
       setDrawer(false);
       history.replaceState(null, "", `/app?c=${id}`);
@@ -3141,7 +3152,7 @@ function App() {
     // Jump to the end only when actually OPENING a different conversation. A same-conversation reload
     // (stall-watchdog resync, stream reconnect, offline-queue drain) must not force-scroll, or it yanks
     // you back to the bottom every few seconds while you're scrolled up reading.
-    if (highlight) highlightRef.current = highlight; else if (switching) forceBottom.current = true;
+    if (highlight) highlightRef.current = highlight; else if (switching) { highlightRef.current = ""; forceBottom.current = true; }
     // Instant paint: if the store isn't already hydrated in memory, fill it from the offline cache.
     if (!s.hydrated && !s.items.length) {
       const cached = await offline.getConv(id).catch(() => null);
@@ -3328,15 +3339,28 @@ function App() {
     return () => clearInterval(t);
   }, []);
 
-  // #region search: debounced content search (title filtering is instant + client-side below)
+  // #region search: debounced server search over all chats (the loaded ones are also filtered at once, below)
   useEffect(() => {
     const q = search.trim();
-    if (q.length < 2) { setSearchHits([]); setSearching(false); return; }
+    setSearchError("");
+    if (q.length < 2) { setSearchHits([]); setSearchTitles([]); setIndexBuild(null); setSearching(false); return; }
     setSearching(true);
     let cancelled = false;
-    const t = setTimeout(() => {
-      api.search(q).then((d) => { if (!cancelled) { setSearchHits(d.results || []); setSearching(false); } }).catch(() => { if (!cancelled) setSearching(false); });
-    }, 350);
+    let t: ReturnType<typeof setTimeout>;
+    const run = () => {
+      api.search(q).then((d) => {
+        if (cancelled) return;
+        setSearchHits(d.results || []); setSearchTitles(d.titles || []); setSearching(false); setSearchError("");
+        setIndexBuild(d.indexing ? d.progress ?? 0 : null);
+        if (d.indexing) t = setTimeout(run, 5000); // more chats are found as the build goes on
+      }).catch((e) => {
+        console.error("[search]", e);
+        if (cancelled) return;
+        setSearchHits([]); setSearchTitles([]); setIndexBuild(null); setSearching(false);
+        setSearchError((e as Error)?.message || String(e));
+      });
+    };
+    t = setTimeout(run, 250);
     return () => { cancelled = true; clearTimeout(t); };
   }, [search]);
   // #endregion
@@ -4009,9 +4033,9 @@ function App() {
     );
   };
 
-  // search view: instant client title matches + server content matches (dedup the ones already title-matched)
+  // search view: loaded chats filtered at once + the server's title matches, then its message matches (without those)
   const q = search.trim();
-  const titleMatches = q ? convs.filter((c) => (c.title || "").toLowerCase().includes(q.toLowerCase())) : [];
+  const titleMatches = q ? mergeTitleMatches(convs, searchTitles, q) : [];
   const titleIds = new Set(titleMatches.map((c) => c.sessionId));
   const contentMatches = searchHits.filter((h) => !titleIds.has(h.sessionId));
 
@@ -4260,7 +4284,10 @@ function App() {
                   <div className="hit-snippet">{h.snippet}</div>
                 </div>
               ))}
-              {!titleMatches.length && !contentMatches.length && !searching && <div className="conv-group-label">No matches</div>}
+              {indexBuild !== null && <div className="conv-group-label">Index build {indexBuild}%</div>}
+              {searchError
+                ? <div className="conv-group-label">Search failed: {searchError}</div>
+                : !titleMatches.length && !contentMatches.length && !searching && indexBuild === null && <div className="conv-group-label">No matches</div>}
             </div>
           ) : (
             <>

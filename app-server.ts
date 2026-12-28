@@ -10,7 +10,7 @@ import { terminalRoute } from "./terminal.ts";
 import { compareVersions } from "./app/updates.ts";
 import { dirname, join, resolve } from "path";
 import { homedir } from "os";
-import { readdirSync, statSync, unlinkSync, rmSync, readFileSync, writeFileSync, mkdirSync, truncateSync } from "fs";
+import { existsSync, readdirSync, statSync, unlinkSync, rmSync, readFileSync, writeFileSync, mkdirSync, truncateSync } from "fs";
 import { readOrSeedAppSessions, startCwd, spawnName } from "./app-sessions";
 import { loadMcp, upsertServer, removeServer, mcpServersForQuery } from "./app-mcp";
 import { listMemory, readMemory, writeMemory, listSkills, readSkill, writeSkill, setSkillEnabled, type MemSkillCtx } from "./app-mem-skills";
@@ -30,10 +30,13 @@ import { cursorOf, eventsAfter } from "./chat-cursor";
 import { setupMessage, setupNeeded, setupStore } from "./provider-setup";
 import { writeDigest } from "./setup-digest";
 import { configDir } from "./provider-instructions";
-import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, planUsageRefreshing, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, setSetupDigests, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, hookBlockedPrompt, onAppSession, onProviderTitle, openChats, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier, type Conversation } from "./app-runner";
+import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, planUsageRefreshing, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, setSetupDigests, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, onAppSession, onProviderTitle, openChats, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier, type Conversation } from "./app-runner";
 import { chatName, setChatsHost, type ChatModel, type ChatRow, type SpawnRequest } from "./chats";
 import { sessionHolders, heldMessage } from "./session-lock";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
+import { backgroundIndex, type BackgroundIndex, type IndexedChat } from "./search-index";
+import { metaLine } from "./chat-meta";
+export { metaLine };
 import { MAX_UPLOAD_BYTES, FILE_TOO_LARGE } from "./app/limits";
 import { streamToFile, safeUploadName, UploadTooLarge } from "./upload-stream";
 import { pluginInfos, pluginRoute, pluginAsset, installPlugin, updatePlugin, removePlugin, setPluginEnabled, WIDGET_DATA_MAX, providerTranscriptRoots, providerModels, providerForModel, providerForSession, providerList, providerById, sharedPlan, type LoadedProvider, type ModelEffort } from "./plugins";
@@ -71,6 +74,7 @@ export interface AppCtx {
   titlesFile: string; // JSON map {sessionId: customTitle} — user-renamed conversations
   readsFile: string;  // JSON map {sessionId: lastReadMs} — per-conversation read marker, server-side so unread syncs across devices
   autoTitlesFile: string; // JSON map {sessionId: aiTitle} — Haiku-generated conversation titles, cached so each is generated once
+  searchDb?: string; // the sidebar search's word index (search-index.ts); derived, safe to delete
   mcpFile: string; // JSON map {name: McpServerConfig} — MCP servers the SDK connects for /app chats
   claudeDir: string; // ~/.claude — for memory (CLAUDE.md) + skills management
   sttUrl?: string; // local Whisper service base URL (loopback); enables hands-free voice in
@@ -475,9 +479,9 @@ async function saveAutoTitles(file: string) { if (autoTitleMap) await Bun.write(
 // the stripped first line. Never null for a conversation that has any user text.
 // A provider chat: the plug-in's title (kept in the same cache) goes before a <title> found in a reply,
 // which is only old transcripts' own or one quoted in an answer; the last resort is a few first words.
-function pickTitle(id: string, meta: ConvMeta, titles: Record<string, string>, autos: Record<string, string>): string | null {
+function pickTitle(id: string, meta: ConvMeta, titles: Record<string, string>, autos: Record<string, string>, provider?: string): string | null {
   if (titles[id]) return titles[id];
-  if (chatProvider(id) === "claude") return meta.aiTitle || autos[id] || meta.title || meta.first || null;
+  if ((provider ?? chatProvider(id)) === "claude") return meta.aiTitle || autos[id] || meta.title || meta.first || null;
   const first = meta.short || meta.first;
   return autos[id] || meta.aiTitle || meta.title || (first ? shortTitle(first) : null);
 }
@@ -613,29 +617,6 @@ export async function convMeta(path: string): Promise<ConvMeta> {
   me.busy = run;
   return run;
 }
-export function metaLine(m: Required<ConvMeta>, line: string): void {
-  const open = !m.cwd || !m.first || !m.entry;
-  if (!open && !line.includes('"summary"') && (m.aiTitle || !/<title>/i.test(line))) return;
-  let o: any; try { o = JSON.parse(line); } catch { return; }
-  if (!m.cwd && o.cwd) m.cwd = o.cwd;
-  if (!m.entry && o.type === "user" && o.entrypoint) m.entry = String(o.entrypoint);
-  if (o.type === "summary" && o.summary) { m.title = String(o.summary).slice(0, 100); }
-  if (!m.first && o.type === "user" && o.message) {
-    const c = o.message.content;
-    let txt = typeof c === "string" ? c : Array.isArray(c) ? c.map((b: any) => (b?.type === "text" ? b.text : "")).join("") : "";
-    txt = txt.replace(HIDDEN_TAG, "").trim(); // drop the appended <turn-context>/<voice-mode> block
-    if (txt && !txt.startsWith("<")) { m.first = txt.replace(/\s+/g, " ").slice(0, 400); m.short = shortTitle(txt); }
-  }
-  // A first message a hook blocked has no user row: its text is in the block record.
-  if (!m.first && o.type === "system") { const txt = hookBlockedPrompt(o); if (txt) { m.first = txt.replace(/\s+/g, " ").slice(0, 400); m.short = shortTitle(txt); } }
-  if (!m.aiTitle && o.type === "assistant" && o.message) {
-    const c = o.message.content;
-    const txt = Array.isArray(c) ? c.map((b: any) => (b?.type === "text" ? b.text : "")).join("") : (typeof c === "string" ? c : "");
-    const t = txt.match(/<title>([\s\S]*?)<\/title>/i); // the hidden title the first reply opens with
-    if (t && t[1].trim()) m.aiTitle = t[1].replace(/\s+/g, " ").trim().slice(0, 80);
-  }
-}
-
 export function findTranscript(ctx: AppCtx, sessionId: string): { path: string; project: string } | null {
   if (!/^[A-Za-z0-9-]{6,}$/.test(sessionId)) return null;
   for (const root of [ctx.dataDir, ...providerTranscriptRoots()]) {
@@ -647,6 +628,50 @@ export function findTranscript(ctx: AppCtx, sessionId: string): { path: string; 
     }
   }
   return null;
+}
+// #endregion
+
+// #region sidebar search (search-index.ts)
+let searchIndex: BackgroundIndex | null = null;
+let searchSynced = 0;
+function syncSearch(search: BackgroundIndex) {
+  searchSynced = Date.now();
+  void search.sync().catch((e) => console.error("[search] index run failed:", e));
+}
+// Opens the index; a worker thread keeps it current. null: this server has none.
+export function startSearch(ctx: AppCtx): BackgroundIndex | null {
+  if (searchIndex || !ctx.searchDb) return searchIndex;
+  const search = searchIndex = backgroundIndex(ctx.searchDb, () => listConversations(ctx));
+  setTimeout(() => syncSearch(search), 3000).unref();
+  setInterval(() => syncSearch(search), 60_000).unref();
+  return search;
+}
+const SEARCH_TITLES = 50, SEARCH_HITS = 40;
+async function searchChats(ctx: AppCtx, index: BackgroundIndex["index"], q: string) {
+  const titles = await loadTitles(ctx.titlesFile);
+  const autoTitles = await loadAutoTitles(ctx.autoTitlesFile);
+  // the provider by the folder that holds the transcript: asking per chat would read the folders thousands of times
+  const roots = providerList().map((p) => ({ id: p.spec.id, dir: p.transcriptDir + "/" }));
+  // the title the chat list shows, or null for a chat the list leaves out
+  const listed = (c: IndexedChat): string | null => {
+    if (ctx.historyHide.some((h) => (c.cwd || "").startsWith(h))) return null;
+    if (!isChat(c.sessionId, c.entry, ctx) && !titles[c.sessionId]) return null;
+    const provider = get(c.sessionId)?.providerId() ?? roots.find((r) => c.path.startsWith(r.dir))?.id ?? "claude";
+    return pickTitle(c.sessionId, c, titles, autoTitles, provider);
+  };
+  const needle = q.toLowerCase();
+  const named: ConvRow[] = [], seen = new Set<string>();
+  for (const c of index.chats()) {
+    if (named.length >= SEARCH_TITLES) break;
+    if (seen.has(c.sessionId)) continue;
+    const title = listed(c);
+    if (title === null || !title.toLowerCase().includes(needle) || !existsSync(c.path)) continue;
+    seen.add(c.sessionId);
+    named.push({ sessionId: c.sessionId, title, cwd: c.cwd, mtime: c.mtime, project: c.project });
+  }
+  const results = index.messages(q, listed, SEARCH_HITS)
+    .map((h) => ({ sessionId: h.chat.sessionId, title: h.title, cwd: h.chat.cwd, mtime: h.chat.mtime, snippet: h.snippet, count: h.count }));
+  return { titles: named, results };
 }
 // #endregion
 
@@ -1408,38 +1433,21 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     return jsonRes({ ok: true }, ctx, req);
   }
 
-  // Full-text message search across conversations. Title matching is done client-side
-  // (instant, offline-friendly); this searches message CONTENT and returns a snippet +
-  // match count per conversation so you can find a specific message.
+  // Sidebar search: chats by title, and messages by word or word beginning, both from the index (no chat file is read here).
   if (req.method === "GET" && path === "/app/api/search") {
-    const q = (new URL(req.url).searchParams.get("q") || "").trim().toLowerCase();
-    if (q.length < 2) return jsonRes({ results: [], q }, ctx, req);
-    const titles = await loadTitles(ctx.titlesFile);
-    const autoTitles = await loadAutoTitles(ctx.autoTitlesFile);
-    const rows = (await listConversations(ctx)).slice(0, 200); // recent-first
-    const results: { sessionId: string; title: string; cwd: string | null; mtime: number; snippet: string; count: number }[] = [];
-    for (const r of rows) {
-      let count = 0, snippet = "";
-      const look = (line: string) => {
-        if (!line.toLowerCase().includes(q)) return; // cheap reject before the parse
-        let o: any; try { o = JSON.parse(line); } catch { return; }
-        if (o.type !== "user" && o.type !== "assistant") return;
-        const c = o.message?.content;
-        const msg = (typeof c === "string" ? c : Array.isArray(c) ? c.map((b: any) => (b?.type === "text" ? b.text : "")).join(" ") : "").replace(HIDDEN_TAG, " ");
-        if (!msg.trim()) return;
-        const idx = msg.toLowerCase().indexOf(q);
-        if (idx < 0) return;
-        count++;
-        if (!snippet) { const s = Math.max(0, idx - 40); snippet = (s > 0 ? "…" : "") + msg.slice(s, idx + q.length + 70).replace(/\s+/g, " ").trim() + "…"; }
-      };
-      try { const tail = await readAppended(r.path, newState(), look, () => {}); if (tail) look(tail); } catch { continue; }
-      if (!count) continue; // matched only in system/metadata lines
-      const meta = await convMeta(r.path);
-      if (ctx.historyHide.some((h) => (meta.cwd || "").startsWith(h))) continue;
-      results.push({ sessionId: r.sessionId, title: pickTitle(r.sessionId, meta, titles, autoTitles) ?? "(untitled)", cwd: meta.cwd, mtime: r.mtime, snippet, count });
-      if (results.length >= 40) break;
+    const q = (new URL(req.url).searchParams.get("q") || "").trim().slice(0, 200);
+    if (q.length < 2) return jsonRes({ q, titles: [], results: [] }, ctx, req);
+    try {
+      const search = startSearch(ctx);
+      if (!search) return jsonRes({ q, titles: [], results: [], error: "no search index" }, ctx, req, 503);
+      if (Date.now() - searchSynced > 15_000) syncSearch(search); // what was just written is found by the next request
+      const found = await searchChats(ctx, search.index, q);
+      const progress = search.progress();
+      return jsonRes({ q, ...found, ...(progress === null ? {} : { indexing: true, progress }) }, ctx, req);
+    } catch (e) {
+      console.error("[search]", e);
+      return jsonRes({ q, titles: [], results: [], error: (e as Error).message }, ctx, req, 500);
     }
-    return jsonRes({ results, q }, ctx, req);
   }
 
   // Replay a past conversation into the normalized event list the UI renders.

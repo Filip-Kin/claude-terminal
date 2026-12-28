@@ -24,6 +24,8 @@ import { ChatHooks, contextBlock, type HookAnswer } from "./provider-hooks.ts";
 import { copyCheckpoints, restoreFiles, saveBefore } from "./provider-checkpoints.ts";
 import { configDir, instructionFiles, providerInstructions, type MemoryAccess } from "./provider-instructions.ts";
 import { SETUP_MAX_MS, SETUP_MAX_TOOL_CALLS, SETUP_OVER, setupBudget, type SetupBudget } from "./provider-setup.ts";
+import { hookBlockNotice, hookBlockedPrompt } from "./chat-meta.ts";
+export { hookBlockNotice, hookBlockedPrompt };
 import { classifyUserRow, HIDDEN_STRIP, noticeBody, noticeOf, RESUME_PROMPT_RE, skillLoadName, textOfContent, type RowState } from "./user-rows.ts";
 import { sessionHolders, heldMessage } from "./session-lock.ts";
 import { transcriptLines } from "./transcript-lines.ts";
@@ -53,28 +55,11 @@ function tlog(event: string, fields: Record<string, unknown>): void {
 // camelCase fields. Reading only one shape is why a replayed/reloaded compaction lost its numbers
 // and fell back to a bare "conversation compacted" line instead of the "freed Nk tokens" card.
 // #region hook-blocked prompts
-// A UserPromptSubmit hook that blocks leaves a system/informational record ("UserPromptSubmit
-// operation blocked by hook:\n<reason>\n\nOriginal prompt: ..."). The prompt is dropped, no reply
-// follows, and the chat showed the message as sent. Returns the one-line error to show, else null.
-export function hookBlockNotice(o: { subtype?: unknown; content?: unknown }): string | null {
-  if (o.subtype !== "informational" || typeof o.content !== "string") return null;
-  const m = o.content.match(/^UserPromptSubmit operation blocked by hook:\s*\n([^\n]*)/);
-  if (!m) return null;
-  const reason = m[1].trim().slice(0, 200);
-  return `Not sent: ${reason || "blocked by a hook"}`;
-}
 // The same as a notice event, with the whole reason behind it when the line is cut.
 function hookBlockBody(o: { subtype?: unknown; content?: unknown }): { text: string; full?: string } {
   const reason = String(o.content).replace(/^[^\n]*\n/, "").split("\n\nOriginal prompt: ")[0].trim();
   const text = hookBlockNotice(o)!;
   return noticeBody(text, reason ? `Not sent: ${reason}` : text);
-}
-// The prompt such a record says was blocked, without the hidden directives, else null. The CLI writes
-// no user row for it, so this record is the only place the message survives.
-export function hookBlockedPrompt(o: { subtype?: unknown; content?: unknown }): string | null {
-  if (hookBlockNotice(o) === null) return null;
-  const c = o.content as string, mark = "\n\nOriginal prompt: ", i = c.indexOf(mark);
-  return i < 0 ? null : c.slice(i + mark.length).replace(HIDDEN_STRIP, "").trim() || null;
 }
 // #endregion
 
