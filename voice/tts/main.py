@@ -79,6 +79,16 @@ def _release():
         _last_used = time.time()
 
 
+def _trim():
+    """Hand freed heap back to the OS. Every sentence has a different length, so glibc keeps a new
+    set of buffers for each and the process grows with every request."""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):  # not glibc
+        pass
+
+
 def _unload_when_idle():
     global _pipeline
     while True:
@@ -87,13 +97,7 @@ def _unload_when_idle():
             if _pipeline is None or _busy or time.time() - _last_used < IDLE_UNLOAD_S:
                 continue
             _pipeline = None
-        gc.collect()
-        # glibc keeps freed heap mapped, so dropping the model alone only takes RSS from ~1080
-        # to ~820 MB. malloc_trim hands it back to the OS (-> ~430 MB). Not glibc: skip it.
-        try:
-            ctypes.CDLL("libc.so.6").malloc_trim(0)
-        except (OSError, AttributeError):
-            pass
+        _trim()  # ~1080 -> ~430 MB; dropping the model alone only reaches ~820
         print(f"[tts] unloaded after {IDLE_UNLOAD_S:.0f}s idle", flush=True)
 
 
@@ -134,6 +138,7 @@ def speak(req: SpeakReq):
         return JSONResponse({"error": f"synthesis failed: {e}"}, status_code=500)
     finally:
         _release()
+        _trim()
     if not chunks:
         return JSONResponse({"error": "no audio produced"}, status_code=500)
     audio = np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
