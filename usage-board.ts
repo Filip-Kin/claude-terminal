@@ -227,14 +227,20 @@ export function createUsageBoard({ db, cfg, owner: OWNER }: { db: Database | nul
       const meta = (qMeta.get(user) as any) || {};
       const byHour = new Map<string, { total: number; output: number }>();
       for (const r of qHours.all(user) as any[]) byHour.set(r.hour_utc, { total: r.total, output: r.output });
+      const providerOutput = new Map<string, Record<string, number>>();
       let extraOutput = 0, extraTotal = 0;
       for (const r of providerRows(user)) {
+        if (r.hour_utc >= cutoff) {
+          const parts = providerOutput.get(r.hour_utc) ?? {};
+          parts[r.provider] = (parts[r.provider] || 0) + r.output;
+          providerOutput.set(r.hour_utc, parts);
+        }
         const h = byHour.get(r.hour_utc) || { total: 0, output: 0 };
         byHour.set(r.hour_utc, { total: h.total + r.total, output: h.output + r.output });
         extraOutput += r.output; extraTotal += r.total;
       }
       const hourly = [...byHour].filter(([hk]) => hk >= cutoff).sort(([a], [b]) => (a < b ? -1 : 1))
-        .map(([hour_utc, b]) => ({ hour_utc, total: b.total, output: b.output }));
+        .map(([hour_utc, b]) => ({ hour_utc, total: b.total, output: b.output, provider_output: providerOutput.get(hour_utc) ?? {} }));
       const pm = providerMeta(user);
       const models: string[] = JSON.parse(meta.models || "[]");
       users.push({
