@@ -205,7 +205,7 @@ if (!process.env.CT_SWITCH_CHILD) {
       for (const id of [ids.work, ids.shared]) await call("/app/api/start", { resume: id, text: "The service hosting this conversation restarted. Go on." }); // as restart-wake.ts does
       await until(() => started.length === 2);
       const of = (id: string) => started.find((s) => s.sid === id);
-      expect(of(ids.work)).toMatchObject({ token: "work-token", effort: "low", resume: ids.work });
+      expect(of(ids.work)).toMatchObject({ token: "work-token", model: "sonnet", effort: "low", resume: ids.work });
       expect(of(ids.shared)).toMatchObject({ token: "shared-token", resume: ids.shared });
       const c = runner.get(ids.work)!; await idle(c); await idle(runner.get(ids.shared)!);
       expect(text(await chats.switchChatTool(c, { plan: "Shared" }))).toStartWith("Switched: plan Shared.");
