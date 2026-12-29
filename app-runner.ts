@@ -2619,6 +2619,7 @@ function startControlQuery() {
   });
 }
 
+// Only the rate limits are read here. Without skipBehaviors the CLI also scans the local transcripts on every poll.
 function parseUsage(u: any): SubscriptionUsage {
   const rl = u?.rate_limits || {};
   const win = (w: any): SubscriptionWindow | null => (w ? { utilization: typeof w.utilization === "number" ? w.utilization : null, resetsAt: w.resets_at || null } : null);
@@ -2663,7 +2664,7 @@ async function refreshSubscriptionUsage(): Promise<void> {
     if (!ctrlQuery) startControlQuery();
     await Promise.race([ctrlReady, new Promise((r) => setTimeout(r, 8000))]);
     if (!ctrlQuery) return;
-    const u = parseUsage(await ctrlQuery.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET());
+    const u = parseUsage(await ctrlQuery.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true }));
     if (!u.available) {
       // An expired in-memory token reads as unavailable, not as an error: renew and restart next tick.
       console.error("[usage] shared limits unavailable; renewing login and restarting the control query");
@@ -2701,7 +2702,7 @@ async function fetchPlanUsage(id: string): Promise<SubscriptionUsage | null> {
     });
     await Promise.race([ready, new Promise((r) => setTimeout(r, 8000))]);
   }
-  const u = parseUsage(await q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET());
+  const u = parseUsage(await q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true }));
   if (!u.available) { console.error("[usage] plan limits unavailable; renewing login and restarting:", id); await renewLogin(dir); closePlanCtl(); }
   return u.available ? u : null;
 }
