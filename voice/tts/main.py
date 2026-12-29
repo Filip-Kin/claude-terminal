@@ -19,6 +19,7 @@ import soundfile as sf
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
 
 SR = 24000  # Kokoro's native sample rate
 LANG = os.environ.get("TTS_LANG", "a")          # 'a' = American English, 'b' = British
@@ -135,12 +136,11 @@ def speak(req: SpeakReq):
     try:
         chunks = [audio for _, _, audio in pipeline(text, voice=voice, speed=req.speed)]
     except Exception as e:  # noqa: BLE001
-        return JSONResponse({"error": f"synthesis failed: {e}"}, status_code=500)
+        return JSONResponse({"error": f"synthesis failed: {e}"}, status_code=500, background=BackgroundTask(_trim))
     finally:
         _release()
-        _trim()
     if not chunks:
-        return JSONResponse({"error": "no audio produced"}, status_code=500)
+        return JSONResponse({"error": "no audio produced"}, status_code=500, background=BackgroundTask(_trim))
     audio = np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
     audio = np.asarray(audio, dtype=np.float32)
 
@@ -154,4 +154,5 @@ def speak(req: SpeakReq):
         content=data,
         media_type="audio/wav",
         headers={"X-Audio-Seconds": f"{dur:.3f}", "X-Synth-Seconds": f"{dt:.3f}"},
+        background=BackgroundTask(_trim),  # after the audio is sent: the collect takes ~0.3 s
     )
