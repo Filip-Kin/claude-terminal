@@ -63,7 +63,8 @@ export function AskCard({ it, onAnswer }: { it: AskItem; onAnswer: (askId: strin
           <button className="ask-submit" disabled={!canSubmit} onClick={submit}>{multi ? "Submit" : "Send"}</button>
         </div>
       )}
-      {answered && (multi || allowText) && <div className="ask-answered">{it.answered}</div>}
+      {/* A reply typed in the composer answers the card too, and matches no option, so show it. */}
+      {it.answered && (multi || !it.options.some((o) => o.label === it.answered)) && <div className="ask-answered">{it.answered}</div>}
     </div>
   );
 }
