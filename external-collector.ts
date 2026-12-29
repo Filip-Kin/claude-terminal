@@ -41,6 +41,7 @@ export async function sampleExternalPeers(configPath: string): Promise<void> {
 
   const getModels = db.prepare("SELECT user, mk, model, output FROM external_model_usage WHERE peer = ?");
   const getHours = db.prepare("SELECT user, hour_utc, output FROM external_hourly WHERE peer = ?");
+  const clearProviderHours = db.prepare("DELETE FROM external_provider_hourly WHERE peer = ? AND user = ?");
   const addProviderHour = db.prepare(
     `INSERT INTO external_provider_hourly (peer, user, provider, hour_utc, output) VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(peer, user, provider, hour_utc) DO UPDATE SET output = output + excluded.output`,
@@ -74,6 +75,7 @@ export async function sampleExternalPeers(configPath: string): Promise<void> {
         delHours.run(peerName);
         delMeta.run(peerName);
         delModels.run(peerName);
+        const exactUsers = new Set<string>();
         for (const u of exportUsers) {
           const user = String(u?.user || "").trim();
           if (!user) continue;
@@ -85,7 +87,25 @@ export async function sampleExternalPeers(configPath: string): Promise<void> {
           const m = u.meta || {};
           const models = typeof m.models === "string" ? m.models : JSON.stringify(m.models || []);
           insMeta.run(peerName, user, num(m.sessions), models, m.last_activity || null, fetchedAt);
-          for (const h of Array.isArray(u.hourly) ? u.hourly : []) {
+          // A complete breakdown replaces estimates, including on first sync and corrections.
+          // An empty object means Claude only. Older or partial snapshots keep the delta path.
+          const hours = Array.isArray(u.hourly) ? u.hourly : [];
+          const seen = new Set<string>();
+          const exact = hours.length > 0 && hours.every((h: any) => {
+            const parts = h?.provider_output;
+            if (!parts || typeof parts !== "object" || Array.isArray(parts) ||
+                typeof h.hour_utc !== "string" || !h.hour_utc || seen.has(h.hour_utc) ||
+                !Number.isSafeInteger(h.output) || h.output < 0 || h.output > MAX_HOUR_OUTPUT ||
+                h.total > MAX_HOUR_TOTAL) return false;
+            seen.add(h.hour_utc);
+            const { openai = 0, gemini = 0 } = parts;
+            return [openai, gemini].every(v => Number.isSafeInteger(v) && v >= 0) && openai + gemini <= h.output;
+          });
+          if (exact) {
+            clearProviderHours.run(peerName, user);
+            exactUsers.add(user);
+          }
+          for (const h of hours) {
             if (!h?.hour_utc) continue;
             // Same sanity ceiling as the per-model rows: the "unmetered" 9.96e22 also landed in one
             // hour's totals and spiked the hourly chart. No real hour is a billion output tokens.
@@ -94,6 +114,10 @@ export async function sampleExternalPeers(configPath: string): Promise<void> {
               continue;
             }
             insHours.run(peerName, user, String(h.hour_utc), num(h.total), num(h.output));
+            if (exact) for (const provider of ["openai", "gemini"]) {
+              const output = h.provider_output[provider];
+              if (output) addProviderHour.run(peerName, user, provider, h.hour_utc, output);
+            }
           }
           // Per-model output, when the peer's export carries it (older peers omit it -> raw fallback).
           for (const mm of Array.isArray(u.models) ? u.models : []) {
@@ -116,6 +140,7 @@ export async function sampleExternalPeers(configPath: string): Promise<void> {
         for (const h of getHours.all(peerName) as { user: string; hour_utc: string; output: number }[])
           if (h.output > (hoursBefore.get(`${h.user}\t${h.hour_utc}`) ?? 0) && h.hour_utc > (grewAt.get(h.user) ?? "")) grewAt.set(h.user, h.hour_utc);
         for (const r of getModels.all(peerName) as { user: string; mk: string; model: string; output: number }[]) {
+          if (exactUsers.has(r.user)) continue;
           const provider = providerOfModel(r.model);
           const grown = r.output - (old.get(`${r.user}\t${r.mk}\t${r.model}`) ?? 0);
           if ((provider !== "gemini" && provider !== "openai") || !known.has(r.user) || grown <= 0) continue;
