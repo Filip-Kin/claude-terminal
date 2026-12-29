@@ -425,6 +425,8 @@ self.addEventListener("notificationclick", (event) => {
   const url = d.url || "/";
   const msg = { type: "ct-notification-click", url, sessionId: d.sessionId || null };
   event.waitUntil((async () => {
+    // Another site's page (a pull request on GitHub) gets its own window: the open chat stays.
+    if (new URL(url, self.location.origin).origin !== self.location.origin && self.clients.openWindow) return self.clients.openWindow(url);
     const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
     const path = (u) => { try { return new URL(u, self.location.origin).pathname; } catch { return ""; } };
     const target = path(url);

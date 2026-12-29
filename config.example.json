@@ -44,6 +44,7 @@
   "importTokens": {
     "long-random-token-per-friend": { "user": "friend", "name": "Friend" }
   },
+  "githubWebhookSecret": "long-random-secret-to-push-new-pull-requests",
   "appName": "Claude Terminal",
   "appShort": "Claude",
   "themeColor": "#D97757",

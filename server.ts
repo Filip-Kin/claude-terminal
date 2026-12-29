@@ -19,6 +19,7 @@ import webpush from "web-push";
 import { buildCostReport } from "./cost.ts";
 import { Connections } from "./connections.ts";
 import { readRation } from "./ration.ts";
+import { MAX_HOOK_BYTES, pullPush, signatureOk } from "./github-hook.ts";
 import { setProviderSampleDb } from "./provider-ration.ts";
 import { currentModel } from "./tab-model.ts";
 import { createUsageBoard } from "./usage-board.ts";
@@ -596,6 +597,25 @@ const server = Bun.serve({
         const qtok = new URL(req.url).searchParams.get("token") || "";
         if (bearer !== tok && qtok !== tok) return new Response("unauthorized", { status: 401 });
         return Response.json(buildExport(), { headers: { "Cache-Control": "no-store", ...cors(req) } });
+      }
+      // GitHub webhook (github-hook.ts). Off (404) unless cfg.githubWebhookSecret is set. It sits under
+      // /usage/ because that is the public path; the signature is the guard.
+      if (req.method === "POST" && path === "/usage/github") {
+        const secret = cfg.githubWebhookSecret;
+        if (!secret) return new Response("github webhook disabled", { status: 404 });
+        if (Number(req.headers.get("content-length") || 0) > MAX_HOOK_BYTES) return new Response("body too large", { status: 413 });
+        const raw = new Uint8Array(await req.arrayBuffer());
+        if (!signatureOk(secret, raw, req.headers.get("x-hub-signature-256"))) return new Response("unauthorized", { status: 401 });
+        try {
+          const push = pullPush(req.headers.get("x-github-event"), JSON.parse(new TextDecoder().decode(raw)));
+          if (!push) return Response.json({ ok: true, pushed: false });
+          const res = await pushAll(push);
+          console.log(`[github-hook] ${push.tag} sent=${res.sent}`);
+          return Response.json({ ok: true, pushed: true, ...res });
+        } catch (e) {
+          console.error("[github-hook] failed:", e);
+          return Response.json({ error: (e as Error).message }, { status: 500 });
+        }
       }
       // claude.ai usage import (claudeai-import.ts): a friend's browser posts estimated hourly output
       // from their claude.ai export. Gated by a per-friend token in cfg.importTokens, which also
