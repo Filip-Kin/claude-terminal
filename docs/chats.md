@@ -22,9 +22,10 @@ Every `/app` chat gets the MCP server `chats` (`chats.ts`). A provider chat reac
 
 | Tool | Does |
 | --- | --- |
-| `list_chats()` | The registry rows (the caller has `you: true`) and the model ids. |
-| `spawn_chat({model, prompt, name?, cwd?, as?})` | Starts a chat in `/app` on any model and returns at once. |
+| `list_chats()` | The registry rows (the caller has `you: true`) the model ids and each provider's plans. |
+| `spawn_chat({model, prompt, plan?, effort?, name?, cwd?, as?})` | Starts a chat in `/app` on any model and returns at once. |
 | `message_chat({chat, message, as?})` | Delivers a message and returns at once. `chat`: name or id. |
+| `switch_chat({plan?, model?, effort?, chat?, next?})` | Moves the caller, or a chat it started, to another plan, model or effort. |
 
 - Nothing waits for an answer. An answer is a message too, and starts a turn in the chat that asked.
   Until 2026-12-25 `ask_chat` held the asker's turn until the other chat had finished: two chats that
@@ -37,8 +38,27 @@ Every `/app` chat gets the MCP server `chats` (`chats.ts`). A provider chat reac
 - At most 60 messages an hour between two chats.
 - Refused in one line: itself, an unknown chat, a chat a terminal runs, a spent ration or a missing plan
   (the same checks as a typed message).
-- With `providerApprovals` on, `spawn_chat` and `message_chat` from a provider chat show an Allow or
+- With `providerApprovals` on, `spawn_chat`, `message_chat` and `switch_chat` from a provider chat show an Allow or
   Deny card; `list_chats` does not.
+
+## Switching
+
+`switch_chat` uses the picks the page uses (`setPlanChoice`, `setModel`, `setEffort`), so it is kept the same way.
+
+- **The person's word.** `user-asks.ts` reads what a person typed in the calling chat (rows stamped `human`)
+  and the answers on `ask_user` cards. The newest message that says something on the subject (plan, model or
+  effort) decides: it names the target, or allows any. No such message: refused, and the refusal says to ask
+  with `ask_user`. Another chat's message, a trigger, a spawn brief and pasted text do not count. It is a
+  pattern check: a wording it does not know is a refusal.
+- `spawn_chat` with a `plan` needs the same word, unless it is the plan new chats start on or the caller's own.
+- **When.** Between turns. A new plan restarts the chat's process on the same session, so it waits while
+  the chat holds background work (tasks, watchers, cron jobs, wakeups). A person's own pick in the page does not wait
+  for watchers and scheduled jobs.
+- **Cost.** A new plan or model reads the conversation once without the cache. Effort does not.
+- `next`: the chat is woken with it once switched. The person's stop drops it. It is not kept over a restart.
+- An open page is told (`pick` event): it sends its own picks with a message.
+- The login of a connected plan is `~/plans/<id>/.credentials.json`, kept fresh by the CLI (`plan.ts`). A Claude
+  login ends after about 30 days: sign in again in Settings, the plan keeps its id.
 
 ## Names
 
@@ -52,7 +72,7 @@ else the one the chat chose with `as` in its first message (kept in `claude-app-
 
 | Tool | Does |
 | --- | --- |
-| `my_usage()` | The time, when the chat and the running turn started, tokens, the chat's share of each limit, each plan's total, armed triggers. |
+| `my_usage()` | The time, when the chat and the running turn started, tokens, the chat's share of each limit, the use and reset times of every plan, the plan, model and effort it runs on, armed triggers. |
 | `set_trigger({when, value, since?, provider?, note?})` | One message to the chat itself when it is reached, in the running turn or as a turn of its own. |
 | `cancel_trigger({id})` | Removes one. |
 

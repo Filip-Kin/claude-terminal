@@ -236,6 +236,7 @@ type AppEvent =
   | { t: "block_end"; bid: string; _seq?: number }                     // a streamed block finished (exact end of a thinking timer)
   | { t: "context"; used: number; max?: number; _seq?: number }        // context occupancy, from the usage on each assistant message
   | { t: "model"; model: string; _seq?: number }                       // the model this conversation runs on
+  | { t: "pick"; plan?: string; model?: string; effort?: string; _seq?: number } // the chat switched itself: from its next turn
   | { t: "plan"; plan: string; _seq?: number }                         // the plan the live process runs on
   | { t: "effort"; effort: string; _seq?: number }                     // the Claude effort pick a turn started on
   | { t: "agent_done"; id: string; status: "completed" | "failed" | "stopped"; summary?: string; _seq?: number }; // a background subagent finished
@@ -791,6 +792,7 @@ class ConvStore {
       }
       case "context": this.ctx = { used: e.used, max: e.max ?? this.ctx?.max }; this.signal(); this.mgr.hooks?.onContext(this); return;
       case "model": this.model = e.model; this.runModel = e.model; this.signal(); return;
+      case "pick": this.plan = e.plan ?? this.plan; this.model = e.model ?? this.model; this.effort = e.effort ?? this.effort; this.signal(); return;
       case "plan": this.plan = e.plan; this.runPlan = e.plan; this.signal(); return;
       case "effort": this.effort = e.effort; this.runEffort = e.effort; this.signal(); return;
       case "busy": if (this.busy !== e.busy) { this.busy = e.busy; if (!e.busy) { this.items = freezeOpen(this.items); this.touch(); } else this.signal(); } return;

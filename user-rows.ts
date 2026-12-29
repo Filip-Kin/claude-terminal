@@ -31,8 +31,8 @@ const HOOK_HOLD_TEXT = "Operation stopped by hook";
 const LEGACY_MACHINE_RE = /^(The service hosting this conversation restarted|\[auto\])/;
 
 export const FROM_CHAT_RE = /^From chat "/;
-// This app's own messages to a chat (self-usage.ts, memory.ts).
-const APP_RE = /^(Memory: |Trigger t\d+ you set )/;
+// This app's own messages to a chat (self-usage.ts, memory.ts, chats.ts).
+const APP_RE = /^(Memory: |Trigger t\d+ you set |Switched to )/;
 
 export function noticeText(raw: string): string {
   const line = raw.trim().split("\n").find((l) => l.trim()) ?? "";

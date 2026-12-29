@@ -31,7 +31,8 @@ import { setupMessage, setupNeeded, setupStore } from "./provider-setup";
 import { writeDigest } from "./setup-digest";
 import { configDir } from "./provider-instructions";
 import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, planUsageRefreshing, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, setSetupDigests, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, onAppSession, onProviderTitle, openChats, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier, type Conversation } from "./app-runner";
-import { chatName, setChatsHost, type ChatModel, type ChatRow, type SpawnRequest } from "./chats";
+import { chatName, setChatsHost, type ChatModel, type ChatPlan, type ChatRow, type SpawnRequest, type SwitchPicks, type SwitchTarget } from "./chats";
+import { saidIn, type Said } from "./user-asks";
 import { sessionHolders, heldMessage } from "./session-lock";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { backgroundIndex, type BackgroundIndex, type IndexedChat } from "./search-index";
@@ -185,6 +186,14 @@ function providerUsage(p: LoadedProvider, asked: string | null, model: string) {
 startProviderRation();
 // #endregion
 
+function saveModelChoice(id: string, model: string) {
+  const file = modelChoicesFile;
+  void loadModelChoices(file).then((m) => {
+    if (m[id] === model) return;
+    m[id] = model;
+    return Bun.write(file, JSON.stringify(m));
+  }).catch((e) => console.error("[model] not saved:", e));
+}
 // The plan each chat's next turn starts on, by session id: same shape and place as the model choices.
 // Read at boot, written on a pick and at each process start.
 let planChoices: Record<string, string> = {};
@@ -249,13 +258,7 @@ function ensureModelChoices(ctx: AppCtx) {
       notifyListChanged();
     }).catch((e) => console.error("[title] provider title not saved:", e));
   });
-  onModelChoice((id, model) => {
-    void loadModelChoices(file).then((m) => {
-      if (m[id] === model) return;
-      m[id] = model;
-      return Bun.write(file, JSON.stringify(m));
-    }).catch(() => {});
-  });
+  onModelChoice(saveModelChoice);
 }
 // #endregion
 
@@ -303,12 +306,12 @@ function chosenNames(ctx: AppCtx): Record<string, string> {
   catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") console.error("[chat-names] read failed:", e); }
   return chosen;
 }
-export function startSpawned(ctx: AppCtx, o: { prompt: string; cwd: string; name?: unknown; model?: string; fromChat?: boolean }): { id: string; name: string } {
+export function startSpawned(ctx: AppCtx, o: { prompt: string; cwd: string; name?: unknown; model?: string; plan?: string; effort?: string; fromChat?: boolean }): { id: string; name: string } {
   loadAppSessions(ctx); // registers the hook that lists this chat
   ensureModelChoices(ctx);
   registerChats(ctx); // a spawned chat can be the first one after a restart
   const name = spawnName(o.name);
-  const conv = getOrCreate(null, { cwd: o.cwd, model: o.model, spawnName: name, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile });
+  const conv = getOrCreate(null, { cwd: o.cwd, model: o.model, plan: o.plan, effort: asEffort(o.effort), spawnName: name, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile });
   const m = loadSpawned(ctx);
   m[conv.id] = name;
   try { writeFileSync(spawnedFile(ctx), JSON.stringify(m)); } catch (e) { console.error("[app-spawned] write failed:", e); }
@@ -371,25 +374,55 @@ export async function runnableModel(id: string): Promise<string | null> {
   }
   return null;
 }
+// The id that runs a model a chat named, or null.
+async function knownModel(ctx: AppCtx, id: string): Promise<string | null> {
+  if (providerForModel(id)) return runnableModel(id);
+  if ([...ctx.models, ...ctx.moreModels].some((m) => m.id === id)) return id;
+  await getSupportedModels();
+  return probedModel(id) ? id : null;
+}
 async function spawnForChat(ctx: AppCtx, o: SpawnRequest): Promise<{ id: string; name: string } | { error: string }> {
-  let model: string | null = o.model.trim();
-  if (providerForModel(model)) model = await runnableModel(model);
-  else if (![...ctx.models, ...ctx.moreModels].some((m) => m.id === model)) {
-    await getSupportedModels();
-    if (!probedModel(model)) model = null;
-  }
+  const model = await knownModel(ctx, o.model.trim());
   if (!model) return { error: `Unknown model: ${o.model}` };
   try { if (!statSync(o.cwd).isDirectory()) return { error: `Not a directory: ${o.cwd}` }; }
   catch (e) { console.error(`[chats] cwd ${o.cwd}:`, (e as Error).message); return { error: `Not a directory: ${o.cwd}` }; }
   const provider = providerForModel(model)?.spec.id ?? "claude";
-  const refused = messageRefusal(provider, model, undefined);
+  if (o.effort && provider !== "claude") return { error: "Effort not supported for this model" };
+  const refused = messageRefusal(provider, model, o.plan);
   if (refused) return { error: refused.body.error };
-  return startSpawned(ctx, { prompt: o.prompt, cwd: o.cwd, name: o.name, model, fromChat: true });
+  return startSpawned(ctx, { prompt: o.prompt, cwd: o.cwd, name: o.name, model, plan: o.plan, effort: o.effort, fromChat: true });
 }
+// #region switch_chat: a chat's plan, model and effort, open or saved
+const savedId = (ctx: AppCtx, ref: string): string | null =>
+  Object.entries({ ...loadSpawned(ctx), ...chosenNames(ctx) }).filter(([, name]) => name === ref).at(-1)?.[0]
+    ?? (/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(ref) ? ref : null);
+const chatPlans = (provider: string): ChatPlan[] => [...(hasShared(provider) ? [{ id: "shared", name: "Shared" }] : []), ...plansOf(provider).map((p) => ({ id: p.id, name: p.name }))];
+async function switchTarget(ctx: AppCtx, ref: string): Promise<SwitchTarget | null> {
+  const id = get(ref)?.id ?? savedId(ctx, ref), c = id ? get(id) : undefined;
+  if (c && !c.isClosed()) return { id: c.id, name: chatName(c), provider: c.providerId(), plan: c.usable(c.planChoice), model: c.model || "default", effort: c.effort ?? "auto" };
+  if (!id || !findTranscript(ctx, id)) return null;
+  const provider = chatProvider(id);
+  return { id, name: ref, provider, plan: chatPlan(provider, planChoices[id]), model: (await loadModelChoices(modelChoicesFile))[id] ?? "default", effort: effortChoice(id) ?? "auto" };
+}
+async function switchChat(t: SwitchTarget, o: SwitchPicks): Promise<string | null> {
+  if (o.effort && t.provider !== "claude") return "Effort not supported for this model";
+  const refused = messageRefusal(t.provider, o.model ?? t.model, o.plan ?? t.plan); // a spent ration on the target
+  if (refused) return refused.body.error;
+  const c = get(t.id);
+  if (c && !c.isClosed()) { await c.switchTo(o); return null; }
+  if (o.plan) savePlanChoice(t.id, o.plan);
+  if (o.effort) saveEffortChoice(t.id, asEffort(o.effort));
+  if (o.model) saveModelChoice(t.id, o.model);
+  return null;
+}
+async function saidTo(ctx: AppCtx, c: Conversation): Promise<Said[]> {
+  const found = findTranscript(ctx, c.id);
+  return [...(found ? await saidIn(found.path) : []), ...c.said];
+}
+// #endregion
 // A message to a chat that is not open: resumed as a typed message resumes it (/app/api/start).
 async function wakeForChat(ctx: AppCtx, ref: string, text: string): Promise<{ conv: Conversation } | { error: string } | null> {
-  const named = Object.entries({ ...loadSpawned(ctx), ...chosenNames(ctx) }).filter(([, name]) => name === ref).at(-1)?.[0];
-  const id = named ?? (/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(ref) ? ref : null);
+  const id = savedId(ctx, ref);
   const found = id ? findTranscript(ctx, id) : null;
   if (!id || !found) return null;
   const held = sessionHolders(id);
@@ -427,6 +460,13 @@ function registerChats(ctx: AppCtx) {
     models: () => chatModels(ctx),
     spawn: (o) => spawnForChat(ctx, o),
     wake: (ref, text) => wakeForChat(ctx, ref, text),
+    model: (id) => knownModel(ctx, id),
+    providerOf: (model) => providerForModel(model)?.spec.id ?? "claude",
+    plans: chatPlans,
+    startPlan: (provider) => chatPlan(provider, undefined),
+    target: (ref) => switchTarget(ctx, ref),
+    switchTo: switchChat,
+    said: (c) => saidTo(ctx, c),
     refusal: (c) => messageRefusal(c.providerId(), c.model ?? "", c.planChoice)?.body.error ?? null,
   });
 }

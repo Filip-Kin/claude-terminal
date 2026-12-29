@@ -78,7 +78,7 @@ export function chatRenamed(from: string, to: string): void {
   if (state.parents[from] && !state.parents[to]) { state.parents[to] = state.parents[from]; changed = true; }
   if (changed) save();
 }
-function family(id: string): string[] {
+export function family(id: string): string[] {
   const out = [id];
   for (let i = 0; i < out.length; i++) for (const [c, p] of Object.entries(state.parents)) if (p === out[i] && !out.includes(c)) out.push(c);
   return out;
@@ -219,13 +219,20 @@ export async function myUsage(c: Conversation): Promise<Answer> {
   out.push(`Time ${clock(now, tz)} ${tz}. Chat started ${clock(started, tz, now)}, ${span(now - started)} ago. This turn started ${clock(turnAt, tz, now)}, ${span(now - turnAt)} ago.`);
   out.push(`Tokens, subagents included: chat ${tokenText(sum(all))}; this turn ${tokenText(sum(turn))}.`);
   if (m.ids.length > 1) out.push(`Of that, ${m.ids.length - 1} chat(s) started from here: ${tokenText(sum(m.between(0, Infinity, m.ids.slice(1))))}.`);
+  const next = c.usable(c.planChoice);
+  out.push(`This chat runs on ${labelOf(c.providerId())} plan ${planLabel(c.plan)}${next !== c.plan ? ` (${planLabel(next)} from its next turn)` : ""}, model ${c.model || "default"}${c.provider ? "" : `, effort ${c.effort ?? "auto"}`}.`);
   const seen = new Set(Object.keys(all).map((k) => k.split("\t").slice(0, 2).join("\t")));
-  for (const p of [CLAUDE, ...providerList().map((x) => x.spec.id)]) { const plan = planFor(c, p); if (plan && (p === CLAUDE || providerById(p)?.spec.plans?.limits)) seen.add(`${p}\t${plan}`); }
+  // every plan a chat here can run on, the ones this chat never used too
+  for (const p of [CLAUDE, ...providerList().map((x) => x.spec.id)]) {
+    const x = providerById(p);
+    if (p !== CLAUDE && !x?.spec.plans?.limits) continue;
+    for (const plan of [...(p === CLAUDE || sharedPlan(x!) ? ["shared"] : []), ...plansOf(p).map((q) => q.id)]) seen.add(`${p}\t${plan}`);
+  }
   const own = `${c.providerId()}\t${c.plan}`;
   for (const key of [...seen].sort((a, b) => Number(b === own) - Number(a === own))) {
     const [provider, plan] = key.split("\t"), l = await limitsOf(provider, plan, provider === c.providerId() ? c.model : ""), head = `${labelOf(provider)} (plan ${planLabel(plan)})`;
     const mine = Object.keys(all).some((k) => k.startsWith(`${key}\t`));
-    if (!l) { if (mine || key === own) out.push(`${head}: limits not available.`); continue; }
+    if (!l) { if (mine || key === own || plan !== "shared") out.push(`${head}: limits not available.`); continue; }
     const parts: string[] = [];
     for (const [name, w, field, len] of [["week", l.week, "week", WEEK_MS], ["5 hours", l.fiveHour, "fiveHour", FIVE_MS]] as const) {
       if (!w || w.utilization === null) { parts.push(`${name}: no limit reported`); continue; }

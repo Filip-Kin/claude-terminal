@@ -29,6 +29,7 @@ export { hookBlockNotice, hookBlockedPrompt };
 import { classifyUserRow, HIDDEN_STRIP, noticeBody, noticeOf, RESUME_PROMPT_RE, skillLoadName, textOfContent, type RowState } from "./user-rows.ts";
 import { sessionHolders, heldMessage } from "./session-lock.ts";
 import { transcriptLines } from "./transcript-lines.ts";
+import { typedText, type Said } from "./user-asks.ts";
 import { chatPlanEnv, recordSessionPlan, refreshExpiringPlans, isLoginPlan, loginDir, planName, planHome, planToken, planTokenStale, planTokenExpiry, readPlan, readPlans, setPlan, usablePlan, usableProviderPlan, type PlanId } from "./plan.ts";
 import { bridgeMcp, type McpBridge } from "./mcp-bridge.ts";
 import { CHATS_PROMPT, chatsServer } from "./chats.ts";
@@ -130,6 +131,7 @@ export type AppEvent =
   | { t: "model"; model: string }  // a turn started on this model
   | { t: "plan"; plan: PlanId }      // a turn started on this plan
   | { t: "effort"; effort: EffortChoice } // a Claude turn started on this effort pick
+  | { t: "pick"; plan?: PlanId; model?: string; effort?: EffortChoice } // switch_chat set these for the next turn: a page keeps sending its own picks otherwise
   // A background subagent finished. Its Task tool_result was only a launch ack, so without this the
   // card said "Running" forever after the work was done.
   | { t: "agent_done"; id: string; status: "completed" | "failed" | "stopped"; summary?: string };
@@ -629,6 +631,7 @@ let setupDigestOf: (id: string) => string | undefined = () => undefined;
 export function setSetupDigests(fn: typeof setupDigestOf) { setupDigestOf = fn; }
 // A setup chat's turn caps (provider-setup.ts); tests lower them.
 export const setupLimits = { calls: SETUP_MAX_TOOL_CALLS, ms: SETUP_MAX_MS, graceMs: 15_000 };
+const SWITCH_TICK_MS = 1_000;
 let planChoiceHook: ((id: string, plan: PlanId) => void) | null = null;
 export function onPlanChoice(fn: (id: string, plan: PlanId) => void) { planChoiceHook = fn; }
 let providerTitleHook: ((id: string, title: string) => void) | null = null;
@@ -910,6 +913,7 @@ export class Conversation {
 
   private emit(e: AppEvent) {
     (e as any)._seq = this.seqCounter++;
+    if (e.t === "user") this.noteSaid(e.text);
     if (e.t === "user" || e.t === "text" || e.t === "text_delta" || e.t === "thinking" || e.t === "thinking_delta") e.at ??= Date.now();
     if ((e.t === "text_delta" || e.t === "thinking_delta") && e.bid) {
       const kind = e.t === "text_delta" ? "text" : "thinking";
@@ -1005,7 +1009,7 @@ export class Conversation {
   }
 
   // A model, effort or plan pick that the running process is not on yet.
-  private pickWaiting(): boolean { return (this.model || "default") !== (this.runModel || "default") || this.wantEffort() !== this.runEffort || this.usable(this.planChoice) !== this.plan; }
+  private pickWaiting(): boolean { return (this.model || "default") !== (this.runModel || "default") || this.wantEffort() !== this.runEffort || (this.usable(this.planChoice) !== this.plan && !this.planHeld()); }
   private wantEffort(): EffortLevel | undefined { return this.provider ? undefined : effortFor(this.model, this.effort); }
 
   // The turn ended (or was stopped): put a waiting model pick on the live query, then run the held
@@ -1049,7 +1053,7 @@ export class Conversation {
     const turnStart = !this.busy;
     let restarted = false;
     const want = this.usable(this.planChoice);
-    if (this.running && turnStart && (this.plan !== want || planTokenStale(this.plan, this.tokenUsed))) {
+    if (this.running && turnStart && ((this.plan !== want && !this.planHeld()) || planTokenStale(this.plan, this.tokenUsed))) {
       tlog("plan-restart", { conv: this.id, from: this.plan });
       if (!this.resume && this.inited) this.resume = this.id;
       this.runGen++; // supersede the old run so its finally stays quiet
@@ -1184,10 +1188,48 @@ export class Conversation {
     try { await this.q.applyFlagSettings({ effortLevel: want ?? null }); tlog("effort", { conv: this.id, effort: want ?? "auto" }); }
     catch (e) { this.runEffort = before; tlog("seteffort-defer", { conv: this.id, msg: String((e as Error)?.message || e).slice(0, 80) }); }
   }
+  // #region switch_chat (chats.ts)
+  // What the person typed or answered here since this process knows the chat; the transcript has the rest.
+  readonly said: Said[] = [];
+  private noteSaid(raw: string, question?: string) {
+    const text = typedText(raw);
+    if (text) this.said.push({ text, at: Date.now(), ...(question === undefined ? {} : { question }) });
+    if (this.said.length > 200) this.said.shift();
+  }
+  private planWaits = false;   // the plan pick came from switch_chat: it waits for background work, a person's does not
+  private switchNext?: string; // the text that wakes the chat once the switch can apply
+  private switchTimer?: ReturnType<typeof setInterval>;
+  // A new plan needs a new process, which would end the background work of this one.
+  private planHeld(): boolean { return this.usable(this.planChoice) !== this.plan && this.planWaits && this.holdsWork(); }
+  // What keeps a plan pick waiting after the turn: running tasks by name, else scheduled jobs.
+  heldBy(): string[] { return !this.planHeld() ? [] : this.liveTaskInfo.length ? this.liveTaskInfo.map((t) => t.description || t.type) : ["scheduled jobs"]; }
+  async switchTo(o: { plan?: PlanId; model?: string; effort?: EffortChoice; next?: string }): Promise<void> {
+    if (o.plan) { this.setPlanChoice(o.plan); this.planWaits = true; }
+    if (o.effort) await this.setEffort(asEffort(o.effort));
+    if (o.model) await this.setModel(o.model);
+    this.emit({ t: "pick", ...(o.plan ? { plan: this.planChoice } : {}), ...(o.model ? { model: o.model } : {}), ...(o.effort ? { effort: o.effort } : {}) });
+    tlog("switch", { conv: this.id, plan: o.plan, model: o.model, effort: o.effort, next: !!o.next });
+    if (!o.next) return;
+    this.switchNext = o.next;
+    let quiet = 0; // two checks in a row: a task that just ended starts a turn of its own first
+    clearInterval(this.switchTimer);
+    this.switchTimer = setInterval(() => {
+      if (this.closed || this.switchNext === undefined) { this.dropSwitchNext(); return; }
+      quiet = this.phase === "idle" && !this.planHeld() ? quiet + 1 : 0;
+      if (quiet < 2) return;
+      const text = this.switchNext;
+      this.dropSwitchNext();
+      this.send(text);
+    }, SWITCH_TICK_MS);
+    this.switchTimer.unref?.();
+  }
+  private dropSwitchNext() { clearInterval(this.switchTimer); this.switchTimer = undefined; this.switchNext = undefined; }
+  // #endregion
   // Change the plan for THIS conversation. A plan's token is fixed when the process starts, so the
   // pick applies at the next turn start (the plan-restart in send), like a model picked mid-turn.
   setPlanChoice(plan: PlanId) {
     this.planChoice = this.usable(plan);
+    this.planWaits = false;
     if (this.inited) planChoiceHook?.(this.id, this.planChoice); // a new chat persists at init
   }
   // Push a queued model change to the live query. Only safe when the query is up and idle. On the
@@ -1232,6 +1274,7 @@ export class Conversation {
   }
 
   async interrupt() {
+    this.dropSwitchNext(); // stopped by the person: nothing starts by itself after it
     for (const askId of [...this.approvals]) this.answerAsk(askId, "Deny");
     try { await (this.q as any)?.interrupt?.(); } catch {}
   }
@@ -1565,6 +1608,7 @@ export class Conversation {
               // No one is streaming this conversation -> ping the owner so the turn doesn't hang unseen.
               if (!this.hasSubscribers()) { try { this.notifier?.({ sessionId: this.id, question: args.question, multiSelect: args.multiSelect, allowText: args.allowText }); } catch {} }
             });
+            this.noteSaid(answer, args.question);
             return { content: [{ type: "text" as const, text: answer }] };
           },
         ),

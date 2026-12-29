@@ -25,6 +25,7 @@ const LABELS: Record<string, string> = {
   "chats:list_chats": "Chat list",
   "chats:spawn_chat": "New chat",
   "chats:message_chat": "Chat message",
+  "chats:switch_chat": "Switch",
   "chats:my_usage": "Usage",
   "chats:set_trigger": "Trigger",
   "chats:cancel_trigger": "Trigger off",

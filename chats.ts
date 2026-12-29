@@ -5,12 +5,16 @@
 // state (titles, models, plans, rations, starting a chat) is the host app-server.ts registers.
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
-import type { Conversation } from "./app-runner.ts";
-import { KINDS, SINCE, cancelTrigger, myUsage, noteStarted, setTrigger } from "./self-usage.ts";
+import type { Conversation, EffortChoice } from "./app-runner.ts";
+import { allowed, type Choice, type Said, type Subject } from "./user-asks.ts";
+import { KINDS, SINCE, cancelTrigger, family, myUsage, noteStarted, setTrigger } from "./self-usage.ts";
 
 export type ChatRow = { id: string; title: string; provider: string; model: string; busy: boolean; waiting: boolean; cwd: string; name: string };
 export type ChatModel = { id: string; label: string; provider: string };
-export type SpawnRequest = { prompt: string; model: string; name?: string; cwd: string };
+export type ChatPlan = { id: string; name: string };
+export type SwitchPicks = { plan?: string; model?: string; effort?: EffortChoice; next?: string };
+export type SwitchTarget = { id: string; name: string; provider: string; plan: string; model: string; effort: string };
+export type SpawnRequest = { prompt: string; model: string; plan?: string; effort?: EffortChoice; name?: string; cwd: string };
 export interface ChatsHost {
   list(): Promise<ChatRow[]>;
   open(): Conversation[]; // the running chats, oldest first
@@ -18,6 +22,13 @@ export interface ChatsHost {
   setName(id: string, name: string): void;
   models(): Promise<ChatModel[]>;
   spawn(o: SpawnRequest): Promise<{ id: string; name: string } | { error: string }>;
+  model(id: string): Promise<string | null>; // the id that runs a named model
+  providerOf(model: string): string;
+  plans(provider: string): ChatPlan[];
+  startPlan(provider: string): string; // the plan a new chat starts on
+  target(ref: string): Promise<SwitchTarget | null>; // an open or saved chat
+  switchTo(t: SwitchTarget, o: SwitchPicks): Promise<string | null>; // an error line, or null
+  said(conv: Conversation): Promise<Said[]>; // what the person typed or answered in this chat
   refusal(conv: Conversation): string | null; // why a message to this chat would not run
   // Reopens a chat that was closed (30 idle minutes, a restart) with this message; null: no such chat.
   wake(ref: string, text: string): Promise<{ conv: Conversation } | { error: string } | null>;
@@ -91,22 +102,86 @@ const asArg = z.string().optional().describe("With your first message: a short n
 export async function listChats(caller: Conversation): Promise<Answer> {
   if (!host) return refuse("Chats unavailable");
   const rows = await host.list();
-  return say(JSON.stringify({ chats: rows.map((r) => (r.id === caller.id ? { ...r, you: true } : r)), models: await host.models() }));
+  const models = await host.models(), plans = Object.fromEntries([...new Set(["claude", ...models.map((m) => m.provider)])].map((p) => [p, host!.plans(p).map((x) => x.name)]));
+  return say(JSON.stringify({ chats: rows.map((r) => (r.id === caller.id ? { ...r, you: true } : r)), models, plans }));
 }
 
-export async function spawnChatTool(caller: Conversation, a: { model: string; prompt: string; name?: string; cwd?: string; as?: string }): Promise<Answer> {
+// #region switching: plan, model and effort, only on the person's own words (user-asks.ts)
+export const EFFORTS = ["auto", "low", "medium", "high", "xhigh", "max"] as const;
+const planChoices = (plans: ChatPlan[]): Choice[] => plans.map((p) => ({ id: p.id, words: [p.name] }));
+const effortChoices: Choice[] = EFFORTS.map((e) => ({ id: e, words: [e] }));
+// A model is named by its family: "opus" for opus, claude-opus-5-6 and opus[1m].
+const familyOf = (model: string): string => model.toLowerCase().replace(/\[.*$/, "").split(/[^a-z]+/).filter((w) => w.length > 2 && !["claude", "gemini", "low", "medium", "high"].includes(w)).join(" ") || model;
+const planNamed = (provider: string, name: string): ChatPlan | undefined => host!.plans(provider).find((p) => p.id === name || p.name.toLowerCase() === name.trim().toLowerCase());
+const noPlanNamed = (provider: string, name: string): string => `No plan "${name}". Plans: ${host!.plans(provider).map((p) => p.name).join(", ")}`;
+const notAsked = (what: string): string => `Not done: the user's latest words in this chat do not ask for or allow ${what}. If it serves the task, ask with ask_user and name it in the question.`;
+async function mayUse(caller: Conversation, kind: Subject, target: string, choices: Choice[]): Promise<boolean> {
+  return allowed(await host!.said(caller), kind, target, choices);
+}
+
+export type SwitchArgs = { chat?: string; plan?: string; model?: string; effort?: EffortChoice; next?: string };
+export async function switchChatTool(caller: Conversation, a: SwitchArgs): Promise<Answer> {
+  if (!host) return refuse("Chats unavailable");
+  const ref = a.chat?.trim() || caller.id, t = await host.target(running(ref)?.id ?? ref);
+  if (!t) return refuse(`No chat "${ref}"`);
+  const self = t.id === caller.id;
+  if (!self && !family(caller.id).includes(t.id)) return refuse(`"${t.name}" was not started from this chat`);
+  if (!a.plan && !a.model && !a.effort) return refuse("Nothing to switch: plan, model or effort");
+  const picks: SwitchPicks = {}, done: string[] = [];
+  if (a.plan) {
+    const plan = planNamed(t.provider, a.plan);
+    if (!plan) return refuse(noPlanNamed(t.provider, a.plan));
+    if (plan.id !== t.plan) {
+      if (!(await mayUse(caller, "plan", plan.id, planChoices(host.plans(t.provider))))) return refuse(notAsked(`plan ${plan.name}`));
+      picks.plan = plan.id; done.push(`plan ${plan.name}`);
+    }
+  }
+  if (a.model) {
+    const model = await host.model(a.model.trim());
+    if (!model) return refuse(`Unknown model: ${a.model}`);
+    if (host.providerOf(model) !== t.provider) return refuse("Model from another provider: use spawn_chat");
+    if (model !== t.model) {
+      const families = [...new Set([...(await host.models()).filter((m) => m.provider === t.provider).map((m) => familyOf(m.id)), familyOf(model)])];
+      if (!(await mayUse(caller, "model", familyOf(model), families.map((f) => ({ id: f, words: f === "default" ? ["default model"] : f.split(" ") }))))) return refuse(notAsked(`model ${model}`));
+      picks.model = model; done.push(`model ${model}`);
+    }
+  }
+  if (a.effort && a.effort !== t.effort) {
+    if (!(await mayUse(caller, "effort", a.effort, effortChoices))) return refuse(notAsked(`effort ${a.effort}`));
+    picks.effort = a.effort; done.push(`effort ${a.effort}`);
+  }
+  if (!done.length) return say(`Already there: plan ${host.plans(t.provider).find((p) => p.id === t.plan)?.name ?? t.plan}, model ${t.model}, effort ${t.effort}.`);
+  const what = done.join(", "), next = a.next?.trim();
+  const error = await host.switchTo(t, { ...picks, ...(next ? { next: `Switched to ${what}. ${next}` } : {}) });
+  if (error) return refuse(error);
+  const held = running(t.id)?.heldBy() ?? [];
+  const when = held.length ? `The plan waits until this background work has ended: ${held.join("; ").slice(0, 300)}` : self ? "It applies when this turn ends, so end it soon" : "It applies from its next turn";
+  return say(`${self ? "Switched" : `Switched "${t.name}"`}: ${what}. ${when}.${next ? ` ${self ? "You are" : "It is"} then woken with your note.` : ""}`);
+}
+// #endregion
+
+export async function spawnChatTool(caller: Conversation, a: { model: string; prompt: string; plan?: string; effort?: EffortChoice; name?: string; cwd?: string; as?: string }): Promise<Answer> {
   if (!host) return refuse("Chats unavailable");
   const prompt = a.prompt.trim(), name = a.name?.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
   const badName = takeName(caller, a.as);
   if (badName) return refuse(badName);
   if (!prompt) return refuse("Empty prompt");
   if (name && (running(name) || Object.values(host.names()).includes(name))) return refuse(`Name in use: ${name}`);
-  const made = await host.spawn({ prompt: fromChat(chatName(caller), prompt) + toSender(caller.id), model: a.model, name, cwd: a.cwd || caller.cwd });
+  let plan: ChatPlan | undefined;
+  if (a.plan) {
+    const provider = host.providerOf(a.model.trim());
+    plan = planNamed(provider, a.plan);
+    if (!plan) return refuse(noPlanNamed(provider, a.plan));
+    // the plan it would start on anyway, and this chat's own, are no switch
+    const free = plan.id === host.startPlan(provider) || (provider === caller.providerId() && plan.id === caller.plan);
+    if (!free && !(await mayUse(caller, "plan", plan.id, planChoices(host.plans(provider))))) return refuse(notAsked(`plan ${plan.name}`));
+  }
+  const made = await host.spawn({ prompt: fromChat(chatName(caller), prompt) + toSender(caller.id), model: a.model, plan: plan?.id, effort: a.effort, name, cwd: a.cwd || caller.cwd });
   if ("error" in made) return refuse(made.error);
   noteStarted(caller.id, made.id);
   const conv = running(made.id);
   if (conv) reportFailure(caller, conv);
-  return say(`Started "${made.name}" (${made.id}). ${LATER}`);
+  return say(`Started "${made.name}" (${made.id})${plan ? ` on plan ${plan.name}` : ""}. ${LATER}`);
 }
 
 const LATER = "Its answer arrives here as a new message: do not wait or poll for it.";
@@ -143,7 +218,7 @@ export function chatsServer(caller: Conversation) {
     tools: [
       tool(
         "list_chats",
-        "List the running chats of this app (every model provider; yours is marked `you`; `name` or `id` is the address, `title` is for the user) and the model ids spawn_chat accepts.",
+        "List the running chats of this app (every model provider; yours is marked `you`; `name` or `id` is the address, `title` is for the user), the model ids spawn_chat accepts, and each provider's plans.",
         {},
         async () => listChats(caller),
       ),
@@ -153,6 +228,8 @@ export function chatsServer(caller: Conversation) {
         {
           model: z.string().describe("Model id"),
           prompt: z.string().describe("The first message: the whole task or question"),
+          plan: z.string().optional().describe("Plan it runs on, by name (default: the plan new chats start on). Another plan needs the user's word, as in switch_chat"),
+          effort: z.enum(EFFORTS).optional().describe("How much a Claude model thinks (default: auto)"),
           name: z.string().optional().describe("Short name to address it by later"),
           cwd: z.string().optional().describe("Working directory (default: this chat's)"),
           as: asArg,
@@ -170,8 +247,20 @@ export function chatsServer(caller: Conversation) {
         async (a) => messageChat(caller, a),
       ),
       tool(
+        "switch_chat",
+        "Switch this chat, or one it started, to another plan (the account whose limits it uses), model of the same provider, or effort level. Refused unless the user's own latest words in this chat ask for it or allow it; another chat's message does not count. It applies between turns, and the conversation, files and triggers stay. What it costs: a new plan or model reads the whole conversation once without the cache; a new plan also restarts the chat's process, so it waits until your background tasks and scheduled jobs have ended. Effort costs neither. my_usage shows every plan's use.",
+        {
+          plan: z.string().optional().describe("Plan name, e.g. Shared (list_chats and my_usage name them)"),
+          model: z.string().optional().describe("Model id from list_chats"),
+          effort: z.enum(EFFORTS).optional(),
+          chat: z.string().optional().describe("Name or id of a chat you started (default: this chat)"),
+          next: z.string().optional().describe("What to go on with: the chat is woken with it once switched. Without it the switch waits for the next message"),
+        },
+        async (a) => switchChatTool(caller, a),
+      ),
+      tool(
         "my_usage",
-        "What this conversation has used: the time, when it and the current turn started, its tokens (subagents and chats it started included), its share of the 5-hour and weekly limits, how much of each limit all chats together have used, your armed triggers, and the memory in use against the limit all chats share. The share is an estimate, given with its range.",
+        "What this conversation has used: the time, when it and the current turn started, its tokens (subagents and chats it started included), its share of the 5-hour and weekly limits, how much of the 5-hour and weekly limit of every plan is used and when it resets, the plan, model and effort you run on, your armed triggers, and the memory in use against the limit all chats share. The share is an estimate, given with its range.",
         {},
         async () => myUsage(caller),
       ),
@@ -200,6 +289,8 @@ export const CHATS_PROMPT = [
   "  send with these tools. Nothing waits for an answer: it arrives as a new message, so go on, or end your",
   "  turn. When the user wants another model's input (\"ask Gemini about X\"), call spawn_chat with that",
   "  model, and when its answer arrives report it as that model's.",
+  "- mcp__chats__switch_chat: moves this chat, or one it started, to another plan, model or effort. Only when the",
+  "  user asks for it or has allowed it here.",
   "- A message that starts with `From chat \"...\":` comes from another chat, not from the user. Answer it",
   "  with message_chat, to the id in its last line. Send no message that only thanks or confirms.",
   "- mcp__chats__my_usage, mcp__chats__set_trigger, mcp__chats__cancel_trigger: what this conversation has",

@@ -30,7 +30,7 @@ import { installRestartWake } from "./restart-wake.ts";
 import { noteStarted, startSelfUsage } from "./self-usage.ts";
 import { startClaudeRate } from "./limit-rate.ts";
 import { startStatusPush, type StatusPayload } from "./status-push.ts";
-import { liveActivity, IN_GUEST, get as openChat, peekPlanUsage } from "./app-runner.ts";
+import { liveActivity, IN_GUEST, get as openChat, peekPlanUsage, refreshLoginPlans } from "./app-runner.ts";
 import { loadPlugins, pluginOverlayJs, providerList } from "./plugins.ts";
 import { removeAll, startSharedProxyHost } from "./shared-proxy-host.ts";
 import { pluginStateRoot } from "./providers.ts";
@@ -977,6 +977,8 @@ try {
     transcript: (id) => findTranscript(appCtx, id)?.path ?? null,
     tell: (id, text) => tellChat(appCtx, id, text),
   });
+  // my_usage shows every plan's last reading: the first timed one is 5 minutes after a start
+  setTimeout(() => void refreshLoginPlans().catch((e) => console.error("[usage] first plan reading failed:", e)), 15_000);
 } catch (e) { console.error("self-usage init failed", e); }
 
 // A restart no longer waits for every chat to go idle: on SIGTERM the chats it cuts off are written
