@@ -404,16 +404,19 @@ async function switchTarget(ctx: AppCtx, ref: string): Promise<SwitchTarget | nu
   const provider = chatProvider(id);
   return { id, name: ref, provider, plan: chatPlan(provider, planChoices[id]), model: (await loadModelChoices(modelChoicesFile))[id] ?? "default", effort: effortChoice(id) ?? "auto" };
 }
-async function switchChat(t: SwitchTarget, o: SwitchPicks): Promise<string | null> {
+async function switchChat(ctx: AppCtx, t: SwitchTarget, o: SwitchPicks): Promise<string | null> {
   if (o.effort && t.provider !== "claude") return "Effort not supported for this model";
   const refused = messageRefusal(t.provider, o.model ?? t.model, o.plan ?? t.plan); // a spent ration on the target
   if (refused) return refused.body.error;
   const c = get(t.id);
   if (c && !c.isClosed()) { await c.switchTo(o); return null; }
+  await c?.switchTo({ ...o, next: undefined }); // closed but still held here: a message reopens this one
   if (o.plan) savePlanChoice(t.id, o.plan);
   if (o.effort) saveEffortChoice(t.id, asEffort(o.effort));
   if (o.model) saveModelChoice(t.id, o.model);
-  return null;
+  if (!o.next) return null;
+  const woken = await wakeForChat(ctx, t.id, o.next, false);
+  return !woken ? `No chat "${t.name}"` : "error" in woken ? woken.error : null;
 }
 async function saidTo(ctx: AppCtx, c: Conversation): Promise<Said[]> {
   const found = findTranscript(ctx, c.id);
@@ -421,7 +424,7 @@ async function saidTo(ctx: AppCtx, c: Conversation): Promise<Said[]> {
 }
 // #endregion
 // A message to a chat that is not open: resumed as a typed message resumes it (/app/api/start).
-async function wakeForChat(ctx: AppCtx, ref: string, text: string): Promise<{ conv: Conversation } | { error: string } | null> {
+async function wakeForChat(ctx: AppCtx, ref: string, text: string, fromChat = true): Promise<{ conv: Conversation } | { error: string } | null> {
   const id = savedId(ctx, ref);
   const found = id ? findTranscript(ctx, id) : null;
   if (!id || !found) return null;
@@ -432,10 +435,10 @@ async function wakeForChat(ctx: AppCtx, ref: string, text: string): Promise<{ co
   const model = choices[id], refused = messageRefusal(provider, model ?? "", planChoices[id]);
   if (refused) return { error: refused.body.error };
   const open = get(id); // reopened by someone else meanwhile
-  if (open) { open.send(text, undefined, false, undefined, true); return { conv: open }; }
+  if (open) { open.send(text, undefined, false, undefined, fromChat); return { conv: open }; }
   const conv = getOrCreate(id, { cwd: startCwd({ resume: true, transcriptCwd: meta.cwd || null, defaultCwd: ctx.defaultCwd }), model, plan: planChoices[id], effort: effortChoice(id), resume: id, spawnName: loadSpawned(ctx)[id], notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile });
   tlog("accept", { route: "chat-message", conv: id, chars: text.length, mode: "resume" });
-  void conv.run(text, undefined, false, true);
+  void conv.run(text, undefined, false, fromChat);
   return { conv };
 }
 // A trigger's text for a chat that runs no turn (self-usage.ts). null: it has it; else why not, "gone" when the chat is.
@@ -465,7 +468,7 @@ function registerChats(ctx: AppCtx) {
     plans: chatPlans,
     startPlan: (provider) => chatPlan(provider, undefined),
     target: (ref) => switchTarget(ctx, ref),
-    switchTo: switchChat,
+    switchTo: (t, o) => switchChat(ctx, t, o),
     said: (c) => saidTo(ctx, c),
     refusal: (c) => messageRefusal(c.providerId(), c.model ?? "", c.planChoice)?.body.error ?? null,
   });

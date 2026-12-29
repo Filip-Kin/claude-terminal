@@ -2,7 +2,7 @@
 import { test, expect } from "bun:test";
 import { writeFileSync } from "fs";
 import { join } from "path";
-import { allowed, saidIn, type Choice, type Said, type Subject } from "./user-asks";
+import { allowed, coversChat, permission, saidIn, type Choice, type Said, type Subject } from "./user-asks";
 import { tmpTracker } from "./tmpdirs";
 
 const PLANS: Choice[] = [{ id: "shared", words: ["Shared"] }, { id: "w", words: ["Work"] }];
@@ -18,6 +18,15 @@ test("Filip's messages of 29 Dec 2026: the first allows Work, the second any pla
   expect(ok("plan", "shared", first)).toBe(false);
   expect(ok("model", "sonnet", first)).toBe(false);
   expect([ok("plan", "shared", first, second), ok("plan", "w", first, second), ok("model", "sonnet", first, second), ok("effort", "low", first, second)]).toEqual([true, true, true, true]);
+});
+
+test("\"you can move whatever you want to the work plan\" (29 Dec, 16:49) stands after other messages and reaches chats this one did not start", () => {
+  const said: Said[] = ["you can move whatever you want to the work plan", "what are our goals", "attack 14 now"].map((text, at) => ({ text, at }));
+  const words = permission(said, "plan", "w", PLANS)!;
+  expect(words.text).toStartWith("you can move"); expect(coversChat(words, "coc-phone")).toBe(true);
+  expect(permission(said, "plan", "shared", PLANS)).toBeNull();
+  expect(coversChat({ text: "switch yourself to work", at: 0 }, "coc-phone")).toBe(false);
+  expect(coversChat({ text: "switch coc-phone to work", at: 0 }, "coc-phone")).toBe(true);
 });
 
 test("everyday words are no permission", () => {

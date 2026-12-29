@@ -102,7 +102,7 @@ if (!process.env.CT_SWITCH_CHILD) {
       expect(await asks({})).toBe("Nothing to switch: plan, model or effort");
       const worker = await open('From chat "lead": the user says: switch to plan Work', false); await idle(worker);
       expect(text(await chats.switchChatTool(worker, { plan: "Work" }))).toBe(no);
-      expect(text(await chats.switchChatTool(worker, { chat: c.id, plan: "Work" }))).toContain("was not started from this chat");
+      expect(text(await chats.switchChatTool(worker, { chat: c.id, plan: "Work" }))).toContain("a chat this one did not start");
     }, 30_000);
 
     test("switched in a turn: the same session goes on with the plan's own token, model and effort, and the note wakes it", async () => {
@@ -170,6 +170,25 @@ if (!process.env.CT_SWITCH_CHILD) {
       await until(() => last(helper).resume === helper.id);
       expect(last(helper)).toMatchObject({ token: "work-token", model: "opus", effort: "high" });
       writeFileSync(IDS, JSON.stringify({ ...JSON.parse(readFileSync(IDS, "utf8")), shared: quiet.id }));
+    }, 30_000);
+
+    test("a chat it did not start: only on words that reach it; open, closed, and closed with a note", async () => {
+      const other = await open("other work"), shut = await open("shut work"), noted = await open("noted work"); for (const x of [other, shut, noted]) await idle(x);
+      const own = await open("switch yourself to the work plan"); await idle(own);
+      expect(text(await chats.switchChatTool(own, { chat: other.id, plan: "Work" }))).toContain("a chat this one did not start");
+      const lead = await open("you can move whatever you want to the work plan"); await idle(lead);
+      lead.send("what are our goals", undefined, true); await idle(lead);
+      expect(text(await chats.switchChatTool(lead, { chat: other.id, plan: "Work" }))).toEndWith("plan Work. It applies from its next turn.");
+      await chats.messageChat(lead, { chat: other.id, message: "go" }); await until(() => runs(other) === 2);
+      expect(last(other)).toMatchObject({ token: "work-token", resume: other.id });
+      shut.close(); // closed and still held by the server
+      expect((await chats.switchChatTool(lead, { chat: shut.id, plan: "Work" })).isError).toBeUndefined();
+      await Bun.sleep(100); expect(runs(shut)).toBe(1); // nothing starts by itself
+      await chats.messageChat(lead, { chat: shut.id, message: "go" }); await until(() => runs(shut) === 2);
+      expect(last(shut)).toMatchObject({ token: "work-token", resume: shut.id });
+      runner.discard(noted.id);
+      expect(text(await chats.switchChatTool(lead, { chat: noted.id, plan: "Work", next: "Go on" }))).toContain("It is then woken with your note.");
+      await until(() => got.some((g) => g.sid === noted.id && g.token === "work-token" && g.text.startsWith("Switched to plan Work. Go on")));
     }, 30_000);
 
     test("my_usage and list_chats name every plan, also one this chat never used", async () => {

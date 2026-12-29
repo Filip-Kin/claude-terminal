@@ -25,7 +25,7 @@ Every `/app` chat gets the MCP server `chats` (`chats.ts`). A provider chat reac
 | `list_chats()` | The registry rows (the caller has `you: true`) the model ids and each provider's plans. |
 | `spawn_chat({model, prompt, plan?, effort?, name?, cwd?, as?})` | Starts a chat in `/app` on any model and returns at once. |
 | `message_chat({chat, message, as?})` | Delivers a message and returns at once. `chat`: name or id. |
-| `switch_chat({plan?, model?, effort?, chat?, next?})` | Moves the caller, or a chat it started, to another plan, model or effort. |
+| `switch_chat({plan?, model?, effort?, chat?, next?})` | Moves the caller or another chat, open or closed, to another plan, model or effort. |
 
 - Nothing waits for an answer. An answer is a message too, and starts a turn in the chat that asked.
   Until 2026-12-25 `ask_chat` held the asker's turn until the other chat had finished: two chats that
@@ -50,6 +50,8 @@ Every `/app` chat gets the MCP server `chats` (`chats.ts`). A provider chat reac
   effort) decides: it names the target, or allows any. No such message: refused, and the refusal says to ask
   with `ask_user`. Another chat's message, a trigger, a spawn brief and pasted text do not count. It is a
   pattern check: a wording it does not know is a refusal.
+- A chat the caller did not start: the same words must name it or reach past this chat ("whatever you want",
+  "all chats", "the workers").
 - `spawn_chat` with a `plan` needs the same word, unless it is the plan new chats start on or the caller's own.
 - **When.** Between turns. A new plan restarts the chat's process on the same session, so it waits while
   the chat holds background work (tasks, watchers, cron jobs, wakeups). A person's own pick in the page does not wait

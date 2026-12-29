@@ -93,13 +93,18 @@ function judge(said: Said, target: string, choices: Choice[], about: (s: string)
   return !asked.length || asked.includes(target);
 }
 
-// Whether the person's latest words on the subject ask for, or allow, this target.
-export function allowed(said: Said[], kind: Subject, target: string, choices: Choice[]): boolean {
+// The person's latest words on the subject when they ask for, or allow, this target; else null.
+export function permission(said: Said[], kind: Subject, target: string, choices: Choice[]): Said | null {
   const about = subjectOf(kind, choices);
   for (const s of [...said].sort((a, b) => b.at - a.at)) {
     const v = judge(s, target, choices, about);
-    if (v !== null) return v;
+    if (v !== null) return v ? s : null;
   }
-  return false;
+  return null;
 }
+export const allowed = (said: Said[], kind: Subject, target: string, choices: Choice[]): boolean => permission(said, kind, target, choices) !== null;
+// Whether those words reach past the chat they were typed in, to one it did not start: "whatever you
+// want", "all chats", "the workers", or that chat's name.
+const OTHERS = /\b(?:whatever|whichever|any(?:thing|one)?|every(?:thing|one)?|all|both|workers?|chats|sessions|agents?|helpers?|them|others?|the rest)\b/i;
+export const coversChat = (s: Said, name: string): boolean => [s.text, s.question ?? ""].some((t) => OTHERS.test(t) || names(t, { id: name, words: [name] }));
 // #endregion
