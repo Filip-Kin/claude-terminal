@@ -31,7 +31,7 @@ test("provider hours round trip across polls, retries and historical corrections
     source.exec("INSERT INTO cumulative (user) VALUES ('owner')");
     const add = source.prepare("INSERT INTO provider_hourly VALUES ('owner', ?, ?, ?, ?, ?)");
     add.run("openai", "shared", earlier, 10, 10);
-    add.run("openai", "personal", earlier, 30, 30);
+    add.run("codex", "personal", earlier, 30, 30);
     add.run("gemini", "shared", later, 15, 15);
     source.prepare("INSERT INTO hourly (user,hour_utc,total,output) VALUES ('owner',?,100,100)").run(later);
     const rows = () => target.query("SELECT provider, hour_utc, output FROM external_provider_hourly ORDER BY hour_utc, provider").values();
@@ -42,6 +42,11 @@ test("provider hours round trip across polls, retries and historical corrections
     await sampleExternalPeers(config);
     await sampleExternalPeers(config);
     expect(rows()).toEqual([["openai", earlier, 30], ["gemini", later, 15]]);
+    // An id the charts do not know: nothing is wiped, growth goes to the newest hour that grew.
+    add.run("other", "shared", earlier, 1, 1);
+    await sampleExternalPeers(config);
+    expect(rows()).toEqual([["openai", earlier, 30], ["gemini", later, 15]]);
+    source.exec("DELETE FROM provider_hourly WHERE provider = 'other'");
     legacy = true;
     output += 5;
     source.exec("UPDATE hourly SET output = output + 5");

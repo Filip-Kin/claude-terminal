@@ -14,6 +14,10 @@
 import { openDb } from "./db.ts";
 import { providerOfModel } from "./providers.ts";
 
+// A peer's row names the plug-in that ran it. The peer charts know two providers; an id missing here
+// is unknown, and that user's snapshot keeps the delta path.
+const PEER_PROVIDERS = new Map([["openai", "openai"], ["codex", "openai"], ["gemini", "gemini"]]);
+
 type Peer = { name?: string; url?: string; token?: string };
 
 export async function sampleExternalPeers(configPath: string): Promise<void> {
@@ -98,8 +102,9 @@ export async function sampleExternalPeers(configPath: string): Promise<void> {
                 !Number.isSafeInteger(h.output) || h.output < 0 || h.output > MAX_HOUR_OUTPUT ||
                 h.total > MAX_HOUR_TOTAL) return false;
             seen.add(h.hour_utc);
-            const { openai = 0, gemini = 0 } = parts;
-            return [openai, gemini].every(v => Number.isSafeInteger(v) && v >= 0) && openai + gemini <= h.output;
+            const entries = Object.entries(parts) as [string, number][];
+            return entries.every(([id, v]) => PEER_PROVIDERS.has(id) && Number.isSafeInteger(v) && v >= 0) &&
+              entries.reduce((sum, [, v]) => sum + v, 0) <= h.output;
           });
           if (exact) {
             clearProviderHours.run(peerName, user);
@@ -114,9 +119,8 @@ export async function sampleExternalPeers(configPath: string): Promise<void> {
               continue;
             }
             insHours.run(peerName, user, String(h.hour_utc), num(h.total), num(h.output));
-            if (exact) for (const provider of ["openai", "gemini"]) {
-              const output = h.provider_output[provider];
-              if (output) addProviderHour.run(peerName, user, provider, h.hour_utc, output);
+            if (exact) for (const [id, output] of Object.entries(h.provider_output) as [string, number][]) {
+              if (output) addProviderHour.run(peerName, user, PEER_PROVIDERS.get(id)!, h.hour_utc, output);
             }
           }
           // Per-model output, when the peer's export carries it (older peers omit it -> raw fallback).
