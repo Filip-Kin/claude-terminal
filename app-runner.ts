@@ -352,6 +352,11 @@ const TITLE_DIRECTIVE = "<title-request>Before anything else in your reply, outp
 // so we never do it per request); falls back to the caller's config list when the probe fails.
 export type AppModel = { id: string; label: string; description?: string; resolvedModel?: string; supportsEffort?: boolean; supportedEffortLevels?: EffortLevel[] };
 let modelCache: { at: number; models: AppModel[] } | null = null;
+// The CLI's menu has a "default" row. What it runs is the account's choice (29 Dec 2026: Fable on one plan,
+// Sonnet on the other), so the app has no such model: it is left out here, and every Claude chat has a named one.
+const NO_MODEL = "default";
+let accountDefault: string | undefined; // the model that row stands for on the probe's account, by its menu name
+export const accountModel = (): string | undefined => accountDefault;
 let modelInFlight: Promise<AppModel[]> | null = null;
 const MODEL_TTL_MS = 10 * 60_000;
 
@@ -361,8 +366,9 @@ async function probeSupportedModels(): Promise<AppModel[]> {
   async function* idle(): AsyncGenerator<SDKUserMessage> { await new Promise<void>(() => {}); }
   const q = query({ prompt: idle(), options: { permissionMode: "bypassPermissions", allowDangerouslySkipPermissions: true } });
   try {
-    const raw = await q.supportedModels();
-    return (raw || []).map((m) => ({ id: m.value, label: m.displayName || m.value, description: m.description, resolvedModel: m.resolvedModel, supportsEffort: m.supportsEffort, supportedEffortLevels: m.supportedEffortLevels }));
+    const raw = (await q.supportedModels()) || [], rows = raw.filter((m) => m.value !== NO_MODEL), def = raw.find((m) => m.value === NO_MODEL)?.resolvedModel;
+    if (def) accountDefault = rows.find((m) => m.resolvedModel === def)?.value ?? def;
+    return rows.map((m) => ({ id: m.value, label: m.displayName || m.value, description: m.description, resolvedModel: m.resolvedModel, supportsEffort: m.supportsEffort, supportedEffortLevels: m.supportedEffortLevels }));
   } finally {
     try { q.close(); } catch { /* */ }
   }
@@ -395,7 +401,7 @@ export const asEffort = (v: unknown): EffortLevel | undefined => EFFORT_LEVELS.f
 // The probed row for a model id: a menu alias, the same with a "[1m]" suffix, or the model it resolves to.
 export function probedModel(id: string | undefined): AppModel | undefined {
   const base = (s: string) => s.replace(/\[[^\]]*\]$/, "");
-  const want = id || "default", rows = modelCache?.models ?? [];
+  const want = id || "", rows = modelCache?.models ?? [];
   return rows.find((m) => m.id === want) ?? rows.find((m) => base(m.id) === base(want) || (!!m.resolvedModel && base(m.resolvedModel) === base(want)));
 }
 // The level a query on `model` is given. A model the probe does not mark is given none. Before the
@@ -636,6 +642,9 @@ let planChoiceHook: ((id: string, plan: PlanId) => void) | null = null;
 export function onPlanChoice(fn: (id: string, plan: PlanId) => void) { planChoiceHook = fn; }
 let providerTitleHook: ((id: string, title: string) => void) | null = null;
 export function onProviderTitle(fn: (id: string, title: string) => void) { providerTitleHook = fn; }
+// The model of a Claude chat that names none: a saved chat's last one, else what a new chat starts on.
+let modelNamer: ((resume?: string) => string | undefined) | null = null;
+export function onUnnamedModel(fn: (resume?: string) => string | undefined) { modelNamer = fn; }
 let effortChoiceHook: ((id: string, effort: EffortLevel | undefined) => void) | null = null;
 export function onEffortChoice(fn: (id: string, effort: EffortLevel | undefined) => void) { effortChoiceHook = fn; }
 // Every session id this runner starts or forks into (the init message). The chat list shows only
@@ -801,7 +810,7 @@ export class Conversation {
   constructor(id: string, opts: ConvOpts) {
     this.id = id;
     this.cwd = opts.cwd;
-    this.model = opts.model;
+    this.model = opts.model === NO_MODEL ? undefined : opts.model;
     this.resume = opts.resume;
     this.effort = opts.effort;
     this.spawnName = opts.spawnName;
@@ -809,6 +818,7 @@ export class Conversation {
     this.mcpFile = opts.mcpFile;
     this.skills = opts.skills;
     this.provider = (opts.resume ? providerForSession(opts.resume) : undefined) ?? providerForModel(opts.model);
+    if (!this.model && !this.provider) this.model = modelNamer?.(opts.resume);
     this.plan = this.planChoice = this.usable(opts.plan ?? readPlan(homedir(), this.providerId()));
   }
   providerId(): string { return this.provider?.spec.id ?? "claude"; }
@@ -1064,7 +1074,7 @@ export class Conversation {
       restarted = true;
     }
     if (turnStart) {
-      this.turnModel = (restarted ? this.model : this.runModel ?? this.model) || "default";
+      this.turnModel = (restarted ? this.model : this.runModel ?? this.model) || "";
       this.emit({ t: "model", model: this.turnModel });
       this.emit({ t: "plan", plan: this.plan });
       if (!this.provider) this.emit({ t: "effort", effort: this.effort ?? "auto" });
@@ -1081,7 +1091,7 @@ export class Conversation {
     this.runStart = this.log.length; // a new turn begins here (replay boundary for late subscribers)
     const uuid = release ?? messageId(cid);
     if (!human) this.emit({ t: "notice", kind: "info", ...(fromChat ? noticeOf(text) : machineNotice(text)) });
-    else this.emit({ t: "user", text, uuid, ...(cid ? { cid } : {}), ...(midTurn ? { midTurn } : {}), ...(release ? { ranOn: { model: this.turnModel || "default", plan: this.plan } } : {}) });
+    else this.emit({ t: "user", text, uuid, ...(cid ? { cid } : {}), ...(midTurn ? { midTurn } : {}), ...(release ? { ranOn: { model: this.turnModel || "", plan: this.plan } } : {}) });
     this.setPhase(this.inited ? "waiting" : "starting");
     const msg = userMsg(this.carry(text) + text + "\n\n" + this.turnContext(), human, uuid, fromChat);
     // Arm the hung-query watchdog before dispatching. A dead subprocess answers neither a live waiter
@@ -1166,6 +1176,7 @@ export class Conversation {
   // boundary (applyPendingModel, called from the result handler). Applied now only if already idle.
   // The model event goes out with the next turn start (send), not here.
   async setModel(model: string) {
+    if (model === NO_MODEL) return; // a page from before the menu lost it
     this.model = model;
     this.pendingModel = model;
     if (!this.id.startsWith("new-")) modelChoiceHook?.(this.id, model); // a new chat persists at init
@@ -1910,12 +1921,10 @@ export class Conversation {
           // forget it (2026-12-25 04:56: four chats with armed check-ins, 0 woken). Only a new
           // process starts with none.
           if (this.freshProcess) { this.freshProcess = false; this.clearHeldWork(); }
-          // The model the user CHOSE (an alias like "default" or "opus[1m]", or a pinned id) is what drives
-          // the query and what the selector shows. anyM.model is only what that choice resolved to
-          // today. Overwriting the choice with it pinned every chat to the concrete model of the moment,
-          // so when "default" moved from Opus 4.8 to 5.5 old chats stayed on 4.8 and the selector
-          // showed 4.8. A resume that passed no model runs the CLI default, i.e. "default".
-          const chosen = this.runModel || "default";
+          // The model the user CHOSE (an alias like "opus", or a pinned id) is what drives the query and
+          // what the selector shows. anyM.model is only what that choice resolved to today: overwriting
+          // the choice with it would pin a chat to the version of the moment.
+          const chosen = this.runModel || String(anyM.model ?? "");
           this.turnModel = chosen;
           this.emit({ t: "init", sessionId: anyM.session_id || this.id, model: chosen, cwd: anyM.cwd, plan: this.plan });
           appSessionHook?.(String(anyM.session_id || this.id));

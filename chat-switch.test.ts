@@ -58,7 +58,7 @@ if (!process.env.CT_SWITCH_CHILD) {
     })();
     async function* run() { for (;;) { while (out.length) yield out.shift()!; if (closed) return; await new Promise<void>((r) => { wake = r; }); } }
     return Object.assign(run(), {
-      close: () => { closed = true; wake(); }, setModel: async (m: string) => { live.push(`model ${m}`); }, applyFlagSettings: async (s: { effortLevel: string | null }) => { live.push(`effort ${s.effortLevel}`); },
+      close: () => { closed = true; wake(); }, supportedModels: async () => [["default", "claude-sonnet-5-6"], ["opus", "claude-opus-5-6"], ["sonnet", "claude-sonnet-5-6"], ["fable", "claude-fable-5-2"]].map(([value, resolvedModel]) => ({ value, resolvedModel, displayName: value, description: "", supportsEffort: true, supportedEffortLevels: ["low", "high"] })), setModel: async (m: string) => { live.push(`model ${m}`); }, applyFlagSettings: async (s: { effortLevel: string | null }) => { live.push(`effort ${s.effortLevel}`); },
       // the usage query of a connected plan
       usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => ({}), interrupt: async () => {},
     });
@@ -189,6 +189,28 @@ if (!process.env.CT_SWITCH_CHILD) {
       runner.discard(noted.id);
       expect(text(await chats.switchChatTool(lead, { chat: noted.id, plan: "Work", next: "Go on" }))).toContain("It is then woken with your note.");
       await until(() => got.some((g) => g.sid === noted.id && g.token === "work-token" && g.text.startsWith("Switched to plan Work. Go on")));
+    }, 30_000);
+
+    test("no chat runs on \"default\": an old one goes on with the model it ran on, on either plan; a new one has a named model", async () => {
+      const models = async () => (await (await call("/app/api/models"))!.json()) as { models: { id: string }[]; defaultModel: string };
+      expect((await models()).models.map((m) => m.id)).toEqual(["opus", "sonnet", "fable"]);
+      expect((await models()).defaultModel).toBe("sonnet"); // no CLI setting: what the account runs, named
+      writeFileSync(join(HOME, ".claude", "settings.json"), JSON.stringify({ model: "opus[1m]" }));
+      expect((await models()).defaultModel).toBe("opus[1m]");
+      const old = crypto.randomUUID(), row = (o: object) => JSON.stringify({ timestamp: later(-1), cwd: HOME, ...o }) + "\n";
+      writeFileSync(join(PROJECTS, "p", `${old}.jsonl`), row({ type: "user", origin: { kind: "human" }, message: { role: "user", content: "hi" } }) + row({ type: "assistant", message: { role: "assistant", model: "claude-fable-5-2", content: [{ type: "text", text: "hi" }] } }) + row({ type: "assistant", message: { model: "<synthetic>", content: [] } }));
+      const lead = await open("you can move whatever you want to the work plan"); await idle(lead);
+      expect((await chats.switchChatTool(lead, { chat: old, plan: "Work" })).isError).toBeUndefined();
+      await call("/app/api/start", { resume: old, text: "go", human: true, model: "default" }); // a page from before
+      await until(() => started.some((s) => s.sid === old));
+      expect(started.find((s) => s.sid === old)).toMatchObject({ token: "work-token", model: "fable" });
+      await idle(runner.get(old)!); await runner.get(old)!.setModel("default");
+      expect(runner.get(old)!.model).toBe("fable");
+      const fresh = runner.getOrCreate(null, { cwd: HOME }); void fresh.run("new", undefined, true);
+      await until(() => started.some((s) => s.sid === fresh.id));
+      expect(last(fresh).model).toBe("opus[1m]");
+      expect(text(await chats.spawnChatTool(lead, { model: "default", prompt: "x" }))).toBe("Unknown model: default");
+      expect(text(await chats.listChats(lead))).not.toContain('"default"');
     }, 30_000);
 
     test("my_usage and list_chats name every plan, also one this chat never used", async () => {

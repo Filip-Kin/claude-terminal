@@ -274,6 +274,8 @@ function canonicalModelId(reported: string, list: { id: string }[]): string {
   const hit = list.find((m) => baseModelId(m.id) === base);
   return hit ? hit.id : reported;
 }
+// The model last picked for a new chat on this device. "default" was one until 2026-12-29.
+const newChatPick = (): string => { const m = localStorage.getItem("ct-app-model") || ""; return m === "default" ? "" : m; };
 // A friendly name for a model the picker list does not carry. The dynamic list from the CLI is only
 // the handful of current models, so a conversation that last ran on, say, claude-opus-5 had no row to
 // match and the pill showed the raw id — which looks broken. Turn "claude-opus-5" into "Opus 5",
@@ -281,7 +283,6 @@ function canonicalModelId(reported: string, list: { id: string }[]): string {
 function prettyModel(id: string): string {
   if (!id) return "Model";
   let t = id.replace(/^claude-/, "").replace(/\[[^\]]*\]$/, "").replace(/-\d{8}$/, "");
-  if (t === "default") return "Default";
   const parts = t.split("-");
   const fam = parts.shift() || t;
   const family = fam.charAt(0).toUpperCase() + fam.slice(1);
@@ -2153,7 +2154,7 @@ function App() {
   // The picker shows what THIS conversation runs on. The stored default only applies to a new chat;
   // switching to a conversation that runs on another model shows that model, and picking one inside a
   // conversation changes that conversation alone.
-  const [defaultModel, setDefaultModel] = useState<string>(() => localStorage.getItem("ct-app-model") || "");
+  const [defaultModel, setDefaultModel] = useState<string>(() => newChatPick());
   const isRealConv = !!activeStore && !activeStore.id.startsWith("new-") && !activeStore.id.startsWith("pending-");
   const rawModel = isRealConv && activeStore!.model ? activeStore!.model : defaultModel;
   const model = canonicalModelId(rawModel, [...models, ...moreModels]);
@@ -2618,7 +2619,7 @@ function App() {
         const pinned = all.filter((m) => m.id.startsWith("claude-"));
         const seen = new Set(pinned.flatMap((m) => [baseModelId(m.id), m.label]));
         setModels(quick.length ? quick : all);
-        setMoreModels(quick.length ? [...pinned, ...(d.moreModels || []).filter((m: Model) => !seen.has(baseModelId(m.id)) && !seen.has(m.label))] : d.moreModels || []); } setDefaultCwd(d.defaultCwd || ""); cwdRef.current = d.defaultCwd || ""; setVoiceAvail(!!d.voice); setVoices(d.voices || []); if (!localStorage.getItem("ct-voice-name") && d.defaultVoice) setTtsVoiceState(d.defaultVoice); { const def = d.defaultModel || d.models?.[0]?.id; if (!localStorage.getItem("ct-app-model") && def) setDefaultModel(def); }
+        setMoreModels(quick.length ? [...pinned, ...(d.moreModels || []).filter((m: Model) => !seen.has(baseModelId(m.id)) && !seen.has(m.label))] : d.moreModels || []); } setDefaultCwd(d.defaultCwd || ""); cwdRef.current = d.defaultCwd || ""; setVoiceAvail(!!d.voice); setVoices(d.voices || []); if (!localStorage.getItem("ct-voice-name") && d.defaultVoice) setTtsVoiceState(d.defaultVoice); { const def = d.defaultModel || d.models?.[0]?.id; if (!newChatPick() && def) setDefaultModel(def); }
     }).catch(() => { if (++modelsTry.current <= 6) setTimeout(() => loadModelsRef.current(), 5000); });
   };
   useEffect(() => {
@@ -3955,8 +3956,8 @@ function App() {
   const modelLabel = modelEntry?.label || prettyModel(model);
   // A built-in Claude model keeps the mark even when no list carries its row (a retired version).
   const modelIcon = modelEntry ? iconOf(modelEntry) : model.startsWith("claude-") ? CLAUDE_ICON : undefined;
-  // Collapsed pill: drop any "(…)" qualifier so it stays short and single-line (e.g. "Default
-  // (recommended)" -> "Default"). The dropdown row keeps the full name + description.
+  // Collapsed pill: drop any "(…)" qualifier so it stays short and single-line (e.g. "Opus
+  // (1M context)" -> "Opus"). The dropdown row keeps the full name + description.
   // A provider's "(High)" is the effort, so it stays.
   const modelBtnLabel = modelProvider ? modelLabel : modelLabel.replace(/\s*\([^)]*\)\s*$/, "").trim() || modelLabel;
   // The menu in groups: Claude, then one per provider. Headings only when there is more than one.

@@ -220,7 +220,7 @@ export async function myUsage(c: Conversation): Promise<Answer> {
   out.push(`Tokens, subagents included: chat ${tokenText(sum(all))}; this turn ${tokenText(sum(turn))}.`);
   if (m.ids.length > 1) out.push(`Of that, ${m.ids.length - 1} chat(s) started from here: ${tokenText(sum(m.between(0, Infinity, m.ids.slice(1))))}.`);
   const next = c.usable(c.planChoice);
-  out.push(`This chat runs on ${labelOf(c.providerId())} plan ${planLabel(c.plan)}${next !== c.plan ? ` (${planLabel(next)} from its next turn)` : ""}, model ${c.model || "default"}${c.provider ? "" : `, effort ${c.effort ?? "auto"}`}.`);
+  out.push(`This chat runs on ${labelOf(c.providerId())} plan ${planLabel(c.plan)}${next !== c.plan ? ` (${planLabel(next)} from its next turn)` : ""}, model ${c.model ?? "not named"}${c.provider ? "" : `, effort ${c.effort ?? "auto"}`}.`);
   const seen = new Set(Object.keys(all).map((k) => k.split("\t").slice(0, 2).join("\t")));
   // every plan a chat here can run on, the ones this chat never used too
   for (const p of [CLAUDE, ...providerList().map((x) => x.spec.id)]) {

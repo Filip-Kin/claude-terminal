@@ -30,7 +30,8 @@ import { cursorOf, eventsAfter } from "./chat-cursor";
 import { setupMessage, setupNeeded, setupStore } from "./provider-setup";
 import { writeDigest } from "./setup-digest";
 import { configDir } from "./provider-instructions";
-import { getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, planUsageRefreshing, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, setSetupDigests, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, onAppSession, onProviderTitle, openChats, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier, type Conversation } from "./app-runner";
+import { lastRanModel } from "./tab-model";
+import { accountModel, onUnnamedModel, getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, planUsageRefreshing, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, setSetupDigests, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, onAppSession, onProviderTitle, openChats, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier, type Conversation } from "./app-runner";
 import { chatName, setChatsHost, type ChatModel, type ChatPlan, type ChatRow, type SpawnRequest, type SwitchPicks, type SwitchTarget } from "./chats";
 import { saidIn, type Said } from "./user-asks";
 import { sessionHolders, heldMessage } from "./session-lock";
@@ -113,15 +114,29 @@ function dedupRecord(cid: unknown, id: string) { if (typeof cid === "string" && 
 
 // #region chosen model per conversation — what the selector shows and what a resume runs on.
 // The transcript only records the concrete model each turn ran on ("claude-opus-4-8"), never the
-// alias the user picked ("default"), so a reopened chat used to show and re-pin the concrete one.
+// alias the user picked ("opus"), so a reopened chat used to show and re-pin the concrete one.
+// "default" was a pick until 2026-12-29: such a chat has no pick and goes on with the model it last ran on.
 let modelChoices: Record<string, string> | null = null;
 let modelChoicesFile = "";
 async function loadModelChoices(file: string): Promise<Record<string, string>> {
   if (modelChoices && modelChoicesFile === file) return modelChoices;
   modelChoicesFile = file;
-  try { const o = JSON.parse(await Bun.file(file).text()); modelChoices = o && typeof o === "object" ? o : {}; }
+  try { const o = JSON.parse(await Bun.file(file).text()); modelChoices = o && typeof o === "object" ? Object.fromEntries(Object.entries(o as Record<string, string>).filter(([, m]) => m !== "default")) : {}; }
   catch { modelChoices = {}; }
   return modelChoices!;
+}
+// The model a new chat starts on when nobody picked one: the CLI's setting in ~/.claude/settings.json, so one
+// setting drives the terminal and the app, else what the account runs by itself, named.
+function newChatModel(ctx: AppCtx): string {
+  try { const m = (JSON.parse(readFileSync(join(ctx.claudeDir, "settings.json"), "utf8")) as { model?: unknown }).model; if (typeof m === "string" && m && m !== "default") return m; } catch { /* no settings */ }
+  return accountModel() ?? "opus";
+}
+// The model of a chat without a pick: the one its last reply came from, by its menu name.
+function unpickedModel(ctx: AppCtx, id?: string): string {
+  const found = id ? findTranscript(ctx, id) : null;
+  let ran: string | null = null;
+  if (found) try { ran = lastRanModel(found.path); } catch (e) { console.error(`[model] ${id} not read:`, (e as Error).message); }
+  return ran ? probedModel(ran)?.id ?? ran : newChatModel(ctx);
 }
 // #region provider plans
 // The provider a chat runs on: the live chat's, else the one holding its transcript.
@@ -237,6 +252,7 @@ function ensureModelChoices(ctx: AppCtx) {
   planChoicesFile = join(dirname(ctx.mcpFile), "claude-app-plans.json");
   try { const o = JSON.parse(readFileSync(planChoicesFile, "utf8")); if (o && typeof o === "object") planChoices = o; } catch { /* none yet */ }
   onPlanChoice(savePlanChoice);
+  onUnnamedModel((id) => unpickedModel(ctx, id));
   effortChoicesFile = join(dirname(ctx.mcpFile), "claude-app-efforts.json");
   effortChoices = {};
   try { const o = JSON.parse(readFileSync(effortChoicesFile, "utf8")); if (o && typeof o === "object") effortChoices = o; } catch { /* none yet */ }
@@ -349,7 +365,7 @@ async function chatTitle(ctx: AppCtx, c: Conversation): Promise<string> {
 export async function chatRows(ctx: AppCtx): Promise<ChatRow[]> {
   return Promise.all(openChats().reverse().map(async (c) => {
     const s = c.statusInfo();
-    return { id: c.id, title: await chatTitle(ctx, c), provider: c.providerId(), model: c.model || "default", busy: s.busy, waiting: s.waiting, cwd: c.cwd, name: chatName(c) };
+    return { id: c.id, title: await chatTitle(ctx, c), provider: c.providerId(), model: c.model ?? "", busy: s.busy, waiting: s.waiting, cwd: c.cwd, name: chatName(c) };
   }));
 }
 async function chatModels(ctx: AppCtx): Promise<ChatModel[]> {
@@ -399,10 +415,10 @@ const savedId = (ctx: AppCtx, ref: string): string | null =>
 const chatPlans = (provider: string): ChatPlan[] => [...(hasShared(provider) ? [{ id: "shared", name: "Shared" }] : []), ...plansOf(provider).map((p) => ({ id: p.id, name: p.name }))];
 async function switchTarget(ctx: AppCtx, ref: string): Promise<SwitchTarget | null> {
   const id = get(ref)?.id ?? savedId(ctx, ref), c = id ? get(id) : undefined;
-  if (c && !c.isClosed()) return { id: c.id, name: chatName(c), provider: c.providerId(), plan: c.usable(c.planChoice), model: c.model || "default", effort: c.effort ?? "auto" };
+  if (c && !c.isClosed()) return { id: c.id, name: chatName(c), provider: c.providerId(), plan: c.usable(c.planChoice), model: c.model ?? "", effort: c.effort ?? "auto" };
   if (!id || !findTranscript(ctx, id)) return null;
   const provider = chatProvider(id);
-  return { id, name: ref, provider, plan: chatPlan(provider, planChoices[id]), model: (await loadModelChoices(modelChoicesFile))[id] ?? "default", effort: effortChoice(id) ?? "auto" };
+  return { id, name: ref, provider, plan: chatPlan(provider, planChoices[id]), model: (await loadModelChoices(modelChoicesFile))[id] ?? (provider === "claude" ? unpickedModel(ctx, id) : ""), effort: effortChoice(id) ?? "auto" };
 }
 async function switchChat(ctx: AppCtx, t: SwitchTarget, o: SwitchPicks): Promise<string | null> {
   if (o.effort && t.provider !== "claude") return "Effort not supported for this model";
@@ -1013,11 +1029,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       const p = probedModel(m.id);
       return p?.supportsEffort ? { ...m, supportsEffort: true, supportedEffortLevels: p.supportedEffortLevels } : m;
     });
-    // The default model a NEW chat starts on, on a device that has not picked one: the user's CLI
-    // default from ~/.claude/settings.json, so one setting drives the terminal and the app. The
-    // probe's "Default" entry is the account default, which for guests is Sonnet.
-    let defaultModel: string | undefined;
-    try { const st = JSON.parse(await Bun.file(join(ctx.claudeDir, "settings.json")).text()); if (typeof st?.model === "string" && st.model) defaultModel = st.model; } catch { /* no settings */ }
+    const defaultModel = newChatModel(ctx); // on a device that has not picked one
     // Plug-in providers (Codex and the like) add their models to the quick picks.
     const provided = await providerModels(planHomes);
     for (const pm of provided.models) if (!models.some((m) => m.id === pm.id)) models = [...models, { id: pm.id, label: pm.label, provider: pm.provider, providerLabel: pm.providerLabel, icon: pm.icon, providerIcon: pm.providerIcon, rewind: pm.rewind, description: pm.description, efforts: pm.efforts, effort: pm.effort }];
@@ -1575,11 +1587,9 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     let transcriptCwd: string | null = null;
     if (resume) { const found = findTranscript(ctx, resume); if (found) transcriptCwd = (await convMeta(found.path)).cwd || null; }
     const cwd = unstarted?.cwd ?? startCwd({ resume: !!resume, transcriptCwd, clientCwd: b.cwd, defaultCwd: ctx.defaultCwd });
-    // A resume that names no model (a restart wake) keeps the chat's pick. "default" on Claude is left out: the
-    // CLI then goes on with the model the transcript ran on.
-    const pick = resume ? (await loadModelChoices(modelChoicesFile))[resume] : undefined;
-    const kept = resume && (providerForSession(resume) || pick !== "default") ? pick : undefined;
-    const model: string | undefined = typeof b.model === "string" && b.model ? b.model : unstarted?.model ?? kept;
+    // A resume that names no model (a restart wake) keeps the chat's pick.
+    const kept = resume ? (await loadModelChoices(modelChoicesFile))[resume] : undefined;
+    const model: string | undefined = typeof b.model === "string" && b.model && b.model !== "default" ? b.model : unstarted?.model ?? kept;
     // A saved chat keeps its provider: a Claude chat cannot resume on a Codex model or the reverse.
     if (resume && model && (providerForSession(resume)?.spec.id ?? "claude") !== (providerForModel(model)?.spec.id ?? "claude")) return jsonRes({ error: "Model from another provider: new chat needed", code: "provider" }, ctx, req, 409);
     // if already live under this session id, just send into it

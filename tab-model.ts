@@ -11,10 +11,10 @@ const SET_MODEL = "<local-command-stdout>Set model to";
 type Cached = { mtimeMs: number; size: number; value: string | null };
 const cache = new Map<string, Cached>();
 
-function readTail(path: string, size: number): string {
+function readTail(path: string, size: number, bytes = TAIL_BYTES): string {
   const fd = openSync(path, "r");
   try {
-    const start = Math.max(0, size - TAIL_BYTES);
+    const start = Math.max(0, size - bytes);
     const buf = Buffer.alloc(size - start);
     readSync(fd, buf, 0, buf.length, start);
     return buf.toString("utf8");
@@ -47,6 +47,17 @@ function transcriptModel(path: string): string | null {
   for (let i = lines.length - 1; i >= 0 && !value; i--) value = lineModel(lines[i]);
   cache.set(path, { mtimeMs: st.mtimeMs, size: st.size, value });
   return value;
+}
+
+/** The model id the last reply in a transcript came from, or null. Looks further back than a tab's poll does. */
+export function lastRanModel(path: string): string | null {
+  const { size } = statSync(path);
+  for (const bytes of [TAIL_BYTES, 32 * TAIL_BYTES]) {
+    const lines = readTail(path, size, bytes).split("\n");
+    for (let i = lines.length - 1; i >= 0; i--) { const m = lines[i].includes('"assistant"') ? lineModel(lines[i]) : null; if (m?.startsWith("claude-")) return m; }
+    if (bytes >= size) break;
+  }
+  return null;
 }
 
 /** A concrete pick for the session in the app's models file, else null ("default" or absent). */

@@ -143,7 +143,7 @@ export async function switchChatTool(caller: Conversation, a: SwitchArgs): Promi
     if (host.providerOf(model) !== t.provider) return refuse("Model from another provider: use spawn_chat");
     if (model !== t.model) {
       const families = [...new Set([...(await host.models()).filter((m) => m.provider === t.provider).map((m) => familyOf(m.id)), familyOf(model)])];
-      if (!(await mayUse(caller, "model", familyOf(model), families.map((f) => ({ id: f, words: f === "default" ? ["default model"] : f.split(" ") })), other))) return refuse(notAsked(`model ${model}`, other));
+      if (!(await mayUse(caller, "model", familyOf(model), families.map((f) => ({ id: f, words: f.split(" ") })), other))) return refuse(notAsked(`model ${model}`, other));
       picks.model = model; done.push(`model ${model}`);
     }
   }
