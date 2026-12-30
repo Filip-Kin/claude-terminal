@@ -4,6 +4,8 @@ A plug-in changes the chat app (/app) without changing this repo. API version 1.
 (server), `app/pluginhost.tsx` and `app/plugin-api.ts` (front end).
 Examples: `plugin-fixtures/echo` (every slot), `plugin-fixtures/fake-llm` (a model provider),
 `plugins/sign-pdf` (a real one).
+`plugins/phone`: phone-connected messages and a turn lock over adb. Needs `<stateDir>/phone/settings.json`
+`{"laptop": "user@host", "serial": "..."}`; `plugins/phone/phone.ts` is the shell command.
 
 | Slot | Where | What it adds |
 |---|---|---|
