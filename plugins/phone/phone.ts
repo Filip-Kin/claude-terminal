@@ -6,6 +6,20 @@ import { acquire, clampMin, foreignLock, mutate, read, release, summary } from "
 
 const dir = process.env.PHONE_STATE || join(homedir(), ".claude/claude-terminal-plugins/phone");
 const [cmd = "status", ...rest] = process.argv.slice(2);
+const USAGE = "phone status | lock [--as NAME] [--minutes N] [--note TEXT] [--wait] | unlock [--as NAME]";
+// Anything not listed prints the usage and takes nothing: `lock --help` once took the lock.
+const VALUED: Record<string, string[]> = { status: ["--as"], lock: ["--as", "--minutes", "--note"], unlock: ["--as"] };
+let bad = !VALUED[cmd];
+for (let i = 0; !bad && i < rest.length; i++) {
+  if (cmd === "lock" && rest[i] === "--wait") continue;
+  if (VALUED[cmd].includes(rest[i]) && rest[i + 1] !== undefined && !rest[i + 1].startsWith("--")) i++;
+  else bad = true;
+}
+if (bad) {
+  const help = [cmd, ...rest].some((a) => a === "--help" || a === "-h" || a === "help");
+  console[help ? "log" : "error"](USAGE);
+  process.exit(help ? 0 : 2);
+}
 const flag = (n: string): string | undefined => { const i = rest.indexOf(`--${n}`); return i < 0 ? undefined : rest[i + 1]; };
 const me = flag("as") || process.env.CLAUDE_CODE_SESSION_ID || `shell-${process.env.USER || "unknown"}`;
 
@@ -25,7 +39,4 @@ else if (cmd === "lock") {
   if (line.startsWith("Queued")) mutate(dir, (s, f) => release(s, f, me));
   console.log(line);
   process.exit(line.startsWith("Queued") ? 1 : 0);
-} else {
-  console.error("phone status | lock [--as NAME] [--minutes N] [--note TEXT] [--wait] | unlock [--as NAME]");
-  process.exit(2);
 }

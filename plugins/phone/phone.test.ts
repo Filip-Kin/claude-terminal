@@ -78,3 +78,14 @@ test("track-devices frames, split anywhere", () => {
   const cut = parseTrack(all.slice(0, 10), "ABC123");
   expect(parseTrack(cut.rest + all.slice(10), "ABC123").seen).toEqual([false, true]);
 });
+
+test("an unknown flag prints the usage and takes nothing", () => {
+  const dir = mkdtempSync(join(tmpdir(), "phone-"));
+  const run = (...args: string[]) => Bun.spawnSync(["bun", join(import.meta.dir, "phone.ts"), ...args], { env: { ...process.env, PHONE_STATE: dir } }).exitCode;
+  expect(run("lock", "--help")).toBe(0);
+  expect(run("--help")).toBe(0);
+  expect(run("lock", "--minute", "3")).toBe(2);
+  expect(run("lock", "--minutes")).toBe(2);
+  expect(run("lock", "now")).toBe(2);
+  expect(existsSync(join(dir, "state.json"))).toBe(false);
+});
