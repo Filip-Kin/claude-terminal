@@ -395,7 +395,7 @@ const api = {
   // `store`: the answer goes into the cache with its cursor, so without the half-written reply.
   conversation: (id: string, since?: string, store?: boolean) =>
     withTimeout(fetch(`/app/api/conversation/${encodeURIComponent(id)}?${new URLSearchParams({ ...(since ? { since } : {}), ...(store ? { src: "sw" } : {}) })}`).then(J)),
-  start: (b: { text: string; resume?: string; model?: string; effort?: string; cwd?: string; cid?: string; voice?: boolean }) =>
+  start: (b: { text: string; resume?: string; model?: string; effort?: string; cwd?: string; cid?: string; voice?: boolean; circle?: string }) =>
     fetch("/app/api/start", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...b, human: true, tz: clientTz() }) }).then(J),
   send: (b: { id: string; text: string; cid?: string }) =>
     fetch("/app/api/send", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...b, human: true, tz: clientTz() }) }).then(J),
@@ -3972,6 +3972,21 @@ function App() {
     const u = new URL(location.href);
     if (u.searchParams.has("map")) { u.searchParams.delete("map"); history.replaceState(null, "", u); }
   }, []);
+  // A chat started on the map: the new-chat page's picks, in a circle. The cid stays with a text that failed,
+  // so a retry of a send that did arrive is not a second chat. null: started; else why not.
+  const mapSends = useRef(new Map<string, string>());
+  const startInCircle = useCallback(async (text: string, circle: string): Promise<string | null> => {
+    if (!navigator.onLine) return "offline";
+    const key = `${circle}\n${text}`, cid = mapSends.current.get(key) ?? newId();
+    mapSends.current.set(key, cid);
+    try {
+      const r = await withTimeout(api.start({ text: transformPrompt(text), circle, cid, model: modelRef.current || undefined, effort: effortRef.current || undefined }));
+      if (!r?.id) { if (r?.code === "plan") openConnect(r.provider); return String(r?.error ?? "not sent"); }
+      mapSends.current.delete(key);
+      refreshConvs();
+      return null;
+    } catch (e) { console.error("[chatmap] not started:", e); return (e as Error).message || "not sent"; }
+  }, []);
   const modelLabel = modelEntry?.label || prettyModel(model);
   // A built-in Claude model keeps the mark even when no list carries its row (a retired version).
   const modelIcon = modelEntry ? iconOf(modelEntry) : model.startsWith("claude-") ? CLAUDE_ICON : undefined;
@@ -4331,7 +4346,7 @@ function App() {
       )}
       {mapOpen && (
         <React.Suspense fallback={null}>
-          <ChatMapOverlay modelName={shortModel} onClose={closeMap} onOpen={(id) => { closeMap(); setDrawer(false); void loadConv(id); }} />
+          <ChatMapOverlay modelName={shortModel} onStart={startInCircle} onClose={closeMap} onOpen={(id) => { closeMap(); setDrawer(false); void loadConv(id); }} />
         </React.Suspense>
       )}
       <aside className="sidebar">

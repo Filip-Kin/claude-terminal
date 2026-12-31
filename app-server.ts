@@ -415,7 +415,7 @@ function circleResolver(ctx: AppCtx, defs: CircleDef[], cwd: (id: string) => str
 // Closed chats per circle, newest first: the dim chips. Built off the whole list, so it is kept for
 // PAST_TTL and rebuilt behind the next poll, not in it.
 type PastChat = { id: string; circle: string; title: string; mtime: number };
-const PAST_PER_CIRCLE = 12, PAST_SPARE = 12, PAST_FOLDERS = 600, PAST_TTL = 20_000; // spare: some are open or talking
+const PAST_PER_CIRCLE = 12, PAST_SPARE = 12, PAST_FOLDERS = 600, PAST_TTL = 20_000, PAST_WAIT = 800; // spare: some are open or talking
 const pastCache = new Map<string, { at: number; busy: Promise<void> | null; chats: PastChat[] | null }>();
 async function scanPast(ctx: AppCtx): Promise<PastChat[]> {
   const paths = circlePaths(ctx.circles), defs = readRoots(paths.roots);
@@ -440,14 +440,15 @@ async function scanPast(ctx: AppCtx): Promise<PastChat[]> {
   }
   return out;
 }
-async function pastChats(ctx: AppCtx, now: number): Promise<PastChat[]> {
+// `wait`: how long a caller with nothing yet waits for the first scan (seconds on a cold start); the next poll has it.
+async function pastChats(ctx: AppCtx, now: number, wait = Infinity): Promise<PastChat[]> {
   const key = `${ctx.dataDir} ${ctx.mcpFile}`;
   const k = pastCache.get(key) ?? { at: 0, busy: null, chats: null };
   pastCache.set(key, k);
   if (!k.busy && (!k.chats || now - k.at > PAST_TTL)) {
     k.busy = scanPast(ctx).then((chats) => { k.chats = chats; k.at = now; }).catch((e) => console.error("[chat-map] past chats not read:", e)).finally(() => { k.busy = null; });
   }
-  if (!k.chats && k.busy) await k.busy;
+  if (!k.chats && k.busy) await (wait === Infinity ? k.busy : Promise.race([k.busy, new Promise((done) => setTimeout(done, wait))]));
   return k.chats ?? [];
 }
 // What POST /app/api/start needs for a chat started in a circle; null: no such circle.
@@ -500,7 +501,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     return { ...tree, name, title: cleanTitle(title ?? name), model, provider, open: false, busy: false, waiting: false };
   }));
   const shown = new Map<string, number>();
-  for (const c of await pastChats(ctx, now)) {
+  for (const c of await pastChats(ctx, now, PAST_WAIT)) {
     const n = shown.get(c.circle) ?? 0;
     if (ids.has(c.id) || n >= PAST_PER_CIRCLE) continue;
     shown.set(c.circle, n + 1);
