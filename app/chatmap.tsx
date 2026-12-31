@@ -14,7 +14,6 @@ import { Glyph, hasGlyph } from "./map-icons";
 import { createFx, parseCurve, type Halo, type Light, type Spark, type Wire } from "./map-fx";
 import { hubUnder, matching, TAP_MS } from "./map-tap";
 import { LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
-import { TimeBar, useHistory } from "./map-time";
 import { WEIGHTS, type MapData, type MapEvent, type MapObject, type MapStatus } from "./map-model";
 
 const HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 250, PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000;
@@ -55,10 +54,9 @@ function useMapData(tails: boolean, asked: string | null): { data: MapData | nul
 // #region pulses
 type Pulse = { key: string; event: MapEvent };
 // What is in flight on the wires: each new event for FLASH_MS.
-function usePulses(data: MapData | null, epoch: number | null): Pulse[] { // epoch: the moment a replay starts at
+function usePulses(data: MapData | null): Pulse[] {
   const [pulses, setPulses] = useState<Pulse[]>([]);
   const seen = useRef<number | null>(null), timers = useRef(new Set<ReturnType<typeof setTimeout>>()), serial = useRef(0);
-  useEffect(() => { seen.current = null; setPulses([]); }, [epoch]);
   useEffect(() => {
     if (!data) return;
     const before = seen.current, next = newEvents(data.events, before, data.now);
@@ -198,11 +196,9 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const [level, setLevel] = useState<Level>(kept?.level ?? "far");
   const [asked, setAsked] = useState<string | null>(null); // a chat the map does not hold until it is asked for
   const { data: live, error, pull } = useMapData(level === "near", asked);
-  const time = useHistory();
   const [hidden, setHidden] = useState(readHidden);
-  const whole = time.past ?? live;
-  const data = useMemo(() => (whole ? withoutLayers(whole, hidden) : null), [whole, hidden]);
-  const pulses = usePulses(data, time.past ? time.at : null);
+  const data = useMemo(() => (live ? withoutLayers(live, hidden) : null), [live, hidden]);
+  const pulses = usePulses(data);
   const toggle = (layer: string) => setHidden((h) => { const next = new Set(h); if (!next.delete(layer)) next.add(layer); saveHidden(next); return next; });
   const stageRef = useRef<HTMLDivElement>(null), worldRef = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState<Size>(() => kept?.size ?? { w: window.innerWidth, h: window.innerHeight });
@@ -309,7 +305,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const objects = raw.map((o) => {
     const status = statusOf(o, unread);
     const weight = status === "ready" ? Math.max(o.weight, WEIGHTS.ready) : o.weight;
-    return { ...o, status, weight, awake: !time.past && awake({ ...o, status }, lastAwake, data?.now ?? 0) }; // the past has no lines: no windows
+    return { ...o, status, weight, awake: awake({ ...o, status }, lastAwake, data?.now ?? 0) };
   });
   const byId = new Map(objects.map((o) => [o.id, o]));
   const hubs = objects.filter((o) => !o.group);
@@ -544,7 +540,6 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     if (!goTo || goTo.n === took.current.go) return;
     took.current.go = goTo.n; wanted.current = goTo; setWent(goTo.n);
     if (hidden.has("agents")) toggle("agents");
-    if (time.at !== null) time.setAt(null);
   }, [goTo]);
   useEffect(() => {
     if (enter === took.current.enter) return;
@@ -685,7 +680,6 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
       <div className="cm-layers">
         {LAYERS.map((l) => <button key={l.id} type="button" className={hidden.has(l.id) ? "" : "on"} aria-pressed={!hidden.has(l.id)} onClick={() => toggle(l.id)}>{l.label}</button>)}
       </div>
-      {time.range && time.range.to > time.range.from && <TimeBar range={time.range} at={time.at} now={data?.now ?? time.range.to} onAt={time.setAt} />}
       {data && (
         <div className="cm-pills">
           <span>Chats {objects.filter((o) => o.open && !o.open.artifact && !o.dim).length}</span>

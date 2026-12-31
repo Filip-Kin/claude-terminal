@@ -42,7 +42,6 @@ import type { ChatTail } from "./chat-tail.ts";
 import { chatScan } from "./map-scan.ts";
 import { repoStore, type RepoState } from "./map-git.ts";
 import { repoMap, thin } from "./map-repos.ts";
-import { recorder } from "./map-history.ts";
 import { machineMap, machineStore, type MapHosts, type Snapshot } from "./map-machines.ts";
 import { stackLines, weightOf, type MapData, type MapLink, type MapObject } from "./app/map-model.ts";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
@@ -480,13 +479,6 @@ const hostStore = (ctx: AppCtx) => {
   return s;
 };
 const HOST_WAIT = 800;
-const recorders = new WeakMap<AppCtx, ReturnType<typeof recorder>>();
-const mapRecorder = (ctx: AppCtx) => {
-  let r = recorders.get(ctx);
-  // between the polls the machines are not probed: the recorder takes what the last probe saw
-  if (!r) recorders.set(ctx, (r = recorder(() => chatMap(ctx, Date.now(), { hosts: hostStores.get(ctx)?.peek() ?? null }))));
-  return r;
-};
 const REPO_WAIT = 800; // a first read of a repository goes on behind the poll
 const ARTIFACT_WAIT = 800, ARTIFACT_DIM_MS = 24 * 60 * 60_000; // a first read of long chats goes on behind the poll
 export const chatArtifact = (chat: string, key: string) => scanned.list(chat).find((m) => m.key === key)?.artifact ?? null;
@@ -1575,12 +1567,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   }
   if (req.method === "GET" && path === "/app/api/chat-map") {
     const q = new URL(req.url).searchParams, map = await chatMap(ctx, Date.now(), {}, q.get("tails") === "1", q.get("focus") ?? "");
-    mapRecorder(ctx).seen(map);
     return jsonRes(map, ctx, req);
-  }
-  if (req.method === "GET" && path === "/app/api/chat-map/history") {
-    const at = Number(new URL(req.url).searchParams.get("at")), { history } = mapRecorder(ctx);
-    return jsonRes((at ? history.at(at) : history.range()) ?? {}, ctx, req);
   }
   if (req.method === "GET" && path === "/app/api/statuses") {
     return jsonRes({ statuses: liveStatuses() }, ctx, req);
