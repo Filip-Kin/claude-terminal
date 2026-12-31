@@ -1,9 +1,8 @@
-// The map's light: dust, project light, wires, node halos and the sparks on the wires, on one canvas under
-// the DOM nodes. It also drifts the nodes, so that a wire and its ends stay together. Two canvases: dust,
-// light and wires on one behind, redrawn a few times a second and moved by CSS during a pan; sparks and rings
-// on the one in front, at 60 fps while something travels or the view moves, else 20. A machine that cannot
-// keep up (or has no GPU) gets fewer pixels, no dust and at last no drift. Nothing while the tab is hidden;
-// still with prefers-reduced-motion.
+// The map's light and motion, on two canvases under the DOM nodes. It also drifts the nodes, so that a wire
+// and its ends stay together. Behind: dust, project light and wires, redrawn a few times a second (at once
+// when a zoom moves them) and moved by CSS during a pan. In front: sparks and rings, at 60 fps while
+// something travels or the view moves, else 20. A machine that cannot keep up (or has no GPU) gets fewer
+// pixels, no dust and at last no drift. Nothing while the tab is hidden; still with prefers-reduced-motion.
 import type { Point } from "./chatmap-layout";
 
 export type Curve = { a: Point; c: Point; b: Point };
@@ -137,10 +136,10 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
   const calm = window.matchMedia("(prefers-reduced-motion: reduce)");
   let scene: Scene = { lights: [], wires: [], halos: [], sparks: [], covers: [], spots: new Map() };
   let moving: { el: HTMLElement; id: string; at?: string }[] = [];
-  let halos = new Map<string, Halo>(), covers = new Map<string, Cover>();
-  let size = { w: 0, h: 0, dpr: 1 }, frame = 0, last = 0, dirty = true, seenView = "", themeAt = -1e9, dark = true;
+  let covers = new Map<string, Cover>();
+  let size = { w: 0, h: 0, dpr: 1 }, frame = 0, last = 0, dirty = true, shifted = false, seenView = "", themeAt = -1e9, dark = true;
   let layer: { at: number; x: number; y: number; k: number } | null = null; // when and for which view `under` was drawn
-  let level = noGpu() ? 2 : 0, built = 0, stale = false, mark = ""; // stale: `under` shows an older scene
+  let level = noGpu() ? 2 : 0, built = 0, stale = false, places = "", looks = ""; // stale: `under` shows an older look
   let pace: number[] = [], paced = 0, prev = 0;
   const began = performance.now();
   const colors = new Map<string, string>(), sprites = new Map<string, HTMLCanvasElement>();
@@ -209,15 +208,9 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     const m = MARGIN_PX * px;
     const box = { x0: v.x - m, y0: v.y - m, x1: v.x + size.w * px + m, y1: v.y + size.h * px + m };
     const seen = (x: number, y: number, rx: number, ry: number) => x + rx >= box.x0 && x - rx <= box.x1 && y + ry >= box.y0 && y - ry <= box.y1;
-    // a wire ends on the disc of a node, not on the middle of the node and its name
-    const end = (p: Point, id: string): Point => {
-      const spot = scene.spots.get(id), halo = halos.get(id), d = off(id);
-      const onSpot = !!spot && !!halo && !covers.has(id) && Math.abs(spot.x - p.x) < 1 && Math.abs(spot.y - p.y) < 1;
-      return onSpot ? { x: halo.x + d.x, y: halo.y + d.y } : { x: p.x + d.x, y: p.y + d.y };
-    };
     const moved = (q: Curve, from: string, to: string): Curve => {
-      const a = end(q.a, from), b = end(q.b, to);
-      return { a, b, c: { x: q.c.x + (a.x - q.a.x + b.x - q.b.x) / 2, y: q.c.y + (a.y - q.a.y + b.y - q.b.y) / 2 } };
+      const a = off(from), b = off(to);
+      return { a: { x: q.a.x + a.x, y: q.a.y + a.y }, b: { x: q.b.x + b.x, y: q.b.y + b.y }, c: { x: q.c.x + (a.x + b.x) / 2, y: q.c.y + (a.y + b.y) / 2 } };
     };
     const onScreen = (q: Curve) => seen((Math.min(q.a.x, q.b.x, q.c.x) + Math.max(q.a.x, q.b.x, q.c.x)) / 2, (Math.min(q.a.y, q.b.y, q.c.y) + Math.max(q.a.y, q.b.y, q.c.y)) / 2,
       (Math.max(q.a.x, q.b.x, q.c.x) - Math.min(q.a.x, q.b.x, q.c.x)) / 2, (Math.max(q.a.y, q.b.y, q.c.y) - Math.min(q.a.y, q.b.y, q.c.y)) / 2);
@@ -331,9 +324,11 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     theme(now);
     const g = main, v = view(), t = now / 1000, { px, still, fixed, off, seen, moved, onScreen } = sight(v, t), q_ = LEVELS[level];
     stale ||= fresh;
+    const shoved = shifted;
+    shifted = false;
     const gone = !layer || Math.abs(v.k / layer.k - 1) > (level ? 0.3 : 0.12) || Math.abs(v.x - layer.x) * v.k > MARGIN_PX || Math.abs(v.y - layer.y) * v.k > MARGIN_PX;
     const settled = !!layer && level > 0 && !shifting && (layer.x !== v.x || layer.y !== v.y || layer.k !== v.k); // redrawn sharp once a pan ends
-    if (gone || settled || (stale && now - built >= q_.dirty) || (!fixed && (t - layer!.at) * 1000 >= q_.layer)) drawUnder(v, t);
+    if (gone || settled || shoved || (stale && now - built >= q_.dirty) || (!fixed && (t - layer!.at) * 1000 >= q_.layer)) drawUnder(v, t);
     g.setTransform(1, 0, 0, 1, 0, 0); g.globalCompositeOperation = "source-over"; g.clearRect(0, 0, canvas.width, canvas.height);
     toWorld(g, v, 0);
     g.globalCompositeOperation = dark ? "lighter" : "source-over";
@@ -477,7 +472,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     const v = view(), key = `${v.x} ${v.y} ${v.k}`, live = scene.sparks.some((s) => sparkAt((now - s.born) / 1000));
     const ended = shifting && key === seenView;
     shifting = key !== seenView;
-    const busy = dirty || live || shifting || ended;
+    const busy = dirty || shifted || live || shifting || ended;
     if (!busy && (calm.matches ? !stale : now - last < IDLE_MS)) return;
     const fresh = dirty;
     last = now; seenView = key; dirty = false;
@@ -496,12 +491,15 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
   return {
     scene(next: Scene) {
       scene = next;
-      halos = new Map(next.halos.map((h) => [h.id, h]));
       covers = new Map(next.covers.map((c) => [c.id, c]));
       moving = [...world.querySelectorAll<HTMLElement>("[data-drift]")].map((el) => ({ el, id: el.dataset.drift! }));
       if (!calm.matches) for (const el of world.querySelectorAll<HTMLElement>(".cm-load")) el.style.transition = "--load .9s ease-in-out";
-      const shows = `${next.lights.map((l) => [l.x, l.y, l.r, l.tint, l.power])};${next.wires.map((w) => [w.from, w.to, w.tint, w.curve.a.x | 0, w.curve.b.y | 0, (w.alphaA * 25) | 0, (w.alphaB * 25) | 0, w.width, w.stub])};${next.halos.map((h) => [h.id, h.x | 0, h.y | 0, h.tint, h.power, h.ring])};${next.covers.map((c) => [c.x | 0, c.y | 0, c.w | 0, c.h | 0])}`;
-      if (shows !== mark) { mark = shows; dirty = true; }
+      // the back canvas follows at once when something on it moved (a zoom), in its own time when only its light did
+      const at = (n: number) => Math.round(n);
+      const where = `${next.wires.map((w) => [at(w.curve.a.x), at(w.curve.a.y), at(w.curve.b.x), at(w.curve.b.y)])};${next.halos.map((h) => [at(h.x), at(h.y)])};${next.covers.map((c) => [at(c.x), at(c.y), at(c.w), at(c.h)])};${next.lights.map((l) => [at(l.x), at(l.y), at(l.r)])}`;
+      const how = `${next.lights.map((l) => [l.tint, l.power])};${next.wires.map((w) => [w.tint, at(w.alphaA * 25), at(w.alphaB * 25), w.width, w.stub])};${next.halos.map((h) => [h.tint, at(h.power * 25), h.ring])}`;
+      if (where !== places) { places = where; shifted = true; }
+      if (how !== looks) { looks = how; dirty = true; }
     },
     resize(w: number, h: number) {
       size = { ...size, w, h };
