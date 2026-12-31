@@ -17,6 +17,8 @@ import { AssistantContent, ArtifactViewer, FileCard, LightboxHost, openLightbox,
 import { isAgentTool, AgentToolCard, SpawnedWork, registerTranscriptRenderer, isSpawnTabTool, SpawnTabButton, setOpenConversation } from "./agents";
 import { toolDisplay } from "./toollabels";
 import { extractShopCards, ShopGallery } from "./shopcards";
+import { keepSame } from "./same";
+import { chunkStarts, chunkOf, ChunkCache } from "./thread-chunks";
 import { isTodoTool, latestTodos, TodoChecklist } from "./todos";
 import { ConnectionsModal, useMcpNeedsAuth } from "./connections";
 import { WrappedAnnounce } from "./wrapped-announce";
@@ -701,7 +703,7 @@ class ConvStore {
   private pendingEcho: { cid?: string; text: string; at: number }[] = [];
   sendState: "sending" | "delivered" | "read" | "queued" | "failed" | null = null; // delivery of the latest sent turn (Google-Messages-style ticks)
   private cacheTimer: ReturnType<typeof setTimeout> | null = null;
-  private cachedItems: Item[] = [];   // tail-diff baseline for the cache writer
+  private cachedItems: Item[] = [];   // what the offline cache holds: the tail-diff baseline for its writer
   private lastWrite = 0;
   private subs = new Set<() => void>();
   private mgr: ConvManager;
@@ -918,11 +920,14 @@ class ConvStore {
     if (d.live && d.model) this.runModel = d.model;
     if (m && m !== this.model) { this.model = m; this.signal(); }
   }
-  hydrate(items: Item[], meta: { busy?: boolean; cwd?: string | null; cur?: string }) {
+  // `cached`: the items came out of the offline cache. Server items did not, and calling them cached left
+  // a cache with only the tail written later (and a chat that opened from the network was never cached).
+  hydrate(items: Item[], meta: { busy?: boolean; cwd?: string | null; cur?: string }, cached = false) {
     // A thinking timer that was live when the cache was written is stale now, whatever the clock
     // says: one read "Thinking 382m" the evening after a restart. Freeze every one on the way in.
     items = freezeOpen(items, true);
-    this.items = items; this.cachedItems = items; this.hydrated = true;
+    this.items = items; this.cachedItems = cached ? items : []; this.hydrated = true;
+    if (!cached) this.saveSoon();
     if (meta.busy != null) this.busy = meta.busy;
     if (meta.cwd != null) this.cwd = meta.cwd;
     if (meta.cur != null) { this.cur = meta.cur; this.evDirty = !meta.cur; }
@@ -983,7 +988,8 @@ class ConvStore {
       // replacing it away. Empty in the normal case, so this is the same wholesale replace it was.
       const unsent = this.trailingUnsent(items);
       const merged = unsent.length ? [...items, ...unsent] : items;
-      this.items = merged; this.cachedItems = merged;
+      this.items = keepSame(this.items, merged);
+      this.saveSoon();
       // The transcript already holds every live event up to the server's cursor at the time it was
       // read. Resuming the stream from our older cursor replayed those events on top of it: a reply
       // and its tool calls appeared twice after switching back to a running chat, and the doubled
@@ -1023,6 +1029,8 @@ class ConvStore {
     const run = () => { this.cacheTimer = null; this.lastWrite = Date.now(); this.writeCache(); };
     if (since >= 1000) run(); else this.cacheTimer = setTimeout(run, 1000 - since);
   }
+  // After a load: once the chat is on screen, not while it is drawn.
+  private saveSoon() { if (this.cacheable() && !this.cacheTimer) this.cacheTimer = setTimeout(() => { this.cacheTimer = null; this.lastWrite = Date.now(); this.writeCache(); }, 1500); }
   flushCache() { if (this.cacheTimer) { clearTimeout(this.cacheTimer); this.cacheTimer = null; } if (this.cacheable()) { this.lastWrite = Date.now(); this.writeCache(); } }
   private writeCache() {
     const its = this.items; if (!its.length) return;
@@ -1965,7 +1973,7 @@ function messageTime(at: number): string {
 }
 const MessageTime = ({ at }: { at: number }) => <time dateTime={new Date(at).toISOString()} title={new Date(at).toLocaleString(undefined, { dateStyle: "full", timeStyle: "medium", hourCycle: "h23" })}>{messageTime(at)}</time>;
 
-function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact, sendStatus, reading, busy, note, onSendNow, role }: { items: Item[]; i: number; busy?: boolean; role?: string; note?: string; onSendNow?: () => void; onAnswer: (askId: string, answer: string) => void; convId: string | null; onMenu?: (x: number, y: number, text: string, kind: "user" | "assistant", i: number, extra?: { link?: string; code?: string }) => void; onOpenArtifact?: (a: Artifact) => void; sendStatus?: ConvStore["sendState"]; reading?: "generating" | "playing" }) {
+function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact, sendStatus, reading, busy, note, onSendNow, role }: { items: Item[]; i: number; busy?: boolean; role?: string; note?: string; day?: string; onSendNow?: () => void; onAnswer: (askId: string, answer: string) => void; convId: string | null; onMenu?: (x: number, y: number, text: string, kind: "user" | "assistant", i: number, extra?: { link?: string; code?: string }) => void; onOpenArtifact?: (a: Artifact) => void; sendStatus?: ConvStore["sendState"]; reading?: "generating" | "playing" }) {
   const it = items[i];
   // Read-aloud feedback for THIS message: a "generating voice…" spinner from the tap until the first
   // audio actually plays (Kokoro TTS can take a moment), then a subtle "playing" state until it ends.
@@ -2093,14 +2101,14 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
 // the composer, every streamed token) reconciles all of them — that was the "typing appears a word
 // at a time" lag. A block only depends on its own item plus its immediate neighbours (role label,
 // turn-final footer), so compare exactly those: during streaming only the tail item changes
-// identity, so only the tail re-renders.
+// identity, so only the tail re-renders. "Last item" is the same as "no next item", so the length of
+// the list does not count: comparing it re-rendered every block each time one was added.
 const MessageBlock = React.memo(MessageBlockInner, (a, b) => {
   if (a.busy !== b.busy) return false; // a thinking timer's liveness depends on it
   if (a.i !== b.i || a.convId !== b.convId || a.role !== b.role || a.sendStatus !== b.sendStatus || a.reading !== b.reading || a.note !== b.note) return false;
   if (a.onAnswer !== b.onAnswer || a.onMenu !== b.onMenu || a.onOpenArtifact !== b.onOpenArtifact) return false;
+  if (a.day !== b.day) return false; // a time gets its date once the day is over
   if (a.items === b.items) return true;
-  // isLast (ThinkingCard) and turnFinal both read off the end of the list.
-  if (a.items.length !== b.items.length) return false;
   const i = a.i;
   return a.items[i] === b.items[i] && a.items[i - 1] === b.items[i - 1] && a.items[i + 1] === b.items[i + 1];
 });
@@ -2117,8 +2125,34 @@ function groupLabel(mtime: number): string {
   return "Older";
 }
 
-// How many trailing blocks the thread mounts at first, and how many more each scroll-up adds.
-const VIS_STEP = 60;
+// How many trailing blocks the thread mounts at first, how many more each scroll-up adds, and how many
+// screens before the top it does. Small steps, early: each one is built while the reader still has text above.
+const VIS_FIRST = 60;
+const VIS_STEP = 30;
+const GROW_AHEAD = 2;
+
+// #region thread chunk
+// One chunk of the thread (thread-chunks.ts). Far from the screen the browser skips its layout and paint
+// (content-visibility), so the cost of a frame does not grow with the length of the chat. The skipped
+// chunk stands in with its measured height, so nothing moves when it is drawn again. The last chunk is
+// plain: it is the one that changes.
+function sizeChunks(els: Iterable<HTMLElement>) {
+  const list = [...els];
+  for (const el of list) el.style.contentVisibility = "";
+  const heights = list.map((el) => el.getBoundingClientRect().height); // read together: one layout
+  list.forEach((el, k) => {
+    if (el.classList.contains("tail")) return;
+    el.style.setProperty("contain-intrinsic-height", `auto ${heights[k]}px`);
+    el.style.contentVisibility = "auto";
+  });
+}
+const unsized = new Set<HTMLElement>(); // drawn in this commit; App measures them together
+function ThreadChunk({ tail, children }: { tail: boolean; children: React.ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => { const el = ref.current; if (!el) return; unsized.add(el); return () => { unsized.delete(el); }; }, [tail, children]);
+  return <div ref={ref} className={"chunk" + (tail ? " tail" : "")}>{children}</div>;
+}
+// #endregion
 
 // The spawned-work viewer renders a subagent's transcript with the same applyEvent fold and
 // MessageBlock the main thread uses. Registered rather than imported because both live in this file;
@@ -2415,7 +2449,7 @@ function App() {
   // Rendered-history window. A long conversation holds thousands of blocks; mounting them all is what
   // made opening and typing slow. Render the tail, then grow the window as the user scrolls up —
   // straight from the items already in memory, so it is instant (no fetch) while staying cheap.
-  const [visible, setVisible] = useState(VIS_STEP);
+  const [visible, setVisible] = useState(VIS_FIRST);
   // While the user is scrolled up, blocks appended to the thread widen the window instead of sliding it, so
   // what they are reading (or the very top) is not unmounted.
   const [seen, setSeen] = useState<{ id: string | null; len: number }>({ id: null, len: 0 });
@@ -2905,6 +2939,9 @@ function App() {
   };
   const onAppTouchEnd = () => { swipe.current = null; };
 
+  // Before the effects below, which read the thread's height.
+  useLayoutEffect(() => { if (unsized.size) { sizeChunks(unsized); unsized.clear(); } });
+
   // autoscroll: jump to the end when a conversation is opened, else follow while the trail is on.
   // useLayoutEffect (pre-paint) so a cache->network reconcile re-pins to the bottom BEFORE the browser
   // paints — otherwise the reconcile paints near the top and this yanks it down a second time (the
@@ -2912,7 +2949,7 @@ function App() {
   useLayoutEffect(() => {
     const el = scrollRef.current; if (!el) return;
     if (highlightRef.current) {
-      const blocks = Array.from(el.querySelectorAll(".thread > *"));
+      const blocks = Array.from(el.querySelectorAll(".thread > :not(.chunk), .chunk > *"));
       const found: Element | null = blocks[findHitIndex(blocks.map((n) => n.textContent || ""), highlightRef.current)] ?? null;
       // The chat is still on its way (nothing cached, or a cached copy without the hit): keep the jump pending.
       if (!found && (!items.length || loadingConv)) return;
@@ -2938,7 +2975,7 @@ function App() {
     // Approaching the top of the mounted window: pull in the previous chunk. The data is already
     // here, so this only mounts more blocks. Record the scroll geometry first — the new blocks are
     // prepended, and without re-anchoring below the viewport would jump backwards.
-    if (el.scrollTop < 400) {
+    if (el.scrollTop < el.clientHeight * GROW_AHEAD) {
       setVisible((v) => {
         if (v >= (activeStoreRef.current?.items.length ?? 0)) return v;
         if (!growAnchor.current) growAnchor.current = { height: el.scrollHeight, top: el.scrollTop };
@@ -3028,7 +3065,10 @@ function App() {
     if (a) {
       growAnchor.current = null;
       const delta = el.scrollHeight - a.height;
-      if (delta > 0) el.scrollTop = a.top + delta;
+      if (delta > 0) { el.scrollTop = a.top + delta; return; }
+      // The step stayed inside a chunk that is mounted already. At the very top no scroll event comes to
+      // ask again, so take the next step here.
+      if (visible < items.length) { growAnchor.current = a; setVisible((v) => v + VIS_STEP); }
       return;
     }
     // The window can be shorter than the viewport (short blocks), and then no scroll event can ever
@@ -3037,8 +3077,17 @@ function App() {
     if (visible < items.length && el.scrollHeight <= el.clientHeight) setVisible((v) => v + VIS_STEP);
   }, [visible, items]);
 
+  // A new width (a turned phone, a side panel) makes the measured heights wrong: measure again.
+  useEffect(() => {
+    const el = scrollRef.current; if (!el) return;
+    let width = el.clientWidth;
+    const watch = new ResizeObserver(() => { if (el.clientWidth === width) return; width = el.clientWidth; sizeChunks(el.querySelectorAll<HTMLElement>(".chunk")); });
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, []);
+
   // A different conversation starts from the tail again (and drops the old one's mounted blocks).
-  useEffect(() => { setVisible(VIS_STEP); growAnchor.current = null; }, [activeId]);
+  useEffect(() => { setVisible(VIS_FIRST); growAnchor.current = null; }, [activeId]);
 
   // App-level hooks the stores call: URL + list refresh when a new chat gets its real id, sidebar
   // reorder when a turn finishes, the voice tap + stall clock on every ACTIVE-store event, and the
@@ -3159,13 +3208,14 @@ function App() {
     // Instant paint: if the store isn't already hydrated in memory, fill it from the offline cache.
     if (!s.hydrated && !s.items.length) {
       const cached = await offline.getConv(id).catch(() => null);
-      if (cached && activeStoreRef.current === s) s.hydrate(cached.items, { busy: cached.busy, cwd: cached.cwd, cur: cached.cur });
+      if (cached && activeStoreRef.current === s) s.hydrate(cached.items, { busy: cached.busy, cwd: cached.cwd, cur: cached.cur }, true);
     }
     // Fold anything the service worker pulled in while the app was closed. This is the payoff of the
     // background cache: the turns that landed while you were away are already on disk, so they paint
     // with no network at all. Done before the fetch below so the screen is complete immediately.
     if (activeStoreRef.current === s) {
-      const parked = await offline.takePendingEvents(id).catch(() => null);
+      // Without the items they follow, the parked events are only a tail: the full load below has them.
+      const parked = s.hydrated ? await offline.takePendingEvents(id).catch(() => null) : null;
       if (parked && activeStoreRef.current === s) {
         s.applyDelta(parked.events as AppEvent[], parked.cur);
         s.flushCache();                          // persist the folded result before dropping the parked copy
@@ -3673,9 +3723,9 @@ function App() {
   useEffect(() => {
     if (!("serviceWorker" in navigator)) return;
     const onMsg = (ev: MessageEvent) => {
-      const d = ev.data as { type?: string; id?: string; convId?: string | null; text?: string; reason?: string } | null;
+      const d = ev.data as { type?: string; id?: string; convId?: string | null; text?: string; reason?: string; incomplete?: boolean } | null;
       if (!d || typeof d.type !== "string" || !d.type.startsWith("held-") || !d.id) return;
-      if (d.type === "held-failed") { uploads.workerFailed(d.id, d.reason || "failed"); return; }
+      if (d.type === "held-failed") { uploads.workerFailed(d.id, d.reason || "failed", !!d.incomplete); return; }
       const h = uploads.workerSent(d.id);
       if (d.type === "held-dropped") { console.error("[upload] held message dropped", d.id); if (h) setInput((cur) => (cur.trim() ? cur : h.raw)); return; }
       if (!h || !d.text) { refreshConvs(); return; }
@@ -4046,11 +4096,12 @@ function App() {
   // keystroke) does not rebuild or reconcile it: React skips a subtree whose element is referentially
   // unchanged. Only a real thread input — new/edited items, the window growing, turn state — rebuilds
   // it. Blocks before the window are not mounted at all; scrolling up grows it from memory.
+  // It is built in chunks (thread-chunks.ts): only a chunk whose items or state changed is built again.
   const sendState = activeStore?.sendState ?? null;
+  const chunkCache = useRef(new ChunkCache<React.ReactElement>());
   const threadNodes = useMemo(() => {
     const view = showStatusThoughts(items); // same length and indices as the store
     const ranNoteAt = ranNotes.split("\n");
-    const nodes: React.ReactNode[] = [];
     // Plain tools collapse into an accordion; subagent/workflow (Task) tools stay standalone
     // (rich activity card); TodoWrite is hidden here (the pinned checklist replaces it).
     const isPlainTool = (t: Item) => t.kind === "tool" && !isAgentTool((t as Extract<Item, { kind: "tool" }>).name, (t as Extract<Item, { kind: "tool" }>).input) && !isTodoTool((t as Extract<Item, { kind: "tool" }>).name) && !isSpawnTabTool((t as Extract<Item, { kind: "tool" }>).name, (t as Extract<Item, { kind: "tool" }>).input); // a spawn call stays standalone so its tab button shows
@@ -4065,50 +4116,72 @@ function App() {
     { const done = new Set<string>();
       for (let k = view.length - 1; k >= 0; k--) { const t = view[k]; if (t.kind !== "notice" || t.noticeKind !== "task") continue;
         const key = taskLabel(t.text); if (t.status && t.status !== "started") done.add(key); else if (done.has(key)) settledTasks.add(k); } }
-    // Only the tail is mounted. Blocks still read their neighbours out of the FULL array, so
-    // the role label and turn-final footer stay correct at the window edge.
-    const start = Math.max(0, view.length - visible);
-    const browserCard = (run: Item[], key: number) => {
-      const used = run.flatMap((x) => (x.kind === "tool" && isBrowserTool(x.name) ? [x] : []));
-      if (!used.length || !browserReady) return;
-      const url = used.map((x) => (x.input as { url?: unknown } | null)?.url).filter((u) => typeof u === "string").at(-1) as string | undefined;
-      nodes.push(<BrowserCard key={"br" + key} page={(url ?? "").replace(/^https?:\/\/(www\.)?/, "").slice(0, 80)} onOpen={() => setSide({ browser: { chat: activeId } })} />);
-    };
-    const terminalCard = (run: Item[], key: number) => {
-      const used = run.flatMap((x) => (x.kind === "tool" && isTerminalTool(x.name) ? [x] : []));
-      if (!used.length || !terminalReady) return;
-      const command = used.map((x) => (x.input as { command?: unknown } | null)?.command).filter((u) => typeof u === "string").at(-1) as string | undefined;
-      nodes.push(<TerminalCard key={"te" + key} command={(command ?? "").split("\n")[0].slice(0, 80)} onOpen={() => setSide({ terminal: { chat: activeId } })} />);
-    };
-    for (let i = start; i < view.length; i++) {
-      const cur = view[i];
-      if (cur.kind === "tool" && isTodoTool((cur as Extract<Item, { kind: "tool" }>).name)) continue; // pinned checklist replaces the inline card
-      if (cur.kind === "notice" && cur.noticeKind === "task" && settledTasks.has(i)) continue; // superseded by its finished line
-      if (isWork(cur)) {
-        // A run of back-to-back tool calls (a TodoWrite in the middle is hidden, not a break).
-        let j = i; const run: { it: Item; i: number }[] = [];
-        while (j < view.length && (isWork(view[j]) || (view[j].kind === "tool" && isTodoTool((view[j] as Extract<Item, { kind: "tool" }>).name)))) {
-          const it = view[j];
-          if (isWork(it)) run.push({ it, i: j });
-          j++;
+    const firstCopied = view.findIndex((x) => x.kind === "user" && x.copied);
+    const day = new Date().toDateString();
+    // A chunk starts at a message: runs of tools and thoughts draw as one row, and the gap above a
+    // message is the same everywhere (styles.css .chunk).
+    const starts = chunkStarts(view.length, (i) => view[i]!.kind !== "user" && view[i]!.kind !== "assistant");
+    const buildChunk = (from: number, to: number): React.ReactNode[] => {
+      const nodes: React.ReactNode[] = [];
+      const browserCard = (run: Item[], key: number) => {
+        const used = run.flatMap((x) => (x.kind === "tool" && isBrowserTool(x.name) ? [x] : []));
+        if (!used.length || !browserReady) return;
+        const url = used.map((x) => (x.input as { url?: unknown } | null)?.url).filter((u) => typeof u === "string").at(-1) as string | undefined;
+        nodes.push(<BrowserCard key={"br" + key} page={(url ?? "").replace(/^https?:\/\/(www\.)?/, "").slice(0, 80)} onOpen={() => setSide({ browser: { chat: activeId } })} />);
+      };
+      const terminalCard = (run: Item[], key: number) => {
+        const used = run.flatMap((x) => (x.kind === "tool" && isTerminalTool(x.name) ? [x] : []));
+        if (!used.length || !terminalReady) return;
+        const command = used.map((x) => (x.input as { command?: unknown } | null)?.command).filter((u) => typeof u === "string").at(-1) as string | undefined;
+        nodes.push(<TerminalCard key={"te" + key} command={(command ?? "").split("\n")[0].slice(0, 80)} onOpen={() => setSide({ terminal: { chat: activeId } })} />);
+      };
+      for (let i = from; i < to; i++) {
+        const cur = view[i];
+        if (cur.kind === "tool" && isTodoTool((cur as Extract<Item, { kind: "tool" }>).name)) continue; // pinned checklist replaces the inline card
+        if (cur.kind === "notice" && cur.noticeKind === "task" && settledTasks.has(i)) continue; // superseded by its finished line
+        if (isWork(cur)) {
+          // A run of back-to-back tool calls (a TodoWrite in the middle is hidden, not a break).
+          let j = i; const run: { it: Item; i: number }[] = [];
+          while (j < view.length && (isWork(view[j]) || (view[j].kind === "tool" && isTodoTool((view[j] as Extract<Item, { kind: "tool" }>).name)))) {
+            const it = view[j];
+            if (isWork(it)) run.push({ it, i: j });
+            j++;
+          }
+          const live = busy && j === view.length;
+          if (run.length >= 2) {
+            const render = (k: number) => <MessageBlock items={view} i={k} busy={busy && to === view.length} day={day} role={roleLabel} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={setArtifact} />;
+            nodes.push(<ToolGroup key={"tg" + i} entries={run} live={live} render={render} />);
+            browserCard(run.map((x) => x.it), i);
+            terminalCard(run.map((x) => x.it), i);
+            i = j - 1; continue;
+          }
         }
-        const live = busy && j === view.length;
-        if (run.length >= 2) {
-          const render = (k: number) => <MessageBlock items={view} i={k} busy={busy} role={roleLabel} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={setArtifact} />;
-          nodes.push(<ToolGroup key={"tg" + i} entries={run} live={live} render={render} />);
-          browserCard(run.map((x) => x.it), i);
-          terminalCard(run.map((x) => x.it), i);
-          i = j - 1; continue;
-        }
+        const tr = thinkingRun(view, i, liveThinkIdx);
+        if (tr) { nodes.push(<ThinkingCard key={"th" + i} it={tr.merged} isLast={false} busy={false} />); i = tr.end - 1; continue; }
+        if (i === firstCopied) nodes.push(<div key="copied" className="copied-label">Copied</div>);
+        nodes.push(<MessageBlock key={i} items={view} i={i} busy={busy && to === view.length} day={day} role={roleLabel} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={setArtifact} sendStatus={i === lastUserIdx ? sendState : null} reading={reading?.i === i ? reading.phase : undefined} note={cur.kind !== "user" ? undefined : cur.held ? heldNote : cur.ranOn ? ranNoteAt[i] : undefined} onSendNow={sendHeldNow} />);
+        browserCard([cur], i);
+        terminalCard([cur], i);
       }
-      const tr = thinkingRun(view, i, liveThinkIdx);
-      if (tr) { nodes.push(<ThinkingCard key={"th" + i} it={tr.merged} isLast={false} busy={busy} />); i = tr.end - 1; continue; }
-      if (cur.kind === "user" && cur.copied && !view.slice(0, i).some((x) => x.kind === "user" && x.copied)) nodes.push(<div key="copied" className="copied-label">Copied</div>);
-      nodes.push(<MessageBlock key={i} items={view} i={i} busy={busy} role={roleLabel} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={setArtifact} sendStatus={i === lastUserIdx ? sendState : null} reading={reading?.i === i ? reading.phase : undefined} note={cur.kind !== "user" ? undefined : cur.held ? heldNote : cur.ranOn ? ranNoteAt[i] : undefined} onSendNow={sendHeldNow} />);
-      browserCard([cur], i);
-      terminalCard([cur], i);
-    }
-    return nodes;
+      return nodes;
+    };
+    // Only the tail is mounted, in whole chunks. Blocks still read their neighbours out of the FULL
+    // array, so the role label and turn-final footer stay correct at the window edge.
+    const shared = [day, activeId, roleLabel, answerAsk, onMsgMenu, setArtifact, heldNote, sendHeldNow, browserReady, terminalReady];
+    const mounted = starts.slice(chunkOf(starts, Math.max(0, view.length - visible)));
+    const out = mounted.map((from, k) => {
+      const to = mounted[k + 1] ?? view.length;
+      const here = (i: number | undefined) => i !== undefined && i >= from && i < to;
+      const hidden: number[] = []; for (const i of settledTasks) if (here(i)) hidden.push(i);
+      const deps = [
+        ...shared, to, to === view.length && busy, here(lastUserIdx) ? lastUserIdx : -1, here(lastUserIdx) ? sendState : null,
+        here(reading?.i) ? reading : null, here(firstCopied), hidden.join(), ranNoteAt.slice(from, to).join("\n"),
+        view[from - 1], ...view.slice(from, to), view[to],
+      ];
+      return chunkCache.current.get(from, deps, () => <ThreadChunk key={"c" + from} tail={to === view.length}>{buildChunk(from, to)}</ThreadChunk>);
+    });
+    chunkCache.current.keep(new Set(mounted));
+    return out;
   }, [items, visible, busy, activeId, sendState, reading, answerAsk, onMsgMenu, setArtifact, heldNote, ranNotes, sendHeldNow, browserReady, terminalReady]);
 
   const ui = (

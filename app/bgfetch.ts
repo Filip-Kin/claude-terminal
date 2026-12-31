@@ -50,7 +50,7 @@ export const bgHandover: Handover = {
       const todo = job.files.filter((f) => f.path === undefined);
       const reqs = todo.map((f) => {
         if (!f.file) throw new Error("file missing");
-        return new Request(uploadUrl(f.name, job.start.resume ?? null, f.id), { method: "POST", body: f.file, headers: { "content-type": "application/octet-stream" } });
+        return new Request(uploadUrl(f.name, f.file.size, job.start.resume ?? null, f.id), { method: "POST", body: f.file, headers: { "content-type": "application/octet-stream" } });
       });
       const br = await reg.backgroundFetch.fetch(job.regId, reqs, { title: todo.length === 1 ? todo[0].name : `${todo.length} files` });
       follow(br, onProgress);

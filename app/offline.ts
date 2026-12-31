@@ -143,6 +143,8 @@ export async function saveConvItems(cid: string, items: any[], fromIdx: number, 
   } catch { /* storage full / private mode — best effort */ }
 }
 
+export const wholeCopy = (rows: { idx: number }[], count: number) => rows.length === count && rows.every((r, i) => r.idx === i);
+
 // Reconstruct a conversation from its message records (ordered by idx). Falls back to the legacy
 // whole-blob cache for anything stored before the per-message store existed.
 export async function getConv(cid: string): Promise<{ items: any[]; busy: boolean; cwd: string | null; live: boolean; cur: string } | null> {
@@ -151,11 +153,14 @@ export async function getConv(cid: string): Promise<{ items: any[]; busy: boolea
     const res = await new Promise<{ items: any[]; meta: any } | null>((resolve) => {
       const t = db.transaction([ITEM_STORE, CONVMETA_STORE], "readonly");
       const metaReq = t.objectStore(CONVMETA_STORE).get(cid);
-      const itemsReq = t.objectStore(ITEM_STORE).index("by_cid").getAll(IDBKeyRange.only(cid));
+      const itemsReq = t.objectStore(ITEM_STORE).getAll(IDBKeyRange.bound([cid], [cid, []])); // by key: one read in order, no index lookup per row
       t.oncomplete = () => {
         const meta = metaReq.result;
         if (!meta) { resolve(null); return; }
         const rows = ((itemsReq.result || []) as any[]).sort((a, b) => a.idx - b.idx);
+        // Rows are missing (builds before 2027 saved a chat's cursor without all of its messages): a tail
+        // folded onto that opens an empty or cut chat. No copy at all loads the chat in full.
+        if (!wholeCopy(rows, meta.count)) { resolve(null); return; }
         resolve({ items: rows.map((r) => r.item), meta });
       };
       t.onerror = () => resolve(null);

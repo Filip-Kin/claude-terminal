@@ -39,8 +39,10 @@ import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { backgroundIndex, type BackgroundIndex, type IndexedChat } from "./search-index";
 import { metaLine } from "./chat-meta";
 export { metaLine };
-import { MAX_UPLOAD_BYTES, FILE_TOO_LARGE } from "./app/limits";
-import { streamToFile, safeUploadName, UploadTooLarge } from "./upload-stream";
+import { gzip } from "zlib";
+import { promisify } from "util";
+import { MAX_UPLOAD_BYTES, FILE_TOO_LARGE, INCOMPLETE_STATUS } from "./app/limits";
+import { streamToFile, safeUploadName, declaredSize, UploadTooLarge, UploadIncomplete } from "./upload-stream";
 import { pluginInfos, pluginRoute, pluginAsset, installPlugin, updatePlugin, removePlugin, setPluginEnabled, WIDGET_DATA_MAX, providerTranscriptRoots, providerModels, providerForModel, providerForSession, providerList, providerById, sharedPlan, type LoadedProvider, type ModelEffort } from "./plugins";
 
 // Curated Kokoro voices (validated against the local TTS sidecar). Default af_heart matches the
@@ -574,6 +576,14 @@ const mcpAuthLast = new Map<string, string>(); // server name -> chat of its lat
 
 function jsonRes(body: unknown, ctx: AppCtx, req: Request, status = 200) {
   return Response.json(body, { status, headers: { ...ctx.cors(req), "Cache-Control": "no-store" } });
+}
+
+const gzipAsync = promisify(gzip);
+// A long transcript is megabytes of JSON: 7.0 MB for a five-day chat, 2.0 MB compressed (off the main thread).
+async function bigJsonRes(body: unknown, ctx: AppCtx, req: Request) {
+  const text = JSON.stringify(body);
+  if (text.length < 64 * 1024 || !/\bgzip\b/.test(req.headers.get("accept-encoding") || "")) return new Response(text, { headers: { ...ctx.cors(req), "Content-Type": "application/json;charset=utf-8", "Cache-Control": "no-store" } });
+  return new Response(await gzipAsync(text, { level: 4 }), { headers: { ...ctx.cors(req), "Content-Type": "application/json;charset=utf-8", "Content-Encoding": "gzip", "Cache-Control": "no-store" } });
 }
 
 // #region conversation listing (scans the same .jsonl store as the terminal history)
@@ -1550,7 +1560,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       const done = new Set(events.filter((e) => e.t === "text" || e.t === "thinking").slice(-20).map((e) => (e as { text: string }).text));
       partial = [...live.openBlocks().filter((e) => !done.has((e as { text: string }).text)), ...live.heldEvents()];
     }
-    return jsonRes({
+    return bigJsonRes({
       sessionId: id, cwd: meta.cwd, title: meta.aiTitle || meta.title || meta.first,
       events: [...(tail ?? events), ...partial],
       delta, cur: found ? cursorOf(events) : "", partial: partial.length > 0 || !found, // no transcript: not a transcript cursor either
@@ -1820,7 +1830,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   }
 
   // File upload into a conversation's cwd (so Claude can read it next turn). The file is the raw
-  // request body, streamed to disk (upload-stream.ts): ?name=<file>&id=<conversation>&u=<upload id>.
+  // request body, streamed to disk (upload-stream.ts): ?name=<file>&size=<bytes>&id=<conversation>&u=<upload id>.
   // A multipart form would be buffered whole, so it is refused.
   if (req.method === "POST" && path === "/app/api/upload") {
     if ((req.headers.get("content-type") || "").startsWith("multipart/")) return jsonRes({ error: "raw body expected" }, ctx, req, 400);
@@ -1833,10 +1843,11 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const conv = id ? get(id) : undefined;
     const destDir = join(conv?.cwd || ctx.defaultCwd, "uploads");
     const dest = join(destDir, safeUploadName(name));
-    try { await streamToFile(req.body, dest, MAX_UPLOAD_BYTES); }
+    try { await streamToFile(req.body, dest, MAX_UPLOAD_BYTES, declaredSize(q.get("size"))); }
     catch (e) {
       if (e instanceof UploadTooLarge) return jsonRes({ error: FILE_TOO_LARGE }, ctx, req, 413);
-      console.error("[upload]", dest, e instanceof Error ? e.message : e);
+      console.error("[upload]", dest, e instanceof Error ? e.message : e, `size=${q.get("size") ?? "?"} length=${len ?? "none"} via=${q.get("u") ? "worker" : "page"}`);
+      if (e instanceof UploadIncomplete) return jsonRes({ error: e.message }, ctx, req, INCOMPLETE_STATUS);
       return jsonRes({ error: e instanceof Error ? e.message : String(e) }, ctx, req, 500);
     }
     return jsonRes({ ok: true, path: dest }, ctx, req);

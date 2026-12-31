@@ -232,6 +232,46 @@ test("worker failure shows the reason; retry makes a new registration for the sa
   expect(store.get(a)?.status).toBe("uploading");
 });
 
+// 2026-12-31: Android's Background Fetch delivered the picture with no body.
+test("a worker upload that did not arrive whole: the page uploads the file and the message goes out once", async () => {
+  const { store, calls, fired, discards } = rigW();
+  const a = store.start(file("a"), "c");
+  const h = store.hold("c", "t", [a], START); await tick();
+  store.workerFailed(h, "file arrived incomplete", true);
+  expect(store.getHeld(h)).toMatchObject({ owner: "page", status: "waiting" });
+  expect(discards).toEqual([h]);
+  expect(calls).toHaveLength(2);
+  calls[1].ok("/p/a"); await tick();
+  expect(fired.map((f) => f.paths)).toEqual([["/p/a"]]);
+  store.workerFailed(h, "file arrived incomplete", true); // told twice
+  expect(calls).toHaveLength(2);
+});
+
+test("the page's own upload fails too: the real reason shows, and a retry stays with the page", async () => {
+  const { store, calls, jobs } = rigW();
+  const a = store.start(file("a"), "c");
+  const h = store.hold("c", "t", [a], START); await tick();
+  store.workerFailed(h, "file arrived incomplete", true);
+  calls[1].err("file not readable"); await tick();
+  expect(store.getHeld(h)).toMatchObject({ owner: "page", status: "failed", reason: "file not readable" });
+  store.retryHeld(h); await tick();
+  expect(calls).toHaveLength(3); expect(jobs).toHaveLength(1);
+});
+
+test("restore: a row whose upload arrived incomplete is uploaded by the page", async () => {
+  const { store, calls, fired } = rigW();
+  store.restore([{ heldId: "r1", convKey: "c", raw: "t", start: START, regId: "r1", status: "failed", reason: "file arrived incomplete", incomplete: true, createdAt: 1, files: [{ id: "u1", name: "a", file: file("a") }] }]);
+  expect(calls).toHaveLength(1);
+  calls[0].ok("/p/a"); await tick();
+  expect(fired).toHaveLength(1);
+});
+
+test("an empty file is refused at once", () => {
+  const { store, calls } = rigW();
+  expect(store.get(store.start(new File([], "x.jpg"), "c"))).toMatchObject({ status: "failed", reason: "file is empty", retryable: false });
+  expect(calls).toHaveLength(0);
+});
+
 test("discard of a worker message tells the worker and returns the text", async () => {
   const { store, discards } = rigW();
   const a = store.start(file("a"), "c");

@@ -3,7 +3,7 @@ import { test, expect, afterAll } from "bun:test";
 import { readdirSync, readFileSync, existsSync } from "fs";
 import { join } from "path";
 import { tmpTracker } from "./tmpdirs";
-import { streamToFile, UploadTooLarge, bodyGuard, safeUploadName, DEFAULT_BODY_CAP } from "./upload-stream";
+import { streamToFile, UploadTooLarge, UploadIncomplete, bodyGuard, safeUploadName, DEFAULT_BODY_CAP } from "./upload-stream";
 import { MAX_UPLOAD_BYTES, FILE_TOO_LARGE } from "./app/limits";
 const tmp = tmpTracker();
 afterAll(tmp.clean);
@@ -46,10 +46,14 @@ test("an aborted stream leaves no partial file", async () => {
   expect(readdirSync(join(dir, "uploads"))).toEqual([]);
 });
 
-test("an empty body writes an empty file", async () => {
-  const dir = tmp.dir("ct-up-");
-  expect(await streamToFile(null, join(dir, "uploads", "empty.txt"), 10)).toBe(0);
-  expect(existsSync(join(dir, "uploads", "empty.txt"))).toBe(true);
+test("an empty or short body is refused and the file already there stays", async () => {
+  const dir = tmp.dir("ct-up-"), dest = join(dir, "uploads", "pic.jpg");
+  await streamToFile(chunks([500]), dest, 1000, 500);
+  await expect(streamToFile(null, dest, 1000)).rejects.toThrow("file is empty");
+  await expect(streamToFile(chunks([]), dest, 1000, 500)).rejects.toThrow("file arrived incomplete");
+  await expect(streamToFile(chunks([200]), dest, 1000, 500)).rejects.toBeInstanceOf(UploadIncomplete);
+  expect(readFileSync(dest).length).toBe(500);
+  expect(readdirSync(join(dir, "uploads"))).toEqual(["pic.jpg"]);
 });
 
 test("name sanitising is the old rule", () => {
@@ -89,6 +93,13 @@ test("the route: raw body is stored, multipart and oversize are refused, nothing
   expect(big?.status).toBe(413);
   expect(await big!.json()).toEqual({ error: "file over 1 GB" });
 
+  // The upload of 2026-12-31 13:30:56: the whole picture, then the worker's request for it with no body.
+  expect((await post("?name=pic.jpg&size=9", { body: "123456789" }))?.status).toBe(200);
+  const empty = await post("?name=pic.jpg&size=9&u=480399d3", { headers: { "content-length": "0" } });
+  expect(empty?.status).toBe(422);
+  expect(await empty!.json()).toEqual({ error: "file arrived incomplete" });
+  expect(readFileSync(join(home, "uploads", "pic.jpg"), "utf8")).toBe("123456789");
+
   expect((await post("", { body: "x" }))?.status).toBe(400); // no name
-  expect(readdirSync(join(home, "uploads"))).toEqual(["my_file.bin"]);
+  expect(readdirSync(join(home, "uploads")).sort()).toEqual(["my_file.bin", "pic.jpg"]);
 });

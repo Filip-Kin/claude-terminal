@@ -200,15 +200,19 @@ async function heldRowFor(db, regId) {
 }
 
 // Chrome gives the worker no body on a bad status, so 413 is mapped from the status itself.
+// INCOMPLETE is app/limits.ts INCOMPLETE_STATUS: the file did not arrive whole, so the page uploads it itself.
+const INCOMPLETE = 422;
 // %UPLOAD_LIMIT% is stamped by server.ts from app/limits.ts.
 function uploadReason(status, body) {
   if (status === 413) return "file over %UPLOAD_LIMIT%";
+  if (status === INCOMPLETE) return "file arrived incomplete";
   return typeof body.error === "string" && body.error ? body.error : `HTTP ${status}`;
 }
 
-async function heldFailed(db, row, reason) {
-  await idbReq({ db, name: HELD_STORE }, "readwrite", (s) => s.put({ ...row, status: "failed", reason }));
-  await tellClients({ type: "held-failed", id: row.heldId, convKey: row.convKey, reason });
+async function heldFailed(db, row, reason, incomplete = false) {
+  const more = incomplete ? { incomplete: true } : {};
+  await idbReq({ db, name: HELD_STORE }, "readwrite", (s) => s.put({ ...row, status: "failed", reason, ...more }));
+  await tellClients({ type: "held-failed", id: row.heldId, convKey: row.convKey, reason, ...more });
 }
 
 async function onHeldSuccess(reg) {
@@ -219,7 +223,7 @@ async function onHeldSuccess(reg) {
     const row = await heldRowFor(db, reg.id);
     if (!row) return; // the page discarded it: nothing to send
     const paths = new Map();
-    let bad = null;
+    let bad = null, incomplete = false;
     for (const rec of await reg.matchAll()) {
       let id = null;
       try { id = new URL(rec.request.url).searchParams.get("u"); } catch { /* no id */ }
@@ -228,11 +232,11 @@ async function onHeldSuccess(reg) {
         let body = {};
         try { body = await res.json(); } catch { /* not JSON */ }
         if (res.ok && typeof body.path === "string") paths.set(id, body.path);
-        else bad = bad || uploadReason(res.status, body);
+        else { bad = bad || uploadReason(res.status, body); incomplete = incomplete || res.status === INCOMPLETE; }
       } catch { bad = bad || "no connection"; }
     }
     const list = row.files.map((f) => (f.path !== undefined ? f.path : paths.get(f.id)));
-    if (bad || list.some((p) => p === undefined)) { await heldFailed(db, row, bad || "failed"); return; }
+    if (bad || list.some((p) => p === undefined)) { await heldFailed(db, row, bad || "failed", incomplete); return; }
     if (!(await heldRowFor(db, reg.id))) return; // discarded while the records were read
     const text = "Attached files:\n" + list.join("\n") + (row.raw ? "\n\n" + row.raw : "");
     const body = { ...row.start, text, cid: row.heldId }; // cid = held id: the server dedupes a second send
@@ -262,7 +266,7 @@ async function onHeldFail(reg, aborted) {
     if (!db.objectStoreNames.contains(HELD_STORE)) return;
     const row = await heldRowFor(db, reg.id);
     if (!row) return;
-    let reason = aborted ? "cancelled" : "failed";
+    let reason = aborted ? "cancelled" : "failed", incomplete = false;
     const why = reg.failureReason;
     if (!aborted) {
       if (why === "fetch-error") reason = "no connection";
@@ -273,12 +277,12 @@ async function onHeldFail(reg, aborted) {
         try {
           for (const rec of await reg.matchAll()) {
             const res = await rec.responseReady;
-            if (res && !res.ok) { let b = {}; try { b = await res.json(); } catch { /* */ } reason = uploadReason(res.status, b); break; }
+            if (res && !res.ok) { let b = {}; try { b = await res.json(); } catch { /* */ } reason = uploadReason(res.status, b); incomplete = res.status === INCOMPLETE; break; }
           }
         } catch { /* keep the generic reason */ }
       }
     }
-    await heldFailed(db, row, reason);
+    await heldFailed(db, row, reason, incomplete);
   } finally { try { db.close(); } catch { /* */ } }
 }
 

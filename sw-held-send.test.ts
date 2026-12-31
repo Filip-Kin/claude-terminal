@@ -143,3 +143,13 @@ test('a 413 from the upload maps to the file-over-limit reason, with or without 
   const f = await run('backgroundfetchfail', { id: 'h1', failureReason: 'bad-status', matchAll: async () => [upload('u1', new Response('{"error":"x"}', { status: 413 }))] }, [row()]);
   expect(f.held[0]).toMatchObject({ status: 'failed', reason: 'file over 1 GB' });
 });
+
+test('a 422 marks the row incomplete, so the page uploads the file itself', async () => {
+  for (const ev of ['backgroundfetchsuccess', 'backgroundfetchfail']) {
+    const reg = { ...success([upload('u1', new Response(null, { status: 422 }))]), failureReason: 'bad-status' };
+    const r = await run(ev, reg, [row()]);
+    expect(r.starts).toEqual([]);
+    expect(r.held[0]).toMatchObject({ status: 'failed', reason: 'file arrived incomplete', incomplete: true });
+    expect(r.told).toEqual([{ type: 'held-failed', id: 'h1', convKey: 'conv1', reason: 'file arrived incomplete', incomplete: true }]);
+  }
+});

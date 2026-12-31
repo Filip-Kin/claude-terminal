@@ -1,7 +1,7 @@
 // Composer upload state. Lives outside React so a chip, its progress and a held message survive
 // re-renders and conversation switches. Pure logic: the network transport is injected.
 
-import { MAX_UPLOAD_BYTES, FILE_TOO_LARGE } from "./limits";
+import { MAX_UPLOAD_BYTES, FILE_TOO_LARGE, FILE_EMPTY } from "./limits";
 
 // #region types
 export type UploadStatus = "uploading" | "done" | "failed";
@@ -43,6 +43,7 @@ export interface HeldFile { id: string; name: string; path?: string; file?: File
 export interface HeldRow {
   heldId: string; convKey: string; raw: string; start: StartBody;
   files: HeldFile[]; regId: string; status: "waiting" | "failed"; reason?: string; createdAt: number;
+  incomplete?: boolean; // the worker's upload did not arrive whole: the page uploads the files itself
 }
 
 export type HeldJob = HeldRow;
@@ -112,10 +113,11 @@ export class UploadStore {
   // The chip exists from this call on, before the first byte is sent.
   start(file: File, convKey: string | null, preview?: string): string {
     const id = this.newId();
-    if (file.size > MAX_UPLOAD_BYTES) {
+    const unfit = file.size > MAX_UPLOAD_BYTES ? FILE_TOO_LARGE : file.size === 0 ? FILE_EMPTY : null;
+    if (unfit) {
       // Never sent: the chip is failed at once and a retry would fail the same way.
-      console.error("[upload]", file.name, FILE_TOO_LARGE);
-      this.uploads.set(id, { id, name: file.name, size: file.size, isImage: file.type.startsWith("image/"), preview, status: "failed", loaded: 0, total: file.size, percent: 0, reason: FILE_TOO_LARGE, retryable: false });
+      console.error("[upload]", file.name, unfit);
+      this.uploads.set(id, { id, name: file.name, size: file.size, isImage: file.type.startsWith("image/"), preview, status: "failed", loaded: 0, total: file.size, percent: 0, reason: unfit, retryable: false });
       this.emit();
       return id;
     }
@@ -256,11 +258,24 @@ export class UploadStore {
     return h;
   }
 
-  workerFailed(heldId: string, reason: string) {
+  // `incomplete`: the worker's upload reached the server without the whole file. The page has the file
+  // and its own upload carries it, so it takes the message back instead of showing a failure.
+  workerFailed(heldId: string, reason: string, incomplete = false) {
     const h = this.helds.get(heldId);
     if (!h) return;
+    if (incomplete && h.ids.every((id) => this.uploads.get(id)?.status === "done" || this.files.has(id))) { this.takeBack(h); return; }
     h.status = "failed"; h.reason = reason;
     for (const id of h.ids) { const u = this.uploads.get(id); if (u && u.status === "uploading") this.uploads.set(id, { ...u, status: "failed", reason }); }
+    this.emit();
+  }
+
+  private takeBack(h: HeldSend) {
+    console.error("[upload] worker upload incomplete, page uploads", h.id);
+    const regId = h.regId ?? h.id;
+    h.owner = "page"; h.regId = undefined; h.status = "waiting"; h.reason = undefined;
+    this.handover?.discard(h.id, regId).catch((e) => console.error("[upload] discard failed", h.id, e)); // the row: the worker is done with it
+    for (const id of h.ids) if (this.uploads.get(id)?.status !== "done") this.run(id);
+    this.check(h);
     this.emit();
   }
 
@@ -278,6 +293,7 @@ export class UploadStore {
       }
       const held: HeldSend = { id: r.heldId, convKey: r.convKey, raw: r.raw, ids, status: r.status, reason: r.reason, owner: "worker", start: r.start, regId: r.regId, attempt: Number(r.regId.split(":")[1]) || 0 };
       this.helds.set(held.id, held);
+      if (r.status === "failed" && r.incomplete) { this.workerFailed(held.id, r.reason ?? "failed", true); continue; }
       if (r.status === "waiting" && this.handover) {
         this.handover.attach(r.regId, (up, total) => this.workerProgress(held.id, up, total))
           .catch((e) => { console.error("[upload] registration gone", held.id, e); if (this.helds.get(held.id) === held) this.workerFailed(held.id, "cancelled"); });
@@ -355,10 +371,11 @@ export const xhrTransport: Transport = (file, convKey, onProgress) => {
   const xhr = new XMLHttpRequest();
   const promise = new Promise<string>((resolve, reject) => {
     // The file is the raw request body, so the server streams it to disk without buffering it.
-    xhr.open("POST", uploadUrl(file.name, convKey));
+    xhr.open("POST", uploadUrl(file.name, file.size, convKey));
     xhr.setRequestHeader("content-type", "application/octet-stream");
     xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded, e.total); };
-    xhr.onerror = () => reject(new Error("no connection"));
+    // The browser reports a file it can no longer read (moved, deleted, access gone) as a network error.
+    xhr.onerror = () => { file.slice(0, 1).arrayBuffer().then(() => reject(new Error("no connection")), () => reject(new Error("file not readable"))); };
     xhr.ontimeout = () => reject(new Error("timed out"));
     xhr.onabort = () => reject(new Error("cancelled"));
     xhr.onload = () => {
@@ -373,9 +390,9 @@ export const xhrTransport: Transport = (file, convKey, onProgress) => {
   return { promise, abort: () => xhr.abort() };
 };
 
-// POST /app/api/upload?name=<file>&id=<conversation>&u=<upload id>: the raw-body form (app-server.ts).
-export function uploadUrl(name: string, convKey: string | null, uploadId?: string): string {
-  const q = new URLSearchParams({ name });
+// POST /app/api/upload?name=<file>&size=<bytes>&id=<conversation>&u=<upload id>: the raw-body form (app-server.ts).
+export function uploadUrl(name: string, size: number, convKey: string | null, uploadId?: string): string {
+  const q = new URLSearchParams({ name, size: String(size) });
   if (convKey) q.set("id", convKey);
   if (uploadId) q.set("u", uploadId);
   return "/app/api/upload?" + q.toString();
