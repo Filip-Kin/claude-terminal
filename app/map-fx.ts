@@ -232,7 +232,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     for (const c of scene.covers) {
       const d = off(c.id);
       if (!seen(c.x + c.w / 2, c.y + c.h / 2, c.w / 2, c.h / 2)) continue;
-      for (const [out, alpha] of [[13, 0.3], [6, 0.45], [0, UNDER]]) {
+      for (const [out, alpha] of level ? [[0, UNDER]] : [[13, 0.3], [6, 0.45], [0, UNDER]]) { // the soft edge costs two fills more a window
         g.fillStyle = `rgba(0,0,0,${alpha})`; g.beginPath(); g.roundRect(c.x + d.x - out * px, c.y + d.y - out * px, c.w + 2 * out * px, c.h + 2 * out * px, 12 + out * px); g.fill();
       }
     }
@@ -386,7 +386,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
       stamp(g, s.tint, tip.x, tip.y, 26 * scale * px, 26 * scale * px, dark ? 1 : 0.7);
       g.beginPath(); g.arc(tip.x, tip.y, 4 * scale * px, 0, 6.2832); g.fillStyle = dark ? pale(s.tint, 0.88) : rgba(s.tint, 1); g.fill();
     }
-    wipe(g, v, off, seen);
+    if (live.length) wipe(g, v, off, seen); // only the sparks are here to be wiped, and a window is a lot of pixels
     // the back canvas was drawn for the view of a moment ago: it is moved to this one
     const l = layer!, zoom = v.k / l.k;
     under.style.transform = `translate(${((l.x - v.x) * v.k - MARGIN_PX * zoom).toFixed(2)}px, ${((l.y - v.y) * v.k - MARGIN_PX * zoom).toFixed(2)}px) scale(${zoom})`;
