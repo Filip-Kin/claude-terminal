@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import {
-  ageOpacity, bestPerRow, between, causeOf, familyPath, boundsOf, carryKeys, chipKey, discRect, fitRect, foldTree, layoutCircle, layoutMap, layoutTree, levelFor, links, mostUrgent, nodeLabel, noteKey, packCircles, parentPath, statusOf, zoomAt,
+  ageOpacity, newEdges, bestPerRow, between, causeOf, familyPath, boundsOf, carryKeys, chipKey, discRect, fitRect, foldTree, layoutCircle, layoutMap, layoutTree, levelFor, links, mostUrgent, nodeLabel, noteKey, packCircles, parentPath, statusOf, zoomAt,
   CARD_H, CARD_W, CHIP_H, CHIP_W, K_MAX, K_MID, K_NEAR, NODE_H, NODE_W, PAD, PACK_GAP, R_MIN, type Rect,
 } from "./chatmap-layout";
 
@@ -70,7 +70,7 @@ test("a parent's lines: one trunk, a bus over its children, one drop into each",
 
 test("one line per pair: newest direction, count, fresh per direction", () => {
   const e = (ts: number, from: string, to: string) => ({ ts, from, to, kind: "message" as const, chars: 1 });
-  expect(links([e(1000, "a", "b"), e(500_000, "b", "a"), e(400_000, "a", "b")], 510_000)).toEqual([{ key: "a b", a: "a", b: "b", back: true, ts: 500_000, count: 3, freshAB: true, freshBA: true }]);
+  expect(links([e(1000, "a", "b"), e(500_000, "b", "a"), e(400_000, "a", "b")])).toEqual([{ key: "a b", a: "a", b: "b", back: true, ts: 500_000, count: 3 }]);
   expect(ageOpacity(0)).toBeCloseTo(0.55);
   expect(ageOpacity(60 * 60_000)).toBeCloseTo(0.15);
 });
@@ -185,4 +185,14 @@ test("a result is ready on a chat a person wrote in, finished and unread; waitin
   expect(causeOf([c("ready", 1), c("ready", 9), c("busy", 20)])).toEqual(c("ready", 9));
   expect(causeOf([c("ready", 9), c("waiting", 1)])).toEqual(c("waiting", 1));
   expect(causeOf([c("busy", 1)])).toBeNull();
+});
+
+test("only what arrives while the map is open pulses, once", () => {
+  const e = (ts: number) => ({ ts, from: "a", to: "b", kind: "message" as const, chars: 1 });
+  const first = newEdges([e(10), e(20)], null, 100);
+  expect(first).toEqual({ fresh: [], seen: 100 });
+  expect(newEdges([e(10), e(20)], first.seen, 104).fresh).toEqual([]);
+  const next = newEdges([e(20), e(102)], first.seen, 108);
+  expect(next).toEqual({ fresh: [e(102)], seen: 102 });
+  expect(newEdges([e(20), e(102)], next.seen, 112).fresh).toEqual([]);
 });

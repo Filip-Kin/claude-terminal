@@ -135,7 +135,7 @@ export function recordStore(file: string): { get: (id: string) => string | undef
 
 // #region memory notes
 const flat = (s: string) => s.toLowerCase().replaceAll("-", "_");
-// The project whose id the note's file name or name contains, with - or _ or neither (ftabuddy, fimav);
+// The project whose id the note's file name or name contains, with - or _ or neither;
 // the longest id wins.
 export function noteCircle(file: string, name: string, defs: CircleDef[]): string {
   const text = flat(`${file} ${name}`);

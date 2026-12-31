@@ -1061,10 +1061,12 @@ body.theme-light .sc-deal-high { background: rgba(192, 57, 43, .12); color: var(
 .cm-tree { fill: none; stroke: var(--text-3); stroke-width: calc(1px * var(--u)); opacity: .55; }
 .cm-msg { fill: none; stroke: var(--accent); stroke-width: calc(1.3px * var(--u)); }
 #cm-arrow path { fill: var(--accent); }
-.cm-travel { fill: var(--accent); }
+.cm-travel { fill: var(--accent); r: calc(5px * var(--u)); animation: cm-flash 1.2s ease-in forwards; }
+.cm-flash { fill: none; stroke: var(--accent); stroke-width: calc(3px * var(--u)); animation: cm-flash 1.2s ease-in forwards; }
+@keyframes cm-flash { 0%, 55% { opacity: 1; } 100% { opacity: 0; } }
 .cm-card { display: flex; flex-direction: column; border-radius: 12px; background: var(--bg-2); border: 1px solid var(--line); cursor: pointer; outline: none; transition: transform .25s ease; }
 .cm-card.still { transition: none; }
-.cm-card.typed { border: 2px solid var(--accent); }
+.cm-card.typed { border: 2px solid var(--text-3); } /* accent is the ring of an unread result */
 .cm-card:focus-visible { border-color: var(--text); }
 .cm-card.closed { background: var(--bg); border-style: dashed; color: var(--text-3); }
 .cm-card.stack { box-shadow: 6px 6px 0 -1px var(--bg-2), 6px 6px 0 0 var(--text-3), 12px 12px 0 -1px var(--bg-2), 12px 12px 0 0 var(--text-3); }

@@ -256,21 +256,25 @@ export function between(a: View, b: View, t: number, size: Size): View {
 // #endregion
 
 // #region message lines
-export const WINDOW_MS = 60 * 60_000, FRESH_MS = 2 * 60_000;
-export type Link = { key: string; a: string; b: string; back: boolean; ts: number; count: number; freshAB: boolean; freshBA: boolean };
+export const WINDOW_MS = 60 * 60_000;
+export type Link = { key: string; a: string; b: string; back: boolean; ts: number; count: number };
 // One line per pair of chats. `back`: the newest message went from b to a.
-export function links(edges: MapEdge[], now: number): Link[] {
+export function links(edges: MapEdge[]): Link[] {
   const out = new Map<string, Link>();
   for (const e of edges) {
     if (e.from === e.to) continue;
     const [a, b] = e.from < e.to ? [e.from, e.to] : [e.to, e.from], key = `${a} ${b}`, back = e.from === b;
-    const l = out.get(key) ?? { key, a, b, back, ts: 0, count: 0, freshAB: false, freshBA: false };
+    const l = out.get(key) ?? { key, a, b, back, ts: 0, count: 0 };
     l.count++;
     if (e.ts >= l.ts) { l.ts = e.ts; l.back = back; }
-    if (now - e.ts < FRESH_MS) { if (back) l.freshBA = true; else l.freshAB = true; }
     out.set(key, l);
   }
   return [...out.values()];
+}
+// The messages that came in since the last answer: those newer than the newest one seen. `seen` null is
+// the first answer, whose messages are history and do not pulse.
+export function newEdges(edges: MapEdge[], seen: number | null, now: number): { fresh: MapEdge[]; seen: number } {
+  return { fresh: seen === null ? [] : edges.filter((e) => e.ts > seen), seen: Math.max(seen ?? now, ...edges.map((e) => e.ts)) };
 }
 export const ageOpacity = (age: number): number => 0.55 - 0.4 * clamp(age / WINDOW_MS, 0, 1);
 

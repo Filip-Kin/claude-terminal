@@ -6,11 +6,11 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import {
   CARD_H, CARD_W, CHIP_H, CHIP_W, K_MID, K_NEAR, MID_H, PAD,
   ageOpacity, between, boundsOf, carryKeys, chatLabel, chipKey, discCurve, discRect, fitRect, foldTree, layoutMap, levelFor, links, messageCurve,
-  causeOf, mostUrgent, noteKey, familyPath, statusOf, zoomAt,
-  type Disc, type Level, type MapData, type MapLayout, type MapNode, type MapNote, type MapTail, type Point, type Rect, type Size, type Status, type TailLine, type View,
+  causeOf, mostUrgent, newEdges, noteKey, familyPath, statusOf, zoomAt,
+  type Disc, type Level, type MapData, type MapEdge, type MapLayout, type MapNode, type MapNote, type MapTail, type Point, type Rect, type Size, type Status, type TailLine, type View,
 } from "./chatmap-layout";
 
-const POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, FLY_MS = 250;
+const PULSE_MS = 600, FLASH_MS = 1200, POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, FLY_MS = 250;
 const PHASES: Record<string, string> = { starting: "Starting", waiting: "Sent", thinking: "Thinking", writing: "Writing", tool: "Tool", retrying: "Retrying", limited: "Rate limited", compacting: "Compacting" };
 
 function useChatMap(tails: boolean): { data: MapData | null; error: string | null; pull: () => void } {
@@ -80,6 +80,37 @@ const Chip = ({ at, tap, label, kind, status }: { at: Point; tap: string; label:
 );
 // #endregion
 
+// #region pulses
+type Pulse = { key: string; edge: MapEdge };
+// The messages now in flight on the map: each new one for FLASH_MS.
+function usePulses(data: MapData | null): Pulse[] {
+  const [pulses, setPulses] = useState<Pulse[]>([]);
+  const seen = useRef<number | null>(null), timers = useRef(new Set<ReturnType<typeof setTimeout>>()), serial = useRef(0);
+  useEffect(() => {
+    if (!data) return;
+    const next = newEdges(data.edges, seen.current, data.now);
+    seen.current = next.seen;
+    if (!next.fresh.length) return;
+    const born = next.fresh.map((edge) => ({ key: String(++serial.current), edge }));
+    setPulses((p) => [...p, ...born]);
+    const t = setTimeout(() => { timers.current.delete(t); setPulses((p) => p.filter((x) => !born.includes(x))); }, FLASH_MS);
+    timers.current.add(t);
+  }, [data]);
+  useEffect(() => () => timers.current.forEach(clearTimeout), []);
+  return pulses;
+}
+// The line lights up and one dot runs from the sender to the receiver. SMIL counts from the document's
+// start, so the run is begun by hand.
+const Flight = ({ d }: { d: string }) => (
+  <g>
+    <path className="cm-flash" d={d} />
+    <circle className="cm-travel" r={5}>
+      <animateMotion ref={(el: SVGAnimationElement | null) => el?.beginElement()} begin="indefinite" dur={`${PULSE_MS}ms`} fill="freeze" path={d} />
+    </circle>
+  </g>
+);
+// #endregion
+
 // #region composer
 // `now`: the server's clock, so a result of this chat counts as unread from here. null: started; else the reason.
 export type StartInCircle = (text: string, circle: string, now: number) => Promise<string | null>;
@@ -126,6 +157,7 @@ type Props = {
 export default function ChatMapOverlay({ onClose, onOpen, onStart, modelName, unread }: Props) {
   const [level, setLevel] = useState<Level>("far");
   const { data, error, pull } = useChatMap(level === "near");
+  const pulses = usePulses(data);
   const rootRef = useRef<HTMLDivElement>(null), stageRef = useRef<HTMLDivElement>(null), worldRef = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState<Size>(() => ({ w: window.innerWidth, h: window.innerHeight }));
   const view = useRef<View>({ x: 0, y: 0, k: 1 });
@@ -352,31 +384,21 @@ export default function ChatMapOverlay({ onClose, onOpen, onStart, modelName, un
 
   // #region scene
   const cardH = level === "near" ? CARD_H : MID_H;
-  const discLines = () => {
-    const edges = data!.edges.flatMap((e) => {
-      const a = byId.get(e.from)?.circle, b = byId.get(e.to)?.circle;
-      return a && b ? [{ ...e, from: a, to: b }] : [];
-    });
-    return links(edges, data!.now).flatMap((l) => {
-      const a = laid.circles.get(l.a), b = laid.circles.get(l.b);
-      return a && b ? [{ ...l, ...discCurve(a, b, l.back) }] : [];
-    });
-  };
-  const cardLines = () => {
-    const edges = data!.edges.flatMap((e) => {
-      const a = shownAs.get(e.from), b = shownAs.get(e.to);
-      return a && b ? [{ ...e, from: a, to: b }] : [];
-    });
-    return links(edges, data!.now).flatMap((l) => {
+  // The lines for a list of messages at this level: circle to circle at far, else to the card shown for each chat.
+  const linesOf = (edges: MapEdge[]) => {
+    const end = (id: string) => (level === "far" ? byId.get(id)?.circle : shownAs.get(id));
+    const mapped = edges.flatMap((e) => { const from = end(e.from), to = end(e.to); return from && to ? [{ ...e, from, to }] : []; });
+    return links(mapped).flatMap((l) => {
+      if (level === "far") {
+        const a = laid.circles.get(l.a), b = laid.circles.get(l.b);
+        return a && b ? [{ ...l, ...discCurve(a, b, l.back) }] : [];
+      }
       const a = at.get(l.a), b = at.get(l.b);
       return a && b ? [{ ...l, ...messageCurve(a, b, l.back, { w: CARD_W, h: cardH }) }] : [];
     });
   };
-  const lines = !data ? [] : level === "far" ? discLines() : cardLines();
-  const dots = lines.flatMap((l) => [
-    ...(l.freshAB ? [{ key: l.key + " ab", d: l.d, reverse: l.back }] : []),
-    ...(l.freshBA ? [{ key: l.key + " ba", d: l.d, reverse: !l.back }] : []),
-  ]);
+  const lines = data ? linesOf(data.edges) : [];
+  const flights = pulses.flatMap((p) => linesOf([p.edge]).map((l) => ({ key: p.key, d: l.d })));
   const cards = level === "far" ? [] : [...stacks.keys()].flatMap((id) => { const n = byId.get(id), p = at.get(id); return n && p ? [{ n, p }] : []; });
   const families = new Map<string, Point[]>(); // starter -> where its chats stand, within one circle
   for (const { n, p } of cards) if (n.parent && byId.get(n.parent)?.circle === n.circle) families.set(n.parent, [...(families.get(n.parent) ?? []), p]);
@@ -413,11 +435,7 @@ export default function ChatMapOverlay({ onClose, onOpen, onStart, modelName, un
               return up ? <path key={id} className="cm-tree" d={familyPath(up, children, { w: CARD_W, h: cardH, gy: 40 })} /> : null;
             })}
             {data && lines.map((l) => <path key={l.key} className="cm-msg" d={l.d} opacity={ageOpacity(data.now - l.ts)} markerEnd="url(#cm-arrow)" />)}
-            {dots.map((d) => (
-              <circle key={d.key} className="cm-travel" r={4.5}>
-                <animateMotion dur="1.5s" repeatCount="indefinite" path={d.d} calcMode="linear" keyTimes="0;1" keyPoints={d.reverse ? "1;0" : "0;1"} />
-              </circle>
-            ))}
+            {flights.map((f) => <Flight key={f.key} d={f.d} />)}
           </svg>
           {level === "near" && circles.flatMap((c) => c.notes.map((n) => { const p = laid.chips.get(noteKey(n.file)); return p ? <Chip key={noteKey(n.file)} at={p} tap={"note:" + n.file} label={n.name} kind="note" /> : null; }))}
           {level !== "far" && nodes.map((n) => {
