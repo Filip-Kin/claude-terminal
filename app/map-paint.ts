@@ -1,0 +1,154 @@
+// One frame of the map: where everything is drawn at this zoom (map-zoom.ts), written straight onto the
+// elements (transforms, opacity and clipping only, so a zoom lays nothing out and renders nothing), and the
+// same places handed to the canvas for wires and light.
+import { HUB, HUB_DISC, KIND, METERS, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, smooth, unfold, type Disc, type Item, type Role } from "./map-zoom";
+import { tintOf } from "./map-kinds";
+import type { Cover, Halo, Light, Scene, Spark, Wire } from "./map-fx";
+import type { Point, Size, View } from "./chatmap-layout";
+import type { MapStatus } from "./map-model";
+
+// What there is to draw: fixed between two renders.
+export type PaintItem = Item & { w: number; h: number; window: boolean; disc: number; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role };
+export type PaintHub = Disc & { id: string; top: number; count: number; weight: number; status: MapStatus; lively: boolean; meters: boolean };
+export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean };
+export type PaintSpark = { key: string; from: string; to: string; born: number; tint: string; cross: boolean };
+export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean };
+export type Painted = { scene: Scene; tails: boolean; here: string | null };
+
+// #region elements
+type Parts = { slot: HTMLElement; face?: HTMLElement; disc?: HTMLElement; label?: HTMLElement; kind?: HTMLElement; frame?: HTMLElement; badge?: HTMLElement; hit?: HTMLElement; stk?: HTMLElement; rows?: HTMLElement; lines: HTMLElement[] };
+export type Elements = Map<string, Parts>;
+export function elements(world: HTMLElement): Elements {
+  return new Map([...world.querySelectorAll<HTMLElement>("[data-id]")].map((slot) => {
+    const parts: Parts = { slot, lines: [...slot.querySelectorAll<HTMLElement>(".cm-line")] };
+    for (const el of slot.querySelectorAll<HTMLElement>("[data-el]")) parts[el.dataset.el as Exclude<keyof Parts, "slot" | "lines">] = el;
+    return [slot.dataset.id!, parts];
+  }));
+}
+// A style is written only when it changes.
+const written = new WeakMap<HTMLElement, Record<string, string>>();
+function put(el: HTMLElement | undefined, prop: "transform" | "opacity" | "display" | "clipPath", value: string): void {
+  if (!el) return;
+  let had = written.get(el);
+  if (!had) written.set(el, (had = {}));
+  if (had[prop] !== value) { had[prop] = value; el.style[prop] = value; }
+}
+const num = (v: number) => v.toFixed(3);
+const at = (x: number, y: number, scale: number) => `translate(${x.toFixed(2)}px, ${y.toFixed(2)}px) scale(${scale.toFixed(4)})`;
+// faded away entirely: taken out, so it takes no tap and costs no paint
+function fade(el: HTMLElement | undefined, alpha: number): void {
+  put(el, "display", alpha < 0.02 ? "none" : "");
+  if (alpha >= 0.02) put(el, "opacity", alpha > 0.995 ? "" : num(alpha));
+}
+// #endregion
+
+const tintVar = (hub: string) => `--cm-p${tintOf(hub)}`;
+
+export function paint(input: PaintInput, v: View, els: Elements, fresh: ReadonlyMap<string, number>): Painted {
+  const k = v.k, u = 1 / k, { size, narrow } = input;
+  const discs = new Map(input.hubs.map((h) => [h.id, h])), drawn = unfold(input.items, discs, k);
+  const spots = new Map<string, Point>(), lights: Light[] = [], halos: Halo[] = [], wires: Wire[] = [], sparks: Spark[] = [], covers: Cover[] = [];
+  const round = new Map<string, { x: number; y: number; r: number; alpha: number }>(); // where a wire ends on each
+  const seen = (x: number, y: number, reach: number) => (x + reach - v.x) * k > -80 && (x - reach - v.x) * k < size.w + 80 && (y + reach - v.y) * k > -80 && (y - reach - v.y) * k < size.h + 80;
+  const ringOf = (id: string, status: MapStatus) => (input.marked.has(id) ? "found" as const : status === "waiting" || status === "ready" ? status : undefined);
+  let tails = false, here: string | null = null;
+
+  for (const h of input.hubs) {
+    const ke = k * boost(h.r), s = smooth(...HUB, ke);
+    const d = hubDisc(farPx(h.count) * (0.7 + 0.3 * h.weight), 0.85 + 0.15 * h.weight, k, h.r), y = lerp(h.y, h.top, s);
+    round.set(h.id, { x: h.x, y, r: d / 2, alpha: 1 });
+    spots.set(h.id, { x: h.x, y });
+    const tint = h.status === "waiting" ? "#a78bfa" : tintVar(h.id), ring = ringOf(h.id, h.status);
+    lights.push({ x: h.x, y: h.y, r: h.r, tint: tintVar(h.id), power: h.status === "off" ? 0.07 : h.lively ? 0.24 : 0.14 });
+    halos.push({ id: h.id, x: h.x, y, rx: d * 1.05, ry: d * 1.05, tint, power: h.status === "off" ? 0.12 : h.lively ? 0.6 : 0.36, ...(ring ? { ring } : {}) });
+    const p = els.get(h.id), shown = seen(h.x, h.y, h.r);
+    put(p?.slot, "display", shown ? "" : "none");
+    if (!p || !shown) continue;
+    const ls = counter(14, k, 12, 16), pill = Math.min(u, 1.8);
+    put(p.slot, "transform", at(h.x, y, 1));
+    put(p.face, "transform", at(0, 0, d / HUB_DISC));
+    put(p.label, "transform", at(0, d / 2 + 5 * ls, ls));
+    put(p.badge, "transform", at(0, -d / 2 - 4 * pill, pill));
+    const meters = smooth(...METERS, ke);
+    fade(p.rows, meters);
+    if (p.hit) { put(p.hit, "display", narrow && d * k < 40 ? "" : "none"); put(p.hit, "transform", at(0, 0, u)); }
+    // the project's name stays at the top of the screen while its own is off it
+    const cx = v.x + size.w / 2 / k, cy = v.y + size.h / 2 / k;
+    if (s > 0.5 && Math.hypot(h.x - cx, h.y - cy) < h.r && ((h.x - v.x) * k < 0 || (h.x - v.x) * k > size.w || (y - v.y) * k < 30 || (y - v.y) * k > size.h)) here = h.id;
+  }
+
+  for (const i of input.items) {
+    const d = drawn.get(i.id)!, born = fresh.get(i.id) ?? 1, hub = discs.get(i.hub);
+    if (!hub) continue;
+    const alpha = d.alpha * born, g = i.grow, W = i.w * g, H = i.h * g, f = i.window ? d.form : 0;
+    const discScale = g * counter(i.disc * g, k, 18, 96) * d.scale, R0 = (i.disc * discScale) / 2;
+    const own = lerp(R0, Math.min(W, H) / 2, f), rim = round.get(i.hub)!.r;
+    round.set(i.id, { x: d.x, y: d.y, r: lerp(rim, own, d.alpha), alpha });
+    const p = els.get(i.id), shown = alpha >= 0.02 && seen(d.x, d.y, Math.max(W, H) / 2);
+    if (shown) spots.set(i.id, { x: d.x, y: d.y }); // the canvas drifts only what is drawn
+    put(p?.slot, "display", shown ? "" : "none");
+    const ring = ringOf(i.id, i.status);
+    if (alpha >= 0.02) {
+      if (f > 0) { const w = lerp(2 * R0, W, f), h = lerp(2 * R0, H, f); covers.push({ id: i.id, x: d.x - w / 2, y: d.y - h / 2, w, h }); }
+      if (!i.dim || ring) {
+        const power = (input.active.has(i.id) ? 0.55 : 0.12 + i.weight * 0.25) * lerp(1, 0.6, f) * alpha;
+        halos.push({ id: i.id, x: d.x, y: d.y, rx: lerp(R0 * 2.3, i.w * 0.75, f), ry: lerp(R0 * 2.3, i.h * 0.8, f), tint: i.status === "waiting" ? "#a78bfa" : tintVar(i.hub), power, ...(ring ? { ring } : {}) });
+      }
+    }
+    if (!p || !shown) continue;
+    if (f > 0.5) tails = true;
+    put(p.slot, "transform", at(d.x, d.y, 1));
+    put(p.slot, "opacity", alpha > 0.995 ? "" : num(alpha));
+    // the disc travels from the middle of the node to the little one in the window's head
+    const fx_ = lerp(0, -W / 2 + 17.5 * g, f), fy = lerp(0, -H / 2 + 14 * g, f), fs = lerp(discScale, (17 * g) / i.disc, f);
+    put(p.face, "transform", at(fx_, fy, fs));
+    fade(p.face, 1 - smooth(0.75, 1, f));
+    const ls = counter(12, k, 11, 15) * d.scale;
+    put(p.label, "transform", at(0, R0 + 4 * u * Math.min(1, k), ls));
+    fade(p.label, smooth(...NAME, k * boost(hub.r)) * (1 - smooth(0, 0.3, f)));
+    fade(p.kind, smooth(...KIND, k * boost(hub.r)));
+    const pill = Math.min(u, 1.8);
+    put(p.badge, "transform", at(0, -lerp(R0, H / 2, f) - 3 * pill, pill));
+    put(p.stk, "opacity", num(stackOf(i.id, input.items, drawn)));
+    if (p.hit) { put(p.hit, "display", narrow && R0 * 2 * k < 40 && f < 0.5 ? "" : "none"); put(p.hit, "transform", at(0, 0, u)); }
+    if (p.frame) {
+      fade(p.frame, smooth(0, 0.2, f));
+      const inX = lerp(W / 2 - R0, 0, f) / g, inY = lerp(H / 2 - R0, 0, f) / g;
+      put(p.frame, "clipPath", f >= 1 ? "" : `inset(${inY.toFixed(1)}px ${inX.toFixed(1)}px round ${lerp(R0 / g, 12, f).toFixed(1)}px)`);
+      // the lines come in one by one, the newest first
+      if (f > 0) {
+        const lines = p.lines, n = lines.length;
+        for (let j = 0; j < n; j++) { const step = 0.04 * Math.min(8, n - 1 - j), a = smooth(0.12 + step, 0.45 + step, f); put(lines[j], "opacity", a > 0.995 ? "" : num(a)); }
+      }
+    }
+  }
+
+  const stub = smooth(...STUB, k);
+  for (const l of input.links) {
+    const a = round.get(l.a), b = round.get(l.b);
+    if (!a || !b || Math.hypot(a.x - b.x, a.y - b.y) < 1) continue;
+    // a tie shows as far as what it holds is out; a message goes to wherever its end is drawn
+    const alpha = l.alpha * (l.tie ? Math.min(a.alpha, b.alpha) : 1);
+    if (alpha <= 0.005) continue;
+    const q = curveBetween(a, b, a.r, b.r, l.tie ? 0.06 : 0.14);
+    const curve = l.back ? { a: q.b, c: q.c, b: q.a } : q, from = l.back ? l.b : l.a, to = l.back ? l.a : l.b;
+    const cut = l.cross && !l.focused ? stub : 0; // a long wire cross-fades into its two ends
+    for (const [share, short] of [[1 - cut, false], [cut, true]] as const)
+      if (share > 0.01) wires.push({ from, to, curve, tint: l.tint, alphaA: alpha * share, alphaB: alpha * share, width: l.width, stub: short });
+  }
+  for (const s of input.sparks) {
+    const a = round.get(s.from), b = round.get(s.to);
+    if (!a || !b) continue;
+    const together = Math.hypot(a.x - b.x, a.y - b.y) < 1; // both folded into one place: a ripple round it
+    const curve = together ? { a, b: a, c: a } : curveBetween(a, b, a.r, b.r, 0.14);
+    sparks.push({ key: s.key, from: s.from, to: together ? s.from : s.to, curve, born: s.born, tint: s.tint, stub: s.cross && stub > 0.5 });
+  }
+  return { scene: { lights, wires, halos, sparks, covers, spots }, tails, here };
+}
+
+// The outline of a pile behind a node, while what came out of it is still inside.
+function stackOf(id: string, items: readonly PaintItem[], drawn: ReturnType<typeof unfold>): number {
+  let held = 0;
+  for (const i of items) if (i.from === id && (i.role === "worker" || i.role === "deep")) held = Math.max(held, 1 - (drawn.get(i.id)?.bloom ?? 1));
+  return held;
+}
