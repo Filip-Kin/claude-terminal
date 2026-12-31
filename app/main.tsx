@@ -18,6 +18,7 @@ import { isAgentTool, AgentToolCard, SpawnedWork, registerTranscriptRenderer, is
 import { toolDisplay } from "./toollabels";
 import { extractShopCards, ShopGallery } from "./shopcards";
 import { keepSame } from "./same";
+import { settleHeld } from "./held";
 import { chunkStarts, chunkOf, ChunkCache } from "./thread-chunks";
 import { isTodoTool, latestTodos, TodoChecklist } from "./todos";
 import { ConnectionsModal, useMcpNeedsAuth } from "./connections";
@@ -945,7 +946,7 @@ class ConvStore {
   applyDelta(events: AppEvent[], cur: string, meta?: { busy?: boolean; cwd?: string | null; partial?: boolean; epoch?: string | null; seq?: number }) {
     const cut = Date.now() - ECHO_TTL;
     this.pendingEcho = this.pendingEcho.filter((p) => p.at > cut);
-    let items = this.items;
+    let items = meta ? settleHeld(this.items, events.flatMap((e) => (e.t === "user" && e.held ? [{ kind: "user", text: e.text, uuid: e.uuid, held: true }] : []))) : this.items;
     for (const e of events) {
       if (e.t === "user") {
         const clean = sanitizeUserText(e.text);
@@ -986,6 +987,7 @@ class ConvStore {
     // which kept the Stop button up and blocked markRead. Not conditional on meta.busy: an orphan from
     // an earlier turn would otherwise keep discarding the transcript while a later turn runs.
     { const cut = Date.now() - ECHO_TTL; this.pendingEcho = this.pendingEcho.filter((p) => p.at > cut); }
+    this.items = settleHeld(this.items, items);
     const localAhead = !this.replaceNext && (this.pendingEcho.length > 0 || (this.busy && this.items.length >= items.length));
     this.replaceNext = false;
     if (!localAhead) {
@@ -1021,8 +1023,7 @@ class ConvStore {
       const it = this.items[i];
       if (it.kind !== "user") break;                    // only a contiguous tail of user turns
       if (seen.has(sanitizeUserText(it.text))) break;   // committed, and so is everything before it
-      // The server names every message it still holds: this one it sent on, and we missed that.
-      out.unshift(it.held ? { ...it, held: undefined, wait: undefined } : it);
+      out.unshift(it);
     }
     return out;
   }
