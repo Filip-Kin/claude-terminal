@@ -2001,7 +2001,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M17 8l4 4-4 4" /><path d="M7 8l-4 4 4 4" /><path d="M14 4l-4 16" /></svg>
               <span>{agent.from}</span>
             </div>
-            <AssistantContent text={agent.body} convId={convId} onOpenArtifact={onOpenArtifact} v={i} />
+            <AssistantContent text={agent.body} convId={convId} onOpenArtifact={onOpenArtifact} v={i} streaming={false} />
           </div>
           {it.at && <div className="msg-time"><MessageTime at={it.at} /></div>}
           {raPill}
@@ -2085,7 +2085,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
   return (
     <div className="msg bubble-assistant" {...menuBind(answer, "assistant")}>
       {showRole && <div className="role">{it.by || role || "Claude"}</div>}
-      <AssistantContent text={answer} convId={convId} onOpenArtifact={onOpenArtifact} v={i} />
+      <AssistantContent text={answer} convId={convId} onOpenArtifact={onOpenArtifact} v={i} streaming={!next && busy} />
       {raPill}
       {(it.at || summary) && <div className="msg-time">{it.at && <MessageTime at={it.at} />}{it.at && summary && " · "}{summary && <span title={tip}>{summary}</span>}</div>}
     </div>
@@ -2221,7 +2221,10 @@ function App() {
   const heldHere = [...uploadSnap.helds.values()].filter((h) => h.convKey === (activeStore?.id ?? null)).length;
   const [drawer, setDrawer] = useState(false);
   const [wrappedOpen, setWrappedOpen] = useState<boolean>(() => new URLSearchParams(location.search).get("wrapped") === "1");
-  const [mapOpen, setMapOpen] = useState<boolean>(() => new URLSearchParams(location.search).get("map") === "1");
+  // The map is a mode of the main area, kept per device. In it a chat can be on screen ("peek"), with the map one button away.
+  const [mapMode, setMapMode] = useState<boolean>(() => new URLSearchParams(location.search).get("map") === "1" || localStorage.getItem("ct-app-map") === "1");
+  const [mapPeek, setMapPeek] = useState<boolean>(() => { const q = new URLSearchParams(location.search); return q.get("map") !== "1" && q.has("c"); });
+  const mapOpen = mapMode && !mapPeek;
   // Wrapped: the season's year comes from the server (wrappedSeason in wrapped.ts), as does whether it was already opened or dismissed.
   const [wrappedYear, setWrappedYear] = useState<number | null>(null);
   const [wrapPrompt, setWrapPrompt] = useState(false);
@@ -3157,6 +3160,7 @@ function App() {
       if (editChipsRef.current) { editChipsRef.current = false; clearChips(); }
     }
     const switching = activeIdRef.current !== id; // a real switch (not a same-conv reconnect/reload)
+    if (switching) setMapPeek(true); // from wherever a chat is opened, the chat shows
     const s = manager.ensure(id);
     setActiveStore(s); activeStoreRef.current = s;
     activeIdRef.current = id;
@@ -3266,7 +3270,7 @@ function App() {
 
   loadConvRef.current = loadConv;
   useEffect(() => { setOpenConversation((id) => { void loadConv(id); }); return () => setOpenConversation(null); }, [loadConv]);
-  const newChat = () => { setActiveStore(null); activeStoreRef.current = null; activeIdRef.current = null; clearChips(); setEditing(null); setEditError(null); setInput(loadDraft(null)); cwdRef.current = defaultCwd; history.replaceState(null, "", "/app"); setDrawer(false); taRef.current?.focus(); };
+  const newChat = () => { setMapPeek(true); setActiveStore(null); activeStoreRef.current = null; activeIdRef.current = null; clearChips(); setEditing(null); setEditError(null); setInput(loadDraft(null)); cwdRef.current = defaultCwd; history.replaceState(null, "", "/app"); setDrawer(false); taRef.current?.focus(); };
   newChatRef.current = newChat;
   // View a queued (offline) new chat immediately — show its message + a note, without waiting for it
   // to drain into a real conversation. A pending- store never caches or connects.
@@ -3968,10 +3972,11 @@ function App() {
   const onKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => { if (e.key === "Enter" && !e.shiftKey && !IS_TOUCH) { e.preventDefault(); void doSend(); } };
   const onInput = (e: React.ChangeEvent<HTMLTextAreaElement>) => { setInput(e.target.value); const ta = e.target; ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 220) + "px"; };
 
-  const closeMap = useCallback(() => {
-    setMapOpen(false);
+  const switchMap = useCallback((on: boolean) => {
+    setMapMode(on); setMapPeek(false);
+    localStorage.setItem("ct-app-map", on ? "1" : "");
     const u = new URL(location.href);
-    if (u.searchParams.has("map")) { u.searchParams.delete("map"); history.replaceState(null, "", u); }
+    if (!on && u.searchParams.has("map")) { u.searchParams.delete("map"); history.replaceState(null, "", u); }
   }, []);
   // A chat started on the map: the new-chat page's picks, in a circle. The cid stays with a text that failed,
   // so a retry of a send that did arrive is not a second chat. null: started; else why not.
@@ -4102,7 +4107,7 @@ function App() {
       );
     }
     return (
-      <div key={c.sessionId} className={"conv-item" + nest + (c.sessionId === activeId ? " active" : "")} style={indent} title={c.title} onClick={() => loadConv(c.sessionId, search.trim() || undefined)} {...longPressBind((x, y) => setConvMenu({ x, y, id: c.sessionId, title: c.title, fav }))}>
+      <div key={c.sessionId} className={"conv-item" + nest + (c.sessionId === activeId ? " active" : "")} style={indent} title={c.title} onClick={() => { setMapPeek(true); void loadConv(c.sessionId, search.trim() || undefined); }} {...longPressBind((x, y) => setConvMenu({ x, y, id: c.sessionId, title: c.title, fav }))}>
         {status
           ? <span className={"conv-status " + status + (convIsTerminal(c) ? " terminal" : "")} title={STATUS_LABEL[status]} aria-label={STATUS_LABEL[status]} />
           : <svg className="conv-ic" width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M21 11.5a8.5 8.5 0 0 1-9 8.32 8.5 8.5 0 0 1-3.6-.8L3 20l1.3-3.9A8.5 8.5 0 1 1 21 11.5z" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>}
@@ -4345,12 +4350,6 @@ function App() {
           <WrappedOverlay year={wrappedYear ?? undefined} onClose={() => { setWrappedOpen(false); if (new URLSearchParams(location.search).get("wrapped")) { const u = new URL(location.href); u.searchParams.delete("wrapped"); history.replaceState(null, "", u); } }} />
         </React.Suspense>
       )}
-      {mapOpen && (
-        <React.Suspense fallback={null}>
-          <ChatMapOverlay modelName={shortModel} onStart={startInCircle} onClose={closeMap} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
-            onOpen={(id, mtime) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); closeMap(); setDrawer(false); void loadConv(id); }} />
-        </React.Suspense>
-      )}
       <aside className="sidebar">
         <div className="sb-head">
           <span className="brand">Claude</span>
@@ -4380,7 +4379,7 @@ function App() {
               {titleMatches.length > 0 && (<><div className="conv-group-label">Conversations</div>{titleMatches.map((c) => renderConv(c))}</>)}
               {(contentMatches.length > 0 || searching) && <div className="conv-group-label">Messages{searching ? " …" : ""}</div>}
               {contentMatches.map((h) => (
-                <div key={h.sessionId} className={"conv-item search-hit" + (h.sessionId === activeId ? " active" : "")} title={h.title} onClick={() => loadConv(h.sessionId, q)}>
+                <div key={h.sessionId} className={"conv-item search-hit" + (h.sessionId === activeId ? " active" : "")} title={h.title} onClick={() => { setMapPeek(true); void loadConv(h.sessionId, q); }}>
                   <div className="hit-title">{h.title}{h.count > 1 && <span className="hit-count">{h.count}</span>}</div>
                   <div className="hit-snippet">{h.snippet}</div>
                 </div>
@@ -4420,9 +4419,9 @@ function App() {
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M12 3l2.6 5.6 6.1.7-4.5 4.2 1.2 6L12 16.5 6.6 19.5l1.2-6L3.300 9.300l6.100-.7z" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" /></svg>
             Wrapped{wrappedYear ? " " + wrappedYear : ""}
           </button>
-          <button className="term-link" onClick={() => { setMapOpen(true); setDrawer(false); }}>
+          <button className="term-link" onClick={() => { switchMap(!mapMode); setDrawer(false); }}>
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"><circle cx="12" cy="5" r="2.5" /><circle cx="5" cy="19" r="2.5" /><circle cx="19" cy="19" r="2.5" /><path d="M10.8 7.2 6.2 16.8M13.2 7.2l4.6 9.6" /></svg>
-            Map
+            {mapMode ? "Chats" : "Map"}
           </button>
           <PluginPanelButtons onOpen={() => setDrawer(false)} />
           <a className="term-link" href="/_phone/">
@@ -4433,6 +4432,12 @@ function App() {
       </aside>
 
       <main className="main">
+        {mapOpen && (
+          <React.Suspense fallback={null}>
+            <ChatMapOverlay modelName={shortModel} onStart={startInCircle} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
+              onOpen={(id, mtime) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); setMapPeek(true); void loadConv(id); }} />
+          </React.Suspense>
+        )}
         {noPlan ? null : ownPlanLabel !== null ? <PlanLimitsBar name={ownPlanLabel} u={planUsage} /> : <><UsageNotesBar /><RationBar fableSelected={fableSelected} own={null} /></>}
         <div className="topbar">
           <button className="icon-btn" onClick={() => setDrawer((d) => !d)} aria-label="Menu">
@@ -4453,6 +4458,7 @@ function App() {
               )}
             </div>
           )}
+          {mapMode && mapPeek && <button className="topbar-map" onClick={() => setMapPeek(false)}>Map</button>}
           {browserReady && <button className="icon-btn browser-btn" aria-label="Browser" title="Browser" aria-pressed={!!browserView} onClick={() => setSide(browserView ? null : { browser: { chat: activeId } })}><GlobeIcon size={20} /></button>}
           {terminalReady && <button className={"icon-btn terminal-btn" + (browserReady ? "" : " first")} aria-label="Terminal" title="Terminal" aria-pressed={!!terminalView} onClick={() => setSide(terminalView ? null : { terminal: { chat: activeId } })}><TerminalIcon size={20} /></button>}
         </div>

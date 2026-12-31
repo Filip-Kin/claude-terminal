@@ -14,8 +14,12 @@ import { WEIGHTS, type MapData, type MapEvent, type MapObject, type MapStatus } 
 
 const POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, FLY_MS = 250, PULSE_MS = 600, FLASH_MS = 1200;
 
+// What the map was when it was last left (a chat opened from it, the list mode): it comes back as it was.
+type Kept = { data: MapData; view: View; level: Level; laid: GraphLayout; size: Size; hot: Map<string, number>; fitted: boolean; moved: boolean };
+let kept: Kept | null = null;
+
 function useMapData(tails: boolean): { data: MapData | null; error: string | null; pull: () => void } {
-  const [data, setData] = useState<MapData | null>(null);
+  const [data, setData] = useState<MapData | null>(kept?.data ?? null);
   const [error, setError] = useState<string | null>(null);
   const pullRef = useRef<() => void>(() => {});
   useEffect(() => {
@@ -155,19 +159,19 @@ function Composer({ circle, name, now, start, onStarted, onClose }: { circle: st
 // What the pointers are doing: one drags the scene or an object, two pinch.
 type Gesture = { at: Map<number, Point>; node: string | null; start: Point; origin: Point; moved: boolean; pinched: boolean };
 type Props = {
-  onClose: () => void; onOpen: (id: string, at?: number) => void; onStart: StartInCircle; modelName: (model: string) => string;
+  onMenu: () => void; onOpen: (id: string, at?: number) => void; onStart: StartInCircle; modelName: (model: string) => string;
   unread: (id: string, at: number) => boolean; // the sidebar's definition
 };
 const pins = new Map<string, Point>(); // objects a person dragged, from their hub's centre: for the session
 const hubBox = (h: Disc): Rect => ({ x: h.x - HUB_W / 2, y: h.y - HUB_H / 2, w: HUB_W, h: HUB_H });
 
-export default function ChatMapOverlay({ onClose, onOpen, onStart, modelName, unread }: Props) {
-  const [level, setLevel] = useState<Level>("far");
+export default function ChatMapOverlay({ onMenu, onOpen, onStart, modelName, unread }: Props) {
+  const [level, setLevel] = useState<Level>(kept?.level ?? "far");
   const { data, error, pull } = useMapData(level === "near");
   const pulses = usePulses(data);
   const stageRef = useRef<HTMLDivElement>(null), worldRef = useRef<HTMLDivElement>(null);
-  const [size, setSize] = useState<Size>(() => ({ w: window.innerWidth, h: window.innerHeight }));
-  const view = useRef<View>({ x: 0, y: 0, k: 1 });
+  const [size, setSize] = useState<Size>(() => kept?.size ?? { w: window.innerWidth, h: window.innerHeight });
+  const view = useRef<View>(kept?.view ?? { x: 0, y: 0, k: 1 });
   const levelRef = useRef<Level | null>(null);
   const flight = useRef(0), flying = useRef(false);
   const anchor = useRef<Point>({ x: 0, y: 0 }); // the world point a new level's layout keeps in place
@@ -181,7 +185,8 @@ export default function ChatMapOverlay({ onClose, onOpen, onStart, modelName, un
   const lastTap = useRef<{ t: number; x: number; y: number } | null>(null);
   const [here, setHere] = useState<string | null>(null); // the hub the screen is in, while its label is off it
   const places = useRef<{ laid: GraphLayout; size: Size } | null>(null);
-  const moved = useRef(false); // a person moved the view: until then it follows the whole map
+  const moved = useRef(kept?.moved ?? false); // a person moved the view: until then it follows the whole map
+  const restore = useRef(kept);
 
   // #region camera: the world is moved on the element itself, so that a pan renders nothing
   const show = useCallback((v: View, about?: Point) => {
@@ -231,11 +236,11 @@ export default function ChatMapOverlay({ onClose, onOpen, onStart, modelName, un
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
-      if (note) setNote(null); else if (composer) setComposer(null); else onClose();
+      if (note) setNote(null); else if (composer) setComposer(null);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, note, composer]);
+  }, [note, composer]);
   // wheel and trackpad pinch: a native listener, React's cannot stop the page from zooming
   useEffect(() => {
     const el = stageRef.current;
@@ -266,7 +271,7 @@ export default function ChatMapOverlay({ onClose, onOpen, onStart, modelName, un
     return [h.id, { urgent: mostUrgent(mine.map((o) => o.status)), cause: causeOf(mine) }];
   }));
   // which projects go to the middle is settled when the map opens: a chat turning busy later moves nothing
-  const hot = useRef<Map<string, number> | null>(null);
+  const hot = useRef<Map<string, number> | null>(kept?.hot ?? null);
   if (data && !hot.current) {
     hot.current = new Map();
     for (const o of objects) if (o.group && o.status !== "off" && !o.dim) hot.current.set(o.group, Math.max(hot.current.get(o.group) ?? 0, o.status === "idle" ? 1 : 2));
@@ -276,14 +281,15 @@ export default function ChatMapOverlay({ onClose, onOpen, onStart, modelName, un
   // #region layout
   const tall = size.h > size.w;
   const shape = !data ? "" : [...objects.map((o) => `${o.id}<${o.group ?? ""}:${o.kind}${lookAt(o, level) ? "" : "-"}`).sort(), ...links.map((l) => `${l.from}>${l.to}`).sort()].join(" ");
-  const shown = useRef<GraphLayout | undefined>(undefined);
+  const shown = useRef<GraphLayout | undefined>(kept?.laid);
   const laid = useMemo(() => {
     if (!shape) return { hubs: new Map(), at: new Map() } as GraphLayout;
+    if (restore.current && shown.current) return shown.current; // back on the map: exactly as it was left
     const clusters = clustersFor(level, objects, links, hot.current ?? new Map(), pins);
     const out = anchored(layoutGraph(clusters, level, size.w / Math.max(1, size.h), shown.current), shown.current, anchor.current);
     return (shown.current = out);
   }, [shape, level, tall, pinned]);
-  const fitted = useRef<boolean | null>(null); // the screen's shape the view was last fitted to
+  const fitted = useRef<boolean | null>(kept?.fitted ?? null); // the screen's shape the view was last fitted to
   const world = () => boundsOf([...laid.hubs.values()].map((h) => ({ x: h.x - h.r, y: h.y - h.r, w: 2 * h.r, h: 2 * h.r })));
   const fitAll = () => fitRect(world(), size, 0, K_MID - 0.02); // the whole map is the far level
   const clusterRect = (id: string): Rect => {
@@ -312,10 +318,18 @@ export default function ChatMapOverlay({ onClose, onOpen, onStart, modelName, un
   useLayoutEffect(() => {
     places.current = { laid, size };
     if (!laid.hubs.size) return;
+    const back = restore.current;
+    if (back) { restore.current = null; levelRef.current = back.level; worldRef.current?.style.setProperty("--u", String(1 / back.view.k)); show(back.view); return; }
     const to = next.current;
     if (to) { next.current = null; const v = target(to.hub, to.object); if (v) fly(v); return; }
     if (fitted.current !== tall || !moved.current) { fitted.current = tall; halt(); levelRef.current ??= "far"; show(fitAll()); }
   }, [laid, size.w, size.h]);
+  // the last of the map, for the way back
+  const leave = useRef<() => void>(() => {});
+  leave.current = () => {
+    if (data && shown.current && hot.current && fitted.current !== null) kept = { data, view: view.current, level: levelRef.current ?? "far", laid: shown.current, size, hot: hot.current, fitted: fitted.current, moved: moved.current };
+  };
+  useEffect(() => () => leave.current(), []);
   // #endregion
 
   // #region pointers
@@ -452,7 +466,7 @@ export default function ChatMapOverlay({ onClose, onOpen, onStart, modelName, un
 
   return (
     // the app's own swipe (sidebar in and out) does not reach the map
-    <div className={`cm-root ${level}`} role="dialog" aria-label="Map" onTouchStart={(e) => e.stopPropagation()}>
+    <div className={`cm-root ${level}`} role="region" aria-label="Map" onTouchStart={(e) => e.stopPropagation()}>
       <div ref={stageRef} className="cm-stage" onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerEnd} onPointerCancel={onPointerEnd} onClick={onClick}>
         <div ref={worldRef} className="cm-world">
           <svg className="cm-svg" width="1" height="1">
@@ -502,7 +516,9 @@ export default function ChatMapOverlay({ onClose, onOpen, onStart, modelName, un
           {note.rows.map((r) => <React.Fragment key={r.label}><strong>{r.label}</strong>{r.value && <p>{r.value}</p>}</React.Fragment>)}
         </div>
       )}
-      <button className="cm-close" onClick={onClose} aria-label="Close" title="Close">×</button>
+      <button className="icon-btn cm-menu" onClick={onMenu} aria-label="Menu">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" strokeWidth="2" strokeLinecap="round" /></svg>
+      </button>
       {error ? <div className="cm-state err">Map failed: {error}</div> : data && !data.objects.some((o) => o.group) && <div className="cm-state">No chats</div>}
       {data && (
         <div className="cm-pills">

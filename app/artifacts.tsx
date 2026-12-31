@@ -36,6 +36,7 @@ export interface Artifact {
   // directory so refs inside it resolve next to the note instead of in the chat's cwd.
   convId?: string | null;
   baseDir?: string | null;
+  writing?: boolean;   // its fence has not closed: the code is not all there yet
 }
 
 export type Segment =
@@ -154,7 +155,7 @@ export function parseAssistant(text: string): Segment[] {
         const lang = (info.trim().split(/\s+/)[0] || "").toLowerCase();
         segs.push({
           type: "artifact",
-          artifact: { id: `a${artIndex++}-${shortHash(code)}`, kind, lang, code, title: detectTitle(kind, code) },
+          artifact: { id: `a${artIndex++}-${shortHash(code)}`, kind, lang, code, title: detectTitle(kind, code), ...(closed ? {} : { writing: true }) },
         });
       } else {
         segs.push({ type: "code", lang: (info.trim().split(/\s+/)[0] || "").toLowerCase(), code });
@@ -458,15 +459,17 @@ function KindIcon({ kind }: { kind: ArtifactKind }) {
 const KIND_LABEL: Record<ArtifactKind, string> = { html: "HTML", svg: "SVG", react: "React", js: "Script", mermaid: "Diagram", markdown: "Markdown" };
 
 // Compact inline card. Tap "Open" (or the card) to launch the viewer.
-export function ArtifactCard({ artifact, onOpen }: { artifact: Artifact; onOpen: (a: Artifact) => void }) {
+// `streaming`: the reply is still being written. A fence left open by a turn that ended opens all the same.
+export function ArtifactCard({ artifact, onOpen, streaming = true }: { artifact: Artifact; onOpen: (a: Artifact) => void; streaming?: boolean }) {
+  const writing = !!artifact.writing && streaming;
   return (
-    <button className="ct-art-card" onClick={() => onOpen(artifact)} title={`Open ${artifact.title}`}>
+    <button className="ct-art-card" disabled={writing} onClick={() => onOpen(artifact)} title={writing ? artifact.title : `Open ${artifact.title}`}>
       <span className="ct-art-thumb" aria-hidden><KindIcon kind={artifact.kind} /></span>
       <span className="ct-art-meta">
         <span className="ct-art-title">{artifact.title}</span>
-        <span className="ct-art-kind">{KIND_LABEL[artifact.kind]} · click to open</span>
+        <span className="ct-art-kind">{KIND_LABEL[artifact.kind]}{writing ? "" : " · click to open"}</span>
       </span>
-      <span className="ct-art-open">Open<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M7 17L17 7" /><path d="M8 7h9v9" /></svg></span>
+      <span className="ct-art-open">{writing ? "Writing" : "Open"}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M7 17L17 7" /><path d="M8 7h9v9" /></svg></span>
     </button>
   );
 }
@@ -614,7 +617,7 @@ function Markdown({ text, convId, v, baseDir, onOpenArtifact }: { text: string; 
 // Renders a whole assistant message: markdown runs, code cards, artifact cards, and an image
 // lightbox. onOpenArtifact is called when a card is opened — main.tsx owns where <ArtifactViewer>
 // goes (split-screen panel on desktop, full-screen sheet on mobile).
-export function AssistantContent({ text, convId, onOpenArtifact, v }: { text: string; convId?: string | null; onOpenArtifact?: (a: Artifact) => void; v?: string | number }) {
+export function AssistantContent({ text, convId, onOpenArtifact, v, streaming }: { text: string; convId?: string | null; onOpenArtifact?: (a: Artifact) => void; v?: string | number; streaming?: boolean }) {
   const segs = useMemo(() => parseAssistant(text), [text]);
   const cid = convId ?? null;
   const files = useMemo(() => localFileLinks(segs.filter((x) => x.type === "markdown").map((x: any) => x.text).join("\n")), [segs]);
@@ -630,7 +633,7 @@ export function AssistantContent({ text, convId, onOpenArtifact, v }: { text: st
       {segs.map((s, i) => {
         if (s.type === "markdown") return <Markdown key={i} text={s.text} convId={cid} v={v} onOpenArtifact={onOpenArtifact} />;
         if (s.type === "code") return <CodeBlock key={i} code={s.code} lang={s.lang} />;
-        return <ArtifactCard key={s.artifact.id} artifact={s.artifact} onOpen={(a) => onOpenArtifact?.(a)} />;
+        return <ArtifactCard key={s.artifact.id} artifact={s.artifact} streaming={streaming} onOpen={(a) => onOpenArtifact?.(a)} />;
       })}
       {files.length > 0 && (
         <div className="ct-file-row">
