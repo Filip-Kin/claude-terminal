@@ -26,6 +26,7 @@ import { configDir, instructionFiles, providerInstructions, type MemoryAccess } 
 import { SETUP_MAX_MS, SETUP_MAX_TOOL_CALLS, SETUP_OVER, setupBudget, type SetupBudget } from "./provider-setup.ts";
 import { hookBlockNotice, hookBlockedPrompt } from "./chat-meta.ts";
 export { hookBlockNotice, hookBlockedPrompt };
+import { tailLines, type ChatTail } from "./chat-tail.ts";
 import { classifyUserRow, HIDDEN_STRIP, noticeBody, noticeOf, RESUME_PROMPT_RE, skillLoadName, textOfContent, type RowState } from "./user-rows.ts";
 import { sessionHolders, heldMessage } from "./session-lock.ts";
 import { transcriptLines } from "./transcript-lines.ts";
@@ -985,6 +986,8 @@ export class Conversation {
   get activitySeq(): number { return this.seqCounter; }
   // Live status for the conversation-list indicators: generating vs waiting on a tappable question.
   statusInfo(): { busy: boolean; waiting: boolean } { return { busy: this.busy && !this.closed, waiting: this.pendingAsks.size > 0 || this.pendingWidgets.size > 0 }; }
+  // The last lines of this run, for the chat map's windows. Reads only.
+  tail(n: number): ChatTail { return { lines: tailLines(this.log, n), phase: this.phase, detail: this.phaseDetail ?? "" }; }
 
   // The model is given today's DATE in its system prompt but no clock and no history of when turns
   // happened, so it fills the gap by inventing one: "in the hour since we started talking" after

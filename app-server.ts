@@ -32,11 +32,13 @@ import { writeDigest } from "./setup-digest";
 import { configDir } from "./provider-instructions";
 import { lastRanModel } from "./tab-model";
 import { accountModel, onUnnamedModel, getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, planUsageRefreshing, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, setSetupDigests, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, onAppSession, onProviderTitle, openChats, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier, type Conversation } from "./app-runner";
-import { chatName, recentTraffic, setChatsHost, type ChatModel, type ChatPlan, type ChatRow, type SpawnRequest, type SwitchPicks, type SwitchTarget } from "./chats";
+import { chatName, recentTraffic, setChatsHost, type ChatModel, type ChatPlan, type ChatRow, type SpawnRequest, type SwitchPicks, type SwitchTarget, type Traffic } from "./chats";
 import { saidIn, type Said } from "./user-asks";
 import { sessionHolders, heldMessage } from "./session-lock";
 import { folded, typedStore, type TypedStore } from "./app-typed";
 import { family, parentOf } from "./self-usage.ts";
+import { HOME_ID, circleContext, circleInfo, circleOf, circlePaths, readNotes, readRoots, recordStore, setCircleContext, stateRoots, type Circle, type CircleConfig, type CircleDef } from "./circles.ts";
+import type { ChatTail } from "./chat-tail.ts";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { backgroundIndex, type BackgroundIndex, type IndexedChat } from "./search-index";
 import { metaLine } from "./chat-meta";
@@ -87,6 +89,7 @@ export interface AppCtx {
   ownerUsage?: () => { output5h: number; url: string } | null; // rolling 5h output + link to the usage page
   activeUsers?: () => number | null; // local users active on this box in the last ~15 min (null = unknown, e.g. guest sidecar with no DB)
   configPath?: string; // config.json this server loaded; the Wrapped scan reads the same file
+  circles?: CircleConfig; // where the chat map's circles come from (config.circles); unset: under $HOME
   subscriptionWarnPct?: number; // 5-hour utilisation at/above which the shared-limit toast fires (config.subscriptionWarnPct)
 }
 
@@ -371,9 +374,10 @@ export async function chatRows(ctx: AppCtx): Promise<ChatRow[]> {
     return { id: c.id, title: await chatTitle(ctx, c), provider: c.providerId(), model: c.model ?? "", busy: s.busy, waiting: s.waiting, cwd: c.cwd, name: chatName(c) };
   }));
 }
-// #region chat map (app/chatmap.tsx): the chats as a tree and the last hour of messages between them
+// #region chat map (app/chatmap.tsx): the chats as trees in project circles, and the last hour of messages between them
 const MAP_WINDOW_MS = 60 * 60_000;
-export type MapNode = { id: string; name: string; title: string; model: string; provider: string; open: boolean; busy: boolean; waiting: boolean; parent: string | null; typed: boolean };
+const TAIL_LINES = 12;
+export type MapNode = { id: string; name: string; title: string; model: string; provider: string; open: boolean; busy: boolean; waiting: boolean; parent: string | null; typed: boolean; circle: string; past?: boolean; mtime?: number; tail?: ChatTail };
 const ranModels = new Map<string, { mtimeMs: number; model: string }>(); // a closed chat's transcript is read once
 function closedModel(path: string): string {
   try {
@@ -384,9 +388,92 @@ function closedModel(path: string): string {
     return model;
   } catch (e) { console.error(`[chat-map] model not read: ${path}`, (e as Error).message); return ""; }
 }
-export async function chatMap(ctx: AppCtx, now = Date.now()) {
-  const rows = new Map((await chatRows(ctx)).map((r) => [r.id, r]));
-  const edges = recentTraffic(now - MAP_WINDOW_MS);
+// #region circles of the map (circles.ts)
+let circleRecords: { file: string; store: ReturnType<typeof recordStore> } | null = null;
+function circlesOfChats(ctx: AppCtx) {
+  const file = join(dirname(ctx.mcpFile), "claude-app-circles.json"); // beside the other claude-app-* state
+  if (circleRecords?.file !== file) circleRecords = { file, store: recordStore(file) };
+  return circleRecords.store;
+}
+// The circle of a chat: `cwd` answers for the chats whose folder is known without reading a transcript.
+function circleResolver(ctx: AppCtx, defs: CircleDef[], cwd: (id: string) => string | null | undefined, records: Record<string, string> = {}) {
+  const paths = circlePaths(ctx.circles), store = circlesOfChats(ctx);
+  const sources = {
+    defs, homes: [...new Set([process.env.HOME ?? "", ctx.defaultCwd ?? ""].filter(Boolean))],
+    record: (id: string) => records[id] ?? store.get(id),
+    roots: (id: string) => stateRoots(paths.state, id),
+    cwd: async (id: string) => {
+      const known = cwd(id);
+      if (known !== undefined) return known;
+      const found = findTranscript(ctx, id);
+      return found ? (await convMeta(found.path)).cwd : null;
+    },
+    parent: parentOf,
+  };
+  return (id: string) => circleOf(id, sources);
+}
+// Closed chats per circle, newest first: the dim chips. Built off the whole list, so it is kept for
+// PAST_TTL and rebuilt behind the next poll, not in it.
+type PastChat = { id: string; circle: string; title: string; mtime: number };
+const PAST_PER_CIRCLE = 12, PAST_SPARE = 12, PAST_FOLDERS = 600, PAST_TTL = 20_000; // spare: some are open or talking
+const pastCache = new Map<string, { at: number; busy: Promise<void> | null; chats: PastChat[] | null }>();
+async function scanPast(ctx: AppCtx): Promise<PastChat[]> {
+  const paths = circlePaths(ctx.circles), defs = readRoots(paths.roots);
+  const titles = await loadTitles(ctx.titlesFile), autoTitles = await loadAutoTitles(ctx.autoTitlesFile);
+  const circleFor = circleResolver(ctx, defs, () => undefined);
+  const out: PastChat[] = [], count = new Map<string, number>();
+  const full = (circle: string) => (count.get(circle) ?? 0) >= PAST_PER_CIRCLE + PAST_SPARE;
+  const rows = await listConversations(ctx);
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    // an old chat that touched no project root would cost a transcript read to place it: left out
+    if (i >= PAST_FOLDERS && !stateRoots(paths.state, r.sessionId).length && !circlesOfChats(ctx).get(r.sessionId)) continue;
+    const circle = await circleFor(r.sessionId);
+    if (full(circle)) continue;
+    const meta = await convMeta(r.path);
+    if (ctx.historyHide.some((h) => (meta.cwd || "").startsWith(h))) continue;
+    if (!isChat(r.sessionId, meta.entry, ctx) && !titles[r.sessionId]) continue;
+    const title = pickTitle(r.sessionId, meta, titles, autoTitles);
+    if (!title) continue;
+    out.push({ id: r.sessionId, circle, title: cleanTitle(title), mtime: r.mtime });
+    count.set(circle, (count.get(circle) ?? 0) + 1);
+  }
+  return out;
+}
+async function pastChats(ctx: AppCtx, now: number): Promise<PastChat[]> {
+  const key = `${ctx.dataDir} ${ctx.mcpFile}`;
+  const k = pastCache.get(key) ?? { at: 0, busy: null, chats: null };
+  pastCache.set(key, k);
+  if (!k.busy && (!k.chats || now - k.at > PAST_TTL)) {
+    k.busy = scanPast(ctx).then((chats) => { k.chats = chats; k.at = now; }).catch((e) => console.error("[chat-map] past chats not read:", e)).finally(() => { k.busy = null; });
+  }
+  if (!k.chats && k.busy) await k.busy;
+  return k.chats ?? [];
+}
+// What POST /app/api/start needs for a chat started in a circle; null: no such circle.
+export async function circleStart(ctx: AppCtx, wanted: string): Promise<{ id: string; cwd: string; block: string } | null> {
+  const paths = circlePaths(ctx.circles), defs = readRoots(paths.roots);
+  const info = circleInfo(wanted, defs, ctx.defaultCwd);
+  if (!info) return null;
+  try { if (!statSync(info.root).isDirectory()) return null; }
+  catch (e) { console.error(`[circles] root of ${wanted}: ${info.root}`, (e as Error).message); return null; }
+  const notes = (readNotes(paths.memory, defs).get(info.id) ?? []).map((n) => join(paths.memory, n.file));
+  const index = join(paths.memory, "MEMORY.md");
+  const rules = (defs.find((d) => d.id === info.id)?.rules ?? []).filter((f) => existsSync(f));
+  const chats = (await pastChats(ctx, Date.now())).filter((c) => c.circle === info.id).slice(0, 8).map((c) => c.title);
+  return { id: info.id, cwd: info.root, block: circleContext({ name: info.name, root: info.root, rules, notes, index: existsSync(index) ? index : null, chats }) };
+}
+// #endregion
+
+export type ChatMapSources = {
+  rows?: ChatRow[]; // the open chats
+  edges?: Traffic[];
+  records?: Record<string, string>; // chat -> circle, over claude-app-circles.json
+  tail?: (id: string) => ChatTail | null;
+};
+export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSources = {}, tails = false) {
+  const rows = new Map((from.rows ?? await chatRows(ctx)).map((r) => [r.id, r]));
+  const edges = from.edges ?? recentTraffic(now - MAP_WINDOW_MS);
   const names = { ...chosenNames(ctx), ...loadSpawned(ctx) };
   const ids = new Set([...rows.keys(), ...edges.flatMap((e) => [e.from, e.to])]);
   for (const id of ids) { // a Set also visits what is added on the way: the whole chain above
@@ -396,17 +483,37 @@ export async function chatMap(ctx: AppCtx, now = Date.now()) {
   const titles = await loadTitles(ctx.titlesFile), autoTitles = await loadAutoTitles(ctx.autoTitlesFile);
   await loadModelChoices(join(dirname(ctx.mcpFile), "claude-app-models.json"));
   const store = typedChats(ctx);
+  const paths = circlePaths(ctx.circles), defs = readRoots(paths.roots);
+  const circleFor = circleResolver(ctx, defs, (id) => rows.get(id)?.cwd, from.records);
+  const tail = from.tail ?? ((id: string) => get(id)?.tail(TAIL_LINES) ?? null);
   const nodes = await Promise.all([...ids].map(async (id): Promise<MapNode> => {
     const row = rows.get(id), found = findTranscript(ctx, id), parent = parentOf(id);
     if (found) await store.scan(id, found.path);
-    const tree = { id, parent: parent && parent !== id && ids.has(parent) ? parent : null, typed: store.has(id) };
-    if (row) return { ...tree, name: row.name, title: row.title, model: row.model, provider: row.provider, open: true, busy: row.busy, waiting: row.waiting };
+    const tree = { id, parent: parent && parent !== id && ids.has(parent) ? parent : null, typed: store.has(id), circle: await circleFor(id) };
+    if (row) {
+      const lines = tails ? tail(id) : null;
+      return { ...tree, name: row.name, title: row.title, model: row.model, provider: row.provider, open: true, busy: row.busy, waiting: row.waiting, ...(lines ? { tail: lines } : {}) };
+    }
     const provider = chatProvider(id), name = names[id] ?? `${provider}-${id.slice(0, 8)}`;
     const title = found ? pickTitle(id, await convMeta(found.path), titles, autoTitles, provider) : titles[id];
     const model = modelChoices?.[id] ?? (found ? closedModel(found.path) : "");
     return { ...tree, name, title: cleanTitle(title ?? name), model, provider, open: false, busy: false, waiting: false };
   }));
-  return { nodes, edges, now };
+  const shown = new Map<string, number>();
+  for (const c of await pastChats(ctx, now)) {
+    const n = shown.get(c.circle) ?? 0;
+    if (ids.has(c.id) || n >= PAST_PER_CIRCLE) continue;
+    shown.set(c.circle, n + 1);
+    const provider = chatProvider(c.id), parent = parentOf(c.id);
+    nodes.push({ id: c.id, name: names[c.id] ?? `${provider}-${c.id.slice(0, 8)}`, title: c.title, model: "", provider, open: false, busy: false, waiting: false,
+      parent: parent && parent !== c.id && ids.has(parent) ? parent : null, typed: store.has(c.id), circle: c.circle, past: true, mtime: c.mtime });
+  }
+  const notes = readNotes(paths.memory, defs);
+  const circles: Circle[] = [...new Set([...defs.map((d) => d.id), HOME_ID, ...nodes.map((n) => n.circle)])].map((id) => {
+    const info = circleInfo(id, defs, ctx.defaultCwd) ?? { id, name: id, root: "" }; // a recorded circle whose project left the list
+    return { ...info, notes: notes.get(id) ?? [] };
+  });
+  return { circles, nodes, edges, now };
 }
 // #endregion
 async function chatModels(ctx: AppCtx): Promise<ChatModel[]> {
@@ -1372,7 +1479,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   // Live per-conversation status (thinking / waiting-for-input) for the sidebar indicators.
   // The chat registry: the chats open on this server, on every provider (claude-agents reads it).
   if (req.method === "GET" && path === "/app/api/chats") return jsonRes({ chats: await chatRows(ctx) }, ctx, req);
-  if (req.method === "GET" && path === "/app/api/chat-map") return jsonRes(await chatMap(ctx), ctx, req);
+  if (req.method === "GET" && path === "/app/api/chat-map") return jsonRes(await chatMap(ctx, Date.now(), {}, new URL(req.url).searchParams.get("tails") === "1"), ctx, req);
   if (req.method === "GET" && path === "/app/api/statuses") {
     return jsonRes({ statuses: liveStatuses() }, ctx, req);
   }
@@ -1669,7 +1776,11 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     }
     let transcriptCwd: string | null = null;
     if (resume) { const found = findTranscript(ctx, resume); if (found) transcriptCwd = (await convMeta(found.path)).cwd || null; }
-    const cwd = unstarted?.cwd ?? startCwd({ resume: !!resume, transcriptCwd, clientCwd: b.cwd, defaultCwd: ctx.defaultCwd });
+    // A new chat started in a circle of the chat map: it runs in the circle's root and its first message carries pointers to what the circle holds.
+    const wanted: string | null = !asked && typeof b.circle === "string" && b.circle ? b.circle : null;
+    const circle = wanted ? await circleStart(ctx, wanted) : null;
+    if (wanted && !circle) return jsonRes({ error: "Unknown circle" }, ctx, req, 400);
+    const cwd = circle?.cwd ?? unstarted?.cwd ?? startCwd({ resume: !!resume, transcriptCwd, clientCwd: b.cwd, defaultCwd: ctx.defaultCwd });
     // A resume that names no model (a restart wake) keeps the chat's pick.
     const kept = resume ? (await loadModelChoices(modelChoicesFile))[resume] : undefined;
     const model: string | undefined = typeof b.model === "string" && b.model && b.model !== "default" ? b.model : unstarted?.model ?? kept;
@@ -1694,6 +1805,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const conv = getOrCreate(resume || unstarted?.id || null, { cwd, model, plan, effort, resume, spawnName: resume ? loadSpawned(ctx)[resume] : undefined, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile });
     tlog("accept", { route: "start", conv: conv.id, cid: shortCid(b.cid), chars: text.length, mode: resume ? "resume" : "new" });
     conv.setClientTz(b.tz);
+    if (circle) { circlesOfChats(ctx).set(conv.id, circle.id); setCircleContext(conv.id, circle.block); }
     void conv.run(text, typeof b.cid === "string" ? b.cid : undefined, human);
     if (human) typedChats(ctx).add(conv.id);
     dedupRecord(b.cid, conv.id);

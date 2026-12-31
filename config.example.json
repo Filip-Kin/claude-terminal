@@ -4,6 +4,7 @@
   "dataDir": "/home/me/.claude/projects",
   "db": "/var/lib/claude-terminal/usage.db",
   "usagePage": true,
+  "circles": { "roots": "/home/me/.claude/project-roots.txt", "state": "/home/me/.claude/state/project-context", "memory": "/home/me/.claude/projects/-home-me/memory" },
   "subscriptionUsd": 0,
   "subscriptionWarnPct": 70,
   "subscriptionActiveWindowMin": 10,
