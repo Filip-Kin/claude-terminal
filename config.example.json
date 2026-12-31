@@ -8,9 +8,9 @@
   "machines": [
     { "id": "local", "label": "Home server", "icon": "server" },
     { "id": "laptop", "label": "Laptop", "icon": "laptop", "probe": { "ssh": "me@laptop.local" } },
-    { "id": "printer", "label": "Printer", "icon": "printer", "probe": { "url": "http://printer.local" } }
+    { "id": "printer", "label": "Printer", "icon": "printer", "probe": { "url": "http://printer.local:7125/machine/proc_stats", "json": { "cpu": ["result.system_cpu_usage.cpu", 100], "mem": ["result.system_memory.used", "result.system_memory.total"] } } }
   ],
-  "devices": [{ "id": "camera", "label": "Camera", "icon": "phone", "holder": "cat /tmp/camera.lock 2>/dev/null" }],
+  "devices": [{ "id": "camera", "label": "Camera", "icon": "device", "holder": "cat /tmp/camera.lock 2>/dev/null" }],
   "subscriptionUsd": 0,
   "subscriptionWarnPct": 70,
   "subscriptionActiveWindowMin": 10,

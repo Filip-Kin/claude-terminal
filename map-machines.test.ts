@@ -22,10 +22,11 @@ test("a chat's processes: what runs under its shell, no helpers, no arguments in
 });
 
 test("containers, their project, the local subnet, and config entries that cannot be used", () => {
-  expect(parseContainers("a\t/p/x\nb\t\n", "a\t50%\t10%\n")).toEqual([{ name: "a", dir: "/p/x", cpu: 0.5, mem: 0.1 }, { name: "b", dir: "" }]);
+  const id = "ab".repeat(32);
+  expect(parseContainers(`a\t/p/x\t\t${id}\nb\t\n`)).toEqual([{ name: "a", dir: "/p/x", id }, { name: "b", dir: "" }]);
   expect(hubOfDir("/p/x/y", [{ hub: "h1", root: "/p" }, { hub: "h2", root: "/p/x" }])).toBe("h2");
   expect(hubOfDir("/px", [{ hub: "h1", root: "/p" }])).toBeNull();
-  const run = parseContainers("g\t\t/home/u/g/.claude/x,/var/x,/home/u/g/data,vol\n", "")[0];
+  const run = parseContainers("g\t\t/home/u/g/.claude/x,/var/x,/home/u/g/data,vol\n")[0];
   expect([run.mounts, hubOfContainer(run, [{ hub: "guest", root: "/home/u/g" }])]).toEqual([["/home/u/g/.claude/x", "/var/x", "/home/u/g/data"], "guest"]);
   const lan = lanOf({ docker0: [{ address: "172.17.0.1", netmask: "255.255.0.0", family: "IPv4", internal: false, mac: "", cidr: null }], eth0: [{ address: "192.168.1.2", netmask: "255.255.255.0", family: "IPv4", internal: false, mac: "", cidr: null }] });
   expect(lan?.address).toBe("192.168.1.2");

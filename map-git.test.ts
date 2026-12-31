@@ -41,8 +41,9 @@ test("a real repository: a merge between two reads is one merge event, also when
   git(root, "merge", "-q", "--no-ff", "-m", "m1", "kept");
   git(root, "merge", "-q", "--no-ff", "-m", "m2", "deleted");
   git(root, "branch", "-q", "-d", "deleted");
-  clock += 6000;
-  await store.read(root).done;
+  clock += 21_000;
+  expect(store.read(root).done).toBeNull(); // a later read is never waited for
+  await store.settled(root);
   expect(store.peek(root)?.merges.map((m) => m.branch).sort()).toEqual(["deleted", "kept"]);
   expect(store.read(tmp.dir("ct-nogit-")).done).not.toBeNull();
 });
