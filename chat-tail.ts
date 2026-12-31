@@ -30,8 +30,17 @@ export function opOf(name: string, input: unknown): Op | null {
   return name === "Bash" && typeof command === "string" && COMMIT.test(command) ? "write" : null;
 }
 
+const WINDOW = 400; // events: a reply streams hundreds of deltas, a chat keeps thousands of events
 type Block = { kind: "user" | "text" | "thinking" | "tool" | "notice"; text: string; op?: Op | null };
+// Read from the end only: the map asks for every open chat at every poll. The window grows while it holds
+// fewer than n lines. A block cut by its start still ends with its newest words, which is what a line shows.
 export function tailRows(log: readonly AppEvent[], n: number): { lines: string[]; ops: (Op | "")[] } {
+  for (let size = WINDOW; ; size *= 4) {
+    const rows = rowsOf(size < log.length ? log.slice(-size) : log, n);
+    if (rows.lines.length >= n || size >= log.length) return rows;
+  }
+}
+function rowsOf(log: readonly AppEvent[], n: number): { lines: string[]; ops: (Op | "")[] } {
   const blocks = new Map<string, Block>(); // in the order each first appeared
   let serial = 0;
   const put = (key: string, kind: Block["kind"], text: string) => {

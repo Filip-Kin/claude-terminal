@@ -151,6 +151,14 @@ const noteHead = byMtime((text) => {
   return { name: field(head, "name"), description: field(head, "description") };
 }, { name: "", description: "" });
 
+// readNotes for a poll: the folder is listed and each note stat'ed at most every NOTES_MS.
+const NOTES_MS = 5000;
+let listed: { key: string; at: number; notes: Map<string, CircleNote[]> } | null = null;
+export function recentNotes(dir: string, defs: CircleDef[], now = Date.now()): Map<string, CircleNote[]> {
+  const key = `${dir} ${defs.map((d) => d.id).join(" ")}`;
+  if (listed?.key !== key || now - listed.at >= NOTES_MS) listed = { key, at: now, notes: readNotes(dir, defs) };
+  return listed.notes;
+}
 // Circle -> its notes, newest first. MEMORY.md (the index) and the .pNN.md parts are no notes of their own.
 export function readNotes(dir: string, defs: CircleDef[]): Map<string, CircleNote[]> {
   let files: string[] = [];

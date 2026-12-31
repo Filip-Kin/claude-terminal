@@ -1,0 +1,11 @@
+{
+  "machines": [
+    { "id": "nas", "label": "NAS", "icon": "nas" },
+    { "id": "laptop", "label": "Framework 13", "icon": "framework-13", "probe": { "ssh": "filip@100.99.202.8" } },
+    { "id": "cloud", "label": "Cloud box", "icon": "cloud", "probe": { "ssh": "root@157.245.119.56" } },
+    { "id": "voron", "label": "Voron", "icon": "printer", "probe": { "url": "http://192.168.1.18:7125/machine/proc_stats", "json": { "cpu": ["result.system_cpu_usage.cpu", 100], "mem": ["result.system_memory.used", "result.system_memory.total"] } } }
+  ],
+  "devices": [
+    { "id": "phone", "label": "Pixel 9 Pro", "icon": "pixel", "holder": "jq -r 'select(.lock.until > now * 1000) | .lock.owner' \"$HOME/.claude/claude-terminal-plugins/phone/state.json\"" }
+  ]
+}

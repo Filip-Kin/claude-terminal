@@ -1,0 +1,206 @@
+// The server side of the chat map against commands that are missing, hang or answer rubbish, a server with
+// none of the owner's files, and what leaves the server.
+import { test, expect, afterAll } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { join } from "path";
+import { tmpTracker } from "./tmpdirs";
+import { limiter, runCommand } from "./map-run";
+import { DEADLINE, containerOf, jsonUsage, machineMap, machineStore, procName, type Snapshot } from "./map-machines";
+import { GIT, repoStore } from "./map-git";
+import { chatScan } from "./map-scan";
+import { tailRows } from "./chat-tail";
+import { hasGlyph } from "./app/map-icons";
+import type { AppEvent } from "./app-runner";
+
+const tmp = tmpTracker();
+afterAll(tmp.clean);
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const script = (dir: string, name: string, body: string) => { writeFileSync(join(dir, name), `#!/bin/sh\n${body}\n`); chmodSync(join(dir, name), 0o755); };
+// Runs code in a child whose PATH holds `bin` only: the fakes there are all there is.
+async function child(code: string, env: Record<string, string>): Promise<{ out: string; err: string }> {
+  const p = Bun.spawn([process.execPath, "-e", code], { cwd: import.meta.dir, env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe" });
+  const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
+  expect(await p.exited).toBe(0);
+  return { out, err };
+}
+
+test("a command: missing, hanging with a child that keeps the pipe, too much output", async () => {
+  expect((await runCommand(["/nonexistent/x"], { timeoutMs: 1000 })).fail).toBeTruthy();
+  const dir = tmp.dir("ct-run-"), pidFile = join(dir, "pid");
+  const from = Date.now();
+  const hung = await runCommand(["/bin/sh", "-c", `/bin/sleep 30 & echo $! > ${pidFile}; wait`], { timeoutMs: 300 });
+  expect(hung.fail).toContain("no answer");
+  expect(Date.now() - from).toBeLessThan(3000);
+  await Bun.sleep(100);
+  expect(alive(Number(readFileSync(pidFile, "utf8")))).toBe(false);
+  expect((await runCommand(["/bin/sh", "-c", "yes"], { timeoutMs: 5000, maxBytes: 10_000 })).fail).toBe("too much output");
+  expect(await runCommand(["/bin/echo", "$HOME;id"], { timeoutMs: 1000 })).toEqual({ code: 0, out: "$HOME;id\n" });
+});
+
+test("no more than the limit run at once, and a failed job frees its place", async () => {
+  const run = limiter(2);
+  let now = 0, most = 0;
+  await Promise.all(Array.from({ length: 9 }, (_, i) => run(async () => { most = Math.max(most, ++now); await Bun.sleep(5); now--; if (i % 3 === 0) throw new Error("x"); }).catch(() => {})));
+  expect(most).toBe(2);
+});
+
+const PROBE = `
+  const { machineStore, DEADLINE } = await import("./map-machines.ts");
+  Object.assign(DEADLINE, { ssh: 500, docker: 500, holder: 500, tailscale: 500 });
+  let t = Date.now();
+  const store = machineStore({ machines: [{ id: "far", probe: { ssh: "u@h" } }], devices: [{ id: "cam", holder: "cam-holder" }] }, { sessionsDir: "/nonexistent", clock: () => t });
+  const first = performance.now(); const { done } = store.read(); const poll = performance.now() - first;
+  await done;
+  for (let i = 0; i < 3; i++) { t += 60_000; store.read(); await Bun.sleep(900); }
+  const s = store.peek();
+  console.log(JSON.stringify({ poll, up: s.machines[1].up, containers: s.containers, held: [...s.held], tailscale: s.tailscale }));
+  process.exit(0);
+`;
+const FAKES = ["ssh", "docker", "tailscale", "cam-holder"];
+
+test.each([
+  ["missing", null],
+  ["hanging", "exec /bin/sleep 30"],
+  ["rubbish", "printf '\\001\\002 {not json\\n\\ttab\\t\\t\\n'; exit 3"],
+])("probes whose command is %s: no data, one log line each, the poll does not wait", async (_name, body) => {
+  const bin = tmp.dir("ct-bin-");
+  if (body) for (const name of FAKES) script(bin, name, body);
+  const { out, err } = await child(PROBE, { PATH: bin });
+  const got = JSON.parse(out) as { poll: number; up: boolean; containers: unknown[]; held: unknown[]; tailscale: boolean };
+  expect(got.poll).toBeLessThan(50);
+  expect({ containers: got.containers, held: got.held, tailscale: got.tailscale }).toEqual({ containers: [], held: [], tailscale: false });
+  const lines = err.split("\n").filter((l) => l.startsWith("[map-machines]"));
+  expect(new Set(lines).size).toBe(lines.length);
+  expect(lines.filter((l) => l.includes("machine far")).length).toBeLessThanOrEqual(1);
+}, 30_000);
+
+test.each([
+  ["missing", null],
+  ["hanging", "exec /bin/sleep 30"],
+  ["rubbish", "printf 'nonsense\\n'"],
+])("git that is %s: no repository, no error", async (_name, body) => {
+  const bin = tmp.dir("ct-bin-"), root = tmp.dir("ct-root-");
+  if (body) script(bin, "git", body);
+  const { out } = await child(`
+    const { repoStore, GIT } = await import("./map-git.ts");
+    GIT.timeoutMs = 300;
+    const store = repoStore();
+    await store.read(${JSON.stringify(root)}).done;
+    console.log(JSON.stringify({ state: store.peek(${JSON.stringify(root)}) }));
+  `, { PATH: bin });
+  expect(JSON.parse(out).state ?? null).toBeNull(); // nothing known: nothing shown
+});
+
+test("a JSON load: good, rubbish, too slow; a holder command runs once per period, not per poll", async () => {
+  expect(jsonUsage({ a: { cpu: 5, used: 1, total: 4 } }, { cpu: ["a.cpu", 100], mem: ["a.used", "a.total"], load: "a.none" })).toEqual({ cpu: 0.05, mem: 0.25 });
+  expect(jsonUsage("x", { load: "constructor.length" })).toEqual({});
+  const server = Bun.serve({ port: 0, fetch: async (req) => {
+    const path = new URL(req.url).pathname;
+    if (path === "/slow") await Bun.sleep(2000);
+    return path === "/good" ? Response.json({ load: 0.4 }) : new Response("<html>");
+  } });
+  const was = DEADLINE.url;
+  DEADLINE.url = 300;
+  const dir = tmp.dir("ct-hold-"), count = join(dir, "count");
+  let t = 1_000_000;
+  const store = machineStore({
+    machines: ["good", "bad", "slow"].map((id) => ({ id, probe: { url: `http://localhost:${server.port}/${id}`, json: { load: "load" } } })),
+    devices: [{ id: "d", holder: `echo x >> ${count}; echo chat-1` }],
+  }, { sessionsDir: "/nonexistent", clock: () => t });
+  await store.read().done;
+  for (let i = 0; i < 20; i++) { t += 200; store.read(); await Bun.sleep(5); } // 4 s of polls
+  await Bun.sleep(100);
+  expect(readFileSync(count, "utf8")).toBe("x\n");
+  const by = new Map(store.peek()!.machines.map((m) => [m.def.id, m]));
+  expect([by.get("good")?.up, by.get("good")?.use, by.get("bad")?.use, by.get("slow")?.up]).toEqual([true, { load: 0.4 }, {}, false]);
+  expect([...store.peek()!.held]).toEqual([["d", "chat-1"]]);
+  DEADLINE.url = was;
+  server.stop(true);
+}, 20_000);
+
+test("what leaves the server about a process is its program and script, never an argument", () => {
+  expect(procName(["mysql", "-pSECRET", "db"])).toBe("mysql");
+  expect(procName(["python3", "--token", "sk.abc", "x.py"])).toBe("python3");
+  expect(procName(["bash", "-c", "curl -H 'Authorization: x' h"])).toBe("bash");
+  expect(procName(["node", "/srv/app/server.js", "--key=abc", "pw"])).toBe("node server.js");
+  expect(procName(["env", "API_KEY=abc", "x"])).toBe("env");
+  expect(containerOf("0::/system.slice/docker-1ea9.scope\n")).toContain("docker-1ea9");
+  expect(containerOf("12:cpu:/docker/abc\n")).toBe("/docker/abc");
+  expect(containerOf("0::/system.slice/claude-terminal.service\n")).toBe("");
+});
+
+test("every icon the server and the example config name is one the page can draw", () => {
+  const snap: Snapshot = { machines: [{ def: { id: "local" }, up: true, use: {} }], containers: [], procs: [], held: new Map(), tailscale: true, lan: { address: "192.168.1.2", netmask: "255.255.255.0" } };
+  const sent = machineMap(snap, [], [], new Set()).objects.flatMap((o) => (o.icon ? [o.icon] : []));
+  const example = JSON.parse(readFileSync(join(import.meta.dir, "docs/design/map-config-example.json"), "utf8")) as { machines: { icon: string }[]; devices: { icon: string }[] };
+  expect(sent).toEqual(["server", "network-mesh", "network-lan"]);
+  for (const icon of [...sent, ...example.machines.map((m) => m.icon), ...example.devices.map((d) => d.icon)]) expect([icon, hasGlyph(icon)]).toEqual([icon, true]);
+});
+
+test("a chat nobody asks about is let go", async () => {
+  const dir = tmp.dir("ct-scan-"), path = join(dir, "a.jsonl");
+  writeFileSync(path, "{}\n");
+  let t = 0;
+  const scan = chatScan(() => t);
+  await scan.scan("a", path);
+  t += 11 * 60_000;
+  await scan.scan("b", path);
+  expect(scan.size()).toBe(1);
+});
+
+test("the tail of a long log: as the whole log reads, and fast", () => {
+  const log: AppEvent[] = [];
+  for (let i = 0; log.length < 5000; i++) log.push({ t: "user", text: "go " + i }, { t: "text_delta", bid: "b" + i, text: "word ".repeat(20) }, { t: "tool_use", id: "x" + i, name: "Bash", input: { command: "ls" } });
+  const short = log.slice(-399);
+  expect(tailRows(log, 12)).toEqual(tailRows(short, 12));
+  // fewer than 12 lines at the end: the window grows
+  const quiet: AppEvent[] = [{ t: "user", text: "start" }, ...Array.from({ length: 3000 }, (): AppEvent => ({ t: "text_delta", bid: "z", text: "a" }))];
+  expect(tailRows(quiet, 12).lines[0]).toBe("start");
+  const from = performance.now();
+  for (let i = 0; i < 20; i++) tailRows(log, 12);
+  expect((performance.now() - from) / 20).toBeLessThan(2);
+});
+
+test("a server with none of the owner's files, no git and no docker: chats and Home only", async () => {
+  const home = tmp.dir("ct-guest-"), bin = tmp.dir("ct-bin-"), repo = join(home, ".claude", "projects", "-home");
+  mkdirSync(repo, { recursive: true });
+  const id = "00000000-0000-4000-8000-000000000001";
+  writeFileSync(join(repo, id + ".jsonl"), JSON.stringify({ type: "user", cwd: home, origin: { kind: "human" }, message: { role: "user", content: "hello" } }) + "\n");
+  const { out, err } = await child(`
+    const { appRoutes } = await import("./app-server");
+    const h = process.env.HOME + "/.claude/";
+    const ctx = { allowed: () => true, cors: () => ({}), dataDir: h + "projects", historyHide: [], hideProjectDirs: [], defaultCwd: process.env.HOME, claudeDir: h.slice(0, -1), mcpFile: h + "claude-app-mcp.json", favoritesFile: h + "fav.json", titlesFile: h + "titles.json", autoTitlesFile: h + "auto.json", hosts: { machines: undefined, devices: undefined } };
+    const get = () => appRoutes(new Request("http://x/app/api/chat-map?tails=1&focus=${id}"), "/app/api/chat-map", ctx);
+    const [a, b] = await Promise.all([get(), get()]);
+    const text = await a.text();
+    console.log(JSON.stringify({ status: a.status, same: text === await b.text(), map: JSON.parse(text) }));
+    process.exit(0);
+  `, { HOME: home, PATH: bin });
+  const got = JSON.parse(out.trim().split("\n").at(-1)!) as { status: number; same: boolean; map: { objects: { id: string; kind: string }[] } };
+  expect([got.status, got.same]).toEqual([200, true]);
+  expect(got.map.objects.map((o) => o.kind).sort()).toEqual(["chat", "project"]);
+  expect(got.map.objects.map((o) => o.id).sort()).toEqual([id, "project:home"]);
+  expect(err).toBe("");
+  expect(existsSync(join(home, ".claude", "projects"))).toBe(true);
+}, 30_000);
+
+test("pages that poll at once share one build; a build that throws answers with the last picture", async () => {
+  const home = tmp.dir("ct-poll-");
+  const { out } = await child(`
+    const { chatMapBody } = await import("./app-server");
+    const ctx = {};
+    let built = 0, broken = false;
+    const build = async () => { built++; await Bun.sleep(30); if (broken) throw new Error("boom"); return { objects: [], links: [], events: [], now: built }; };
+    const five = await Promise.all(Array.from({ length: 5 }, () => chatMapBody(ctx, false, "", build)));
+    await chatMapBody(ctx, false, "", build);
+    const shared = built;
+    await chatMapBody(ctx, true, "", build);
+    broken = true;
+    const first = await chatMapBody(ctx, false, "other", build);
+    await Bun.sleep(1100);
+    const stale = await chatMapBody(ctx, false, "", build);
+    console.log(JSON.stringify({ shared, same: new Set(five).size, built, first: JSON.parse(first).objects, stale: JSON.parse(stale).now }));
+    process.exit(0);
+  `, { HOME: home });
+  expect(JSON.parse(out.trim().split("\n").at(-1)!)).toEqual({ shared: 1, same: 1, built: 4, first: [], stale: 1 });
+}, 30_000);

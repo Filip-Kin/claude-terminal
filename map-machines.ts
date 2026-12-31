@@ -1,22 +1,30 @@
 // Machines, networks, containers, processes and devices for the chat map. This host is read from /proc,
 // others as config.json `machines` says, devices as `devices` says. Nothing here names a machine or a
-// device: with no config the map gets this host and what runs on it. Probes run behind the polls, only
-// while someone asks, at most every FRESH_MS.
-import { existsSync, readdirSync, readFileSync } from "fs";
+// device. Each source has its own period (EVERY) and is read behind the polls, only while someone asks:
+// a slow or hung one holds back neither a poll nor the other sources.
+import { existsSync, readFileSync } from "fs";
+import { readdir, readFile } from "fs/promises";
 import { hostname, networkInterfaces } from "os";
 import { basename, sep } from "path";
 import { stackLines, type MapLink, type MapObject } from "./app/map-model.ts";
+import { behind, failed, limiter, ok, runCommand, type Ran } from "./map-run.ts";
 
-export type MachineDef = { id: string; label?: string; icon?: string; probe?: { ssh?: string; url?: string } }; // no probe: this host
+// A number in a JSON answer: the path to a share of 1, or [path, path or number] for a part of a whole.
+export type JsonValue = string | [string, string | number];
+export type JsonLoad = { load?: JsonValue; cpu?: JsonValue; mem?: JsonValue };
+export type MachineDef = { id: string; label?: string; icon?: string; probe?: { ssh?: string; url?: string; json?: JsonLoad } }; // no probe: this host
 export type DeviceDef = { id: string; label?: string; icon?: string; holder: string }; // holder prints a chat id, or nothing
 export type MapHosts = { machines?: MachineDef[]; devices?: DeviceDef[] };
 
-const TOP_STAYS_MS = 120_000, TOP_MAX = 8, FRESH_MS = 15_000, PROBE_TIMEOUT_MS = 8000, TOP_PROCS = 5, PER_CHAT = 5, CONTAINERS_SHOWN = 8;
+const TOP_STAYS_MS = 120_000, TOP_MAX = 8, TOP_PROCS = 5, PER_CHAT = 5, CONTAINERS_SHOWN = 8;
+// Period and deadline of each source, ms.
+export const EVERY = { local: 5000, containers: 15_000, stats: 30_000, ssh: 30_000, url: 15_000, holder: 5000, tailscale: 60_000 };
+export const DEADLINE = { ssh: 8000, url: 4000, docker: 10_000, holder: 3000, tailscale: 5000 };
 const LOCAL = "machine:local";
 
 // #region pure: counters
 export type Sample = { at: number; busy: number; total: number; memUsed: number; memTotal: number; disk: number; net: number };
-export type Usage = { cpu?: number; mem?: number; disk?: number; net?: number }; // cpu, mem 0..1; disk, net bytes/s
+export type Usage = { load?: number; cpu?: number; mem?: number; disk?: number; net?: number }; // load, cpu, mem 0..1; disk, net bytes/s
 const PROC_FILES = "/proc/stat /proc/meminfo /proc/diskstats /proc/net/dev";
 const VIRTUAL = /^(lo|veth|br-|docker|virbr|tailscale|tun|wg)/;
 
@@ -36,6 +44,23 @@ export function parseProc(text: string, at: number): Sample | null {
   }
   return { at, busy, total, memUsed: memTotal - kb("MemAvailable"), memTotal, disk, net };
 }
+// The load a JSON answer states, each value 0..1; a path that leads to no number gives nothing.
+export function jsonUsage(body: unknown, spec: JsonLoad): Usage {
+  const at = (path: string | number): number | undefined => {
+    if (typeof path === "number") return path;
+    let v = body;
+    for (const key of path.split(".")) v = v && typeof v === "object" && Object.hasOwn(v, key) ? (v as Record<string, unknown>)[key] : undefined;
+    return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+  };
+  const out: Usage = {};
+  for (const key of ["load", "cpu", "mem"] as const) {
+    const want = spec[key];
+    if (want === undefined) continue;
+    const part = at(Array.isArray(want) ? want[0] : want), whole = Array.isArray(want) ? at(want[1]) : 1;
+    if (part !== undefined && whole !== undefined && whole > 0) out[key] = Math.min(1, Math.max(0, part / whole));
+  }
+  return out;
+}
 export function usage(before: Sample | undefined, now: Sample): Usage {
   const out: Usage = { mem: now.memUsed / now.memTotal };
   if (!before || now.at <= before.at || now.total <= before.total) return out;
@@ -46,6 +71,7 @@ export const rate = (bytes: number): string => (bytes >= 1e9 ? `${(bytes / 1e9).
 export function usageRows(u: Usage): { label: string; value: string }[] {
   const pct = (v: number) => `${Math.round(v * 100)}%`;
   return [
+    ...(u.load === undefined ? [] : [{ label: "Load", value: pct(u.load) }]),
     ...(u.cpu === undefined ? [] : [{ label: "CPU", value: pct(u.cpu) }]), ...(u.mem === undefined ? [] : [{ label: "Memory", value: pct(u.mem) }]),
     ...(u.disk === undefined ? [] : [{ label: "Disk", value: rate(u.disk) }]), ...(u.net === undefined ? [] : [{ label: "Network", value: rate(u.net) }]),
   ];
@@ -58,19 +84,21 @@ export function parseStat(pid: number, stat: string, cmdline: string): Proc {
   const f = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
   return { pid, ppid: Number(f[1]), ticks: Number(f[11]) + Number(f[12]), start: f[19] ?? "", args: cmdline.split("\0").filter(Boolean) };
 }
+const SCRIPT = /\.([cm]?[jt]sx?|py|rb|sh|jar|so|pl)$/;
 // The program and the file it runs, never the whole command line: an argument can be a secret.
 export function procName(args: readonly string[]): string {
   if (!args.length) return "";
   const head = basename(args[0].split(" ")[0]);
   const file = /^(bun|node|python3?|uv|deno|ruby|bash|sh|zsh|linker(64)?)$/.test(head) ? args.slice(1).find((a) => !a.startsWith("-") && !a.includes("=") && !a.includes(" ")) : undefined;
-  return (file && /[./]/.test(file) ? `${head} ${basename(file)}` : file && /^(run|test|build)$/.test(file) ? `${head} ${file}` : head).slice(0, 40);
+  // only a script's name or a bun/uv verb: the value of an option (`--token x.y`) looks like the first argument
+  return (file && SCRIPT.test(file) ? `${head} ${basename(file)}` : file && /^(run|test|build)$/.test(file) ? `${head} ${file}` : head).slice(0, 40);
 }
 // Children every session has (MCP servers, the CLI's helpers, the shell around a command): not what it runs.
 const NOISE = /mcp|modelcontextprotocol|claude-agent-sdk|node_modules\/\.bin|shell-snapshots|(^|\/)(rg|sleep|ps)( |$)|claude-agents/i;
 const SHELL = /(^|\/)((ba|z|da)?sh|sudo|timeout|env|nice|flock|setsid)( |$)/; // wraps a command
 export function ownedProcs(procs: readonly Proc[], sessions: ReadonlyMap<number, string>): Map<number, string> {
   const kids = new Map<number, Proc[]>();
-  for (const p of procs) kids.set(p.ppid, [...(kids.get(p.ppid) ?? []), p]);
+  for (const p of procs) { const list = kids.get(p.ppid); if (list) list.push(p); else kids.set(p.ppid, [p]); }
   const out = new Map<number, string>();
   for (const [pid, chat] of sessions) {
     let found = 0;
@@ -89,6 +117,9 @@ export function ownedProcs(procs: readonly Proc[], sessions: ReadonlyMap<number,
   return out;
 }
 // #endregion
+
+// The container a process runs in, as its cgroup file says; "" for one of the host.
+export const containerOf = (cgroup: string): string => cgroup.split("\n").find((l) => /(docker|libpod|crio|cri-containerd)[-/]|\/lxc[./]|kubepods|machine\.slice\//.test(l))?.replace(/^\d+:[^:]*:/, "") ?? "";
 
 // #region pure: containers, networks
 export type Container = { name: string; dir: string; mounts?: string[]; cpu?: number; mem?: number };
@@ -130,42 +161,44 @@ export function hostOf(m: MachineDef): string {
 export function hostsOf(raw: MapHosts | undefined): Required<MapHosts> {
   const list = <T extends { id: string }>(v: unknown, ok: (x: T) => boolean): T[] => (Array.isArray(v) ? (v as T[]).filter((x) => x && typeof x.id === "string" && x.id && ok(x)) : []);
   return {
-    machines: list<MachineDef>(raw?.machines, (m) => !m.probe?.ssh?.startsWith("-")), // else ssh reads it as an option
+    machines: list<MachineDef>(raw?.machines, (m) => !m.probe?.ssh?.startsWith("-") && (!m.probe?.url || /^https?:\/\//i.test(m.probe.url))), // else ssh reads it as an option, or fetch a file
     devices: list<DeviceDef>(raw?.devices, (d) => typeof d.holder === "string" && !!d.holder.trim()),
   };
 }
 // #endregion
 
 // #region reading
-async function run(cmd: string[]): Promise<{ code: number; out: string }> {
-  const p = Bun.spawn(cmd, { stdout: "pipe", stderr: "ignore", stdin: "ignore", timeout: PROBE_TIMEOUT_MS });
-  const out = await new Response(p.stdout).text();
-  return { code: await p.exited, out };
-}
-function readProcs(): Proc[] {
+const PROCS_PER_STEP = 100;
+async function readProcs(): Promise<Proc[]> {
   const out: Proc[] = [];
   let names: string[] = [];
-  try { names = readdirSync("/proc"); } catch (e) { console.error("[map-machines] /proc:", (e as Error).message); }
+  try { names = await readdir("/proc"); ok("map-machines", "/proc"); } catch (e) { failed("map-machines", "/proc", (e as Error).message); }
+  let n = 0;
   for (const name of names) {
     if (!/^\d+$/.test(name)) continue;
+    if (++n % PROCS_PER_STEP === 0) await new Promise((go) => setImmediate(go)); // requests run between two steps
     try { out.push(parseStat(Number(name), readFileSync(`/proc/${name}/stat`, "utf8"), readFileSync(`/proc/${name}/cmdline`, "utf8"))); }
-    catch (e) { if (!["ENOENT", "ESRCH", "EACCES"].includes((e as NodeJS.ErrnoException).code ?? "")) console.error(`[map-machines] process ${name}:`, (e as Error).message); } // ended while read
+    catch (e) { if (!["ENOENT", "ESRCH", "EACCES"].includes((e as NodeJS.ErrnoException).code ?? "")) failed("map-machines", "process", (e as Error).message); } // ended while read
   }
   return out;
 }
 // pid -> chat, of the sessions whose process still is the one that wrote the file (as claude-agents does).
-function readSessions(dir: string, procs: readonly Proc[]): Map<number, string> {
+async function readSessions(dir: string, procs: readonly Proc[]): Promise<Map<number, string>> {
   const start = new Map(procs.map((p) => [p.pid, p.start])), out = new Map<number, string>();
   if (!existsSync(dir)) return out;
-  for (const file of readdirSync(dir)) {
+  for (const file of await readdir(dir)) {
     if (!file.endsWith(".json")) continue;
     try {
-      const s = JSON.parse(readFileSync(`${dir}/${file}`, "utf8")) as { pid?: number; sessionId?: string; procStart?: string | number };
+      const s = JSON.parse(await readFile(`${dir}/${file}`, "utf8")) as { pid?: number; sessionId?: string; procStart?: string | number };
       if (s.pid && s.sessionId && start.has(s.pid) && (!s.procStart || String(s.procStart) === start.get(s.pid))) out.set(s.pid, s.sessionId);
-    } catch (e) { console.error(`[map-machines] session ${file}:`, (e as Error).message); }
+    } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") failed("map-machines", `session ${file}`, (e as Error).message); }
   }
   return out;
 }
+const cgroupOf = (pid: number | "self"): string => {
+  try { return containerOf(readFileSync(`/proc/${pid}/cgroup`, "utf8")); }
+  catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") failed("map-machines", "cgroup", (e as Error).message); return ""; }
+};
 
 type Running = { pid: number; name: string; cpu: number; chat?: string };
 type Machine = { def: MachineDef; up: boolean | null; use: Usage };
@@ -177,16 +210,25 @@ export type Snapshot = {
   tailscale: boolean;
   lan: { address: string; netmask: string } | null;
 };
+const FIRST_WAIT_MS = 800;
 
 export function machineStore(config: MapHosts | undefined, o: { sessionsDir: string; clock?: () => number }) {
   const { machines, devices } = hostsOf(config), clock = o.clock ?? Date.now;
   const here = machines.find((m) => !m.probe) ?? { id: "local", label: hostname() };
-  const defs = [here, ...machines.filter((m) => m.probe && m.id !== here.id)];
+  const remote = machines.filter((m) => m.probe && m.id !== here.id);
+  const pool = limiter(4);
   const samples = new Map<string, Sample>();
   let ticks = new Map<number, number>(), ticksAt = 0;
   const seenTop = new Map<number, number>(); // pid -> when it last was among the busiest
-  let snap: Snapshot | null = null, at = 0, busy: Promise<void> | null = null;
+  const own = cgroupOf("self");
 
+  // A program's answer, or null: logged once per program and caller until it answers again.
+  const ask = async (key: string, argv: string[], timeoutMs: number, accept: (r: Ran) => boolean = (r) => r.code === 0): Promise<Ran | null> => {
+    const r = await pool(() => runCommand(argv, { timeoutMs }));
+    if (!r.fail && accept(r)) { ok("map-machines", key); return r; }
+    failed("map-machines", key, r.fail ?? `exit ${r.code}`);
+    return null;
+  };
   const measure = (id: string, text: string): Usage | null => {
     const now = parseProc(text, clock());
     if (!now) return null;
@@ -194,55 +236,89 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
     samples.set(id, now);
     return use;
   };
+
   const probe = async (def: MachineDef): Promise<Machine> => {
+    const key = `machine ${def.id}`, off = { def, up: false, use: {} };
+    if (def.probe?.ssh) {
+      // 255: ssh itself failed. Any other exit is a machine that answered.
+      const r = await ask(key, ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", def.probe.ssh, `cat ${PROC_FILES}`], DEADLINE.ssh, (x) => x.code !== 255);
+      return r ? { def, up: true, use: measure(def.id, r.out) ?? {} } : off;
+    }
     try {
-      if (!def.probe) return { def, up: true, use: measure(def.id, PROC_FILES.split(" ").map((f) => (existsSync(f) ? readFileSync(f, "utf8") : "")).join("\n")) ?? {} };
-      if (def.probe.ssh) {
-        const r = await run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", def.probe.ssh, `cat ${PROC_FILES}`]);
-        const use = measure(def.id, r.out);
-        return { def, up: r.code !== 255 && (r.code === 0 || !!use), use: use ?? {} }; // 255: ssh itself failed
-      }
-      const res = await fetch(def.probe.url ?? "", { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS), redirect: "manual" });
-      return { def, up: res.status < 500, use: {} };
-    } catch (e) { console.error(`[map-machines] ${def.id} not reached:`, (e as Error).message); return { def, up: false, use: {} }; }
+      const res = await fetch(def.probe?.url ?? "", { signal: AbortSignal.timeout(DEADLINE.url), redirect: "manual" });
+      const up = res.status < 500, spec = def.probe?.json;
+      let use: Usage = {};
+      if (up && spec) {
+        try { use = jsonUsage(await res.json(), spec); } catch (e) { failed("map-machines", `${key} answer`, (e as Error).message); }
+      } else await res.body?.cancel();
+      ok("map-machines", key);
+      return { def, up, use };
+    } catch (e) { failed("map-machines", key, (e as Error).message); return off; }
   };
-  const containers = async (): Promise<Container[]> => {
-    if (!Bun.which("docker")) return [];
-    const [ps, stats] = await Promise.all([
-      run(["docker", "ps", "--no-trunc", "--format", '{{.Names}}\t{{.Label "com.docker.compose.project.working_dir"}}\t{{.Mounts}}']),
-      run(["docker", "stats", "--no-stream", "--format", "{{.Name}}\t{{.CPUPerc}}\t{{.MemPerc}}"]),
-    ]);
-    return ps.code === 0 ? parseContainers(ps.out, stats.code === 0 ? stats.out : "") : [];
-  };
-  const processes = (): Running[] => {
-    const procs = readProcs(), now = clock(), sessions = readSessions(o.sessionsDir, procs), owned = ownedProcs(procs, sessions);
+
+  const processes = async (): Promise<Running[]> => {
+    const procs = await readProcs(), now = clock(), sessions = await readSessions(o.sessionsDir, procs), owned = ownedProcs(procs, sessions);
     const span = (now - ticksAt) / 1000;
     // Linux counts 100 ticks a second
     const cpu = (p: Proc) => (ticksAt && span > 0 && ticks.has(p.pid) ? Math.max(0, p.ticks - ticks.get(p.pid)!) / 100 / span : 0);
     const all = procs.filter((p) => p.args.length).map((p) => ({ pid: p.pid, name: procName(p.args), cpu: cpu(p), ...(owned.has(p.pid) ? { chat: owned.get(p.pid)! } : {}) }));
     ticks = new Map(procs.map((p) => [p.pid, p.ticks])); ticksAt = now;
-    for (const p of all.filter((p) => !p.chat && p.cpu > 0.01).sort((a, b) => b.cpu - a.cpu).slice(0, TOP_PROCS)) seenTop.set(p.pid, now);
+    let taken = 0;
+    for (const p of all.filter((p) => !p.chat && p.cpu > 0.01).sort((a, b) => b.cpu - a.cpu)) {
+      if (taken >= TOP_PROCS) break;
+      const box = cgroupOf(p.pid);
+      if (box && box !== own) continue; // inside another container: not this server's to show
+      seenTop.set(p.pid, now); taken++;
+    }
     for (const [pid, last] of seenTop) if (now - last > TOP_STAYS_MS || !ticks.has(pid)) seenTop.delete(pid);
     const top = all.filter((p) => !p.chat && seenTop.has(p.pid)).sort((a, b) => b.cpu - a.cpu).slice(0, TOP_MAX);
     return [...all.filter((p) => p.chat), ...top];
   };
-  const holders = async (): Promise<Map<string, string>> => new Map((await Promise.all(devices.map(async (d): Promise<[string, string]> => {
-    try { const r = await run(["sh", "-c", d.holder]); return [d.id, r.code === 0 ? r.out.trim().split("\n")[0] : ""]; }
-    catch (e) { console.error(`[map-machines] holder of ${d.id}:`, (e as Error).message); return [d.id, ""]; }
-  }))).filter(([, chat]) => chat));
 
-  const refresh = async () => {
-    const [seen, boxes, held, tailscale] = await Promise.all([
-      Promise.all(defs.map(probe)), containers(), holders(),
-      Bun.which("tailscale") ? run(["tailscale", "status", "--json"]).then((r) => r.code === 0 && r.out.includes('"BackendState": "Running"')) : false,
-    ]);
-    snap = { machines: seen, containers: boxes, procs: processes(), held, tailscale, lan: lanOf(networkInterfaces()) };
+  const local = behind(EVERY.local, async () => {
+    const texts = PROC_FILES.split(" ").map((f) => (existsSync(f) ? readFileSync(f, "utf8") : ""));
+    return { use: measure(here.id, texts.join("\n")) ?? {}, procs: await processes(), lan: lanOf(networkInterfaces()) };
+  }, clock, "map-machines local");
+  const remotes = remote.map((def) => behind(def.probe!.ssh ? EVERY.ssh : EVERY.url, () => probe(def), clock, `map-machines ${def.id}`));
+  const list = behind(EVERY.containers, async () => {
+    if (!Bun.which("docker")) return "";
+    return (await ask("docker ps", ["docker", "ps", "--no-trunc", "--format", '{{.Names}}\t{{.Label "com.docker.compose.project.working_dir"}}\t{{.Mounts}}'], DEADLINE.docker))?.out ?? "";
+  }, clock, "map-machines containers");
+  // the load of each container takes seconds to read: apart from the list, and less often
+  const stats = behind(EVERY.stats, async () => {
+    if (!Bun.which("docker")) return "";
+    return (await ask("docker stats", ["docker", "stats", "--no-stream", "--format", "{{.Name}}\t{{.CPUPerc}}\t{{.MemPerc}}"], DEADLINE.docker))?.out ?? "";
+  }, clock, "map-machines stats");
+  const holders = devices.map((d) => behind(EVERY.holder, async () => {
+    const r = await ask(`holder of ${d.id}`, ["sh", "-c", d.holder], DEADLINE.holder); // the owner's own command from config.json
+    return [d.id, r?.out.trim().split("\n")[0].slice(0, 80) ?? ""] as const;
+  }, clock, `map-machines holder ${d.id}`));
+  const tailscale = behind(EVERY.tailscale, async () => {
+    if (!Bun.which("tailscale")) return false;
+    return !!(await ask("tailscale", ["tailscale", "status", "--json"], DEADLINE.tailscale))?.out.includes('"BackendState": "Running"');
+  }, clock, "map-machines tailscale");
+  const sources = [local, ...remotes, list, stats, ...holders, tailscale];
+
+  let asked = -Infinity;
+  // The last values; null until this host has been read once.
+  const peek = (): Snapshot | null => {
+    const host = local.get();
+    if (!host) return null;
+    return {
+      machines: [{ def: here, up: true, use: host.use }, ...remote.map((def, i) => remotes[i].get() ?? { def, up: null, use: {} })],
+      containers: parseContainers(list.get() ?? "", stats.get() ?? ""),
+      procs: host.procs, lan: host.lan, tailscale: tailscale.get() ?? false,
+      held: new Map(holders.flatMap((h) => { const v = h.get(); return v?.[1] ? [[v[0], v[1]] as [string, string]] : []; })),
+    };
   };
+  // Starts the reads that are due. `done`: only on the first ask and shortly after, for a first picture.
   const read = (): { snap: Snapshot | null; done: Promise<void> | null } => {
-    if (!busy && clock() - at >= FRESH_MS) busy = refresh().catch((e) => console.error("[map-machines] not read:", e)).finally(() => { at = clock(); busy = null; });
-    return { snap, done: busy };
+    for (const s of sources) s.poke();
+    if (asked === -Infinity) asked = clock();
+    const done = clock() - asked < FIRST_WAIT_MS ? Promise.all(sources.map((s) => s.first())).then(() => {}) : null;
+    return { snap: peek(), done };
   };
-  return { read, devices, peek: () => snap };
+  return { read, devices, peek };
 }
 // #endregion
 
@@ -252,7 +328,7 @@ export function machineMap(snap: Snapshot, devices: readonly DeviceDef[], roots:
   const out: Out = { objects: [], links: [] };
   const local = `machine:${snap.machines[0].def.id}`;
   for (const { def, up, use } of snap.machines) {
-    const load = use.cpu === undefined && use.mem === undefined ? undefined : Math.max(use.cpu ?? 0, use.mem ?? 0), rows = usageRows(use);
+    const shares = [use.load, use.cpu, use.mem].filter((v): v is number => v !== undefined), load = shares.length ? Math.max(...shares) : undefined, rows = usageRows(use);
     out.objects.push({
       id: `machine:${def.id}`, kind: "machine", label: def.label || def.id, icon: def.icon || "server",
       ...(up === false ? { status: "off" as const, dim: true } : {}), ...(load === undefined ? {} : { load: Math.round(load * 100) / 100 }),
@@ -277,13 +353,13 @@ export function machineMap(snap: Snapshot, devices: readonly DeviceDef[], roots:
     out.objects.push({ id: `device:${d.id}`, kind: "device", label: d.label || d.id, icon: d.icon, group: local });
     if (chat && chats.has(chat)) out.links.push({ from: chat, to: `device:${d.id}`, kind: "holds" });
   }
-  const wire = (id: string, label: string, members: Machine[]) => {
-    out.objects.push({ id, kind: "network", label, icon: "network" });
+  const wire = (id: string, label: string, icon: string, members: Machine[]) => {
+    out.objects.push({ id, kind: "network", label, icon });
     for (const m of members) out.links.push({ from: id, to: `machine:${m.def.id}`, kind: "net" });
   };
-  if (snap.tailscale) wire("network:tailscale", "Tailscale", snap.machines);
+  if (snap.tailscale) wire("network:tailscale", "Tailscale", "network-mesh", snap.machines);
   const lan = snap.lan;
-  if (lan) wire("network:lan", "LAN", snap.machines.filter((m, i) => i === 0 || sameSubnet(lan.address, hostOf(m.def), lan.netmask)));
+  if (lan) wire("network:lan", "LAN", "network-lan", snap.machines.filter((m, i) => i === 0 || sameSubnet(lan.address, hostOf(m.def), lan.netmask)));
   return out;
 }
 // #endregion
