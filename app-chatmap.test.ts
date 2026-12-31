@@ -12,7 +12,7 @@ const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")
 type Obj = { icon?: string; sub?: string; id: string; kind: string; label: string; group?: string; status?: string; dim?: boolean; direct?: boolean; weight: number; open?: { chat: string }; detail?: { lines?: string[]; rows?: { label: string; value: string }[] } };
 type Map_ = { objects: Obj[]; links: { from: string; to: string; kind: string }[]; events: { from: string; to: string }[]; now: number };
 interface Result {
-  map: Map_; open: Map_; block: { id: string; cwd: string; block: string } | null; unknown: unknown;
+  map: Map_; open: Map_; asked: Map_; block: { id: string; cwd: string; block: string } | null; unknown: unknown;
   kept: number; first: number; recent: number;
 }
 
@@ -46,11 +46,12 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
     const map = await chatMap(ctx, now);
     const open = await chatMap(ctx, now, { rows: [{ id: "${id(1)}", title: "one", provider: "claude", model: "claude-opus-5-6", busy: true, waiting: false, cwd: process.env.HOME, name: "one" }], edges: [], tail: () => ({ lines: ["hello"], phase: "thinking", detail: "" }) }, true);
     const { circleStart } = await import("./app-server");
+    const asked = await chatMap(ctx, now, {}, false, "${id(4)}");
     const block = await circleStart(ctx, "coc-bot"), unknown = await circleStart(ctx, "nope");
     const recent = chats.recentTraffic(now - 60_000).length;
     for (let i = 0; i < chats.TRAFFIC_MAX + 5; i++) log(now + i, "a", "b");
     const all = chats.recentTraffic(0);
-    await Bun.write(h + "out.json", JSON.stringify({ map, open, block, unknown, recent, kept: all.length, first: all[0].ts - now }));
+    await Bun.write(h + "out.json", JSON.stringify({ map, open, asked, block, unknown, recent, kept: all.length, first: all[0].ts - now }));
     process.exit(0);
   `;
   const p = Bun.spawn([process.execPath, "-e", script], { cwd: import.meta.dir, env: { ...process.env, HOME: home }, stdout: "ignore", stderr: "pipe" });
@@ -95,4 +96,5 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
   expect(r.block?.block).toContain(join(memory, "project_coc_bot.md"));
   expect(r.block?.block).toContain("- chat 0");
   expect(r.unknown).toBeNull();
+  expect(r.asked.objects.find((o) => o.id === id(4))).toMatchObject({ kind: "chat", status: "off", open: { chat: id(4) } });
 }, 20_000);

@@ -505,11 +505,12 @@ const familyLabel = (model: string) => familyOf(model).replace(/\b[a-z]/g, (c) =
 const hubId = (circle: string) => `project:${circle}`;
 const ARTIFACT_LABELS: Record<string, string> = { html: "Page", svg: "Image", react: "Component", js: "Script", mermaid: "Diagram", markdown: "Document" };
 // The map's objects, links and events (app/map-model.ts): a project per circle, its chats and notes.
-export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSources = {}, tails = false): Promise<MapData> {
+export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSources = {}, tails = false, asked = ""): Promise<MapData> { // asked: a chat to show even if it is old
   const rows = new Map((from.rows ?? await chatRows(ctx)).map((r) => [r.id, r]));
   const edges = from.edges ?? recentTraffic(now - MAP_WINDOW_MS);
   const names = { ...chosenNames(ctx), ...loadSpawned(ctx) };
   const ids = new Set([...rows.keys(), ...edges.flatMap((e) => [e.from, e.to])]);
+  if (asked && !ids.has(asked) && findTranscript(ctx, asked)) ids.add(asked);
   for (const id of ids) { // a Set also visits what is added on the way: the whole chain above
     const p = parentOf(id);
     if (p && !ids.has(p) && (names[p] || findTranscript(ctx, p))) ids.add(p);
@@ -1573,7 +1574,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     return jsonRes(found ?? { error: "Not found" }, ctx, req, found ? 200 : 404);
   }
   if (req.method === "GET" && path === "/app/api/chat-map") {
-    const map = await chatMap(ctx, Date.now(), {}, new URL(req.url).searchParams.get("tails") === "1");
+    const q = new URL(req.url).searchParams, map = await chatMap(ctx, Date.now(), {}, q.get("tails") === "1", q.get("focus") ?? "");
     mapRecorder(ctx).seen(map);
     return jsonRes(map, ctx, req);
   }

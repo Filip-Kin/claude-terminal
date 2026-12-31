@@ -304,8 +304,6 @@ export function wires(events: MapEvent[]): Wire[] {
 export function newEvents(events: MapEvent[], seen: number | null, now: number): { fresh: MapEvent[]; seen: number } {
   return { fresh: seen === null ? [] : events.filter((e) => e.ts > seen), seen: Math.max(seen ?? now, ...events.map((e) => e.ts)) };
 }
-// A wire at rest is quiet: only a fresh event lights it (the pulse).
-export const ageOpacity = (age: number): number => 0.22 - 0.16 * clamp(age / WINDOW_MS, 0, 1);
 
 // Where the line from a box's centre towards `to` leaves the box.
 function border(c: Point, to: Point, box: Size): Point {

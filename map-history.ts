@@ -16,6 +16,8 @@ export class MapHistory {
   private events = new Map<string, MapEvent>();
   private shots: Shot[] = [];
   private metaBytes = 0;
+  private shotBytes = 0;
+  private dropped = 0; // shots let go since the objects were last tidied
 
   record(map: MapData): void {
     for (const e of map.events) this.events.set(`${e.ts} ${e.from} ${e.to} ${e.kind}`, e);
@@ -33,14 +35,17 @@ export class MapHistory {
       shot.weight[i] = Math.round(o.weight * 100);
     });
     this.shots.push(shot);
+    this.shotBytes += n * 6;
     this.prune(map.now);
   }
 
   private prune(now: number): void {
-    while (this.shots.length > 1 && (now - this.shots[0].t > KEEP_MS || this.bytes() > MAX_BYTES)) this.shots.shift();
+    while (this.shots.length > 1 && (now - this.shots[0].t > KEEP_MS || this.bytes() > MAX_BYTES)) { this.shotBytes -= this.shots.shift()!.who.length * 6; this.dropped++; }
     const from = this.shots[0]?.t ?? now;
     for (const [key, e] of this.events) if (e.ts < from - EVENTS_BEFORE_MS) this.events.delete(key);
-    // objects gone from every shot: rebuild once they outnumber those still in one
+    // objects gone from every shot: looked for now and then, rebuilt once they outnumber those still in one
+    if (this.dropped < 120) return;
+    this.dropped = 0;
     const held = new Set<number>();
     for (const s of this.shots) for (const i of s.who) held.add(i);
     if (this.metas.length <= 2 * held.size + 500) return;
@@ -54,7 +59,7 @@ export class MapHistory {
 
   // Roughly what it holds; an event or a link is counted as 200 bytes.
   bytes(): number {
-    return this.metaBytes + this.shots.reduce((sum, s) => sum + s.who.byteLength + s.status.byteLength + s.weight.byteLength, 0) + 200 * (this.events.size + this.links.size);
+    return this.metaBytes + this.shotBytes + 200 * (this.events.size + this.links.size);
   }
   range(): { from: number; to: number } | null {
     return this.shots.length ? { from: this.shots[0].t, to: this.shots[this.shots.length - 1].t } : null;

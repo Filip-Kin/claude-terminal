@@ -5,23 +5,25 @@
 // Objects, links and events only (map-model.ts); what a kind looks like and does is map-kinds.ts's to say.
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  ageOpacity, anchored, awake, between, boundsOf, neighbours, carryKeys, causeOf, clustersFor, discCurve, fitRect, folded, layoutGraph, levelFor, lookAt, messageCurve, mostUrgent, newEvents,
+  anchored, awake, between, boundsOf, neighbours, carryKeys, causeOf, clustersFor, discCurve, fitRect, folded, layoutGraph, levelFor, lookAt, messageCurve, mostUrgent, newEvents,
   nodeRadius, statusOf, topLinks, wires, zoomAt, K_MID, K_NEAR, PAD,
   type Disc, type GraphLayout, type Point, type Rect, type Size, type TailLine, type View,
 } from "./chatmap-layout";
 import { HUB_H, HUB_W, WORK_EVENTS, kindOf, linkOf, tintOf, type Level, type Look } from "./map-kinds";
 import { Glyph, hasGlyph } from "./map-icons";
+import { createFx, parseCurve, type Halo, type Light, type Spark, type Wire } from "./map-fx";
+import { hubUnder, matching, TAP_MS } from "./map-tap";
 import { LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
 import { TimeBar, useHistory } from "./map-time";
 import { WEIGHTS, type MapData, type MapEvent, type MapObject, type MapStatus } from "./map-model";
 
-const POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 250, PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000;
+const HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 250, PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000;
 
 // What the map was when it was last left (a chat opened from it, the list mode): it comes back as it was.
 type Kept = { data: MapData; view: View; level: Level; laid: GraphLayout; size: Size; hot: Map<string, number>; fitted: boolean; moved: boolean };
 let kept: Kept | null = null;
 
-function useMapData(tails: boolean): { data: MapData | null; error: string | null; pull: () => void } {
+function useMapData(tails: boolean, asked: string | null): { data: MapData | null; error: string | null; pull: () => void } {
   const [data, setData] = useState<MapData | null>(kept?.data ?? null);
   const [error, setError] = useState<string | null>(null);
   const pullRef = useRef<() => void>(() => {});
@@ -31,7 +33,8 @@ function useMapData(tails: boolean): { data: MapData | null; error: string | nul
       if (busy) { again = true; return; }
       busy = true;
       try {
-        const r = await fetch("/app/api/chat-map" + (tails ? "?tails=1" : ""));
+        const q = new URLSearchParams({ ...(tails ? { tails: "1" } : {}), ...(asked ? { focus: asked } : {}) }).toString();
+        const r = await fetch("/app/api/chat-map" + (q ? "?" + q : ""));
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         const j = (await r.json()) as MapData;
         if (!dead) { setData(j); setError(null); }
@@ -45,7 +48,7 @@ function useMapData(tails: boolean): { data: MapData | null; error: string | nul
     void pull();
     const t = setInterval(() => { if (!document.hidden) void pull(); }, tails ? TAIL_MS : POLL_MS);
     return () => { dead = true; clearInterval(t); };
-  }, [tails]);
+  }, [tails, asked]);
   return { data, error, pull: useCallback(() => pullRef.current(), []) };
 }
 
@@ -58,27 +61,18 @@ function usePulses(data: MapData | null, epoch: number | null): Pulse[] { // epo
   useEffect(() => { seen.current = null; setPulses([]); }, [epoch]);
   useEffect(() => {
     if (!data) return;
-    const next = newEvents(data.events, seen.current, data.now);
+    const before = seen.current, next = newEvents(data.events, before, data.now);
     seen.current = next.seen;
     if (!next.fresh.length) return;
-    const born = next.fresh.map((event) => ({ key: String(++serial.current), event }));
+    // one answer holds some seconds of events: they leave in the order and at the pace they happened
+    const now = performance.now(), born = next.fresh.map((event) => ({ key: String(++serial.current), event, born: now + Math.min(POLL_MS, Math.max(0, event.ts - (before ?? event.ts))) }));
     setPulses((p) => [...p, ...born]);
-    const t = setTimeout(() => { timers.current.delete(t); setPulses((p) => p.filter((x) => !born.includes(x))); }, FLASH_MS);
+    const t = setTimeout(() => { timers.current.delete(t); setPulses((p) => p.filter((x) => !born.includes(x))); }, POLL_MS + FLASH_MS);
     timers.current.add(t);
   }, [data]);
   useEffect(() => () => timers.current.forEach(clearTimeout), []);
   return pulses;
 }
-// The wire lights up and one dot runs from the sender to the receiver. SMIL counts from the document's
-// start, so the run is begun by hand.
-const Flight = ({ d }: { d: string }) => (
-  <g>
-    <path className="cm-flash" d={d} />
-    <circle className="cm-travel" r={5}>
-      <animateMotion ref={(el: SVGAnimationElement | null) => el?.beginElement()} begin="indefinite" dur={`${PULSE_MS}ms`} fill="freeze" path={d} />
-    </circle>
-  </g>
-);
 // #endregion
 
 // #region objects
@@ -109,9 +103,9 @@ function Disc_({ object, size, load }: { object: MapObject; size: number; load?:
   );
 }
 
-type NodeProps = { object: MapObject; look: Look; at: Point; from: Point | null; status: MapStatus; weight: number; stack: boolean; label: string; still: boolean; lit: boolean; onTap: () => void; into?: Point }; // into: the branch it was just merged into, from here
+type NodeProps = { object: MapObject; look: Look; at: Point; from: Point | null; status: MapStatus; weight: number; stack: boolean; label: string; still: boolean; lit: boolean; onTap: () => void; into?: Point; found: boolean }; // into: the branch it was just merged into, from here
 // One object as a node or a window. `from`: where it blooms from when it first appears.
-function Item({ object, look, at, from, status, weight, stack, label, still, onTap, lit, into }: NodeProps) {
+function Item({ object, look, at, from, status, weight, stack, label, still, onTap, lit, into, found }: NodeProps) {
   const [born] = useState(from);
   const grow = look.grow[0] + (look.grow[1] - look.grow[0]) * weight, window_ = look.shape === "window", rows = object.detail?.rows ?? [];
   const style = {
@@ -120,7 +114,7 @@ function Item({ object, look, at, from, status, weight, stack, label, still, onT
     ...(born ? { "--fx": `${born.x - at.x - look.w / 2}px`, "--fy": `${born.y - at.y - look.h / 2}px` } : {}),
   } as React.CSSProperties;
   return (
-    <div className={`cm-slot${born ? " bloom" : ""}${still ? " still" : ""}${lit ? " lit" : ""}${into ? " merging" : ""}`} style={style}>
+    <div data-drift={still ? undefined : object.id} className={`cm-slot${found ? " found" : ""}${born ? " bloom" : ""}${still ? " still" : ""}${lit ? " lit" : ""}${into ? " merging" : ""}`} style={style}>
       <div className={`cm-item cm-${look.shape} ${status}${object.direct ? " direct" : ""}${object.dim ? " dim" : ""}${stack ? " stack" : ""}`}
         style={{ "--w": weight, ...(window_ ? { transform: `scale(${grow})` } : {}) } as React.CSSProperties}
         data-kind={object.kind} data-tap={"object:" + object.id} data-drag={window_ ? undefined : object.id} role="button" tabIndex={0} aria-label={object.label} title={[object.label, object.sub].filter(Boolean).join(" · ")}
@@ -153,6 +147,7 @@ function Item({ object, look, at, from, status, weight, stack, label, still, onT
 // `now`: the server's clock, so a result of this chat counts as unread from here. null: started; else the reason.
 export type StartInCircle = (text: string, circle: string, now: number) => Promise<string | null>;
 let draft = { circle: "", text: "" }; // kept when the map is left on the way to a chat
+const draftText = (hub: string) => (hub.endsWith(":" + draft.circle) ? draft.text.trim() : "");
 
 function Composer({ circle, name, now, start, onStarted, onClose }: { circle: string; name: string; now: number; start: StartInCircle; onStarted: () => void; onClose: () => void }) {
   const [text, setText] = useState(draft.circle === circle ? draft.text : "");
@@ -171,7 +166,7 @@ function Composer({ circle, name, now, start, onStarted, onClose }: { circle: st
   return (
     <form className="cm-composer" aria-label="New chat" onSubmit={(e) => { e.preventDefault(); void send(); }}>
       <div className="cm-composer-head">
-        <span>{name}</span>
+        <span>New chat · {name}</span>
         <button type="button" onClick={onClose} aria-label="Close" title="Close">×</button>
       </div>
       <textarea ref={box} rows={4} value={text} aria-label="Message" onChange={(e) => write(e.target.value)}
@@ -192,14 +187,17 @@ type Props = {
   unread: (id: string, at: number) => boolean; // the sidebar's definition
   onView: (chat: string, artifact: string) => Promise<string | null>; // null: shown, else why not
   markOf: MarkOf;
+  goTo: { id: string; n: number } | null; // a chat picked outside the map: fly to it
+  query: string; enter: number;           // the search text; enter: fly to its first match
 };
 const lastAwake = new Map<string, number>(); // when each object last had reason for a window
 const pins = new Map<string, Point>(); // objects a person dragged, from their hub's centre: for the session
 const hubBox = (h: Disc): Rect => ({ x: h.x - HUB_W / 2, y: h.y - HUB_H / 2, w: HUB_W, h: HUB_H });
 
-export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread, markOf }: Props) {
+export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread, markOf, goTo, query, enter }: Props) {
   const [level, setLevel] = useState<Level>(kept?.level ?? "far");
-  const { data: live, error, pull } = useMapData(level === "near");
+  const [asked, setAsked] = useState<string | null>(null); // a chat the map does not hold until it is asked for
+  const { data: live, error, pull } = useMapData(level === "near", asked);
   const time = useHistory();
   const [hidden, setHidden] = useState(readHidden);
   const whole = time.past ?? live;
@@ -222,6 +220,9 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const gesture = useRef<Gesture | null>(null);
   const tapped = useRef<{ tap: string; at: Point } | null>(null);
   const lastTap = useRef<{ t: number; x: number; y: number } | null>(null);
+  const dismissed = useRef(false), downAt = useRef(0), empty = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [found, setFound] = useState<string | null>(null); // the object just flown to
+  const canvasRef = useRef<HTMLCanvasElement>(null), fx = useRef<ReturnType<typeof createFx> | null>(null);
   const [here, setHere] = useState<string | null>(null); // the hub the screen is in, while its label is off it
   const places = useRef<{ laid: GraphLayout; size: Size } | null>(null);
   const moved = useRef(kept?.moved ?? false); // a person moved the view: until then it follows the whole map
@@ -263,6 +264,14 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     flight.current = requestAnimationFrame(step);
   }, [halt, show, size]);
   useEffect(() => halt, [halt]);
+  useEffect(() => () => clearTimeout(empty.current), []);
+  useEffect(() => {
+    const canvas = canvasRef.current, world = worldRef.current;
+    if (!canvas || !world) return;
+    fx.current = createFx(canvas, world, () => view.current);
+    return () => { fx.current?.stop(); fx.current = null; };
+  }, []);
+  useEffect(() => { fx.current?.resize(size.w, size.h); }, [size.w, size.h]);
   // #endregion
 
   useEffect(() => {
@@ -379,7 +388,8 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     tapped.current = null;
     const el = e.target as Element;
     if (el.closest("button")) return; // the "+" takes its own click
-    halt(); setNote(null);
+    halt(); dismissed.current = !!note; setNote(null);
+    clearTimeout(empty.current);
     e.currentTarget.setPointerCapture(e.pointerId);
     const p = local(e), g = gesture.current;
     if (g) { clearTimeout(hold.current); g.at.set(e.pointerId, p); g.pinched = true; g.node = null; setDrag(null); return; }
@@ -388,6 +398,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     gesture.current = { at: new Map([[e.pointerId, p]]), node: hub && spot ? node : null, start: p, origin: spot ?? { x: 0, y: 0 }, moved: false, pinched: false };
     const tap = el.closest("[data-tap]")?.getAttribute("data-tap");
     if (tap) tapped.current = { tap, at: p };
+    downAt.current = e.timeStamp;
     clearTimeout(hold.current);
     setFocus(null);
     const held = tap?.startsWith("object:") ? tap.slice("object:".length) : null;
@@ -432,8 +443,17 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     if (e.type !== "pointerup" || g.moved || g.pinched) { lastTap.current = null; tapped.current = null; return; }
     if (tapped.current) { lastTap.current = null; return; }
     const p = local(e), last = lastTap.current, t = e.timeStamp;
-    if (last && t - last.t < DOUBLE_MS && Math.hypot(p.x - last.x, p.y - last.y) < DOUBLE_PX) { lastTap.current = null; moved.current = false; anchor.current = { x: view.current.x, y: view.current.y }; fly(fitAll()); }
-    else lastTap.current = { t, x: p.x, y: p.y };
+    if (last && t - last.t < DOUBLE_MS && Math.hypot(p.x - last.x, p.y - last.y) < DOUBLE_PX) { lastTap.current = null; moved.current = false; anchor.current = { x: view.current.x, y: view.current.y }; fly(fitAll()); return; }
+    lastTap.current = { t, x: p.x, y: p.y };
+    if (t - downAt.current >= TAP_MS || dismissed.current) return; // the tap that closes a note does nothing else
+    const v = view.current, at = { x: v.x + p.x / v.k, y: v.y + p.y / v.k };
+    empty.current = setTimeout(() => compose(at), DOUBLE_MS); // a second tap in that time means "show all"
+  };
+  // A tap on empty space: a new chat where it was. An open, empty box moves there or closes.
+  const compose = (at: Point) => {
+    const can = [...laid.hubs].filter(([id]) => { const o = byId.get(id); return o && kindOf(o.kind).compose; });
+    const home = can.find(([id]) => id === HOME_HUB)?.[0] ?? null, to = hubUnder(at, can, home);
+    setComposer((open) => (!open ? to : draftText(open) ? open : open === to ? null : to));
   };
   const openObject = (id: string, at: Point) => {
     const o = byId.get(id);
@@ -487,7 +507,6 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     return wires(mapped).flatMap((w) => { const a = placeOf(w.a), b = placeOf(w.b); return a && b ? [{ ...w, d: wirePath(a, b, w.back) }] : []; });
   };
   const messages = data ? linesOf(data.events) : [];
-  const flights = pulses.flatMap((p) => linesOf([p.event]).map((l) => ({ key: p.key, d: l.d })));
 
   const items = level === "far" ? [] : objects.flatMap((o) => {
     const look = o.group ? lookAt(o, level) : null, spot = drag?.id === o.id ? drag : laid.at.get(o.id);
@@ -517,18 +536,102 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     const tap = (e.target as Element).closest("[data-tap]")?.getAttribute("data-tap");
     setFocus(tap?.startsWith("object:") ? tap.slice("object:".length) : null);
   };
+  // #region going to an object named from outside
+  const hits = matching(objects, query);
+  const wanted = useRef<{ id: string; n: number } | null>(null), took = useRef({ go: 0, enter });
+  const [went, setWent] = useState(0);
+  useEffect(() => {
+    if (!goTo || goTo.n === took.current.go) return;
+    took.current.go = goTo.n; wanted.current = goTo; setWent(goTo.n);
+    if (hidden.has("agents")) toggle("agents");
+    if (time.at !== null) time.setAt(null);
+  }, [goTo]);
+  useEffect(() => {
+    if (enter === took.current.enter) return;
+    took.current.enter = enter;
+    if (hits[0]) { wanted.current = { id: hits[0], n: enter }; setWent((n) => n + 1); }
+  }, [enter]);
+  useEffect(() => {
+    const want = wanted.current;
+    if (!want || !data || !laid.hubs.size) return;
+    const o = objects.find((x) => x.id === want.id || (x.open?.chat === want.id && !x.open.artifact));
+    if (!o) { if (asked !== want.id) setAsked(want.id); return; }
+    wanted.current = null;
+    lastAwake.set(o.id, data.now); // shown as a window or card while looked at
+    if (o.group) zoomTo(o.group, o.id); else zoomTo(o.id);
+    setFound(o.id);
+  }, [went, data, laid]);
+  useEffect(() => {
+    if (!found) return;
+    const t = setTimeout(() => setFound(null), FOUND_MS);
+    return () => clearTimeout(t);
+  }, [found]);
+  const marked = new Set([...hits, ...(found ? [found] : [])]);
   // #endregion
 
-  const plus = (h: (typeof hubs)[number]) => kindOf(h.kind).compose && <button className="cm-plus" onClick={() => setComposer(h.id)} aria-label="New chat" title="New chat">+</button>;
+  // #region light: what the canvas draws under the nodes
+  useLayoutEffect(() => {
+    if (!fx.current) return;
+    const spots = new Map<string, Point>(), lights: Light[] = [], halos: Halo[] = [], wiresNow: Wire[] = [];
+    const active = new Map<string, number>(); // how much is going on at each object: its wires are brighter there
+    for (const o of objects) if (o.status === "busy" || o.status === "waiting") active.set(o.id, 1);
+    for (const p of pulses) for (const id of [p.event.from, p.event.to]) active.set(id, 1);
+    const ringOf = (id: string, status: MapStatus | undefined) => (marked.has(id) ? "found" as const : status === "waiting" || status === "ready" ? status : undefined);
+    const tintVar = (hub: string) => `--cm-p${tintOf(hub)}`;
+    for (const h of hubs) {
+      const hub = laid.hubs.get(h.id);
+      if (!hub) continue;
+      const urgent = hubState.get(h.id)!.urgent, lively = (members.get(h.id) ?? []).some((o) => active.has(o.id)) || active.has(h.id);
+      const tint = urgent === "waiting" ? "#a78bfa" : tintVar(h.id), ring = ringOf(h.id, urgent ?? undefined);
+      spots.set(h.id, { x: hub.x, y: hub.y });
+      lights.push({ x: hub.x, y: hub.y, r: hub.r, tint: tintVar(h.id), power: urgent === "off" ? 0.07 : lively ? 0.24 : 0.14 });
+      const far = level === "far", look = kindOf(h.kind)[level], grow = look ? look.grow[0] + (look.grow[1] - look.grow[0]) * h.weight : 1;
+      const r = far ? nodeRadius((members.get(h.id) ?? []).filter((o) => !o.dim).length) * grow : (look?.disc ?? 84) / 2;
+      const y = far ? hub.y : hub.y - HUB_H / 2 + r + 4;
+      halos.push({ id: h.id, x: hub.x, y, rx: r * 2.1, ry: r * 2.1, tint, power: urgent === "off" ? 0.12 : lively ? 0.6 : 0.36, ...(ring ? { ring } : {}) });
+    }
+    for (const { o, look, spot } of items) {
+      const window_ = look.shape === "window", grow = look.grow[0] + (look.grow[1] - look.grow[0]) * o.weight, r = (look.disc * grow) / 2;
+      const c = { x: spot.x + look.w / 2, y: window_ ? spot.y + look.h / 2 : spot.y + r + 4 };
+      const lively = active.has(o.id), ring = ringOf(o.id, o.status);
+      spots.set(o.id, { x: spot.x + look.w / 2, y: spot.y + look.h / 2 });
+      if (o.dim && !ring) continue;
+      halos.push({ id: o.id, x: c.x, y: c.y, rx: window_ ? look.w * 0.75 : r * 2.3, ry: window_ ? look.h * 0.8 : r * 2.3, tint: o.status === "waiting" ? "#a78bfa" : tintVar(o.group!), power: (lively ? 0.55 : 0.12 + o.weight * 0.25) * (window_ ? 0.6 : 1), ...(ring ? { ring } : {}) });
+    }
+    const dimmed = (a: string, b: string, alpha: number) => (!focus ? alpha : a === focus || b === focus ? 0.9 : alpha * 0.15);
+    for (const l of ties) {
+      const curve = parseCurve(tiePath(l.from, l.to)), a = placeOf(l.from), b = placeOf(l.to);
+      if (!curve || !a || !b) continue;
+      const base = linkOf(l.kind).faint ? 0.1 : 0.18, at = (id: string) => dimmed(l.from, l.to, base * (active.has(id) ? 2 : 1));
+      wiresNow.push({ from: a.id, to: b.id, curve, tint: tintVar(byId.get(l.to)?.group ?? l.to), alphaA: at(l.from), alphaB: at(l.to), width: l.from === focus || l.to === focus ? 2 : 1.1 });
+    }
+    for (const m of messages) {
+      // a message's wire stays a minute, then only shows while one of its ends is pointed at
+      const curve = parseCurve(m.d), age = data ? data.now - m.ts : HELD_MS, alpha = dimmed(m.a, m.b, 0.14 * Math.max(0, 1 - age / HELD_MS));
+      if (curve && alpha > 0.01) wiresNow.push({ from: m.back ? m.b : m.a, to: m.back ? m.a : m.b, curve, tint: "--accent", alphaA: alpha, alphaB: alpha, width: 1.1 });
+    }
+    const tintOfKind: Record<string, string> = { read: "--cm-p4", merge: "--cm-p2", write: "--accent" };
+    const sparks = pulses.flatMap((p): Spark[] => {
+      const a = placeOf(p.event.from), b = placeOf(p.event.to);
+      if (!a || !b) return [];
+      const still = { a: a.centre, b: a.centre, c: a.centre }, curve = a.id === b.id ? still : parseCurve(wirePath(a, b, false));
+      return curve ? [{ key: p.key, from: a.id, to: b.id, curve, born: p.born, tint: tintOfKind[p.event.kind] ?? "--accent" }] : [];
+    });
+    fx.current.scene({ lights, wires: wiresNow, halos, sparks, spots });
+  });
+  // #endregion
+
+  // #endregion
+
   // a project's own node, from the mid level on
   const hubNode = (h: (typeof hubs)[number], hub: Disc) => {
     const state = hubState.get(h.id)!.urgent, look = kindOf(h.kind).mid;
     return (
-      <div key={h.id} className="cm-slot" style={{ transform: `translate(${hub.x - HUB_W / 2}px, ${hub.y - HUB_H / 2}px)`, width: HUB_W, height: HUB_H, zIndex: 15, ...tint(h.id) } as React.CSSProperties}>
+      <div key={h.id} data-drift={h.id} className={"cm-slot" + (marked.has(h.id) ? " found" : "")} style={{ transform: `translate(${hub.x - HUB_W / 2}px, ${hub.y - HUB_H / 2}px)`, width: HUB_W, height: HUB_H, zIndex: 15, ...tint(h.id) } as React.CSSProperties}>
         <div className={`cm-item cm-node cm-hub ${state}`} data-tap={"hub:" + h.id} role="button" tabIndex={0} aria-label={h.label} onKeyDown={(e) => { if (e.key === "Enter") zoomTo(h.id); }}>
           <Pill status={state} />
           <Disc_ object={h} size={look?.disc ?? 0} load={h.load} />
-          <span className="cm-title-row"><span className="cm-name">{h.label}</span>{plus(h)}</span>
+          <span className="cm-name">{h.label}</span>
           {kindOf(h.kind).rows && !!h.detail?.rows?.length && <span className="cm-rows">{h.detail.rows.map((r) => <span key={r.label}>{r.label} <b>{r.value}</b></span>)}</span>}
         </div>
       </div>
@@ -539,29 +642,15 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     <Marks.Provider value={markOf}>
     <div className={`cm-root ${level}${focus ? " focusing" : ""}`} role="region" aria-label="Map" onTouchStart={(e) => e.stopPropagation()}>
       <div ref={stageRef} className="cm-stage" onPointerOver={hover} onPointerLeave={hover} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerEnd} onPointerCancel={onPointerEnd} onClick={onClick}>
+        <canvas ref={canvasRef} className="cm-fx" aria-hidden />
         <div ref={worldRef} className="cm-world">
-          {level !== "far" && hubs.map((h) => {
-            const hub = laid.hubs.get(h.id);
-            return hub ? <div key={h.id} className={`cm-area ${hubState.get(h.id)?.urgent ?? "off"}`} data-tap={"area:" + h.id}
-              style={{ transform: `translate(${hub.x - hub.r}px, ${hub.y - hub.r}px)`, width: 2 * hub.r, height: 2 * hub.r, ...tint(h.id) } as React.CSSProperties} /> : null;
-          })}
-          <svg className="cm-svg" width="1" height="1">
-            <defs>
-              <marker id="cm-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto">
-                <path d="M0 0L8 4L0 8z" />
-              </marker>
-            </defs>
-            {ties.map((l) => <path key={`${l.from} ${l.to}`} className={"cm-tie" + (linkOf(l.kind).faint ? " faint" : "") + (l.from === focus || l.to === focus ? " lit" : "")} style={tint(byId.get(l.to)?.group ?? l.to) as React.CSSProperties} d={tiePath(l.from, l.to)} />)}
-            {data && messages.map((l) => <path key={l.key} className={"cm-msg" + (l.a === focus || l.b === focus ? " lit" : "")} d={l.d} opacity={l.a === focus || l.b === focus ? 0.95 : ageOpacity(data.now - l.ts)} markerEnd="url(#cm-arrow)" />)}
-            {flights.map((f) => <Flight key={f.key} d={f.d} />)}
-          </svg>
           {level === "far" && hubs.map((h) => {
             const hub = laid.hubs.get(h.id);
             if (!hub) return null;
             const state = hubState.get(h.id)!.urgent, look = kindOf(h.kind).far, grow = look ? look.grow[0] + (look.grow[1] - look.grow[0]) * h.weight : 1;
             const d = 2 * nodeRadius((members.get(h.id) ?? []).filter((o) => !o.dim).length) * grow;
             return (
-              <div key={h.id} className={`cm-star ${state}`} style={{ transform: `translate(${hub.x}px, ${hub.y}px)`, ...tint(h.id), "--w": h.weight } as React.CSSProperties}>
+              <div key={h.id} data-drift={h.id} className={`cm-star ${state}${marked.has(h.id) ? " found" : ""}`} style={{ transform: `translate(${hub.x}px, ${hub.y}px)`, ...tint(h.id), "--w": h.weight } as React.CSSProperties}>
                 <div className="cm-glow" style={{ width: d, height: d }} data-tap={"node:" + h.id} role="button" tabIndex={0} aria-label={h.label} onKeyDown={(e) => { if (e.key === "Enter") zoomTo(h.id); }}>
                   <Disc_ object={h} size={Math.round(d * 0.62)} load={h.load} />
                 </div>
@@ -574,7 +663,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
             const folded_ = stacks.get(o.id) ?? [o], parent = top.get(o.id)?.from, from = placeOf(parent && drawn.has(parent) ? parent : o.group!);
             return <Item key={o.id} object={o} look={look} at={spot} from={from?.centre ?? null} still={drag?.id === o.id} weight={o.weight} stack={folded_.length > 1} lit={!!lit?.has(o.id)}
               status={mostUrgent(folded_.map((x) => x.status))} label={o.sub ?? (level === "near" ? kindOf(o.kind).title ?? "" : "")}
-              into={mergedInto.get(o.id)} onTap={() => openObject(o.id, { x: 0, y: 0 })} />;
+              into={mergedInto.get(o.id)} found={marked.has(o.id)} onTap={() => openObject(o.id, { x: 0, y: 0 })} />;
           })}
           {level !== "far" && hubs.map((h) => { const hub = laid.hubs.get(h.id); return hub ? hubNode(h, hub) : null; })}
         </div>
@@ -582,7 +671,6 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
       {here && byId.get(here) && (
         <div className={`cm-title here ${hubState.get(here)?.urgent ?? "off"}`} style={tint(here) as React.CSSProperties}>
           <span>{byId.get(here)!.label}</span>
-          {plus(byId.get(here)!)}
         </div>
       )}
       {note && (

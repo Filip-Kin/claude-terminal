@@ -2225,6 +2225,11 @@ function App() {
   const [mapMode, setMapMode] = useState<boolean>(() => new URLSearchParams(location.search).get("map") === "1" || localStorage.getItem("ct-app-map") === "1");
   const [mapPeek, setMapPeek] = useState<boolean>(() => { const q = new URLSearchParams(location.search); return q.get("map") !== "1" && q.has("c"); });
   const mapOpen = mapMode && !mapPeek;
+  // Over the map a chat row in the sidebar shows the chat there first; the same row again opens it.
+  const [mapGo, setMapGo] = useState<{ id: string; n: number } | null>(null);
+  const [mapEnter, setMapEnter] = useState(0);
+  const mapPicked = useRef<string | null>(null);
+  useEffect(() => { if (!mapOpen) mapPicked.current = null; }, [mapOpen]);
   // Wrapped: the season's year comes from the server (wrappedSeason in wrapped.ts), as does whether it was already opened or dismissed.
   const [wrappedYear, setWrappedYear] = useState<number | null>(null);
   const [wrapPrompt, setWrapPrompt] = useState(false);
@@ -4104,6 +4109,17 @@ function App() {
       </button>
     );
   };
+  const pickChat = (id: string, find?: string) => {
+    if (mapOpen && mapPicked.current !== id) {
+      mapPicked.current = id;
+      setMapGo((go) => ({ id, n: (go?.n ?? 0) + 1 }));
+      setDrawer(false);
+      return;
+    }
+    mapPicked.current = null;
+    setMapPeek(true);
+    void loadConv(id, find);
+  };
   const renderConv = (c: Conv, depth = 0, pill: React.ReactNode = null) => {
     const nest = depth ? " nested" : "";
     const indent = depth ? ({ "--depth": Math.min(depth, 3) } as React.CSSProperties) : undefined;
@@ -4120,7 +4136,7 @@ function App() {
       );
     }
     return (
-      <div key={c.sessionId} className={"conv-item" + nest + (c.sessionId === activeId ? " active" : "")} style={indent} title={c.title} onClick={() => { setMapPeek(true); void loadConv(c.sessionId, search.trim() || undefined); }} {...longPressBind((x, y) => setConvMenu({ x, y, id: c.sessionId, title: c.title, fav }))}>
+      <div key={c.sessionId} className={"conv-item" + nest + (c.sessionId === activeId ? " active" : "")} style={indent} title={c.title} onClick={() => pickChat(c.sessionId, search.trim() || undefined)} {...longPressBind((x, y) => setConvMenu({ x, y, id: c.sessionId, title: c.title, fav }))}>
         {status
           ? <span className={"conv-status " + status + (convIsTerminal(c) ? " terminal" : "")} title={STATUS_LABEL[status]} aria-label={STATUS_LABEL[status]} />
           : <svg className="conv-ic" width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M21 11.5a8.5 8.5 0 0 1-9 8.32 8.5 8.5 0 0 1-3.6-.8L3 20l1.3-3.9A8.5 8.5 0 1 1 21 11.5z" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>}
@@ -4379,7 +4395,8 @@ function App() {
         </button>
         <div className="sb-search">
           <svg className="sb-search-ic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><path d="M21 21l-4.3-4.3" /></svg>
-          <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search chats & messages" />
+          <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search chats & messages"
+            onKeyDown={(e) => { if (e.key === "Enter" && mapOpen) { e.currentTarget.blur(); setMapEnter((n) => n + 1); setDrawer(false); } }} />
           {search && <button className="sb-search-x" onClick={() => setSearch("")} aria-label="Clear search">×</button>}
         </div>
         <div className="conv-list" ref={convListRef} onScroll={(e) => {
@@ -4392,7 +4409,7 @@ function App() {
               {titleMatches.length > 0 && (<><div className="conv-group-label">Conversations</div>{titleMatches.map((c) => renderConv(c))}</>)}
               {(contentMatches.length > 0 || searching) && <div className="conv-group-label">Messages{searching ? " …" : ""}</div>}
               {contentMatches.map((h) => (
-                <div key={h.sessionId} className={"conv-item search-hit" + (h.sessionId === activeId ? " active" : "")} title={h.title} onClick={() => { setMapPeek(true); void loadConv(h.sessionId, q); }}>
+                <div key={h.sessionId} className={"conv-item search-hit" + (h.sessionId === activeId ? " active" : "")} title={h.title} onClick={() => pickChat(h.sessionId, q)}>
                   <div className="hit-title">{h.title}{h.count > 1 && <span className="hit-count">{h.count}</span>}</div>
                   <div className="hit-snippet">{h.snippet}</div>
                 </div>
@@ -4447,7 +4464,7 @@ function App() {
       <main className="main">
         {mapOpen && (
           <React.Suspense fallback={null}>
-            <ChatMapOverlay markOf={providerMark} onStart={startInCircle} onView={viewArtifact} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
+            <ChatMapOverlay markOf={providerMark} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
               onOpen={(id, mtime) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); setMapPeek(true); void loadConv(id); }} />
           </React.Suspense>
         )}

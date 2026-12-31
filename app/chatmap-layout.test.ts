@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import {
-  ageOpacity, awake, neighbours, anchored, between, boundsOf, carryKeys, causeOf, clustersFor, fitRect, folded, foldTree, layoutGraph, levelFor, lookAt, mostUrgent, newEvents, settleCluster, settleHubs, statusOf, topLinks, wires, zoomAt,
+  awake, neighbours, anchored, between, boundsOf, carryKeys, causeOf, clustersFor, fitRect, folded, foldTree, layoutGraph, levelFor, lookAt, mostUrgent, newEvents, settleCluster, settleHubs, statusOf, topLinks, wires, zoomAt,
   HUB_GAP, K_MAX, K_MID, K_NEAR, PAD, type Body, type GraphLayout, type Rect, type Spring,
 } from "./chatmap-layout";
 import { CARD_H, CARD_W, HUB_H, HUB_W, LEAF_H as CHIP_H, LEAF_W as CHIP_W, AGENT_H as MID_H, tintOf, TINTS } from "./map-kinds";
@@ -154,10 +154,8 @@ test("a result is ready on an object a person writes to, finished and unread; wa
 
 const event = (ts: number, from = "a", to = "b") => ({ ts, from, to, kind: "message" });
 
-test("one wire per pair: newest direction and count, fading with age", () => {
+test("one wire per pair: newest direction and count", () => {
   expect(wires([event(1000), event(500_000, "b", "a"), event(400_000)])).toEqual([{ key: "a b", a: "a", b: "b", back: true, ts: 500_000, count: 3 }]);
-  expect(ageOpacity(0)).toBeCloseTo(0.22);
-  expect(ageOpacity(60 * 60_000)).toBeCloseTo(0.06);
 });
 
 test("only what arrives while the map is open pulses, once", () => {
