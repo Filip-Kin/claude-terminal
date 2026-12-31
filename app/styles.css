@@ -96,6 +96,18 @@ a { color: var(--accent-2); }
 .conv-star:hover { background: var(--bg-3); color: var(--accent); }
 @media (hover: none) { .conv-star { opacity: .5; } .conv-star.on { opacity: 1; } } /* touch: always tappable */
 .conv-item.active { background: var(--bg-3); color: var(--text); }
+/* Workers: the chats a chat started, folded under it. The pill keeps the star's height, so a row does not grow. */
+.conv-item.nested { padding-left: calc(10px + var(--depth) * 14px); }
+.conv-workers {
+  position: relative; flex: 0 0 auto; display: inline-flex; align-items: center; gap: 3px; height: 22px; padding: 0 6px; border: 1px solid var(--line);
+  border-radius: 999px; background: transparent; color: var(--text-3); font: inherit; font-size: 11.5px; line-height: 1; text-transform: none; cursor: pointer;
+}
+.conv-workers:hover { color: var(--text); background: var(--bg-3); }
+@media (hover: none) { .conv-workers::after { content: ""; position: absolute; inset: -8px -4px; } } /* touch: a near miss opens the workers, not the chat */
+.conv-workers .conv-status, .conv-item .conv-workers .conv-status { margin: 0 -1px 0 -3px; font-style: normal; }
+.conv-workers svg { transition: transform .12s; }
+.conv-workers.open svg { transform: rotate(90deg); }
+.conv-orphans { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 .sb-head { display: flex; align-items: center; gap: 8px; }
 .sb-gear { flex: 0 0 auto; background: none; border: 0; color: var(--text-3); cursor: pointer; padding: 4px; border-radius: 7px; display: inline-flex; }
 .sb-gear:hover { color: var(--text); background: var(--bg-2); }

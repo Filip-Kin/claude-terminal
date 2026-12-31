@@ -35,6 +35,8 @@ import { accountModel, onUnnamedModel, getOrCreate, get, discard, liveStatuses, 
 import { chatName, setChatsHost, type ChatModel, type ChatPlan, type ChatRow, type SpawnRequest, type SwitchPicks, type SwitchTarget } from "./chats";
 import { saidIn, type Said } from "./user-asks";
 import { sessionHolders, heldMessage } from "./session-lock";
+import { typedStore, type TypedStore } from "./app-typed";
+import { parentOf } from "./self-usage.ts";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { backgroundIndex, type BackgroundIndex, type IndexedChat } from "./search-index";
 import { metaLine } from "./chat-meta";
@@ -577,7 +579,10 @@ function jsonRes(body: unknown, ctx: AppCtx, req: Request, status = 200) {
 }
 
 // #region conversation listing (scans the same .jsonl store as the terminal history)
-interface ConvRow { sessionId: string; title: string; cwd: string | null; mtime: number; project: string }
+interface ConvRow { sessionId: string; title: string; cwd: string | null; mtime: number; project: string; parent?: string; typed?: boolean }
+
+let typed: TypedStore | null = null;
+const typedChats = (ctx: AppCtx) => (typed ??= typedStore(join(dirname(ctx.mcpFile), "claude-app-typed.json"))); // beside the other claude-app-* state
 
 // A conversation's "last activity" is the timestamp of its last user/assistant message — NOT the
 // file's mtime. An idle Claude Code session keeps rewriting trailing bookkeeping entries
@@ -1464,6 +1469,20 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
         favorites.push({ sessionId: id, title, cwd: meta.cwd, mtime, project: t.project });
       }
     }
+    // Who started each chat, and whether a person typed in it: the sidebar's worker folding (app/conv-tree.ts).
+    const store = typedChats(ctx);
+    if (offset === 0) {
+      for (const r of out) { // one at a time: the first pass after a restart reads every child transcript
+        if (!parentOf(r.sessionId) || store.has(r.sessionId)) continue;
+        const t = findTranscript(ctx, r.sessionId);
+        if (t) await store.scan(r.sessionId, t.path);
+      }
+    }
+    for (const r of [...out, ...favorites]) {
+      const parent = parentOf(r.sessionId);
+      if (parent) r.parent = parent;
+      if (store.has(r.sessionId)) r.typed = true;
+    }
     return jsonRes({ conversations: out, favorites, nextOffset: i, hasMore }, ctx, req);
   }
 
@@ -1605,13 +1624,14 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       if (connect) return jsonRes({ error: connect, code: "plan", provider: other }, ctx, req, 409);
     }
     const effort = typeof b.effort === "string" ? asEffort(b.effort) : resume ? effortChoice(resume) : undefined;
-    if (existing) { tlog("accept", { route: "start", conv: existing.id, cid: shortCid(b.cid), chars: text.length, mode: "resumed-live" }); existing.setClientTz(b.tz); if (typeof b.effort === "string") await existing.setEffort(effort); existing.send(text, typeof b.cid === "string" ? b.cid : undefined, human); dedupRecord(b.cid, existing.id); return jsonRes({ id: existing.id, resumed: true }, ctx, req); }
+    if (existing) { tlog("accept", { route: "start", conv: existing.id, cid: shortCid(b.cid), chars: text.length, mode: "resumed-live" }); existing.setClientTz(b.tz); if (typeof b.effort === "string") await existing.setEffort(effort); existing.send(text, typeof b.cid === "string" ? b.cid : undefined, human); if (human) typedChats(ctx).add(existing.id); dedupRecord(b.cid, existing.id); return jsonRes({ id: existing.id, resumed: true }, ctx, req); }
     // The chat's plan: the sender's pick, else the plan this chat was last set to, else the selection.
     const plan: string | undefined = typeof b.plan === "string" ? b.plan : resume ? planChoices[resume] : undefined;
     const conv = getOrCreate(resume || unstarted?.id || null, { cwd, model, plan, effort, resume, spawnName: resume ? loadSpawned(ctx)[resume] : undefined, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile });
     tlog("accept", { route: "start", conv: conv.id, cid: shortCid(b.cid), chars: text.length, mode: resume ? "resume" : "new" });
     conv.setClientTz(b.tz);
     void conv.run(text, typeof b.cid === "string" ? b.cid : undefined, human);
+    if (human) typedChats(ctx).add(conv.id);
     dedupRecord(b.cid, conv.id);
     if (!resume && !unstarted) notifyListChanged(); // a new chat exists from this moment, on every screen
     return jsonRes({ id: conv.id, cwd, model: model || null, epoch: conv.epoch }, ctx, req);
@@ -1630,6 +1650,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     tlog("accept", { route: "send", conv: conv.id, cid: shortCid(b.cid), chars: rawText.length });
     conv.setClientTz(b.tz);
     conv.send(b.voice ? decorateVoiceTurn(rawText, b.voice) : rawText, typeof b.cid === "string" ? b.cid : undefined, b.human === true); // voice mode -> append the brief/TTS directive
+    if (b.human === true) typedChats(ctx).add(conv.id);
     dedupRecord(b.cid, conv.id);
     return jsonRes({ ok: true, id: conv.id }, ctx, req);
   }
