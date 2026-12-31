@@ -35,8 +35,8 @@ import { accountModel, onUnnamedModel, getOrCreate, get, discard, liveStatuses, 
 import { chatName, setChatsHost, type ChatModel, type ChatPlan, type ChatRow, type SpawnRequest, type SwitchPicks, type SwitchTarget } from "./chats";
 import { saidIn, type Said } from "./user-asks";
 import { sessionHolders, heldMessage } from "./session-lock";
-import { typedStore, type TypedStore } from "./app-typed";
-import { parentOf } from "./self-usage.ts";
+import { folded, typedStore, type TypedStore } from "./app-typed";
+import { family, parentOf } from "./self-usage.ts";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { backgroundIndex, type BackgroundIndex, type IndexedChat } from "./search-index";
 import { metaLine } from "./chat-meta";
@@ -589,7 +589,7 @@ async function bigJsonRes(body: unknown, ctx: AppCtx, req: Request) {
 }
 
 // #region conversation listing (scans the same .jsonl store as the terminal history)
-interface ConvRow { sessionId: string; title: string; cwd: string | null; mtime: number; project: string; parent?: string; typed?: boolean }
+interface ConvRow { sessionId: string; title: string; cwd: string | null; mtime: number; project: string; parent?: string; typed?: boolean; spawned?: boolean }
 
 let typed: TypedStore | null = null;
 const typedChats = (ctx: AppCtx) => (typed ??= typedStore(join(dirname(ctx.mcpFile), "claude-app-typed.json"))); // beside the other claude-app-* state
@@ -1429,8 +1429,34 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const titles = await loadTitles(ctx.titlesFile);
     const autoTitles = await loadAutoTitles(ctx.autoTitlesFile);
     const out: ConvRow[] = [];
+    // `limit` counts the rows the sidebar shows at top level. A worker comes along without taking a place, so a
+    // swarm never leaves a page of a few rows. Whether a person typed in a child is read off its transcript.
+    const favIds = await loadFavs(ctx.favoritesFile);
+    const store = typedChats(ctx);
+    // Spawned with no recorded starter and no workers of its own: a worker too (the sidebar's Workers group).
+    const spawnedIds = loadSpawned(ctx);
+    const loose = (id: string) => id in spawnedIds && !parentOf(id) && family(id).length === 1;
+    const isFolded = async (id: string, path?: string) => {
+      const worker = !!parentOf(id) || loose(id);
+      if (worker && path && !store.has(id)) await store.scan(id, path);
+      return folded(worker, store.has(id), favIds.has(id));
+    };
+    // A row for a chat this page's walk does not reach: a favorite, or the chat a worker sits under.
+    const rowOf = async (id: string): Promise<ConvRow | null> => {
+      const t = findTranscript(ctx, id);
+      if (!t) return null;
+      const meta = await convMeta(t.path);
+      const title = pickTitle(id, meta, titles, autoTitles);
+      if (!title) return null;
+      let mtime = 0;
+      try {
+        const st = statSync(t.path);
+        mtime = Date.now() - st.mtimeMs < RECENT_MS ? await lastActivityMs(t.path, st.size, st.mtimeMs) : st.mtimeMs;
+      } catch {}
+      return { sessionId: id, title, cwd: meta.cwd, mtime, project: t.project };
+    };
     let i = offset;
-    for (; i < rows.length && out.length < limit; i++) {
+    for (let top = 0; i < rows.length && top < limit; i++) {
       const r = rows[i];
       const meta = await convMeta(r.path);
       if (ctx.historyHide.some((h) => (meta.cwd || "").startsWith(h))) continue;
@@ -1438,6 +1464,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       const title = pickTitle(r.sessionId, meta, titles, autoTitles);
       if (!title) continue;
       out.push({ sessionId: r.sessionId, title, cwd: meta.cwd, mtime: r.mtime, project: r.project });
+      if (!(await isFolded(r.sessionId, r.path))) top++;
     }
     const hasMore = i < rows.length;
     // A chat exists from the moment its first message is sent: until its transcript has a title of
@@ -1462,35 +1489,32 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     // out of the recent window it must never vanish from the Favorites section.
     let favorites: ConvRow[] = [];
     if (offset === 0) {
-      const favIds = await loadFavs(ctx.favoritesFile);
       const present = new Set(out.map((o) => o.sessionId));
       for (const id of favIds) {
         if (present.has(id)) continue;
-        const t = findTranscript(ctx, id);
-        if (!t) continue;
-        const meta = await convMeta(t.path);
-        const title = pickTitle(id, meta, titles, autoTitles);
-        if (!title) continue;
-        let mtime = 0;
-        try {
-          const st = statSync(t.path);
-          mtime = Date.now() - st.mtimeMs < RECENT_MS ? await lastActivityMs(t.path, st.size, st.mtimeMs) : st.mtimeMs;
-        } catch {}
-        favorites.push({ sessionId: id, title, cwd: meta.cwd, mtime, project: t.project });
+        const row = await rowOf(id);
+        if (row) favorites.push(row);
       }
     }
-    // Who started each chat, and whether a person typed in it: the sidebar's worker folding (app/conv-tree.ts).
-    const store = typedChats(ctx);
-    if (offset === 0) {
-      for (const r of out) { // one at a time: the first pass after a restart reads every child transcript
-        if (!parentOf(r.sessionId) || store.has(r.sessionId)) continue;
-        const t = findTranscript(ctx, r.sessionId);
-        if (t) await store.scan(r.sessionId, t.path);
+    // The chats above this page's workers come with it, however old: without them a worker has no row to sit under.
+    const listed = new Set([...out, ...favorites].map((r) => r.sessionId));
+    for (const r of [...out]) {
+      let id = r.sessionId;
+      while (await isFolded(id, findTranscript(ctx, id)?.path)) {
+        const parent = parentOf(id);
+        if (!parent || listed.has(parent)) break; // its own chain is walked from its own row
+        const row = await rowOf(parent);
+        if (!row || ctx.historyHide.some((h) => (row.cwd || "").startsWith(h))) break;
+        out.push(row);
+        listed.add(parent);
+        id = parent;
       }
     }
+    // Who started each chat, and whether a person typed in it.
     for (const r of [...out, ...favorites]) {
       const parent = parentOf(r.sessionId);
       if (parent) r.parent = parent;
+      if (loose(r.sessionId)) r.spawned = true;
       if (store.has(r.sessionId)) r.typed = true;
     }
     return jsonRes({ conversations: out, favorites, nextOffset: i, hasMore }, ctx, req);

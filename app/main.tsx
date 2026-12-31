@@ -209,7 +209,7 @@ const runsModel = (m: Model, id: string): boolean => m.id === id || !!m.efforts?
 // The id a pick of this row means: the current level where the row has it, else its default.
 const modelAt = (m: Model, effort?: string): string => (m.efforts?.find((e) => e.id === effort) ?? m.efforts?.find((e) => e.id === m.effort) ?? m.efforts?.[0])?.model ?? m.id;
 
-type Conv = { sessionId: string; title: string; cwd: string | null; mtime: number; pending?: boolean; queuedText?: string; parent?: string; typed?: boolean };
+type Conv = { sessionId: string; title: string; cwd: string | null; mtime: number; pending?: boolean; queuedText?: string; parent?: string; typed?: boolean; spawned?: boolean };
 type AppEvent =
   | { t: "init"; sessionId: string; model: string; plan?: string; cwd: string; _seq?: number }
   | { t: "text"; text: string; bid?: string; at?: number; _seq?: number }
@@ -2513,9 +2513,12 @@ function App() {
       }
     })();
   }, []);
+  const autoPagesRef = useRef(0); // pages fetched on their own since page 0 was read or the drawer opened
+  const convListRef = useRef<HTMLDivElement>(null);
   const refreshConvs = useCallback(() => {
     api.convs(0)
       .then((d) => {
+        autoPagesRef.current = 0;
         const list: Conv[] = d.conversations || [];
         const favs: Conv[] = d.favorites || [];
         const merged = dedupeConvs([...favs, ...list]).sort((a, b) => b.mtime - a.mtime); // most-recent first
@@ -2532,6 +2535,7 @@ function App() {
     api.convs(nextOffsetRef.current)
       .then((d) => {
         const more: Conv[] = d.conversations || [];
+        loadingMoreRef.current = false; // before the list changes: the fill effect looks at it
         setConvs((prev) => dedupeConvs([...prev, ...more]).sort((a, b) => b.mtime - a.mtime));
         nextOffsetRef.current = typeof d.nextOffset === "number" ? d.nextOffset : nextOffsetRef.current;
         setHasMore(!!d.hasMore);
@@ -4044,6 +4048,16 @@ function App() {
     setWorkersOpen(root.conv.sessionId, true);
   }, [activeId, tree, setWorkersOpen]);
 
+  // A list too short to scroll never asks for its next page: fetch it, at most 5 in a row.
+  useEffect(() => {
+    const el = convListRef.current;
+    if (!el || !hasMore || loadingMoreRef.current || search.trim() || autoPagesRef.current >= 5) return;
+    if (el.scrollHeight > el.clientHeight + 1) return;
+    autoPagesRef.current++;
+    loadMoreConvs();
+  }, [convs, hasMore, search, drawer, openWorkers, orphansOpen, loadMoreConvs]);
+  useEffect(() => { if (drawer) autoPagesRef.current = 0; }, [drawer]);
+
   // Per-conversation status for the sidebar dot: queued > thinking > waiting-for-input > unread.
   // True when this conversation's activity is coming from a TERMINAL tab rather than the app, so the
   // dot can be shown in the terminal's own violet instead of the app's coral.
@@ -4373,7 +4387,7 @@ function App() {
           <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search chats & messages" />
           {search && <button className="sb-search-x" onClick={() => setSearch("")} aria-label="Clear search">×</button>}
         </div>
-        <div className="conv-list" onScroll={(e) => {
+        <div className="conv-list" ref={convListRef} onScroll={(e) => {
           if (q) return; // search view isn't paginated
           const el = e.currentTarget;
           if (el.scrollHeight - el.scrollTop - el.clientHeight < 320) loadMoreConvs();

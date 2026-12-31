@@ -28,6 +28,9 @@ async function search(path: string, from: number): Promise<{ found: boolean; end
   } finally { await f.close(); }
 }
 
+// A row the sidebar folds under another chat (app/conv-tree.ts). It takes no place in a page of the list.
+export const folded = (worker: boolean, typed: boolean, favorite: boolean): boolean => worker && !typed && !favorite;
+
 export interface TypedStore {
   has: (id: string) => boolean;
   add: (id: string) => void;
