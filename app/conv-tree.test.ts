@@ -56,3 +56,10 @@ test("group status: waiting, then thinking, then unread", () => {
   expect(leadWorker(["a"], of)).toEqual({ conv: "a", status: "unread" });
   expect(leadWorker(["z"], of)).toBeNull();
 });
+
+test("spawned with no recorded starter: an orphan, until typed in or a favourite", () => {
+  const w: TreeConv = { sessionId: "w", mtime: 1, spawned: true };
+  expect(tree([w]).orphans).toEqual(["w"]);
+  expect(tree([{ ...w, typed: true }]).roots).toEqual([["w", []]]);
+  expect(tree([w], ["w"]).roots).toEqual([["w", []]]);
+});

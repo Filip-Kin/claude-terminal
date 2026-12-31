@@ -1,11 +1,12 @@
 // The sidebar's chat tree: a chat another chat started, and that no person typed in, sits under it.
-export interface TreeConv { sessionId: string; mtime: number; parent?: string; typed?: boolean }
+// `spawned`: started by another chat or a script, which one is not recorded. It goes with the orphans.
+export interface TreeConv { sessionId: string; mtime: number; parent?: string; typed?: boolean; spawned?: boolean }
 export interface TreeNode<C extends TreeConv> { conv: C; workers: TreeNode<C>[]; latest: number }
 export type WorkerStatus = "waiting" | "thinking" | "unread";
 
 export function buildConvTree<C extends TreeConv>(convs: C[], favorites: ReadonlySet<string>): { roots: TreeNode<C>[]; orphans: C[] } {
   const byId = new Map(convs.map((c) => [c.sessionId, c]));
-  const isRoot = (c: C) => !c.parent || !!c.typed || favorites.has(c.sessionId);
+  const isRoot = (c: C) => (!c.parent && !c.spawned) || !!c.typed || favorites.has(c.sessionId);
   const nodes = new Map<string, TreeNode<C>>(convs.map((c) => [c.sessionId, { conv: c, workers: [], latest: c.mtime }]));
   const roots: TreeNode<C>[] = [], orphans: C[] = [];
   for (const c of byId.values()) {
