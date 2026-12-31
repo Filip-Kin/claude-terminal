@@ -70,6 +70,7 @@ export function noteStarted(parent: string, child: string): void {
   for (const id of ids.slice(0, Math.max(0, ids.length - PARENTS))) delete state.parents[id];
   save();
 }
+export function parentOf(id: string): string | null { return state.parents[id] ?? null; }
 // An edited message forks the chat under a new id: its triggers and started chats go along.
 export function chatRenamed(from: string, to: string): void {
   let changed = false;

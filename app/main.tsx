@@ -35,6 +35,7 @@ import { usageNotesLine } from "./usage-notes";
 import usageNotes from "../public/usage-notes.json";
 import { promoteStatusThoughts } from "./status-thought";
 import { findHitIndex, mergeTitleMatches } from "./search-match";
+import { buildConvTree, leadWorker, workersOf, type TreeNode } from "./conv-tree";
 import { stripLeadingTitle, thoughtText } from "./thought-text";
 import { initPlugins, WidgetCard, PluginToolCard, isPluginTool, cachedPluginThemes, usePluginThemes, setHostBridge, PluginPanelButtons, PluginComposerButtons, PluginSettings, PluginManager, PluginFrame, transformPrompt } from "./pluginhost";
 const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
@@ -207,7 +208,7 @@ const runsModel = (m: Model, id: string): boolean => m.id === id || !!m.efforts?
 // The id a pick of this row means: the current level where the row has it, else its default.
 const modelAt = (m: Model, effort?: string): string => (m.efforts?.find((e) => e.id === effort) ?? m.efforts?.find((e) => e.id === m.effort) ?? m.efforts?.[0])?.model ?? m.id;
 
-type Conv = { sessionId: string; title: string; cwd: string | null; mtime: number; pending?: boolean; queuedText?: string };
+type Conv = { sessionId: string; title: string; cwd: string | null; mtime: number; pending?: boolean; queuedText?: string; parent?: string; typed?: boolean };
 type AppEvent =
   | { t: "init"; sessionId: string; model: string; plan?: string; cwd: string; _seq?: number }
   | { t: "text"; text: string; bid?: string; at?: number; _seq?: number }
@@ -2119,6 +2120,13 @@ const MessageBlock = React.memo(MessageBlockInner, (a, b) => {
 });
 // #endregion
 
+// The sidebar's open worker lists: the roots opened by hand, and the group of workers with no loaded parent.
+const WORKERS_LS = "ct-app-workers-open", ORPHANS_LS = "ct-app-orphans-open";
+const loadOpenWorkers = (): Set<string> => { try { const a = JSON.parse(localStorage.getItem(WORKERS_LS) || "[]"); return new Set(Array.isArray(a) ? a.map(String) : []); } catch { return new Set(); } };
+const saveOpenWorkers = (s: Set<string>) => { try { localStorage.setItem(WORKERS_LS, JSON.stringify([...s])); } catch { /* */ } };
+const loadOrphansOpen = (): boolean => { try { return localStorage.getItem(ORPHANS_LS) === "1"; } catch { return false; } };
+const saveOrphansOpen = (open: boolean) => { try { localStorage.setItem(ORPHANS_LS, open ? "1" : "0"); } catch { /* */ } };
+
 function groupLabel(mtime: number): string {
   const d = new Date(mtime), now = new Date();
   const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
@@ -4005,15 +4013,35 @@ function App() {
   const sendHeldNow = useCallback(() => { const s = activeStoreRef.current; if (s) void api.interrupt(s.id); }, []);
 
   // sidebar grouping — favorites pulled into their own section, the rest grouped by recency
-  const favConvs = useMemo(() => convs.filter((c) => favorites.has(c.sessionId)).sort((a, b) => b.mtime - a.mtime), [convs, favorites]);
+  // Workers sit under the chat that started them (conv-tree.ts); a root is placed by its newest worker.
+  const tree = useMemo(() => buildConvTree(convs, favorites), [convs, favorites]);
+  const favNodes = useMemo(() => tree.roots.filter((n) => favorites.has(n.conv.sessionId)), [tree, favorites]);
   const groups = useMemo(() => {
-    const g: { label: string; items: Conv[] }[] = [];
-    for (const c of convs) {
-      if (favorites.has(c.sessionId)) continue;
-      const l = groupLabel(c.mtime); let last = g[g.length - 1]; if (!last || last.label !== l) { last = { label: l, items: [] }; g.push(last); } last.items.push(c);
+    const g: { label: string; items: TreeNode<Conv>[] }[] = [];
+    for (const n of tree.roots) {
+      if (favorites.has(n.conv.sessionId)) continue;
+      const l = groupLabel(n.latest); let last = g[g.length - 1]; if (!last || last.label !== l) { last = { label: l, items: [] }; g.push(last); } last.items.push(n);
     }
     return g;
-  }, [convs, favorites]);
+  }, [tree, favorites]);
+  const [openWorkers, setOpenWorkers] = useState<Set<string>>(loadOpenWorkers);
+  const [orphansOpen, setOrphansOpen] = useState(loadOrphansOpen);
+  const setWorkersOpen = useCallback((id: string, open: boolean) => setOpenWorkers((s) => {
+    if (s.has(id) === open) return s;
+    const n = new Set(s); if (open) n.add(id); else n.delete(id);
+    saveOpenWorkers(n);
+    return n;
+  }), []);
+  // Opening a nested worker opens its root, once: a later list refresh must not undo a collapse.
+  const revealed = useRef<string | null>(null);
+  useEffect(() => {
+    if (revealed.current === activeId) return;
+    revealed.current = null;
+    const root = tree.roots.find((n) => workersOf(n).some((w) => w.sessionId === activeId));
+    if (!root) return;
+    revealed.current = activeId;
+    setWorkersOpen(root.conv.sessionId, true);
+  }, [activeId, tree, setWorkersOpen]);
 
   // Per-conversation status for the sidebar dot: queued > thinking > waiting-for-input > unread.
   // True when this conversation's activity is coming from a TERMINAL tab rather than the app, so the
@@ -4032,13 +4060,26 @@ function App() {
     return null;
   };
   const STATUS_LABEL: Record<string, string> = { queued: "Queued — will send", thinking: "Thinking…", waiting: "Waiting for your input", unread: "Unread activity" };
-  const renderConv = (c: Conv) => {
+  // The count of a list of workers with the most urgent status among them; tapping it opens or closes the list.
+  const workerPill = (workers: Conv[], open: boolean, toggle: () => void) => {
+    const lead = leadWorker(workers, convStatus);
+    return (
+      <button className={"conv-workers" + (open ? " open" : "")} onClick={(e) => { e.stopPropagation(); toggle(); }} aria-expanded={open} aria-label="Workers" title="Workers">
+        {lead && <span className={"conv-status " + lead.status + (convIsTerminal(lead.conv) ? " terminal" : "")} />}
+        {workers.length}
+        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round"><path d="M9 6l6 6-6 6" /></svg>
+      </button>
+    );
+  };
+  const renderConv = (c: Conv, depth = 0, pill: React.ReactNode = null) => {
+    const nest = depth ? " nested" : "";
+    const indent = depth ? ({ "--depth": Math.min(depth, 3) } as React.CSSProperties) : undefined;
     const fav = favorites.has(c.sessionId);
     const status = convStatus(c);
     if (c.pending) {
       // Started offline, not sent yet: clock icon + muted, not openable until it drains.
       return (
-        <div key={c.sessionId} className={"conv-item pending" + (c.sessionId === activeId ? " active" : "")} title={"Queued — tap to view. " + c.title} onClick={() => viewPending(c)}>
+        <div key={c.sessionId} className={"conv-item pending" + nest + (c.sessionId === activeId ? " active" : "")} style={indent} title={"Queued — tap to view. " + c.title} onClick={() => viewPending(c)}>
           <svg className="conv-ic" width="15" height="15" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="1.7" /><path d="M12 7v5l3 2" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>
           <span className="conv-title">{c.title}</span>
           <span className="conv-pending-tag">Queued</span>
@@ -4046,17 +4087,31 @@ function App() {
       );
     }
     return (
-      <div key={c.sessionId} className={"conv-item" + (c.sessionId === activeId ? " active" : "")} title={c.title} onClick={() => loadConv(c.sessionId, search.trim() || undefined)} {...longPressBind((x, y) => setConvMenu({ x, y, id: c.sessionId, title: c.title, fav }))}>
+      <div key={c.sessionId} className={"conv-item" + nest + (c.sessionId === activeId ? " active" : "")} style={indent} title={c.title} onClick={() => loadConv(c.sessionId, search.trim() || undefined)} {...longPressBind((x, y) => setConvMenu({ x, y, id: c.sessionId, title: c.title, fav }))}>
         {status
           ? <span className={"conv-status " + status + (convIsTerminal(c) ? " terminal" : "")} title={STATUS_LABEL[status]} aria-label={STATUS_LABEL[status]} />
           : <svg className="conv-ic" width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M21 11.5a8.5 8.5 0 0 1-9 8.32 8.5 8.5 0 0 1-3.6-.8L3 20l1.3-3.9A8.5 8.5 0 1 1 21 11.5z" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>}
         <span className={"conv-title" + (status === "unread" ? " unread" : "")}>{c.title}</span>
+        {pill}
         <button className={"conv-star" + (fav ? " on" : "")} onClick={(e) => { e.stopPropagation(); toggleFav(c.sessionId); }} aria-label={fav ? "Unfavorite" : "Favorite"} title={fav ? "Unfavorite" : "Favorite"}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill={fav ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26" /></svg>
         </button>
       </div>
     );
   };
+
+  // A root opens and closes its whole subtree; workers below it have no toggle of their own.
+  const renderNode = (n: TreeNode<Conv>, depth = 0): React.ReactNode => {
+    const id = n.conv.sessionId, open = depth > 0 || openWorkers.has(id);
+    const pill = depth === 0 && n.workers.length ? workerPill(workersOf(n), open, () => setWorkersOpen(id, !open)) : null;
+    return (
+      <React.Fragment key={id}>
+        {renderConv(n.conv, depth, pill)}
+        {open && n.workers.map((w) => renderNode(w, depth + 1))}
+      </React.Fragment>
+    );
+  };
+  const toggleOrphans = () => { saveOrphansOpen(!orphansOpen); setOrphansOpen(!orphansOpen); };
 
   // search view: loaded chats filtered at once + the server's title matches, then its message matches (without those)
   const q = search.trim();
@@ -4324,7 +4379,7 @@ function App() {
         }}>
           {q ? (
             <div>
-              {titleMatches.length > 0 && (<><div className="conv-group-label">Conversations</div>{titleMatches.map(renderConv)}</>)}
+              {titleMatches.length > 0 && (<><div className="conv-group-label">Conversations</div>{titleMatches.map((c) => renderConv(c))}</>)}
               {(contentMatches.length > 0 || searching) && <div className="conv-group-label">Messages{searching ? " …" : ""}</div>}
               {contentMatches.map((h) => (
                 <div key={h.sessionId} className={"conv-item search-hit" + (h.sessionId === activeId ? " active" : "")} title={h.title} onClick={() => loadConv(h.sessionId, q)}>
@@ -4339,20 +4394,26 @@ function App() {
             </div>
           ) : (
             <>
-              {favConvs.length > 0 && (
+              {favNodes.length > 0 && (
                 <div>
                   <div className="conv-group-label">Favorites</div>
-                  {favConvs.map(renderConv)}
+                  {favNodes.map((n) => renderNode(n))}
                 </div>
               )}
               {groups.map((g) => (
                 <div key={g.label}>
                   <div className="conv-group-label">{g.label}</div>
-                  {g.items.map(renderConv)}
+                  {g.items.map((n) => renderNode(n))}
                 </div>
               ))}
               {!convs.length && <div className="conv-group-label">No conversations yet</div>}
               {hasMore && <div className="conv-group-label conv-more" onClick={loadMoreConvs}>Load more…</div>}
+              {tree.orphans.length > 0 && (
+                <div>
+                  <div className="conv-group-label conv-orphans" onClick={toggleOrphans}>Workers{workerPill(tree.orphans, orphansOpen, toggleOrphans)}</div>
+                  {orphansOpen && tree.orphans.map((c) => renderConv(c))}
+                </div>
+              )}
             </>
           )}
         </div>
