@@ -1,5 +1,7 @@
 // The one place that knows the kinds of the chat map: how each is drawn at each zoom level and what a tap
 // on it does, and how each kind of link holds. Layout, zoom, folding, pulses, attention and dimming read this.
+import type { Layer } from "./map-layers";
+
 export type Level = "far" | "mid" | "near";
 export type Shape = "node" | "window";
 // One anatomy for every object: a round node (glyph, name, kind label, rings), or a window with its lines.
@@ -10,6 +12,7 @@ export type Kind = {
   far?: Look; mid?: Look; near?: Look; // none: not drawn at that level
   tap: "open" | "view" | "info" | "zoom"; // view: the artifact viewer
   icon: string;                        // map-icons.tsx; an object's own `icon` wins
+  layer?: Layer;                       // map-layers.ts: the toggle that hides it; none: always drawn
   rows?: boolean;                      // a hub: its detail.rows under its name
   churns?: boolean;                    // comes and goes all the time: where not drawn, it re-settles nothing
   title?: string;                      // the small label under the name at the near level, where `sub` is none
@@ -25,20 +28,20 @@ const leaf: Look = { shape: "node", w: LEAF_W, h: LEAF_H, disc: 44, grow: [0.7, 
 export const KINDS: Record<string, Kind> = {
   project: { far: star, mid: hub, near: hub, tap: "zoom", icon: "project", compose: (id) => id.slice(id.indexOf(":") + 1) },
   // a window holds text: it grows little, else a quiet chat could not be read
-  chat: { mid: { shape: "node", w: AGENT_W, h: AGENT_H, disc: 72, grow: [0.6, 1] }, near: { shape: "window", w: CARD_W, h: CARD_H, disc: 0, grow: [0.85, 1], gap: 40 }, tap: "open", icon: "chat", title: "Chat" },
-  "past-chat": { near: leaf, tap: "open", icon: "past-chat", title: "Past chat" },
-  artifact: { near: { ...leaf, disc: 36 }, tap: "view", icon: "artifact", title: "Artifact" },
-  branch: { mid: { ...leaf, disc: 40 }, near: { ...leaf, disc: 40 }, tap: "info", icon: "branch" },
+  chat: { layer: "agents", mid: { shape: "node", w: AGENT_W, h: AGENT_H, disc: 72, grow: [0.6, 1] }, near: { shape: "window", w: CARD_W, h: CARD_H, disc: 0, grow: [0.85, 1], gap: 40 }, tap: "open", icon: "chat", title: "Chat" },
+  "past-chat": { layer: "agents", near: leaf, tap: "open", icon: "past-chat", title: "Past chat" },
+  artifact: { layer: "files", near: { ...leaf, disc: 36 }, tap: "view", icon: "artifact", title: "Artifact" },
+  branch: { layer: "files", mid: { ...leaf, disc: 40 }, near: { ...leaf, disc: 40 }, tap: "info", icon: "branch" },
   // the branches not shown on their own: a count, and their names once there is room
-  "branch-stack": { mid: { ...leaf, disc: 40 }, near: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "branch" },
-  "past-stack": { near: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "past-chat" },
-  machine: { far: star, mid: hub, near: hub, tap: "zoom", icon: "generic", rows: true },
-  network: { far: star, mid: hub, near: hub, tap: "zoom", icon: "network" },
-  container: { near: { ...leaf, disc: 36 }, tap: "info", icon: "container", title: "Container" },
-  "container-stack": { near: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "container" },
-  process: { near: { ...leaf, disc: 32 }, tap: "info", icon: "process", title: "Process", churns: true },
-  device: { mid: { ...leaf, disc: 40 }, near: { ...leaf, disc: 40 }, tap: "info", icon: "generic", title: "Device" },
-  note: { near: leaf, tap: "info", icon: "note", title: "Note" },
+  "branch-stack": { layer: "files", mid: { ...leaf, disc: 40 }, near: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "branch" },
+  "past-stack": { layer: "agents", near: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "past-chat" },
+  machine: { layer: "machines", far: star, mid: hub, near: hub, tap: "zoom", icon: "generic", rows: true },
+  network: { layer: "machines", far: star, mid: hub, near: hub, tap: "zoom", icon: "network" },
+  container: { layer: "machines", near: { ...leaf, disc: 36 }, tap: "info", icon: "container", title: "Container" },
+  "container-stack": { layer: "machines", near: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "container" },
+  process: { layer: "machines", near: { ...leaf, disc: 32 }, tap: "info", icon: "process", title: "Process", churns: true },
+  device: { layer: "machines", mid: { ...leaf, disc: 40 }, near: { ...leaf, disc: 40 }, tap: "info", icon: "generic", title: "Device" },
+  note: { layer: "files", near: leaf, tap: "info", icon: "note", title: "Note" },
 };
 const OTHER: Kind = { mid: leaf, near: leaf, tap: "info", icon: "generic" }; // a kind this page does not know yet
 export const kindOf = (kind: string): Kind => KINDS[kind] ?? OTHER;

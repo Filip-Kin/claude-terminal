@@ -11,6 +11,8 @@ import {
 } from "./chatmap-layout";
 import { HUB_H, HUB_W, WORK_EVENTS, kindOf, linkOf, tintOf, type Level, type Look } from "./map-kinds";
 import { Glyph, hasGlyph } from "./map-icons";
+import { LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
+import { TimeBar, useHistory } from "./map-time";
 import { WEIGHTS, type MapData, type MapEvent, type MapObject, type MapStatus } from "./map-model";
 
 const POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 250, PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000;
@@ -50,9 +52,10 @@ function useMapData(tails: boolean): { data: MapData | null; error: string | nul
 // #region pulses
 type Pulse = { key: string; event: MapEvent };
 // What is in flight on the wires: each new event for FLASH_MS.
-function usePulses(data: MapData | null): Pulse[] {
+function usePulses(data: MapData | null, epoch: number | null): Pulse[] { // epoch: the moment a replay starts at
   const [pulses, setPulses] = useState<Pulse[]>([]);
   const seen = useRef<number | null>(null), timers = useRef(new Set<ReturnType<typeof setTimeout>>()), serial = useRef(0);
+  useEffect(() => { seen.current = null; setPulses([]); }, [epoch]);
   useEffect(() => {
     if (!data) return;
     const next = newEvents(data.events, seen.current, data.now);
@@ -196,8 +199,13 @@ const hubBox = (h: Disc): Rect => ({ x: h.x - HUB_W / 2, y: h.y - HUB_H / 2, w: 
 
 export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread, markOf }: Props) {
   const [level, setLevel] = useState<Level>(kept?.level ?? "far");
-  const { data, error, pull } = useMapData(level === "near");
-  const pulses = usePulses(data);
+  const { data: live, error, pull } = useMapData(level === "near");
+  const time = useHistory();
+  const [hidden, setHidden] = useState(readHidden);
+  const whole = time.past ?? live;
+  const data = useMemo(() => (whole ? withoutLayers(whole, hidden) : null), [whole, hidden]);
+  const pulses = usePulses(data, time.past ? time.at : null);
+  const toggle = (layer: string) => setHidden((h) => { const next = new Set(h); if (!next.delete(layer)) next.add(layer); saveHidden(next); return next; });
   const stageRef = useRef<HTMLDivElement>(null), worldRef = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState<Size>(() => kept?.size ?? { w: window.innerWidth, h: window.innerHeight });
   const view = useRef<View>(kept?.view ?? { x: 0, y: 0, k: 1 });
@@ -292,7 +300,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const objects = raw.map((o) => {
     const status = statusOf(o, unread);
     const weight = status === "ready" ? Math.max(o.weight, WEIGHTS.ready) : o.weight;
-    return { ...o, status, weight, awake: awake({ ...o, status }, lastAwake, data?.now ?? 0) };
+    return { ...o, status, weight, awake: !time.past && awake({ ...o, status }, lastAwake, data?.now ?? 0) }; // the past has no lines: no windows
   });
   const byId = new Map(objects.map((o) => [o.id, o]));
   const hubs = objects.filter((o) => !o.group);
@@ -586,6 +594,10 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" strokeWidth="2" strokeLinecap="round" /></svg>
       </button>
       {error ? <div className="cm-state err">Map failed: {error}</div> : data && !data.objects.some((o) => o.open) && <div className="cm-state">No chats</div>}
+      <div className="cm-layers">
+        {LAYERS.map((l) => <button key={l.id} type="button" className={hidden.has(l.id) ? "" : "on"} aria-pressed={!hidden.has(l.id)} onClick={() => toggle(l.id)}>{l.label}</button>)}
+      </div>
+      {time.range && time.range.to > time.range.from && <TimeBar range={time.range} at={time.at} now={data?.now ?? time.range.to} onAt={time.setAt} />}
       {data && (
         <div className="cm-pills">
           <span>Chats {objects.filter((o) => o.open && !o.open.artifact && !o.dim).length}</span>
