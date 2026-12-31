@@ -1,7 +1,7 @@
 // The chat map's geometry (app/chatmap.tsx): the force-directed cluster, the view (pan and zoom, and what
 // each zoom level shows) and the message lines. It works on objects and links (map-model.ts); what a kind
 // looks like is map-kinds.ts's to say.
-import { kindOf, linkOf, AGENT_H, AGENT_W, HUB_H, HUB_W, type Level, type Look } from "./map-kinds";
+import { kindOf, linkOf, AGENT_H, AGENT_W, HUB_H, HUB_W, PANEL_H, PANEL_W, type Level, type Look } from "./map-kinds";
 import type { MapEvent, MapLink, MapObject, MapStatus } from "./map-model";
 export type Point = { x: number; y: number };
 export type View = { x: number; y: number; k: number }; // x, y: the scene point at the top left of the screen
@@ -42,10 +42,13 @@ const touches = (a: Dot, b: Dot) => Math.abs(b.x - a.x) < (a.w + b.w) / 2 && Mat
 
 // One project: its hub at 0,0. Every link is a spring, so what has more links sits nearer the middle.
 // `from`: where the bodies were, so a change moves little. A pinned body stays.
-export function settleCluster(hub: string, bodies: Body[], springs: Spring[] = [], from: ReadonlyMap<string, Point> = new Map()): { at: Map<string, Point>; r: number } {
+// The place a hub itself takes; one with meters takes their panel too.
+export const hubSize = (o: Pick<MapObject, "kind" | "detail">): Size =>
+  (kindOf(o.kind).rows && o.detail?.rows?.length ? { w: PANEL_W, h: PANEL_H } : { w: HUB_W, h: HUB_H });
+export function settleCluster(hub: string, bodies: Body[], springs: Spring[] = [], from: ReadonlyMap<string, Point> = new Map(), size: Size = { w: HUB_W, h: HUB_H }): { at: Map<string, Point>; r: number } {
   const index = new Map([[hub, 0], ...bodies.map((b, i): [string, number] => [b.key, i + 1])]);
   const ties = springs.flatMap(([a, b]) => { const i = index.get(a), j = index.get(b); return i !== undefined && j !== undefined && i !== j ? [[i, j] as const] : []; });
-  const dots: Dot[] = [{ x: 0, y: 0, w: HUB_W, h: HUB_H, q: 60, gap: BODY_GAP, fixed: true }, ...bodies.map((b, i) => {
+  const dots: Dot[] = [{ x: 0, y: 0, w: size.w, h: size.h, q: 60, gap: BODY_GAP, fixed: true }, ...bodies.map((b, i) => {
     const turn = i * 2.399963 + seedOf(b.key), out = 170 + 46 * Math.sqrt(i); // golden angle: an even first spread
     const start = b.pin ?? from.get(b.key) ?? { x: Math.cos(turn) * out * 1.3, y: Math.sin(turn) * out };
     return { x: start.x, y: start.y, w: b.w, h: b.h, q: Math.sqrt(b.w * b.h) / 2, gap: b.gap ?? BODY_GAP, fixed: !!b.pin };
@@ -114,7 +117,7 @@ export function settleHubs(items: HubIn[], aspect: number, from: ReadonlyMap<str
 }
 
 export type Disc = Point & { r: number }; // x, y: the centre
-export type Cluster = { id: string; hot: number; count: number; bodies: Body[]; springs: Spring[] }; // count: members not dimmed
+export type Cluster = { id: string; hot: number; count: number; bodies: Body[]; springs: Spring[]; hub?: Size }; // count: members not dimmed
 export type GraphLayout = { hubs: Map<string, Disc>; at: Map<string, Point> }; // at: top left corners
 
 export const attention = (status: MapStatus | undefined): boolean => status === "waiting" || status === "ready";
@@ -163,7 +166,7 @@ export function clustersFor(level: Level, objects: MapObject[], links: MapLink[]
     });
     const here = new Set([hub.id, ...bodies.map((b) => b.key)]);
     const springs = links.flatMap((l): Spring[] => (here.has(l.from) && here.has(l.to) ? [[l.from, l.to]] : []));
-    return { id: hub.id, hot: hot.get(hub.id) ?? 0, count: mine.filter((o) => !o.dim).length, bodies, springs };
+    return { id: hub.id, hot: hot.get(hub.id) ?? 0, count: mine.filter((o) => !o.dim).length, bodies, springs, hub: hubSize(hub) };
   });
 }
 // A hub's size at the far level, and the radius its glowing node is drawn at when it weighs most.
@@ -175,7 +178,7 @@ export function layoutGraph(clusters: Cluster[], level: Level, aspect: number, p
   const parts = clusters.map((c) => {
     const hub = prev?.hubs.get(c.id), from = new Map<string, Point>();
     if (hub) for (const b of c.bodies) { const p = prev!.at.get(b.key); if (p) from.set(b.key, { x: p.x + b.w / 2 - hub.x, y: p.y + b.h / 2 - hub.y }); }
-    const s = level === "far" ? { at: new Map<string, Point>(), r: farRadius(c.count) } : settleCluster(c.id, c.bodies, c.springs, from);
+    const s = level === "far" ? { at: new Map<string, Point>(), r: farRadius(c.count) } : settleCluster(c.id, c.bodies, c.springs, from, c.hub);
     return { ...c, at: s.at, r: level === "far" ? s.r : Math.max(s.r, 220) };
   });
   // the old arrangement, grown or shrunk to the new sizes

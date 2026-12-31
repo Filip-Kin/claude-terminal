@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { hostsOf, hubOfDir, lanOf, machineMap, machineStore, ownedProcs, parseContainers, parseProc, parseStat, procName, sameSubnet, usage, usageRows, type Snapshot } from "./map-machines";
+import { hostsOf, hubOfContainer, hubOfDir, lanOf, machineMap, machineStore, ownedProcs, parseContainers, parseProc, parseStat, procName, sameSubnet, usage, usageRows, type Snapshot } from "./map-machines";
 
 const proc = (busy: number, idle: number, disk: number, rx: number) => `cpu  ${busy} 0 0 ${idle} 0 0 0 0\nMemTotal: 1000 kB\nMemAvailable: 250 kB\n   8 0 sda 1 0 ${disk} 0 1 0 0 0\n   8 1 sda1 1 0 999 0 1 0 999 0\n  eth0: ${rx} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n    lo: 500 0 0 0 0 0 0 0 500 0 0 0 0 0 0 0\n`;
 
@@ -25,6 +25,8 @@ test("containers, their project, the local subnet, and config entries that canno
   expect(parseContainers("a\t/p/x\nb\t\n", "a\t50%\t10%\n")).toEqual([{ name: "a", dir: "/p/x", cpu: 0.5, mem: 0.1 }, { name: "b", dir: "" }]);
   expect(hubOfDir("/p/x/y", [{ hub: "h1", root: "/p" }, { hub: "h2", root: "/p/x" }])).toBe("h2");
   expect(hubOfDir("/px", [{ hub: "h1", root: "/p" }])).toBeNull();
+  const run = parseContainers("g\t\t/home/u/g/.claude/x,/var/x,/home/u/g/data,vol\n", "")[0];
+  expect([run.mounts, hubOfContainer(run, [{ hub: "guest", root: "/home/u/g" }])]).toEqual([["/home/u/g/.claude/x", "/var/x", "/home/u/g/data"], "guest"]);
   const lan = lanOf({ docker0: [{ address: "172.17.0.1", netmask: "255.255.0.0", family: "IPv4", internal: false, mac: "", cidr: null }], eth0: [{ address: "192.168.1.2", netmask: "255.255.255.0", family: "IPv4", internal: false, mac: "", cidr: null }] });
   expect(lan?.address).toBe("192.168.1.2");
   expect(sameSubnet(lan!.address, "192.168.1.9", lan!.netmask) && !sameSubnet(lan!.address, "example.com", lan!.netmask)).toBe(true);
@@ -50,8 +52,8 @@ test("a host's many containers: the listed projects' and the busiest, the rest i
   const containers = Array.from({ length: 30 }, (_, i) => ({ name: "c" + i, dir: i === 29 ? "/p" : "", cpu: i / 100 }));
   const snap: Snapshot = { machines: [{ def: { id: "local" }, up: true, use: {} }], containers, procs: [], held: new Map(), tailscale: false, lan: null };
   const out = machineMap(snap, [], [{ hub: "project:p", root: "/p" }], new Set()).objects;
-  expect(out.filter((o) => o.kind === "container").map((o) => o.label)).toEqual(["c29", "c28", "c27", "c26", "c25", "c24", "c23", "c22"]);
-  expect(out.find((o) => o.kind === "container-stack")).toMatchObject({ sub: "22", group: "machine:local" });
+  expect(out.filter((o) => o.kind === "container").map((o) => o.label)).toEqual(["c29", "c28", "c27", "c26", "c25", "c24", "c23", "c22", "c21"]);
+  expect(out.find((o) => o.kind === "container-stack")).toMatchObject({ sub: "21", group: "machine:local" });
 });
 
 test("no config: this host is read, nothing else is asked for", async () => {

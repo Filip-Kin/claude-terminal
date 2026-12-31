@@ -19,6 +19,7 @@ export type Kind = {
   compose?: (id: string) => string;    // a new chat can be started in it: the circle it goes to
 };
 export const CARD_W = 220, CARD_H = 160, HUB_W = 190, HUB_H = 150;
+export const PANEL_W = 250, PANEL_H = 250; // a hub with meters under its name
 export const AGENT_W = 170, AGENT_H = 116, LEAF_W = 130, LEAF_H = 92;
 
 // A window is only for what matters now (chatmap-layout.ts lookAt): else the object keeps its mid look.

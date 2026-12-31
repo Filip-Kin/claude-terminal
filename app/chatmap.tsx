@@ -5,13 +5,13 @@
 // Objects, links and events only (map-model.ts); what a kind looks like and does is map-kinds.ts's to say.
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  anchored, awake, between, boundsOf, neighbours, carryKeys, causeOf, clustersFor, discCurve, fitRect, folded, layoutGraph, levelFor, lookAt, messageCurve, mostUrgent, newEvents,
+  anchored, hubSize, awake, between, boundsOf, neighbours, carryKeys, causeOf, clustersFor, discCurve, fitRect, folded, layoutGraph, levelFor, lookAt, messageCurve, mostUrgent, newEvents,
   nodeRadius, statusOf, topLinks, wires, zoomAt, K_MID, K_NEAR, PAD,
   type Disc, type GraphLayout, type Point, type Rect, type Size, type TailLine, type View,
 } from "./chatmap-layout";
 import { HUB_H, HUB_W, WORK_EVENTS, kindOf, linkOf, tintOf, type Level, type Look } from "./map-kinds";
 import { Glyph, hasGlyph } from "./map-icons";
-import { createFx, parseCurve, type Halo, type Light, type Spark, type Wire } from "./map-fx";
+import { createFx, parseCurve, type Cover, type Halo, type Light, type Spark, type Wire } from "./map-fx";
 import { hubUnder, matching, TAP_MS } from "./map-tap";
 import { LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
 import { WEIGHTS, type MapData, type MapEvent, type MapObject, type MapStatus } from "./map-model";
@@ -190,7 +190,7 @@ type Props = {
 };
 const lastAwake = new Map<string, number>(); // when each object last had reason for a window
 const pins = new Map<string, Point>(); // objects a person dragged, from their hub's centre: for the session
-const hubBox = (h: Disc): Rect => ({ x: h.x - HUB_W / 2, y: h.y - HUB_H / 2, w: HUB_W, h: HUB_H });
+const hubBox = (h: Disc, s: Size = { w: HUB_W, h: HUB_H }): Rect => ({ x: h.x - s.w / 2, y: h.y - s.h / 2, w: s.w, h: s.h });
 
 export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread, markOf, goTo, query, enter }: Props) {
   const [level, setLevel] = useState<Level>(kept?.level ?? "far");
@@ -339,7 +339,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const fitAll = () => fitRect(world(), size, 0, K_MID - 0.02); // the whole map is the far level
   const clusterRect = (id: string): Rect => {
     const hub = laid.hubs.get(id)!;
-    return boundsOf([hubBox(hub), ...(members.get(id) ?? []).flatMap((o) => { const p = laid.at.get(o.id), l = lookAt(o, level); return p && l ? [{ ...p, w: l.w, h: l.h }] : []; })]);
+    return boundsOf([hubBox(hub, hubSize(byId.get(id)!)), ...(members.get(id) ?? []).flatMap((o) => { const p = laid.at.get(o.id), l = lookAt(o, level); return p && l ? [{ ...p, w: l.w, h: l.h }] : []; })]);
   };
   // the view that shows a hub's chats, or one object in it, in the layout on screen
   const target = (hub: string, object?: string): View | null => {
@@ -348,7 +348,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     if (!laid.hubs.has(hub)) return null;
     const rect = clusterRect(hub), v = fitRect(rect, size, K_MID + 0.12, K_NEAR - 0.1);
     // more than fits keeps the hub in the middle
-    return rect.h * v.k > size.h || rect.w * v.k > size.w ? fitRect(hubBox(laid.hubs.get(hub)!), size, v.k, v.k) : v;
+    return rect.h * v.k > size.h || rect.w * v.k > size.w ? fitRect(hubBox(laid.hubs.get(hub)!, hubSize(byId.get(hub)!)), size, v.k, v.k) : v;
   };
   const zoomTo = (hub: string, object?: string) => {
     const to: Level = object ? "near" : "mid", h = laid.hubs.get(hub);
@@ -486,7 +486,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     const spot = up ? (drag?.id === up ? drag : laid.at.get(up)) : undefined, look = up ? lookAt(byId.get(up)!, level) : null;
     if (up && spot && look) return { id: up, centre: { x: spot.x + look.w / 2, y: spot.y + look.h / 2 }, size: { w: look.w, h: look.h } };
     const hubId = o.group ?? o.id, hub = laid.hubs.get(hubId);
-    return hub ? { id: hubId, centre: { x: hub.x, y: hub.y }, size: level === "far" ? { w: 0, h: 0 } : { w: HUB_W, h: HUB_H } } : null;
+    return hub ? { id: hubId, centre: { x: hub.x, y: hub.y }, size: level === "far" ? { w: 0, h: 0 } : hubSize(byId.get(hubId) ?? o) } : null;
   };
   // A wire between two places, bowed the same way whichever direction is drawn.
   const wirePath = (a: NonNullable<ReturnType<typeof placeOf>>, b: typeof a, back: boolean): string => {
@@ -567,7 +567,10 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   // #region light: what the canvas draws under the nodes
   useLayoutEffect(() => {
     if (!fx.current) return;
-    const spots = new Map<string, Point>(), lights: Light[] = [], halos: Halo[] = [], wiresNow: Wire[] = [];
+    const spots = new Map<string, Point>(), lights: Light[] = [], halos: Halo[] = [], wiresNow: Wire[] = [], covers: Cover[] = [];
+    // near by, a long wire between two projects shows its ends only, unless one of them is pointed at
+    const groupOf = (id: string) => byId.get(id)?.group ?? id;
+    const stubbed = (a: string, b: string) => level === "near" && groupOf(a) !== groupOf(b) && ![a, b].some((id) => id === focus || marked.has(id));
     const active = new Map<string, number>(); // how much is going on at each object: its wires are brighter there
     for (const o of objects) if (o.status === "busy" || o.status === "waiting") active.set(o.id, 1);
     for (const p of pulses) for (const id of [p.event.from, p.event.to]) active.set(id, 1);
@@ -582,7 +585,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
       lights.push({ x: hub.x, y: hub.y, r: hub.r, tint: tintVar(h.id), power: urgent === "off" ? 0.07 : lively ? 0.24 : 0.14 });
       const far = level === "far", look = kindOf(h.kind)[level], grow = look ? look.grow[0] + (look.grow[1] - look.grow[0]) * h.weight : 1;
       const r = far ? nodeRadius((members.get(h.id) ?? []).filter((o) => !o.dim).length) * grow : (look?.disc ?? 84) / 2;
-      const y = far ? hub.y : hub.y - HUB_H / 2 + r + 4;
+      const y = far ? hub.y : hub.y - hubSize(h).h / 2 + r + 4;
       halos.push({ id: h.id, x: hub.x, y, rx: r * 2.1, ry: r * 2.1, tint, power: urgent === "off" ? 0.12 : lively ? 0.6 : 0.36, ...(ring ? { ring } : {}) });
     }
     for (const { o, look, spot } of items) {
@@ -590,6 +593,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
       const c = { x: spot.x + look.w / 2, y: window_ ? spot.y + look.h / 2 : spot.y + r + 4 };
       const lively = active.has(o.id), ring = ringOf(o.id, o.status);
       spots.set(o.id, { x: spot.x + look.w / 2, y: spot.y + look.h / 2 });
+      if (window_) covers.push({ id: o.id, x: spot.x + (look.w * (1 - grow)) / 2, y: spot.y + (look.h * (1 - grow)) / 2, w: look.w * grow, h: look.h * grow });
       if (o.dim && !ring) continue;
       halos.push({ id: o.id, x: c.x, y: c.y, rx: window_ ? look.w * 0.75 : r * 2.3, ry: window_ ? look.h * 0.8 : r * 2.3, tint: o.status === "waiting" ? "#a78bfa" : tintVar(o.group!), power: (lively ? 0.55 : 0.12 + o.weight * 0.25) * (window_ ? 0.6 : 1), ...(ring ? { ring } : {}) });
     }
@@ -598,21 +602,21 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
       const curve = parseCurve(tiePath(l.from, l.to)), a = placeOf(l.from), b = placeOf(l.to);
       if (!curve || !a || !b) continue;
       const base = linkOf(l.kind).faint ? 0.1 : 0.18, at = (id: string) => dimmed(l.from, l.to, base * (active.has(id) ? 2 : 1));
-      wiresNow.push({ from: a.id, to: b.id, curve, tint: tintVar(byId.get(l.to)?.group ?? l.to), alphaA: at(l.from), alphaB: at(l.to), width: l.from === focus || l.to === focus ? 2 : 1.1 });
+      wiresNow.push({ from: a.id, to: b.id, curve, tint: tintVar(byId.get(l.to)?.group ?? l.to), alphaA: at(l.from), alphaB: at(l.to), width: l.from === focus || l.to === focus ? 2 : 1.1, stub: stubbed(l.from, l.to) });
     }
     for (const m of messages) {
       // a message's wire stays a minute, then only shows while one of its ends is pointed at
       const curve = parseCurve(m.d), age = data ? data.now - m.ts : HELD_MS, alpha = dimmed(m.a, m.b, 0.14 * Math.max(0, 1 - age / HELD_MS));
-      if (curve && alpha > 0.01) wiresNow.push({ from: m.back ? m.b : m.a, to: m.back ? m.a : m.b, curve, tint: "--accent", alphaA: alpha, alphaB: alpha, width: 1.1 });
+      if (curve && alpha > 0.01) wiresNow.push({ from: m.back ? m.b : m.a, to: m.back ? m.a : m.b, curve, tint: "--accent", alphaA: alpha, alphaB: alpha, width: 1.1, stub: stubbed(m.a, m.b) });
     }
     const tintOfKind: Record<string, string> = { read: "--cm-p4", merge: "--cm-p2", write: "--accent" };
     const sparks = pulses.flatMap((p): Spark[] => {
       const a = placeOf(p.event.from), b = placeOf(p.event.to);
       if (!a || !b) return [];
       const still = { a: a.centre, b: a.centre, c: a.centre }, curve = a.id === b.id ? still : parseCurve(wirePath(a, b, false));
-      return curve ? [{ key: p.key, from: a.id, to: b.id, curve, born: p.born, tint: tintOfKind[p.event.kind] ?? "--accent" }] : [];
+      return curve ? [{ key: p.key, from: a.id, to: b.id, curve, born: p.born, tint: tintOfKind[p.event.kind] ?? "--accent", stub: stubbed(p.event.from, p.event.to) }] : [];
     });
-    fx.current.scene({ lights, wires: wiresNow, halos, sparks, spots });
+    fx.current.scene({ lights, wires: wiresNow, halos, sparks, covers, spots });
   });
   // #endregion
 
@@ -622,7 +626,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const hubNode = (h: (typeof hubs)[number], hub: Disc) => {
     const state = hubState.get(h.id)!.urgent, look = kindOf(h.kind).mid;
     return (
-      <div key={h.id} data-drift={h.id} className={"cm-slot" + (marked.has(h.id) ? " found" : "")} style={{ transform: `translate(${hub.x - HUB_W / 2}px, ${hub.y - HUB_H / 2}px)`, width: HUB_W, height: HUB_H, zIndex: 15, ...tint(h.id) } as React.CSSProperties}>
+      <div key={h.id} data-drift={h.id} className={"cm-slot" + (marked.has(h.id) ? " found" : "")} style={{ transform: `translate(${hub.x - hubSize(h).w / 2}px, ${hub.y - hubSize(h).h / 2}px)`, width: hubSize(h).w, height: hubSize(h).h, zIndex: 15, ...tint(h.id) } as React.CSSProperties}>
         <div className={`cm-item cm-node cm-hub ${state}`} data-tap={"hub:" + h.id} role="button" tabIndex={0} aria-label={h.label} onKeyDown={(e) => { if (e.key === "Enter") zoomTo(h.id); }}>
           <Pill status={state} />
           <Disc_ object={h} size={look?.disc ?? 0} load={h.load} />

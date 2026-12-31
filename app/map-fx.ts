@@ -5,14 +5,15 @@
 import type { Point } from "./chatmap-layout";
 
 export type Curve = { a: Point; c: Point; b: Point };
-export type Wire = { from: string; to: string; curve: Curve; tint: string; alphaA: number; alphaB: number; width: number };
+export type Wire = { from: string; to: string; curve: Curve; tint: string; alphaA: number; alphaB: number; width: number; stub?: boolean }; // stub: only its two ends when long
 export type Light = { x: number; y: number; r: number; tint: string; power: number };
 export type Halo = { id: string; x: number; y: number; rx: number; ry: number; tint: string; power: number; ring?: "waiting" | "ready" | "found" };
-export type Spark = { key: string; from: string; to: string; curve: Curve; born: number; tint: string }; // born: performance.now()
-export type Scene = { lights: Light[]; wires: Wire[]; halos: Halo[]; sparks: Spark[]; spots: ReadonlyMap<string, Point> };
+export type Spark = { key: string; from: string; to: string; curve: Curve; born: number; tint: string; stub?: boolean }; // born: performance.now()
+export type Cover = { id: string; x: number; y: number; w: number; h: number }; // a window: wires pass under it
+export type Scene = { lights: Light[]; wires: Wire[]; halos: Halo[]; sparks: Spark[]; covers: Cover[]; spots: ReadonlyMap<string, Point> };
 export type ViewNow = { x: number; y: number; k: number };
 
-const TRAVEL_S = 0.62, LINGER_S = 1, TAIL = 12, DRIFT_PX = 2.6, IDLE_MS = 33;
+const TRAVEL_S = 0.62, LINGER_S = 0.8, TAIL = 12, DRIFT_PX = 2.6, IDLE_MS = 33, STUB_PX = 120, UNDER = 0.9;
 
 // #region pure
 export function parseCurve(d: string): Curve | null {
@@ -22,6 +23,17 @@ export function parseCurve(d: string): Curve | null {
 export function along(q: Curve, u: number): Point {
   const v = 1 - u;
   return { x: v * v * q.a.x + 2 * v * u * q.c.x + u * u * q.b.x, y: v * v * q.a.y + 2 * v * u * q.c.y + u * u * q.b.y };
+}
+const mix = (a: Point, b: Point, u: number): Point => ({ x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u });
+// The part of a wire between `u0` and `u1`, itself a curve.
+export function segment(q: Curve, u0: number, u1: number): Curve {
+  const a = along(q, u0), b = along(q, u1);
+  return { a, b, c: mix(mix(q.a, q.c, u0), mix(q.c, q.b, u0), u1) };
+}
+// How much of each end a long wire keeps as a stub of `len`; 0.5: all of it, it is short enough.
+export function stubOf(q: Curve, len: number): number {
+  const length = (Math.hypot(q.b.x - q.a.x, q.b.y - q.a.y) + Math.hypot(q.c.x - q.a.x, q.c.y - q.a.y) + Math.hypot(q.b.x - q.c.x, q.b.y - q.c.y)) / 2;
+  return length > len * 2.5 ? len / length : 0.5;
 }
 export function hashOf(id: string): number {
   let h = 0;
@@ -44,7 +56,7 @@ export function sparkAt(age: number): { head: number | null; glow: number } | nu
 export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: () => ViewNow) {
   const g = canvas.getContext("2d")!;
   const calm = window.matchMedia("(prefers-reduced-motion: reduce)");
-  let scene: Scene = { lights: [], wires: [], halos: [], sparks: [], spots: new Map() };
+  let scene: Scene = { lights: [], wires: [], halos: [], sparks: [], covers: [], spots: new Map() };
   let moving: { el: HTMLElement; id: string }[] = [];
   let size = { w: 0, h: 0, dpr: 1 }, frame = 0, last = 0, dirty = true, seenView = "", themeAt = -1e9, dark = true;
   const colors = new Map<string, string>(), sprites = new Map<string, HTMLCanvasElement>();
@@ -109,6 +121,16 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     for (const w of scene.wires) {
       const q = moved(w.curve, w.from, w.to);
       if (!onScreen(q)) continue;
+      const cut = w.stub ? stubOf(q, STUB_PX * px) : 0.5;
+      if (cut < 0.5) { // each end points off towards the other, fading out
+        for (const [u0, u1, alpha, near] of [[0, cut, w.alphaA, q.a], [1 - cut, 1, w.alphaB, q.b]] as const) {
+          const part = segment(q, u0, u1), far = near === q.a ? part.b : part.a;
+          const gr = g.createLinearGradient(near.x, near.y, far.x, far.y);
+          gr.addColorStop(0, rgba(w.tint, alpha * ink)); gr.addColorStop(1, rgba(w.tint, 0));
+          stroke(part, gr, w.width * px);
+        }
+        continue;
+      }
       let style: string | CanvasGradient = rgba(w.tint, w.alphaA * ink);
       if (Math.abs(w.alphaA - w.alphaB) > 0.03) {
         const gr = g.createLinearGradient(q.a.x, q.a.y, q.b.x, q.b.y);
@@ -116,9 +138,41 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
         style = gr;
       }
       const top = Math.max(w.alphaA, w.alphaB);
-      if (top > 0.1) stroke(q, rgba(w.tint, top * 0.16), w.width * 5 * px); // its glow
+      if (top > 0.1) stroke(q, rgba(w.tint, top * 0.16), w.width * 4 * px); // its glow
       stroke(q, style, w.width * px);
     }
+    const scale = Math.min(1.2, 0.7 + v.k * 0.4);
+    for (const s of scene.sparks) {
+      const at = sparkAt((now - s.born) / 1000);
+      if (!at || s.from === s.to) continue;
+      const q = moved(s.curve, s.from, s.to);
+      if (!onScreen(q)) continue;
+      const cut = s.stub ? stubOf(q, STUB_PX * px) : 0.5;
+      for (const part of cut < 0.5 ? [segment(q, 0, cut), segment(q, 1 - cut, 1)] : [q]) {
+        stroke(part, rgba(s.tint, 0.12 * at.glow), 6 * px);
+        stroke(part, rgba(s.tint, 0.75 * at.glow), 1.8 * px);
+      }
+      if (at.head === null || still) continue;
+      const seenAt = (u: number) => cut >= 0.5 || u <= cut || u >= 1 - cut;
+      for (let i = TAIL; i >= 1; i--) { // the tail: smaller and fainter the further back
+        const u = Math.max(0, at.head - i * 0.022);
+        if (!seenAt(u)) continue;
+        const p = along(q, u);
+        g.beginPath(); g.arc(p.x, p.y, (2.6 - i * 0.18) * scale * px, 0, 6.2832); g.fillStyle = rgba(s.tint, (1 - i / (TAIL + 1)) * 0.85); g.fill();
+      }
+      if (!seenAt(at.head)) continue;
+      const head = along(q, at.head);
+      stamp(s.tint, head.x, head.y, 13 * scale * px, 13 * scale * px, 0.9);
+      g.beginPath(); g.arc(head.x, head.y, 2.6 * scale * px, 0, 6.2832); g.fillStyle = dark ? "#fff4ee" : rgba(s.tint, 1); g.fill();
+    }
+    // wires pass under windows: what runs below one is all but wiped, whatever the window's own opacity
+    g.globalCompositeOperation = "destination-out";
+    g.fillStyle = `rgba(0,0,0,${UNDER})`;
+    for (const c of scene.covers) {
+      const d = off(c.id);
+      if (seen(c.x + c.w / 2, c.y + c.h / 2, c.w / 2, c.h / 2)) { g.beginPath(); g.roundRect(c.x + d.x, c.y + d.y, c.w, c.h, 12); g.fill(); }
+    }
+    g.globalCompositeOperation = dark ? "lighter" : "source-over";
     for (const h of scene.halos) {
       const d = off(h.id), x = h.x + d.x, y = h.y + d.y;
       if (!seen(x, y, h.rx * 2, h.ry * 2)) continue;
@@ -132,29 +186,11 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
         }
       }
     }
-    const scale = Math.min(1.35, 0.7 + v.k * 0.4);
     for (const s of scene.sparks) {
-      const at = sparkAt((now - s.born) / 1000);
-      if (!at) continue;
-      if (s.from === s.to) { // work inside what one node stands for: a ripple round it
-        const spot = scene.spots.get(s.from);
-        if (!spot) continue;
-        const d = off(s.from), r = (26 + (1 - at.glow) * 30) * px;
-        stamp(s.tint, spot.x + d.x, spot.y + d.y, r * 1.6, r * 1.6, at.glow * 0.45);
-        continue;
-      }
-      const q = moved(s.curve, s.from, s.to);
-      if (!onScreen(q)) continue;
-      stroke(q, rgba(s.tint, 0.16 * at.glow), 9 * scale * px);
-      stroke(q, rgba(s.tint, 0.62 * at.glow), 2.4 * scale * px);
-      if (at.head === null || still) continue;
-      for (let i = TAIL; i >= 1; i--) { // the tail: smaller and fainter the further back
-        const p = along(q, Math.max(0, at.head - i * 0.022));
-        g.beginPath(); g.arc(p.x, p.y, (4.8 - i * 0.3) * scale * px, 0, 6.2832); g.fillStyle = rgba(s.tint, (1 - i / (TAIL + 1)) * 0.85); g.fill();
-      }
-      const head = along(q, at.head);
-      stamp(s.tint, head.x, head.y, 20 * scale * px, 20 * scale * px, 0.95);
-      g.beginPath(); g.arc(head.x, head.y, 4 * scale * px, 0, 6.2832); g.fillStyle = dark ? "#fff4ee" : rgba(s.tint, 1); g.fill();
+      const at = sparkAt((now - s.born) / 1000), spot = scene.spots.get(s.from);
+      if (!at || s.from !== s.to || !spot) continue; // work inside what one node stands for: a ripple round it
+      const d = off(s.from), r = (26 + (1 - at.glow) * 30) * px;
+      stamp(s.tint, spot.x + d.x, spot.y + d.y, r * 1.6, r * 1.6, at.glow * 0.45);
     }
     g.globalCompositeOperation = "source-over";
     // the nodes float with their wires; only those on screen are touched

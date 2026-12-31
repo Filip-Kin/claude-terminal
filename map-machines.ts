@@ -91,17 +91,23 @@ export function ownedProcs(procs: readonly Proc[], sessions: ReadonlyMap<number,
 // #endregion
 
 // #region pure: containers, networks
-export type Container = { name: string; dir: string; cpu?: number; mem?: number };
-// `docker ps` as name, compose working dir; `docker stats` as name, cpu%, mem%.
+export type Container = { name: string; dir: string; mounts?: string[]; cpu?: number; mem?: number };
+// `docker ps` as name, compose working dir, mounts (untruncated); `docker stats` as name, cpu%, mem%.
 export function parseContainers(ps: string, stats: string): Container[] {
   const used = new Map(stats.split("\n").map((l) => l.split("\t")).filter((f) => f.length === 3).map(([name, cpu, mem]) => [name, { cpu: parseFloat(cpu) / 100, mem: parseFloat(mem) / 100 }]));
-  return ps.split("\n").filter((l) => l.trim()).map((l) => { const [name, dir = ""] = l.split("\t"); return { name, dir, ...used.get(name) }; });
+  return ps.split("\n").filter((l) => l.trim()).map((l) => { const [name, dir = "", mounts = ""] = l.split("\t"), paths = mounts.split(",").filter((m) => m.startsWith("/")); return { name, dir, ...(paths.length ? { mounts: paths } : {}), ...used.get(name) }; });
 }
 // The project whose root holds the folder; the deepest root.
 export function hubOfDir(dir: string, roots: readonly { hub: string; root: string }[]): string | null {
   let best: { hub: string; root: string } | null = null;
   for (const r of roots) if (dir && (dir === r.root || dir.startsWith(r.root + sep)) && (!best || r.root.length > best.root.length)) best = r;
   return best?.hub ?? null;
+}
+// Where its compose file is, else the first folder mounted into it that lies in a project.
+export function hubOfContainer(c: Container, roots: readonly { hub: string; root: string }[]): string | null {
+  // a mounted .claude folder is an agent's files handed to the container, not where the container belongs
+  for (const dir of [c.dir, ...(c.mounts ?? []).filter((m) => !m.includes("/.claude/"))]) { const hub = hubOfDir(dir, roots); if (hub) return hub; }
+  return null;
 }
 const PRIVATE = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/;
 export function lanOf(interfaces: ReturnType<typeof networkInterfaces>): { address: string; netmask: string } | null {
@@ -203,7 +209,7 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
   const containers = async (): Promise<Container[]> => {
     if (!Bun.which("docker")) return [];
     const [ps, stats] = await Promise.all([
-      run(["docker", "ps", "--format", '{{.Names}}\t{{.Label "com.docker.compose.project.working_dir"}}']),
+      run(["docker", "ps", "--no-trunc", "--format", '{{.Names}}\t{{.Label "com.docker.compose.project.working_dir"}}\t{{.Mounts}}']),
       run(["docker", "stats", "--no-stream", "--format", "{{.Name}}\t{{.CPUPerc}}\t{{.MemPerc}}"]),
     ]);
     return ps.code === 0 ? parseContainers(ps.out, stats.code === 0 ? stats.out : "") : [];
@@ -253,9 +259,9 @@ export function machineMap(snap: Snapshot, devices: readonly DeviceDef[], roots:
       ...(rows.length ? { detail: { rows } } : {}),
     });
   }
-  // one of a listed project, or among the busiest, is its own object; a host runs dozens, the rest is one
-  const boxes = snap.containers.map((c) => ({ c, hub: hubOfDir(c.dir, roots) })).sort((x, y) => Number(!!y.hub) - Number(!!x.hub) || (y.c.cpu ?? 0) - (x.c.cpu ?? 0));
-  const own = Math.max(CONTAINERS_SHOWN, boxes.filter((b) => b.hub).length);
+  // one of a listed project is its own object, and the busiest of the others; a host runs dozens, the rest is one
+  const boxes = snap.containers.map((c) => ({ c, hub: hubOfContainer(c, roots) })).sort((x, y) => Number(!!y.hub) - Number(!!x.hub) || (y.c.cpu ?? 0) - (x.c.cpu ?? 0));
+  const own = boxes.filter((b) => b.hub).length + CONTAINERS_SHOWN; // sorted: those of a project, then the busiest
   for (const { c, hub } of boxes.slice(0, own)) {
     out.objects.push({ id: `container:${c.name}`, kind: "container", label: c.name, group: hub ?? local, ...(c.cpu === undefined ? {} : { load: Math.round(Math.max(c.cpu, c.mem ?? 0) * 100) / 100, sub: `CPU ${Math.round(c.cpu * 100)}%` }) });
   }

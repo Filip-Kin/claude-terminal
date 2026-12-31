@@ -1093,7 +1093,7 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 @keyframes cm-spin { to { rotate: 1turn; } }
 .cm-hub { max-width: none; }
 .cm-hub .cm-name { font-size: calc(14px * min(var(--u), 1.8)); font-weight: 700; }
-.cm-rows { display: grid; grid-template-columns: auto auto; column-gap: 10px; font-size: calc(10px * min(var(--u), 1.6)); line-height: 1.35; white-space: nowrap; color: var(--text-3); padding: 0 5px; border-radius: 6px; background: color-mix(in srgb, var(--bg) 88%, transparent); }
+.cm-rows { display: grid; grid-template-columns: auto auto; column-gap: 12px; row-gap: 2px; font-size: calc(11px * min(var(--u), 1.4)); line-height: 1.35; white-space: nowrap; color: var(--text-3); padding: 6px 10px; border-radius: 10px; background: var(--cm-disc); border: 1px solid color-mix(in srgb, var(--tint) 45%, var(--line)); }
 .cm-rows b { font-weight: 600; color: var(--text-2); }
 .cm-window { width: 100%; height: 100%; border-radius: 12px; background: var(--cm-disc); border: 1px solid color-mix(in srgb, var(--tint) 45%, var(--line)); box-shadow: 0 6px 18px rgba(0, 0, 0, .25); transition: transform .4s ease; }
 .cm-window.direct { border-width: 2px; }
