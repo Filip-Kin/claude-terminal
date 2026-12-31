@@ -312,7 +312,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
 
   // #region layout
   const tall = size.h > size.w;
-  const shape = !data ? "" : [...objects.map((o) => `${o.id}<${o.group ?? ""}:${o.kind}${lookAt(o, level)?.shape ?? "-"}`).sort(), ...links.map((l) => `${l.from}>${l.to}`).sort()].join(" ");
+  const shape = !data ? "" : [...objects.filter((o) => !kindOf(o.kind).churns || lookAt(o, level)).map((o) => `${o.id}<${o.group ?? ""}:${o.kind}${lookAt(o, level)?.shape ?? "-"}`).sort(), ...links.map((l) => `${l.from}>${l.to}`).sort()].join(" ");
   const shown = useRef<GraphLayout | undefined>(kept?.laid);
   const laid = useMemo(() => {
     if (!shape) return { hubs: new Map(), at: new Map() } as GraphLayout;
@@ -488,7 +488,8 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const drawn = new Set(items.map((i) => i.o.id));
   // each object's line to what holds it, and any stronger tie that crosses projects
   const top = level === "far" ? new Map() : topLinks(links.filter((l) => drawn.has(l.to) && (drawn.has(l.from) || byId.get(l.to)?.group === l.from)));
-  const ties = level === "far" ? [] : [...top.values(), ...links.filter((l) => !linkOf(l.kind).faint && drawn.has(l.from) && drawn.has(l.to) && top.get(l.to)?.from !== l.from)];
+  const hubWires = links.filter((l) => byId.has(l.from) && byId.has(l.to) && !byId.get(l.from)!.group && !byId.get(l.to)!.group);
+  const ties = level === "far" ? hubWires : [...hubWires, ...top.values(), ...links.filter((l) => !linkOf(l.kind).faint && drawn.has(l.from) && drawn.has(l.to) && top.get(l.to)?.from !== l.from)];
   const tiePath = (from: string, to: string) => {
     const a = placeOf(from), b = placeOf(to);
     if (!a || !b) return "";
@@ -520,6 +521,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
           <Pill status={state} />
           <Disc_ object={h} size={look?.disc ?? 0} load={h.load} />
           <span className="cm-title-row"><span className="cm-name">{h.label}</span>{plus(h)}</span>
+          {kindOf(h.kind).rows && !!h.detail?.rows?.length && <span className="cm-rows">{h.detail.rows.map((r) => <span key={r.label}>{r.label} <b>{r.value}</b></span>)}</span>}
         </div>
       </div>
     );
@@ -583,7 +585,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
       <button className="icon-btn cm-menu" onClick={onMenu} aria-label="Menu">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" strokeWidth="2" strokeLinecap="round" /></svg>
       </button>
-      {error ? <div className="cm-state err">Map failed: {error}</div> : data && !data.objects.some((o) => o.group) && <div className="cm-state">No chats</div>}
+      {error ? <div className="cm-state err">Map failed: {error}</div> : data && !data.objects.some((o) => o.open) && <div className="cm-state">No chats</div>}
       {data && (
         <div className="cm-pills">
           <span>Chats {objects.filter((o) => o.open && !o.open.artifact && !o.dim).length}</span>

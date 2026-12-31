@@ -5,6 +5,12 @@
   "db": "/var/lib/claude-terminal/usage.db",
   "usagePage": true,
   "circles": { "roots": "/home/me/.claude/project-roots.txt", "state": "/home/me/.claude/state/project-context", "memory": "/home/me/.claude/projects/-home-me/memory" },
+  "machines": [
+    { "id": "local", "label": "Home server", "icon": "server" },
+    { "id": "laptop", "label": "Laptop", "icon": "laptop", "probe": { "ssh": "me@laptop.local" } },
+    { "id": "printer", "label": "Printer", "icon": "printer", "probe": { "url": "http://printer.local" } }
+  ],
+  "devices": [{ "id": "camera", "label": "Camera", "icon": "phone", "holder": "cat /tmp/camera.lock 2>/dev/null" }],
   "subscriptionUsd": 0,
   "subscriptionWarnPct": 70,
   "subscriptionActiveWindowMin": 10,

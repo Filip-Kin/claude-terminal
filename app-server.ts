@@ -42,6 +42,7 @@ import type { ChatTail } from "./chat-tail.ts";
 import { chatScan } from "./map-scan.ts";
 import { repoStore, type RepoState } from "./map-git.ts";
 import { repoMap, thin } from "./map-repos.ts";
+import { machineMap, machineStore, type MapHosts, type Snapshot } from "./map-machines.ts";
 import { stackLines, weightOf, type MapData, type MapLink, type MapObject } from "./app/map-model.ts";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { backgroundIndex, type BackgroundIndex, type IndexedChat } from "./search-index";
@@ -94,6 +95,7 @@ export interface AppCtx {
   activeUsers?: () => number | null; // local users active on this box in the last ~15 min (null = unknown, e.g. guest sidecar with no DB)
   configPath?: string; // config.json this server loaded; the Wrapped scan reads the same file
   circles?: CircleConfig; // where the chat map's circles come from (config.circles); unset: under $HOME
+  hosts?: MapHosts; // the chat map's machines and devices (config.machines, config.devices); unset: this host only
   subscriptionWarnPct?: number; // 5-hour utilisation at/above which the shared-limit toast fires (config.subscriptionWarnPct)
 }
 
@@ -470,6 +472,13 @@ export async function circleStart(ctx: AppCtx, wanted: string): Promise<{ id: st
 // #endregion
 
 const scanned = chatScan(), repos = repoStore();
+const hostStores = new WeakMap<AppCtx, ReturnType<typeof machineStore>>();
+const hostStore = (ctx: AppCtx) => {
+  let s = hostStores.get(ctx);
+  if (!s) hostStores.set(ctx, (s = machineStore(ctx.hosts, { sessionsDir: join(ctx.claudeDir, "sessions") })));
+  return s;
+};
+const HOST_WAIT = 800;
 const REPO_WAIT = 800; // a first read of a repository goes on behind the poll
 const ARTIFACT_WAIT = 800, ARTIFACT_DIM_MS = 24 * 60 * 60_000; // a first read of long chats goes on behind the poll
 export const chatArtifact = (chat: string, key: string) => scanned.list(chat).find((m) => m.key === key)?.artifact ?? null;
@@ -478,6 +487,7 @@ export type ChatMapSources = {
   edges?: Traffic[];
   records?: Record<string, string>; // chat -> circle, over claude-app-circles.json
   tail?: (id: string) => ChatTail | null;
+  hosts?: Snapshot | null; // over the probes; null: no machines on the map
 };
 const PHASE_LABELS: Record<string, string> = { starting: "Starting", waiting: "Sent", thinking: "Thinking", writing: "Writing", tool: "Tool", retrying: "Retrying", limited: "Rate limited", compacting: "Compacting" };
 // The chat's name, else its title: a name made of provider and id says nothing.
@@ -558,7 +568,20 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   for (const circle of circles) for (const n of notes.get(circle) ?? []) {
     objects.push(weigh({ id: `note:${n.file}`, kind: "note", label: n.name, group: hubId(circle), dim: true, ...(n.description ? { detail: { rows: [{ label: n.name, value: n.description }] } } : {}) }));
   }
-  const links: MapLink[] = [...objects.map((o) => ({ from: o.group!, to: o.id, kind: "member" })), ...git.links];
+  const hosted: MapLink[] = [];
+  const store_ = from.hosts === undefined && ctx.claudeDir ? hostStore(ctx) : null;
+  const probing = store_?.read().done;
+  if (probing) await Promise.race([probing, new Promise((done) => setTimeout(done, HOST_WAIT))]);
+  const snap = from.hosts === undefined ? store_?.peek() ?? null : from.hosts;
+  if (snap) {
+    const roots = [...circles].flatMap((c) => { const info = c === HOME_ID ? null : circleInfo(c, defs, ctx.defaultCwd); return info ? [{ hub: hubId(c), root: info.root }] : []; });
+    const found = machineMap(snap, store_?.devices ?? [], roots, ids);
+    hosted.push(...found.links);
+    const inside = new Map<string, number>();
+    for (const o of found.objects) if (o.group) inside.set(o.group, (inside.get(o.group) ?? 0) + 1);
+    objects.push(...found.objects.map((o) => (o.group ? weigh(o) : { ...o, weight: weightOf({ status: o.status, members: inside.get(o.id) }) })));
+  }
+  const links: MapLink[] = [...objects.filter((o) => o.group).map((o) => ({ from: o.group!, to: o.id, kind: "member" })), ...git.links, ...hosted];
   for (const o of objects) {
     if (o.kind === "artifact") { links.push({ from: o.open!.chat, to: o.id, kind: "made" }); continue; }
     const p = o.open ? parentOf(o.id) : null;

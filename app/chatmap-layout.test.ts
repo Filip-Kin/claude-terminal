@@ -94,7 +94,7 @@ test("projects do not overlap, members are nearest their own hub, and places hol
 });
 
 const obj = (id: string, kind: string, over: Partial<MapObject> = {}): MapObject => ({ id, kind, label: id, weight: 0.1, ...(kind === "project" ? {} : { group: "project:a" }), ...over });
-const objects = [obj("project:a", "project"), obj("1", "chat"), obj("2", "chat"), obj("3", "chat"), obj("4", "past-chat", { dim: true }), obj("5", "past-chat", { dim: true, status: "ready" }), obj("m", "note", { dim: true }), obj("z", "machine")];
+const objects = [obj("project:a", "project"), obj("1", "chat"), obj("2", "chat"), obj("3", "chat"), obj("4", "past-chat", { dim: true }), obj("5", "past-chat", { dim: true, status: "ready" }), obj("m", "note", { dim: true }), obj("z", "gizmo")];
 const parent = (from: string, to: string) => ({ from, to, kind: "parent" });
 const links = [...objects.slice(1).map((o) => ({ from: "project:a", to: o.id, kind: "member" })), parent("1", "2"), parent("2", "3")];
 

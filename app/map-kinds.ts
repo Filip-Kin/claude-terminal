@@ -10,6 +10,8 @@ export type Kind = {
   far?: Look; mid?: Look; near?: Look; // none: not drawn at that level
   tap: "open" | "view" | "info" | "zoom"; // view: the artifact viewer
   icon: string;                        // map-icons.tsx; an object's own `icon` wins
+  rows?: boolean;                      // a hub: its detail.rows under its name
+  churns?: boolean;                    // comes and goes all the time: where not drawn, it re-settles nothing
   title?: string;                      // the small label under the name at the near level, where `sub` is none
   compose?: (id: string) => string;    // a new chat can be started in it: the circle it goes to
 };
@@ -30,6 +32,12 @@ export const KINDS: Record<string, Kind> = {
   // the branches not shown on their own: a count, and their names once there is room
   "branch-stack": { mid: { ...leaf, disc: 40 }, near: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "branch" },
   "past-stack": { near: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "past-chat" },
+  machine: { far: star, mid: hub, near: hub, tap: "zoom", icon: "generic", rows: true },
+  network: { far: star, mid: hub, near: hub, tap: "zoom", icon: "network" },
+  container: { near: { ...leaf, disc: 36 }, tap: "info", icon: "container", title: "Container" },
+  "container-stack": { near: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "container" },
+  process: { near: { ...leaf, disc: 32 }, tap: "info", icon: "process", title: "Process", churns: true },
+  device: { mid: { ...leaf, disc: 40 }, near: { ...leaf, disc: 40 }, tap: "info", icon: "generic", title: "Device" },
   note: { near: leaf, tap: "info", icon: "note", title: "Note" },
 };
 const OTHER: Kind = { mid: leaf, near: leaf, tap: "info", icon: "generic" }; // a kind this page does not know yet
@@ -46,7 +54,7 @@ export function tintOf(hub: string): number {
 // rank: of the links into an object, the highest is the line drawn to it. folds: a tree of these deeper
 // than one folds into its parent at the mid level.
 export type LinkKind = { rank: number; folds?: boolean; faint?: boolean };
-export const LINKS: Record<string, LinkKind> = { parent: { rank: 2, folds: true }, made: { rank: 2 }, on: { rank: 1.5 }, member: { rank: 1, faint: true } };
+export const LINKS: Record<string, LinkKind> = { parent: { rank: 2, folds: true }, made: { rank: 2 }, on: { rank: 1.5 }, runs: { rank: 2 }, holds: { rank: 2 }, net: { rank: 1 }, member: { rank: 1, faint: true } };
 // Events that are a chat's own work on a thing, not a message between chats.
 export const WORK_EVENTS: ReadonlySet<string> = new Set(["write", "read", "merge"]);
 export const linkOf = (kind: string): LinkKind => LINKS[kind] ?? { rank: 0 };
