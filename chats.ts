@@ -63,6 +63,18 @@ type Answer = { content: { type: "text"; text: string }[]; isError?: boolean };
 const say = (text: string): Answer => ({ content: [{ type: "text", text }] });
 const refuse = (text: string): Answer => ({ content: [{ type: "text", text }], isError: true });
 
+// #region traffic
+// Who sent whom what, for the chat map. In memory, directed, newest last; a restart empties it.
+export type Traffic = { ts: number; from: string; to: string; kind: "message" | "spawn"; chars: number };
+export const TRAFFIC_MAX = 2000;
+const traffic: Traffic[] = [];
+export function logTraffic(t: Traffic): void {
+  traffic.push(t);
+  if (traffic.length > TRAFFIC_MAX) traffic.splice(0, traffic.length - TRAFFIC_MAX);
+}
+export const recentTraffic = (sinceMs: number): Traffic[] => traffic.filter((t) => t.ts >= sinceMs);
+// #endregion
+
 // #region limits and failures
 // Two chats can thank each other for ever, on the person's plan: a cap per pair, both directions.
 export const PAIR_MAX = 60, PAIR_MS = 60 * 60_000;
@@ -180,6 +192,7 @@ export async function spawnChatTool(caller: Conversation, a: { model: string; pr
   const made = await host.spawn({ prompt: fromChat(chatName(caller), prompt) + toSender(caller.id), model: a.model, plan: plan?.id, effort: a.effort, name, cwd: a.cwd || caller.cwd });
   if ("error" in made) return refuse(made.error);
   noteStarted(caller.id, made.id);
+  logTraffic({ ts: Date.now(), from: caller.id, to: made.id, kind: "spawn", chars: prompt.length });
   const conv = running(made.id);
   if (conv) reportFailure(caller, conv);
   return say(`Started "${made.name}" (${made.id})${plan ? ` on plan ${plan.name}` : ""}. ${LATER}`);
@@ -200,6 +213,7 @@ export async function messageChat(caller: Conversation, a: { chat: string; messa
     const woken = await host.wake(ref, text);
     if (!woken) return refuse(`No chat "${ref}"`);
     if ("error" in woken) return refuse(woken.error);
+    logTraffic({ ts: Date.now(), from: caller.id, to: woken.conv.id, kind: "message", chars: message.length });
     reportFailure(caller, woken.conv);
     return say(`Delivered to "${chatName(woken.conv)}". It was closed and starts on it now. ${LATER}`);
   }
@@ -209,6 +223,7 @@ export async function messageChat(caller: Conversation, a: { chat: string; messa
   const busy = target.midTurn, folds = target.providerId() === "claude";
   reportFailure(caller, target, busy && !folds ? 2 : 1);
   target.send(text, undefined, false, undefined, true);
+  logTraffic({ ts: Date.now(), from: caller.id, to: target.id, kind: "message", chars: message.length });
   const when = !busy ? "It starts on it now" : folds ? "It is busy and reads it during its turn" : "It is busy and reads it after its turn";
   return say(`Delivered to "${chatName(target)}". ${when}. ${LATER}`);
 }

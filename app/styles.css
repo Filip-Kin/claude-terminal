@@ -1040,3 +1040,32 @@ body.theme-light .sc-deal-high { background: rgba(192, 57, 43, .12); color: var(
 .term-keys button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
 .term-card-command { font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .term-view .xterm .xterm-viewport, .term-view .xterm .xterm-scrollable-element { background-color: var(--panel) !important; }
+
+/* #region chat map (app/chatmap.tsx) */
+.cm-root { position: fixed; inset: 0; z-index: 400; overflow: hidden; background: var(--bg); color: var(--text); user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
+.cm-svg { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+.cm-svg:active { cursor: grabbing; }
+.cm-tree { fill: none; stroke: var(--line); stroke-width: 1.5; }
+.cm-msg { fill: none; stroke: var(--accent); stroke-width: 1.8; }
+#cm-arrow path { fill: var(--accent); }
+.cm-travel { fill: var(--accent); pointer-events: none; }
+.cm-count circle { fill: var(--bg-2); stroke: var(--line); }
+.cm-count text { fill: var(--text); font-size: 10px; text-anchor: middle; }
+.cm-node { cursor: pointer; outline: none; }
+.cm-node rect { fill: var(--bg-2); stroke: var(--line); stroke-width: 1; }
+.cm-node.typed rect { stroke: var(--accent); stroke-width: 2; }
+.cm-node:focus-visible rect { stroke: var(--text); stroke-width: 2; }
+.cm-node.closed rect { fill: var(--bg); stroke-dasharray: 4 3; }
+.cm-node.closed text { fill: var(--text-3); }
+.cm-name { fill: var(--text); font-size: 13px; }
+.cm-model { fill: var(--text-3); font-size: 11px; }
+.cm-dot { fill: var(--text-3); }
+.cm-node.busy .cm-dot { fill: var(--accent); animation: ctdot 1.4s ease-in-out infinite; }
+.cm-node.waiting .cm-dot { fill: #A855F7; }
+.cm-halo { fill: color-mix(in srgb, #A855F7 30%, transparent); }
+.cm-close { position: absolute; top: calc(10px + env(safe-area-inset-top)); right: calc(10px + env(safe-area-inset-right)); width: 40px; height: 40px; border-radius: 50%; border: 1px solid var(--line); background: var(--bg-2); color: var(--text); font-size: 22px; line-height: 1; }
+.cm-state { position: absolute; top: 45%; left: 0; right: 0; text-align: center; color: var(--text-3); pointer-events: none; }
+.cm-state.err { top: calc(20px + env(safe-area-inset-top)); left: 16px; right: 64px; color: var(--danger); }
+.cm-pills { position: absolute; bottom: calc(12px + env(safe-area-inset-bottom)); left: 0; right: 0; display: flex; justify-content: center; gap: 8px; pointer-events: none; }
+.cm-pills span { padding: 4px 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--bg-2); color: var(--text-2); font-size: 12px; }
+/* #endregion */

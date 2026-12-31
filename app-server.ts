@@ -32,7 +32,7 @@ import { writeDigest } from "./setup-digest";
 import { configDir } from "./provider-instructions";
 import { lastRanModel } from "./tab-model";
 import { accountModel, onUnnamedModel, getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, planUsageRefreshing, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, setSetupDigests, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, onAppSession, onProviderTitle, openChats, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier, type Conversation } from "./app-runner";
-import { chatName, setChatsHost, type ChatModel, type ChatPlan, type ChatRow, type SpawnRequest, type SwitchPicks, type SwitchTarget } from "./chats";
+import { chatName, recentTraffic, setChatsHost, type ChatModel, type ChatPlan, type ChatRow, type SpawnRequest, type SwitchPicks, type SwitchTarget } from "./chats";
 import { saidIn, type Said } from "./user-asks";
 import { sessionHolders, heldMessage } from "./session-lock";
 import { folded, typedStore, type TypedStore } from "./app-typed";
@@ -362,14 +362,53 @@ async function chatTitle(ctx: AppCtx, c: Conversation): Promise<string> {
   const meta: ConvMeta = found ? await convMeta(found.path) : { title: null, cwd: null };
   if (c.providerId() !== "claude" && !meta.first) meta.first = c.firstText ?? c.brief; // its transcript has no user row yet
   const title = pickTitle(c.id, meta, await loadTitles(ctx.titlesFile), await loadAutoTitles(ctx.autoTitlesFile)) ?? c.firstText ?? c.brief ?? c.spawnName ?? "Chat";
-  return title.replace(HIDDEN_TAG, "").replace(/\s+/g, " ").replace(/^(?:From chat "[^"]*": )+/, "").trim().slice(0, 120);
+  return cleanTitle(title);
 }
+const cleanTitle = (title: string): string => title.replace(HIDDEN_TAG, "").replace(/\s+/g, " ").replace(/^(?:From chat "[^"]*": )+/, "").trim().slice(0, 120);
 export async function chatRows(ctx: AppCtx): Promise<ChatRow[]> {
   return Promise.all(openChats().reverse().map(async (c) => {
     const s = c.statusInfo();
     return { id: c.id, title: await chatTitle(ctx, c), provider: c.providerId(), model: c.model ?? "", busy: s.busy, waiting: s.waiting, cwd: c.cwd, name: chatName(c) };
   }));
 }
+// #region chat map (app/chatmap.tsx): the chats as a tree and the last hour of messages between them
+const MAP_WINDOW_MS = 60 * 60_000;
+export type MapNode = { id: string; name: string; title: string; model: string; provider: string; open: boolean; busy: boolean; waiting: boolean; parent: string | null; typed: boolean };
+const ranModels = new Map<string, { mtimeMs: number; model: string }>(); // a closed chat's transcript is read once
+function closedModel(path: string): string {
+  try {
+    const { mtimeMs } = statSync(path), hit = ranModels.get(path);
+    if (hit?.mtimeMs === mtimeMs) return hit.model;
+    const model = lastRanModel(path) ?? "";
+    ranModels.set(path, { mtimeMs, model });
+    return model;
+  } catch (e) { console.error(`[chat-map] model not read: ${path}`, (e as Error).message); return ""; }
+}
+export async function chatMap(ctx: AppCtx, now = Date.now()) {
+  const rows = new Map((await chatRows(ctx)).map((r) => [r.id, r]));
+  const edges = recentTraffic(now - MAP_WINDOW_MS);
+  const names = { ...chosenNames(ctx), ...loadSpawned(ctx) };
+  const ids = new Set([...rows.keys(), ...edges.flatMap((e) => [e.from, e.to])]);
+  for (const id of ids) { // a Set also visits what is added on the way: the whole chain above
+    const p = parentOf(id);
+    if (p && !ids.has(p) && (names[p] || findTranscript(ctx, p))) ids.add(p);
+  }
+  const titles = await loadTitles(ctx.titlesFile), autoTitles = await loadAutoTitles(ctx.autoTitlesFile);
+  await loadModelChoices(join(dirname(ctx.mcpFile), "claude-app-models.json"));
+  const store = typedChats(ctx);
+  const nodes = await Promise.all([...ids].map(async (id): Promise<MapNode> => {
+    const row = rows.get(id), found = findTranscript(ctx, id), parent = parentOf(id);
+    if (found) await store.scan(id, found.path);
+    const tree = { id, parent: parent && parent !== id && ids.has(parent) ? parent : null, typed: store.has(id) };
+    if (row) return { ...tree, name: row.name, title: row.title, model: row.model, provider: row.provider, open: true, busy: row.busy, waiting: row.waiting };
+    const provider = chatProvider(id), name = names[id] ?? `${provider}-${id.slice(0, 8)}`;
+    const title = found ? pickTitle(id, await convMeta(found.path), titles, autoTitles, provider) : titles[id];
+    const model = modelChoices?.[id] ?? (found ? closedModel(found.path) : "");
+    return { ...tree, name, title: cleanTitle(title ?? name), model, provider, open: false, busy: false, waiting: false };
+  }));
+  return { nodes, edges, now };
+}
+// #endregion
 async function chatModels(ctx: AppCtx): Promise<ChatModel[]> {
   let claude: { id: string; label: string }[] = await getSupportedModels();
   if (!claude.length) claude = ctx.models;
@@ -1333,6 +1372,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   // Live per-conversation status (thinking / waiting-for-input) for the sidebar indicators.
   // The chat registry: the chats open on this server, on every provider (claude-agents reads it).
   if (req.method === "GET" && path === "/app/api/chats") return jsonRes({ chats: await chatRows(ctx) }, ctx, req);
+  if (req.method === "GET" && path === "/app/api/chat-map") return jsonRes(await chatMap(ctx), ctx, req);
   if (req.method === "GET" && path === "/app/api/statuses") {
     return jsonRes({ statuses: liveStatuses() }, ctx, req);
   }
