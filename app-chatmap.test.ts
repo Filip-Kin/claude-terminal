@@ -1,7 +1,7 @@
 // The chat map's route and its traffic log. They run in a child process: the server modules read HOME
 // once and keep what they read.
 import { test, expect, afterAll } from "bun:test";
-import { mkdirSync, writeFileSync } from "fs";
+import { appendFileSync, mkdirSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpTracker } from "./tmpdirs";
 
@@ -28,6 +28,7 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
   // chat 0 started 1, 1 started 2. Chat 3 has no transcript. Chat 4 is nobody's parent and in no edge.
   writeFileSync(join(state, id(0)), `root:${proj}\n`);
   for (const n of [0, 1, 2, 4]) writeFileSync(join(repo, id(n) + ".jsonl"), JSON.stringify({ type: "user", cwd: home, message: { role: "user", content: "chat " + n }, ...(n === 0 ? { origin: { kind: "human" } } : {}) }) + "\n");
+  appendFileSync(join(repo, id(2) + ".jsonl"), JSON.stringify({ type: "assistant", timestamp: new Date().toISOString(), message: { role: "assistant", content: [{ type: "text", text: "```html\n<title>Board</title>\n```" }] } }) + "\n");
   writeFileSync(join(home, ".claude", "claude-app-triggers.json"), JSON.stringify({ triggers: [], parents: { [id(1)]: id(0), [id(2)]: id(1), [id(3)]: id(9) } }));
   writeFileSync(join(home, ".claude", "claude-app-spawned.json"), JSON.stringify({ [id(2)]: "worker-two" }));
   const script = `
@@ -63,7 +64,10 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
 
   const of = (m: Map_, kind: string) => m.objects.filter((o) => o.kind === kind);
   const chats = new Map(of(r.map, "chat").map((o) => [o.id, o]));
-  expect(r.map.events.map((e) => [e.from, e.to])).toEqual([[id(2), id(3)]]);
+  const [board] = of(r.map, "artifact");
+  expect(board).toMatchObject({ label: "Board", sub: "Page", group: "project:coc-bot", open: { chat: id(2) } });
+  expect(r.map.links).toContainEqual({ from: id(2), to: board.id, kind: "made" });
+  expect(r.map.events.map((e) => [e.from, e.to])).toEqual([[id(2), id(3)], [id(2), board.id]]);
   // 2 and 3 from the event, then 1 and 0 above 2; 9 above 3 is nowhere to be found
   expect([...chats.keys()].sort()).toEqual([0, 1, 2, 3].map(id));
   const all = new Set(r.map.objects.map((o) => o.id));

@@ -39,6 +39,7 @@ import { folded, typedStore, type TypedStore } from "./app-typed";
 import { family, parentOf } from "./self-usage.ts";
 import { HOME_ID, circleContext, circleInfo, circleOf, circlePaths, readNotes, readRoots, recordStore, setCircleContext, stateRoots, type CircleConfig, type CircleDef } from "./circles.ts";
 import type { ChatTail } from "./chat-tail.ts";
+import { artifactStore } from "./map-artifacts.ts";
 import { weightOf, type MapData, type MapLink, type MapObject } from "./app/map-model.ts";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { backgroundIndex, type BackgroundIndex, type IndexedChat } from "./search-index";
@@ -466,6 +467,9 @@ export async function circleStart(ctx: AppCtx, wanted: string): Promise<{ id: st
 }
 // #endregion
 
+const artifacts = artifactStore();
+const ARTIFACT_WAIT = 800, ARTIFACT_DIM_MS = 24 * 60 * 60_000; // a first read of long chats goes on behind the poll
+export const chatArtifact = (chat: string, key: string) => artifacts.list(chat).find((m) => m.key === key)?.artifact ?? null;
 export type ChatMapSources = {
   rows?: ChatRow[]; // the open chats
   edges?: Traffic[];
@@ -478,6 +482,7 @@ const mapLabel = (id: string, name: string, title: string): string => (name && !
 // The model's family as the small label under a chat's name: "Opus", "Fable".
 const familyLabel = (model: string) => familyOf(model).replace(/\b[a-z]/g, (c) => c.toUpperCase());
 const hubId = (circle: string) => `project:${circle}`;
+const ARTIFACT_LABELS: Record<string, string> = { html: "Page", svg: "Image", react: "Component", js: "Script", mermaid: "Diagram", markdown: "Document" };
 // The map's objects, links and events (app/map-model.ts): a project per circle, its chats and notes.
 export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSources = {}, tails = false): Promise<MapData> {
   const rows = new Map((from.rows ?? await chatRows(ctx)).map((r) => [r.id, r]));
@@ -497,8 +502,10 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   const circleFor = circleResolver(ctx, defs, (id) => rows.get(id)?.cwd, from.records);
   const tail = from.tail ?? ((id: string) => get(id)?.tail(TAIL_LINES) ?? null);
   const weigh = (o: Omit<MapObject, "weight">): MapObject => ({ ...o, weight: weightOf({ status: o.status, direct: o.direct, idleMs: o.at === undefined ? 0 : now - o.at, events: traffic.get(o.id) }) });
+  const scans: Promise<void>[] = [];
   const chats = await Promise.all([...ids].map(async (id): Promise<{ object: MapObject; circle: string }> => {
     const row = rows.get(id), found = findTranscript(ctx, id);
+    if (found) scans.push(artifacts.scan(id, found.path));
     if (found) await store.scan(id, found.path);
     // last activity as the conversations list has it: the page marks a result nobody has read with it
     let at: number | undefined;
@@ -517,6 +524,12 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     }) };
   }));
   const objects = chats.map((c) => c.object);
+  await Promise.race([Promise.all(scans), new Promise((done) => setTimeout(done, ARTIFACT_WAIT))]);
+  const writes = chats.flatMap(({ object: chat }) => artifacts.list(chat.id).map((m) => {
+    const id = `art:${chat.id}:${m.key}`;
+    objects.push(weigh({ id, kind: "artifact", label: m.artifact.title, sub: ARTIFACT_LABELS[m.artifact.kind], group: chat.group, at: m.at, ...(now - m.at > ARTIFACT_DIM_MS ? { dim: true } : {}), open: { chat: chat.id, artifact: m.key } }));
+    return { ts: m.at, from: chat.id, to: id, kind: "write" };
+  }));
   const shown = new Map<string, number>(), circles = new Set([...defs.map((d) => d.id), HOME_ID, ...chats.map((c) => c.circle)]);
   for (const c of await pastChats(ctx, now, PAST_WAIT)) {
     const n = shown.get(c.circle) ?? 0;
@@ -531,6 +544,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   }
   const links: MapLink[] = objects.map((o) => ({ from: o.group!, to: o.id, kind: "member" }));
   for (const o of objects) {
+    if (o.kind === "artifact") { links.push({ from: o.open!.chat, to: o.id, kind: "made" }); continue; }
     const p = o.open ? parentOf(o.id) : null;
     if (p && p !== o.id && ids.has(p)) links.push({ from: p, to: o.id, kind: "parent" });
   }
@@ -540,7 +554,8 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     const id = hubId(circle); // a recorded circle whose project left the list keeps its id as name
     objects.push({ id, kind: "project", label: circleInfo(circle, defs, ctx.defaultCwd)?.name ?? circle, weight: weightOf({ members: members.get(id) }) });
   }
-  return { objects, links, events: edges.map(({ ts, from: a, to: b, kind }) => ({ ts, from: a, to: b, kind })), now };
+  const sent = edges.map(({ ts, from: a, to: b, kind }) => ({ ts, from: a, to: b, kind }));
+  return { objects, links, events: [...sent, ...writes.filter((w) => w.ts >= now - MAP_WINDOW_MS)], now };
 }
 // #endregion
 async function chatModels(ctx: AppCtx): Promise<ChatModel[]> {
@@ -1506,6 +1521,10 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   // Live per-conversation status (thinking / waiting-for-input) for the sidebar indicators.
   // The chat registry: the chats open on this server, on every provider (claude-agents reads it).
   if (req.method === "GET" && path === "/app/api/chats") return jsonRes({ chats: await chatRows(ctx) }, ctx, req);
+  if (req.method === "GET" && path === "/app/api/chat-map/artifact") {
+    const q = new URL(req.url).searchParams, found = chatArtifact(q.get("chat") ?? "", q.get("id") ?? "");
+    return jsonRes(found ?? { error: "Not found" }, ctx, req, found ? 200 : 404);
+  }
   if (req.method === "GET" && path === "/app/api/chat-map") return jsonRes(await chatMap(ctx, Date.now(), {}, new URL(req.url).searchParams.get("tails") === "1"), ctx, req);
   if (req.method === "GET" && path === "/app/api/statuses") {
     return jsonRes({ statuses: liveStatuses() }, ctx, req);

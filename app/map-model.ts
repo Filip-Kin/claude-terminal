@@ -12,7 +12,7 @@ export type MapObject = {
   weight: number;          // 0..1: how much it matters now; drives size and glow, never position
   at?: number;             // last activity, ms
   direct?: boolean;        // a person writes to it: its result is "ready" until it is read
-  open?: { chat: string };
+  open?: { chat: string; artifact?: string }; // artifact: one the chat wrote, by its key
   detail?: { lines?: string[]; rows?: { label: string; value: string }[] };
 };
 export type MapLink = { from: string; to: string; kind: string };

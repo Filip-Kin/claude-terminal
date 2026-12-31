@@ -9,7 +9,7 @@ import {
   nodeRadius, statusOf, topLinks, wires, zoomAt, K_MID, K_NEAR, PAD,
   type Disc, type GraphLayout, type Point, type Rect, type Size, type TailLine, type View,
 } from "./chatmap-layout";
-import { HUB_H, HUB_W, kindOf, linkOf, tintOf, type Level, type Look } from "./map-kinds";
+import { HUB_H, HUB_W, WORK_EVENTS, kindOf, linkOf, tintOf, type Level, type Look } from "./map-kinds";
 import { Glyph, hasGlyph } from "./map-icons";
 import { WEIGHTS, type MapData, type MapEvent, type MapObject, type MapStatus } from "./map-model";
 
@@ -186,13 +186,14 @@ type Gesture = { at: Map<number, Point>; node: string | null; start: Point; orig
 type Props = {
   onMenu: () => void; onOpen: (id: string, at?: number) => void; onStart: StartInCircle;
   unread: (id: string, at: number) => boolean; // the sidebar's definition
+  onView: (chat: string, artifact: string) => Promise<string | null>; // null: shown, else why not
   markOf: MarkOf;
 };
 const lastAwake = new Map<string, number>(); // when each object last had reason for a window
 const pins = new Map<string, Point>(); // objects a person dragged, from their hub's centre: for the session
 const hubBox = (h: Disc): Rect => ({ x: h.x - HUB_W / 2, y: h.y - HUB_H / 2, w: HUB_W, h: HUB_H });
 
-export default function ChatMapOverlay({ onMenu, onOpen, onStart, unread, markOf }: Props) {
+export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread, markOf }: Props) {
   const [level, setLevel] = useState<Level>(kept?.level ?? "far");
   const { data, error, pull } = useMapData(level === "near");
   const pulses = usePulses(data);
@@ -429,6 +430,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, unread, markOf
     if (!o) return;
     const what = kindOf(o.kind).tap;
     if (what === "open" && o.open) onOpen(o.open.chat, o.at);
+    else if (what === "view" && o.open?.artifact) void onView(o.open.chat, o.open.artifact).then((why) => { if (why) setNote({ rows: [{ label: o.label, value: why }], ...at }); });
     else if (what === "info") setNote({ rows: o.detail?.rows ?? [{ label: o.label, value: o.sub ?? "" }], ...at });
     else if (o.group) zoomTo(o.group, id);
   };
@@ -453,7 +455,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, unread, markOf
   // where an object is drawn: its own place, else the card it is folded into, else its hub
   const placeOf = (id: string): { id: string; centre: Point; size: Size } | null => {
     const o = byId.get(id);
-    if (!o) return null;
+    if (!o || (level === "mid" && o.group && !kindOf(o.kind).mid)) return null; // not drawn here: no wire to it
     const own = o.group ? id : null, up = own && level !== "far" ? shownAs?.get(id) ?? id : null;
     const spot = up ? (drag?.id === up ? drag : laid.at.get(up)) : undefined, look = up ? lookAt(byId.get(up)!, level) : null;
     if (up && spot && look) return { id: up, centre: { x: spot.x + look.w / 2, y: spot.y + look.h / 2 }, size: { w: look.w, h: look.h } };
@@ -576,8 +578,8 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, unread, markOf
       {error ? <div className="cm-state err">Map failed: {error}</div> : data && !data.objects.some((o) => o.group) && <div className="cm-state">No chats</div>}
       {data && (
         <div className="cm-pills">
-          <span>Chats {objects.filter((o) => o.open && !o.dim).length}</span>
-          <span>Messages {data.events.length}</span>
+          <span>Chats {objects.filter((o) => o.open && !o.open.artifact && !o.dim).length}</span>
+          <span>Messages {data.events.filter((e) => !WORK_EVENTS.has(e.kind)).length}</span>
         </div>
       )}
       {composing && <Composer key={composing.id} circle={kindOf(composing.kind).compose!(composing.id)} name={composing.label} now={data!.now} start={onStart} onStarted={pull} onClose={() => setComposer(null)} />}

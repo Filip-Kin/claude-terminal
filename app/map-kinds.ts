@@ -8,7 +8,7 @@ export type Shape = "node" | "window";
 export type Look = { shape: Shape; w: number; h: number; disc: number; grow: [number, number]; gap?: number }; // gap: room kept around it
 export type Kind = {
   far?: Look; mid?: Look; near?: Look; // none: not drawn at that level
-  tap: "open" | "info" | "zoom";
+  tap: "open" | "view" | "info" | "zoom"; // view: the artifact viewer
   icon: string;                        // map-icons.tsx; an object's own `icon` wins
   title?: string;                      // the small label under the name at the near level, where `sub` is none
   compose?: (id: string) => string;    // a new chat can be started in it: the circle it goes to
@@ -25,6 +25,7 @@ export const KINDS: Record<string, Kind> = {
   // a window holds text: it grows little, else a quiet chat could not be read
   chat: { mid: { shape: "node", w: AGENT_W, h: AGENT_H, disc: 72, grow: [0.6, 1] }, near: { shape: "window", w: CARD_W, h: CARD_H, disc: 0, grow: [0.85, 1], gap: 40 }, tap: "open", icon: "chat", title: "Chat" },
   "past-chat": { near: leaf, tap: "open", icon: "past-chat", title: "Past chat" },
+  artifact: { near: { ...leaf, disc: 36 }, tap: "view", icon: "artifact", title: "Artifact" },
   note: { near: leaf, tap: "info", icon: "note", title: "Note" },
 };
 const OTHER: Kind = { mid: leaf, near: leaf, tap: "info", icon: "generic" }; // a kind this page does not know yet
@@ -41,5 +42,7 @@ export function tintOf(hub: string): number {
 // rank: of the links into an object, the highest is the line drawn to it. folds: a tree of these deeper
 // than one folds into its parent at the mid level.
 export type LinkKind = { rank: number; folds?: boolean; faint?: boolean };
-export const LINKS: Record<string, LinkKind> = { parent: { rank: 2, folds: true }, member: { rank: 1, faint: true } };
+export const LINKS: Record<string, LinkKind> = { parent: { rank: 2, folds: true }, made: { rank: 2 }, member: { rank: 1, faint: true } };
+// Events that are a chat's own work on a thing, not a message between chats.
+export const WORK_EVENTS: ReadonlySet<string> = new Set(["write"]);
 export const linkOf = (kind: string): LinkKind => LINKS[kind] ?? { rank: 0 };

@@ -2401,6 +2401,15 @@ function App() {
   const terminalView = side && "terminal" in side ? side.terminal : null;
   const terminalReady = useTerminalReady();
   const setArtifact = useCallback((a: Artifact | null) => setSide(a && { artifact: a }), []);
+  // An artifact picked on the chat map: its code is read only now.
+  const viewArtifact = useCallback(async (chat: string, key: string): Promise<string | null> => {
+    try {
+      const res = await fetch(`/app/api/chat-map/artifact?chat=${encodeURIComponent(chat)}&id=${encodeURIComponent(key)}`);
+      if (!res.ok) return res.status === 404 ? "Not found" : `HTTP ${res.status}`;
+      setArtifact((await res.json()) as Artifact);
+      return null;
+    } catch (e) { console.error("[chat-map] artifact not read:", e); return (e as Error).message; }
+  }, [setArtifact]);
   const browserReady = useBrowserReady();
   const [artifactW, setArtifactW] = useState<number>(() => { const v = Number(localStorage.getItem("ct-artifact-w")); return v >= 360 && v <= 1400 ? v : 560; }); // desktop split panel width (px), draggable + persisted
   const sideRef = useRef(side); sideRef.current = side;
@@ -4438,7 +4447,7 @@ function App() {
       <main className="main">
         {mapOpen && (
           <React.Suspense fallback={null}>
-            <ChatMapOverlay markOf={providerMark} onStart={startInCircle} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
+            <ChatMapOverlay markOf={providerMark} onStart={startInCircle} onView={viewArtifact} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
               onOpen={(id, mtime) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); setMapPeek(true); void loadConv(id); }} />
           </React.Suspense>
         )}
