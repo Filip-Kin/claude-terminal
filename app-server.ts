@@ -676,8 +676,7 @@ export function chatMapBody(ctx: AppCtx, tails: boolean, focus: string, build: (
 // the first page that asks finds them read.
 export async function warmApp(ctx: AppCtx): Promise<void> {
   const from = Date.now();
-  await conversationPage(ctx, 0, 40);
-  await chatMapBody(ctx, false, "");
+  await Promise.all([conversationPage(ctx, 0, 40), chatMapBody(ctx, false, "")]); // a file both want is read once
   console.log(`[warm] chat list and map read in ${Date.now() - from} ms`);
 }
 // #endregion
