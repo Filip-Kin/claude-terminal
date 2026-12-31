@@ -16,7 +16,7 @@ export type ViewNow = { x: number; y: number; k: number };
 
 const TRAVEL_S = 0.6, LINGER_S = 1.2, COMET = 0.34, BLOOM_S = 0.55, DRIFT_PX = 2.6, WINDOW_DRIFT = 0.35, IDLE_MS = 48, MARGIN_PX = 96, STUB_PX = 120, UNDER = 0.9, DUST = 150;
 const GROUND = 0.25; // the light is soft: it is drawn at this share of the pixels
-const SLOW_MS = 24, WARMUP_MS = 3000;
+const SLOW_MS = 24, WARMUP_MS = 3000, GOOD_SPELLS = 10, CLIMBS = 2;
 // what each level of quality draws: 0 all, 2 the least. layer: how often the back canvas follows the drift
 const LEVELS = [{ dpr: 2, layer: 42, dirty: 0 }, { dpr: 1, layer: 160, dirty: 200 }, { dpr: 0.75, layer: Infinity, dirty: 500 }];
 const LIT_FULL = 4, LIT_MAX = 8; // lit wires in one project: this many at full strength, never more than the second
@@ -92,11 +92,16 @@ export function groupOf(p: Point, lights: readonly { x: number; y: number; r: nu
   });
   return best;
 }
-// The quality level after a second or so of frames (milliseconds between them): one down when most ran slow.
-export function levelAfter(level: number, frames: readonly number[]): number {
-  if (!frames.length) return level;
-  const sorted = [...frames].sort((a, b) => a - b);
-  return sorted[sorted.length >> 1] > SLOW_MS ? Math.min(LEVELS.length - 1, level + 1) : level;
+// The quality after a second or so of frames (milliseconds between them): a level down when most ran slow. A
+// spell of fast ones brings a level back, `climbs` times at most, so that it does not swing for ever. A machine
+// without a GPU stays where it is put.
+export type Pace = { level: number; good: number; climbs: number };
+export function paceAfter(p: Pace, frames: readonly number[]): Pace {
+  if (!frames.length) return p;
+  const sorted = [...frames].sort((a, b) => a - b), middle = sorted[sorted.length >> 1];
+  if (middle > SLOW_MS) return { ...p, level: Math.min(LEVELS.length - 1, p.level + 1), good: 0 };
+  const good = middle < 18 ? p.good + 1 : 0;
+  return good >= GOOD_SPELLS && p.level > 0 && p.climbs > 0 ? { level: p.level - 1, good: 0, climbs: p.climbs - 1 } : { ...p, good };
 }
 // A colour for strokes on paper: more saturated and darker than the one that glows on a dark ground.
 export function inkOf(r: number, g: number, b: number): [number, number, number] {
@@ -139,7 +144,8 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
   let covers = new Map<string, Cover>();
   let size = { w: 0, h: 0, dpr: 1 }, frame = 0, last = 0, dirty = true, shifted = false, seenView = "", themeAt = -1e9, dark = true;
   let layer: { at: number; x: number; y: number; k: number } | null = null; // when and for which view `under` was drawn
-  let level = noGpu() ? 2 : 0, built = 0, stale = false, places = "", looks = ""; // stale: `under` shows an older look
+  const bare = noGpu();
+  let level = bare ? 2 : 0, speed = { level, good: 0, climbs: bare ? 0 : CLIMBS }, built = 0, stale = false, places = "", looks = ""; // stale: `under` shows an older look
   let pace: number[] = [], paced = 0, prev = 0;
   const began = performance.now();
   const colors = new Map<string, string>(), sprites = new Map<string, HTMLCanvasElement>();
@@ -462,9 +468,9 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     prev = now;
     if (gap < 1000 && now - began > WARMUP_MS) { pace.push(gap); paced += gap; }
     if (paced >= 1000) {
-      const next = levelAfter(level, pace);
+      speed = paceAfter(speed, pace);
       pace = []; paced = 0;
-      if (next !== level) { level = next; fit(); }
+      if (speed.level !== level) { level = speed.level; fit(); }
       // what it costs, for whoever looks: the level and the middle time of a draw
       if (spent.length) canvas.dataset.fx = `level ${level} draw ${[...spent].sort((a, b) => a - b)[spent.length >> 1].toFixed(2)} ms`;
       spent = [];

@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { along, breathOf, driftOf, dustAt, groupOf, inkOf, levelAfter, litOf, parseCurve, segment, sparkAt, stubOf } from "./map-fx";
+import { along, breathOf, driftOf, dustAt, groupOf, inkOf, paceAfter, litOf, parseCurve, segment, sparkAt, stubOf } from "./map-fx";
 
 test("a wire's path, a point on it, a spark's life and a slow small drift", () => {
   const q = parseCurve("M0 0Q50 100 100 0")!;
@@ -51,11 +51,17 @@ test("light, breath and dust", () => {
 });
 
 test("a slow machine steps down, a fast one stays; paper gets darker strokes", () => {
-  expect(levelAfter(0, Array(60).fill(16.7))).toBe(0);
-  expect(levelAfter(0, [...Array(50).fill(16.7), 300, 200])).toBe(0); // a few long tasks are not the loop's
-  expect(levelAfter(0, Array(30).fill(33))).toBe(1);
-  expect(levelAfter(2, Array(8).fill(133))).toBe(2);
-  expect(levelAfter(1, [])).toBe(1);
+  const at = (level: number, good = 0, climbs = 2) => ({ level, good, climbs });
+  const fast = Array(60).fill(16.7), slow = Array(30).fill(33);
+  expect(paceAfter(at(0), fast).level).toBe(0);
+  expect(paceAfter(at(0), [...fast, 300, 200]).level).toBe(0); // a few long tasks are not a slow machine
+  expect(paceAfter(at(0), slow).level).toBe(1);
+  expect(paceAfter(at(2), slow).level).toBe(2);
+  expect(paceAfter(at(1), [])).toEqual(at(1));
+  let p = at(2);
+  for (let i = 0; i < 10; i++) p = paceAfter(p, fast);
+  expect(p).toEqual(at(1, 0, 1)); // ten fast spells bring one level back
+  expect(paceAfter(at(2, 9, 0), fast).level).toBe(2); // not for ever
   const [r, g, b] = inkOf(224, 138, 109);
   expect(r).toBeLessThan(224);
   expect(r - b).toBeGreaterThan(80); // saturated
