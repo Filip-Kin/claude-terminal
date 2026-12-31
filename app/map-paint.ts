@@ -1,7 +1,7 @@
 // One frame of the map: where everything is drawn at this zoom (map-zoom.ts), written straight onto the
 // elements (transforms, opacity and clipping only, so a zoom lays nothing out and renders nothing), and the
 // same places handed to the canvas for wires and light.
-import { HUB, HUB_DISC, KIND, METERS, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, smooth, unfold, type Disc, type Item, type Role } from "./map-zoom";
+import { FORM, HUB, HUB_DISC, KIND, METERS, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, smooth, unfold, type Disc, type Item, type Role } from "./map-zoom";
 import { tintOf } from "./map-kinds";
 import type { Cover, Halo, Light, Scene, Spark, Wire } from "./map-fx";
 import type { Point, Size, View } from "./chatmap-layout";
@@ -96,7 +96,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
       }
     }
     if (!p || !shown) continue;
-    if (f > 0.5) tails = true;
+    if (i.window && k * boost(hub.r) > FORM[0] * 0.7) tails = true; // asked before the windows open: their lines are there when they do
     put(p.slot, "transform", at(d.x, d.y, 1));
     put(p.slot, "opacity", alpha > 0.995 ? "" : num(alpha));
     // the disc travels from the middle of the node to the little one in the window's head

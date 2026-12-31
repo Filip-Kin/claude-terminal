@@ -6,7 +6,7 @@
 // Objects, links and events only (map-model.ts); what a kind looks like and does is map-kinds.ts's to say.
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  anchored, hubSize, awake, between, boundsOf, neighbours, carryKeys, causeOf, clustersFor, fitRect, layoutGraph, lookAt, mostUrgent, newEvents,
+  hubSize, awake, between, boundsOf, neighbours, carryKeys, causeOf, clustersFor, fitRect, keepIn, layoutGraph, lookAt, readPlaces, savePlaces, slotOf, K_MIN, mostUrgent, newEvents,
   statusOf, topLinks, wires, zoomAt, PAD,
   type GraphLayout, type Point, type Rect, type Settled, type Size, type TailLine, type View,
 } from "./chatmap-layout";
@@ -19,10 +19,10 @@ import { hubUnder, matching, TAP_MS } from "./map-tap";
 import { LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
 import { WEIGHTS, type MapData, type MapEvent, type MapObject, type MapStatus } from "./map-model";
 
-const NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 450, SETTLE_MS = 450, FAR_K = 0.14, PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000;
+const NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 450, SETTLE_MS = 450, FAR_K = 0.14, READABLE_K = 0.055, PLACES = "ct-map-places", PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000;
 
 // What the map was when it was last left (a chat opened from it, the list mode): it comes back as it was.
-type Kept = { data: MapData; view: View; laid: GraphLayout; size: Size; hot: Map<string, number>; fitted: boolean; moved: boolean };
+type Kept = { data: MapData; view: View; laid: GraphLayout; size: Size; fitted: boolean; moved: boolean };
 let kept: Kept | null = null;
 
 function useMapData(tails: boolean, asked: string | null): { data: MapData | null; error: string | null; pull: () => void } {
@@ -205,6 +205,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const [size, setSize] = useState<Size>(() => kept?.size ?? { w: window.innerWidth, h: window.innerHeight });
   const view = useRef<View>(kept?.view ?? { x: 0, y: 0, k: 1 });
   const flight = useRef(0);
+  const bounds = useRef<{ scene: Rect; min: number } | null>(null);
   const settled = useRef<Settled>(new Map());
   const input = useRef<PaintInput | null>(null), parts = useRef<Elements>(new Map()), dirty = useRef(true);
   const tween = useRef<{ from: Map<string, Point>; began: number } | null>(null), last = useRef(new Map<string, Point>()); // where each was last drawn settled
@@ -230,6 +231,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     const world = worldRef.current;
     if (!world) return;
     if (v.k !== view.current.k || !world.style.getPropertyValue("--u")) world.style.setProperty("--u", String(1 / v.k));
+    if (bounds.current) v = keepIn(v, bounds.current.scene, places.current?.size ?? { w: window.innerWidth, h: window.innerHeight });
     view.current = v;
     world.style.transform = `translate(${-v.x * v.k}px, ${-v.y * v.k}px) scale(${v.k})`;
     dirty.current = true;
@@ -310,7 +312,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
       e.preventDefault();
       halt(); setNote(null); setFocus(null); moved.current = true; // a zoom points at nothing: no dimming under it
       const r = (box ??= el.getBoundingClientRect()), step = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY, p = { x: e.clientX - r.left, y: e.clientY - r.top };
-      show(zoomAt(view.current, p.x, p.y, Math.exp(-step * (e.ctrlKey ? 0.01 : 0.0015))));
+      show(zoomAt(view.current, p.x, p.y, Math.exp(-step * (e.ctrlKey ? 0.01 : 0.0015)), bounds.current?.min ?? K_MIN));
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => { watch.disconnect(); el.removeEventListener("wheel", onWheel); };
@@ -332,23 +334,21 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     const mine = [h, ...(members.get(h.id) ?? [])];
     return [h.id, { urgent: mostUrgent(mine.map((o) => o.status)), cause: causeOf(mine) }];
   }));
-  // which projects go to the middle is settled when the map opens: a chat turning busy later moves nothing
-  const hot = useRef<Map<string, number> | null>(kept?.hot ?? null);
-  if (data && !hot.current) {
-    hot.current = new Map();
-    for (const o of objects) if (o.group && o.status !== "off" && !o.dim) hot.current.set(o.group, Math.max(hot.current.get(o.group) ?? 0, o.status === "idle" ? 1 : 2));
-  }
   // #endregion
 
-  // #region layout: one, everything at its open size. Zoom never re-runs it; a change of what there is does
+  // #region layout: one, everything at its open size. Zoom never re-runs it, nor does a layer toggle (what is
+  // hidden keeps its place); only a change of what there is does, and what has a place keeps it
   const tall = size.h > size.w;
-  const shape = !data ? "" : [...objects.map((o) => `${o.id}<${o.group ?? ""}:${o.kind}${lookAt(o)?.shape ?? "-"}`).sort(), ...links.map((l) => `${l.from}>${l.to}`).sort()].join(" ");
+  const all = live?.objects ?? [], allLinks = live?.links ?? [];
+  const shape = !live ? "" : [...all.map((o) => `${o.id}<${o.group ?? ""}:${o.kind}:${hubSize(o).w}`).sort(), ...allLinks.map((l) => `${l.from}>${l.to}`).sort()].join(" ");
   const shown = useRef<GraphLayout | undefined>(kept?.laid);
   const laid = useMemo(() => {
     if (!shape) return { hubs: new Map(), at: new Map() } as GraphLayout;
     if (restore.current && shown.current) return shown.current; // back on the map: exactly as it was left
-    const clusters = clustersFor(objects, links, hot.current ?? new Map(), pins), v = view.current;
-    const out = anchored(layoutGraph(clusters, size.w / Math.max(1, size.h), shown.current, settled.current), shown.current, { x: v.x + size.w / 2 / v.k, y: v.y + size.h / 2 / v.k });
+    let stored: GraphLayout | undefined;
+    try { stored = readPlaces(localStorage.getItem(PLACES)); } catch (e) { console.error("[chatmap] places not read:", e); }
+    const out = layoutGraph(clustersFor(all, allLinks, pins), size.w / Math.max(1, size.h), shown.current ?? stored, settled.current);
+    try { localStorage.setItem(PLACES, savePlaces(out, stored)); } catch (e) { console.error("[chatmap] places not kept:", e); }
     if (shown.current) tween.current = { from: last.current, began: performance.now() };
     return (shown.current = out);
   }, [shape, tall, pinned]);
@@ -360,21 +360,30 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     return { ...v, y: v.y - top / v.k };
   };
   const fitAll = () => fitClear(world(), 0, FAR_K); // the whole map, everything still inside its project
+  // the first sight: everything, or where that is too small to read, the projects something is going on in
+  const fitFirst = () => {
+    const whole = fitAll(), lively = [...laid.hubs].filter(([id]) => ["waiting", "ready", "busy"].includes(hubState.get(id)?.urgent ?? "off")).map(([, h]) => h);
+    return whole.k >= READABLE_K || !lively.length ? whole : fitClear(boundsOf(lively.map((h) => ({ x: h.x - h.r / 2, y: h.y - h.r / 2, w: h.r, h: h.r }))), READABLE_K, FAR_K);
+  };
+  // no further out than the whole scene, and never so far off it that the screen is empty
+  bounds.current = laid.hubs.size ? { scene: world(), min: fitAll().k } : null;
   const clusterRect = (id: string): Rect => {
     const hub = laid.hubs.get(id)!;
-    return boundsOf([hubBox(hub, hubSize(byId.get(id)!)), ...(members.get(id) ?? []).flatMap((o) => { const p = laid.at.get(o.id), l = lookAt(o); return p && l ? [{ ...p, w: l.w, h: l.h }] : []; })]);
+    return boundsOf([hubBox(hub, hubSize(byId.get(id)!)), ...(members.get(id) ?? []).flatMap((o) => { const p = laid.at.get(o.id), l = slotOf(o); return p && l ? [{ ...p, w: l.w, h: l.h }] : []; })]);
   };
   const roleOf = roles(objects, links);
   // The view that shows a hub's chats, or one object in it: at the zoom where its coming out is complete.
   const target = (hub: string, object?: string): View | null => {
     const h = laid.hubs.get(hub);
     if (!h) return null;
-    const o = object ? byId.get(object) : undefined, p = object ? laid.at.get(object) : undefined, l = o ? lookAt(o) : null;
+    const o = object ? byId.get(object) : undefined, p = object ? laid.at.get(object) : undefined, l = o ? slotOf(o) : null;
     if (o && p && l) {
       const open = (l.shape === "window" ? FORM[1] : BLOOM[roleOf.get(o.id)?.role ?? "member"][1]) / boost(h.r);
       return fitClear({ ...p, w: l.w, h: l.h }, open, Math.max(open, 1.1));
     }
-    const rect = clusterRect(hub), open = BLOOM.satellite[1] / boost(h.r), v = fitClear(rect, open, Math.max(open, 0.75));
+    // the project and its chats; what surrounds them may reach off the screen
+    const near = (members.get(hub) ?? []).flatMap((m) => { const at = laid.at.get(m.id), slot = slotOf(m); return at && slot && roleOf.get(m.id)?.role !== "satellite" ? [{ ...at, w: slot.w, h: slot.h }] : []; });
+    const rect = near.length ? boundsOf([hubBox(h, hubSize(byId.get(hub)!)), ...near]) : clusterRect(hub), open = BLOOM.member[1] / boost(h.r), v = fitClear(rect, open, Math.max(open, 0.75));
     // more than fits keeps the hub in the middle
     return rect.h * v.k > size.h || rect.w * v.k > size.w ? fitRect(hubBox(h, hubSize(byId.get(hub)!)), size, v.k, v.k) : v;
   };
@@ -389,12 +398,12 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     if (!laid.hubs.size) return;
     const back = restore.current;
     if (back) { restore.current = null; show(back.view); return; }
-    if (fitted.current !== tall || !moved.current) { fitted.current = tall; halt(); show(fitAll()); }
+    if (fitted.current !== tall || !moved.current) { fitted.current = tall; halt(); show(fitFirst()); }
   }, [laid, size.w, size.h]);
   // the last of the map, for the way back
   const leave = useRef<() => void>(() => {});
   leave.current = () => {
-    if (data && shown.current && hot.current && fitted.current !== null) kept = { data, view: view.current, laid: shown.current, size, hot: hot.current, fitted: fitted.current, moved: moved.current };
+    if (live && shown.current && fitted.current !== null) kept = { data: live, view: view.current, laid: shown.current, size, fitted: fitted.current, moved: moved.current };
   };
   useEffect(() => () => leave.current(), []);
   // #endregion
@@ -433,7 +442,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
       const d0 = Math.hypot(was.x - other.x, was.y - other.y), d1 = Math.hypot(p.x - other.x, p.y - other.y);
       const from = { x: (was.x + other.x) / 2, y: (was.y + other.y) / 2 }, to = { x: (p.x + other.x) / 2, y: (p.y + other.y) / 2 };
       g.at.set(e.pointerId, p);
-      show(zoomAt({ ...v, x: v.x - (to.x - from.x) / v.k, y: v.y - (to.y - from.y) / v.k }, to.x, to.y, d0 > 0 ? d1 / d0 : 1), to);
+      show(zoomAt({ ...v, x: v.x - (to.x - from.x) / v.k, y: v.y - (to.y - from.y) / v.k }, to.x, to.y, d0 > 0 ? d1 / d0 : 1, bounds.current?.min ?? K_MIN));
       return;
     }
     if (!g.moved && Math.hypot(p.x - g.start.x, p.y - g.start.y) < TAP_PX) return;
@@ -451,7 +460,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     clearTimeout(hold.current);
     if (e.pointerType !== "mouse") setFocus(null); // a finger that is gone holds nothing
     if (drag) { // it stays where it was let go
-      const o = byId.get(drag.id), hub = laid.hubs.get(o?.group ?? ""), l = o ? lookAt(o) : null;
+      const o = byId.get(drag.id), hub = laid.hubs.get(o?.group ?? ""), l = o ? slotOf(o) : null;
       if (hub && l) {
         pins.set(drag.id, { x: drag.x + l.w / 2 - hub.x, y: drag.y + l.h / 2 - hub.y });
         moved.current = true; setPinned((n) => n + 1);
@@ -489,8 +498,9 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     tapped.current = null;
     if (!hit) return;
     const cut = hit.tap.indexOf(":"), what = hit.tap.slice(0, cut), id = hit.tap.slice(cut + 1);
-    // a project still closed goes to what its ring is about
-    if (what === "hub") { const cause = hubState.get(id)?.cause?.id; zoomTo(id, view.current.k * boost(laid.hubs.get(id)?.r ?? 0) < BLOOM.member[1] / 2 && cause !== id ? cause : undefined); }
+    // a project opens, with what its mark is about picked out; the mark itself goes to that chat
+    if (what === "hub") { zoomTo(id); setFound(hubState.get(id)?.cause?.id ?? null); }
+    else if (what === "badge") { const cause = hubState.get(id)?.cause?.id; zoomTo(id, cause === id ? undefined : cause); setFound(cause ?? null); }
     else if (what === "area") { if (byId.get(id) && kindOf(byId.get(id)!.kind).compose) setComposer(id); }
     else if (what === "stack") zoomTo(byId.get(id)?.group ?? "", id);
     else openObject(id, hit.at);
@@ -500,7 +510,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   // #region scene: what the painter has to draw
   // where an object is, drawn or dragged, as a centre
   const centre = (id: string): Point | null => {
-    const o = byId.get(id), p = drag?.id === id ? drag : laid.at.get(id), l = o ? lookAt(o) : null;
+    const o = byId.get(id), p = drag?.id === id ? drag : laid.at.get(id), l = o ? slotOf(o) : null;
     return p && l ? { x: p.x + l.w / 2, y: p.y + l.h / 2 } : null;
   };
   const items = objects.flatMap((o): (PaintItem & { o: typeof o; look: Look })[] => {
@@ -603,7 +613,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
             <span className="cm-name">{h.label}</span>
             {kindOf(h.kind).rows && !!h.detail?.rows?.length && <span className="cm-rows" data-el="rows">{h.detail.rows.map((r) => <span key={r.label}>{r.label} <b>{r.value}</b></span>)}</span>}
           </span>
-          <span className="cm-badge" data-el="badge"><Pill status={state} /></span>
+          <span className="cm-badge" data-el="badge" data-tap={"badge:" + h.id}><Pill status={state} /></span>
         </div>
       </div>
     );
@@ -635,6 +645,9 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
       </button>
       {error ? <div className="cm-state err">Map failed: {error}</div> : data && !data.objects.some((o) => o.open) && <div className="cm-state">No chats</div>}
       <div className="cm-layers">
+        <button type="button" className="cm-fit" aria-label="Fit" title="Fit" onClick={() => { moved.current = false; fly(fitAll()); }}>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
+        </button>
         {LAYERS.map((l) => <button key={l.id} type="button" className={hidden.has(l.id) ? "" : "on"} aria-pressed={!hidden.has(l.id)} onClick={() => toggle(l.id)}>{l.label}</button>)}
       </div>
       {data && (

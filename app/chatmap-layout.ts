@@ -88,14 +88,14 @@ export function settleCluster(hub: string, bodies: Body[], springs: Spring[] = [
 }
 
 export const HUB_GAP = 90;
-export type HubIn = { id: string; r: number; hot: number; members: Point[] }; // members: centres, from the hub
-// The projects on the plane: busy ones first and so nearest the middle, then by size. Each takes the free
+export type HubIn = { id: string; r: number; members: Point[] }; // members: centres, from the hub
+// The projects on the plane: those that have a place first, then by size. Each takes the free
 // place nearest to where it was (`from`), else to the middle, in the screen's shape. No two overlap, and
 // every member stays nearer its own hub than any other.
 export function settleHubs(items: HubIn[], aspect: number, from: ReadonlyMap<string, Point> = new Map()): Map<string, Point> {
   const a = clamp(aspect, 0.4, 2.5), out = new Map<string, Point>(), placed: (HubIn & Point)[] = [];
   const own = (p: HubIn & Point, other: Point) => p.members.every((m) => Math.hypot(m.x, m.y) < Math.hypot(p.x + m.x - other.x, p.y + m.y - other.y));
-  const order = [...items].sort((p, q) => q.hot - p.hot || q.r - p.r || p.id.localeCompare(q.id));
+  const order = [...items].sort((p, q) => Number(from.has(q.id)) - Number(from.has(p.id)) || q.r - p.r || p.id.localeCompare(q.id));
   for (const c of order) {
     const free = (x: number, y: number) => placed.every((p) => {
       const d = Math.hypot(p.x - x, p.y - y);
@@ -117,11 +117,14 @@ export function settleHubs(items: HubIn[], aspect: number, from: ReadonlyMap<str
 }
 
 export type Disc = Point & { r: number }; // x, y: the centre
-export type Cluster = { id: string; hot: number; bodies: Body[]; springs: Spring[]; hub?: Size };
+export type Cluster = { id: string; bodies: Body[]; springs: Spring[]; hub?: Size };
 export type GraphLayout = { hubs: Map<string, Disc>; at: Map<string, Point> }; // at: top left corners
 
 export const attention = (status: MapStatus | undefined): boolean => status === "waiting" || status === "ready";
-// How an object is drawn fully open: the one size the layout keeps room for. A window only while it matters.
+// The room the layout keeps for an object: its kind's open size, whatever it is doing now, so that a chat
+// turning quiet or busy moves nothing.
+export const slotOf = (o: Pick<MapObject, "kind">): Look | null => { const k = kindOf(o.kind); return k.full ?? k.node ?? null; };
+// How an object is drawn fully open. A window only while it matters.
 export function lookAt(o: Pick<MapObject, "kind"> & { awake?: boolean }): Look | null {
   const k = kindOf(o.kind), look = k.full ?? k.node ?? null;
   return look?.shape === "window" && !look.always && o.awake === false && k.node ? k.node : look;
@@ -146,41 +149,52 @@ export function neighbours(id: string, wires_: { from: string; to: string }[]): 
   for (const w of wires_) { if (w.from === id) out.add(w.to); if (w.to === id) out.add(w.from); }
   return out;
 }
-export function clustersFor(objects: MapObject[], links: MapLink[], hot: ReadonlyMap<string, number> = new Map(), pins: ReadonlyMap<string, Point> = new Map()): Cluster[] {
+export function clustersFor(objects: MapObject[], links: MapLink[], pins: ReadonlyMap<string, Point> = new Map()): Cluster[] {
+  // by id: the same things give the same places, whatever order they came in
+  const sorted = [...objects].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const ties = links.map((l): Spring => [l.from, l.to]).sort((a, b) => `${a[0]} ${a[1]}`.localeCompare(`${b[0]} ${b[1]}`));
   const members = new Map<string, MapObject[]>();
-  for (const o of objects) if (o.group) members.set(o.group, [...(members.get(o.group) ?? []), o]);
-  return objects.filter((o) => !o.group).map((hub) => {
-    const mine = members.get(hub.id) ?? [];
-    const bodies = mine.flatMap((o): Body[] => {
-      const look = lookAt(o);
+  for (const o of sorted) if (o.group) members.set(o.group, [...(members.get(o.group) ?? []), o]);
+  return sorted.filter((o) => !o.group).map((hub) => {
+    const bodies = (members.get(hub.id) ?? []).flatMap((o): Body[] => {
+      const look = slotOf(o);
       return look ? [{ key: o.id, w: look.w, h: look.h, ...(look.gap ? { gap: look.gap } : {}), ...(pins.has(o.id) ? { pin: pins.get(o.id) } : {}) }] : [];
     });
     const here = new Set([hub.id, ...bodies.map((b) => b.key)]);
-    const springs = links.flatMap((l): Spring[] => (here.has(l.from) && here.has(l.to) ? [[l.from, l.to]] : []));
-    return { id: hub.id, hot: hot.get(hub.id) ?? 0, bodies, springs, hub: hubSize(hub) };
+    return { id: hub.id, bodies, springs: ties.filter(([a, b]) => here.has(a) && here.has(b)), hub: hubSize(hub) };
   });
 }
 
 // A project's settling, kept while nothing about it changed: a change elsewhere costs nothing here.
 export type Settled = Map<string, { sig: string; at: Map<string, Point>; r: number }>;
 const sigOf = (c: Cluster): string => JSON.stringify([c.bodies, c.springs, c.hub]);
-// The places, warm-started from the layout on screen.
+// What already has a place keeps it, unless something now stands there: those bodies are pinned, the rest
+// settle round them.
+function held(c: Cluster, prev: GraphLayout): Body[] {
+  const hub = prev.hubs.get(c.id);
+  if (!hub) return c.bodies;
+  const size = c.hub ?? { w: HUB_W, h: HUB_H }, taken: Rect[] = [{ x: -size.w / 2, y: -size.h / 2, ...size }];
+  return c.bodies.map((b) => {
+    const was = prev.at.get(b.key), pin = b.pin ?? (was ? { x: was.x + b.w / 2 - hub.x, y: was.y + b.h / 2 - hub.y } : undefined);
+    if (!pin) return b;
+    const box = { x: pin.x - b.w / 2, y: pin.y - b.h / 2, w: b.w, h: b.h };
+    if (!b.pin && taken.some((t) => box.x < t.x + t.w - 1 && t.x < box.x + box.w - 1 && box.y < t.y + t.h - 1 && t.y < box.y + box.h - 1)) return b;
+    taken.push(box);
+    return { ...b, pin };
+  });
+}
+const R_STEP = 100; // a project's radius grows in steps, so a small change moves no neighbour
 export function layoutGraph(clusters: Cluster[], aspect: number, prev?: GraphLayout, settled?: Settled): GraphLayout {
   const parts = clusters.map((c) => {
     const sig = settled ? sigOf(c) : "", had = settled?.get(c.id);
     if (had && had.sig === sig) return { ...c, at: had.at, r: had.r };
-    const hub = prev?.hubs.get(c.id), from = new Map<string, Point>();
-    if (hub) for (const b of c.bodies) { const p = prev!.at.get(b.key); if (p) from.set(b.key, { x: p.x + b.w / 2 - hub.x, y: p.y + b.h / 2 - hub.y }); }
-    const s = settleCluster(c.id, c.bodies, c.springs, from, c.hub), r = Math.max(s.r, 220);
+    const s = settleCluster(c.id, prev ? held(c, prev) : c.bodies, c.springs, new Map(), c.hub), r = Math.max(220, Math.ceil(s.r / R_STEP) * R_STEP);
     settled?.set(c.id, { sig, at: s.at, r });
     return { ...c, at: s.at, r };
   });
-  // the old arrangement, grown or shrunk to the new sizes
-  const sizes = parts.filter((p) => prev?.hubs.has(p.id));
-  const grow = sizes.length ? sizes.reduce((sum, p) => sum + p.r, 0) / sizes.reduce((sum, p) => sum + prev!.hubs.get(p.id)!.r, 0) : 1;
-  const mid = sizes.length ? { x: sizes.reduce((sum, p) => sum + prev!.hubs.get(p.id)!.x, 0) / sizes.length, y: sizes.reduce((sum, p) => sum + prev!.hubs.get(p.id)!.y, 0) / sizes.length } : { x: 0, y: 0 };
-  const from = new Map(sizes.map((p) => { const h = prev!.hubs.get(p.id)!; return [p.id, { x: (h.x - mid.x) * grow, y: (h.y - mid.y) * grow }]; }));
-  const spots = settleHubs(parts.map((p) => ({ id: p.id, r: p.r, hot: p.hot, members: [...p.at.values()] })), aspect, from);
+  // a project stays where it was for as long as that place is free
+  const from = new Map(parts.flatMap((p): [string, Point][] => { const h = prev?.hubs.get(p.id); return h ? [[p.id, { x: h.x, y: h.y }]] : []; }));
+  const spots = settleHubs(parts.map((p) => ({ id: p.id, r: p.r, members: [...p.at.values()] })), aspect, from);
   const out: GraphLayout = { hubs: new Map(), at: new Map() };
   for (const p of parts) {
     const c = spots.get(p.id)!;
@@ -189,21 +203,24 @@ export function layoutGraph(clusters: Cluster[], aspect: number, prev?: GraphLay
   }
   return out;
 }
-// The layout moved as a whole so that what was nearest `point` stays where it is: the view does not jump.
-export function anchored(next: GraphLayout, prev: GraphLayout | undefined, point: Point): GraphLayout {
-  if (!prev) return next;
-  let best: { d: number; dx: number; dy: number } | null = null;
-  const offer = (old: Point, now: Point | undefined) => {
-    const d = Math.hypot(old.x - point.x, old.y - point.y);
-    if (now && (!best || d < best.d)) best = { d, dx: old.x - now.x, dy: old.y - now.y };
-  };
-  for (const [id, h] of prev.hubs) offer(h, next.hubs.get(id));
-  for (const [key, p] of prev.at) offer(p, next.at.get(key));
-  const shift = best as { dx: number; dy: number } | null;
-  if (!shift) return next;
-  const move = <T extends Point>(m: Map<string, T>) => new Map([...m].map(([k, p]) => [k, { ...p, x: p.x + shift.dx, y: p.y + shift.dy }]));
-  return { hubs: move(next.hubs), at: move(next.at) };
+
+// #region places kept
+// The layout as text, with what was kept before for things that are not there now.
+export function savePlaces(now: GraphLayout, before?: GraphLayout): string {
+  const all = <T,>(a: Map<string, T> | undefined, b: Map<string, T>) => [...new Map([...(a ?? []), ...b])].slice(-3000);
+  return JSON.stringify({ hubs: all(before?.hubs, now.hubs), at: all(before?.at, now.at) });
 }
+export function readPlaces(text: string | null): GraphLayout | undefined {
+  if (!text) return undefined;
+  try {
+    const j = JSON.parse(text) as { hubs: [string, Disc][]; at: [string, Point][] };
+    return { hubs: new Map(j.hubs), at: new Map(j.at) };
+  } catch (e) {
+    console.error("[chatmap] places not read:", e);
+    return undefined;
+  }
+}
+// #endregion
 export const discRect = (c: Disc): Rect => ({ x: c.x - c.r, y: c.y - c.r, w: 2 * c.r, h: 2 * c.r });
 
 // #endregion
@@ -242,11 +259,17 @@ export function carryKeys(prev: TailLine[], next: string[]): TailLine[] {
 
 // #region view
 // Zoom by `factor` with the scene point under screen point (sx, sy) staying there.
-export function zoomAt(v: View, sx: number, sy: number, factor: number): View {
-  const k = clamp(v.k * factor, K_MIN, K_MAX);
+export function zoomAt(v: View, sx: number, sy: number, factor: number, min = K_MIN): View {
+  const k = clamp(v.k * factor, Math.min(min, v.k), K_MAX);
   return { x: v.x + sx / v.k - sx / k, y: v.y + sy / v.k - sy / k, k };
 }
 export const PAD = { side: 8, top: 56, bottom: 48 }; // room for the close button and the counts
+// The view held so that a quarter of the scene, or of the screen where the scene is larger, stays on screen.
+export function keepIn(v: View, scene: Rect, size: Size): View {
+  const w = size.w / v.k, h = size.h / v.k, nx = 0.25 * Math.min(w, scene.w), ny = 0.25 * Math.min(h, scene.h);
+  if (!scene.w || !scene.h) return v;
+  return { x: clamp(v.x, scene.x + nx - w, scene.x + scene.w - nx), y: clamp(v.y, scene.y + ny - h, scene.y + scene.h - ny), k: v.k };
+}
 // The view that centres a rectangle, as large as fits between `min` and `max` zoom.
 export function fitRect(r: Rect, size: Size, min = K_MIN, max = 1): View {
   const tall = size.h - PAD.top - PAD.bottom;
