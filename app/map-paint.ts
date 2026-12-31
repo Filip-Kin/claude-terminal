@@ -11,7 +11,7 @@ import type { MapStatus } from "./map-model";
 export type PaintItem = Item & { w: number; h: number; window: boolean; disc: number; ring: boolean; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role };
 export type PaintHub = Disc & { id: string; top: number; count: number; weight: number; status: MapStatus; lively: boolean; ring: boolean; meters: boolean };
 export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean };
-export type PaintSpark = { key: string; from: string; to: string; born: number; tint: string; cross: boolean };
+export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string; cross: boolean };
 export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean };
 export type Painted = { scene: Scene; tails: boolean; here: string | null };
 
@@ -141,7 +141,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     if (!a || !b) continue;
     const together = Math.hypot(a.x - b.x, a.y - b.y) < 1; // both folded into one place: a ripple round it
     const curve = together ? { a, b: a, c: a } : curveBetween(a, b, a.r, b.r, 0.14);
-    sparks.push({ key: s.key, from: s.from, to: together ? s.from : s.to, curve, born: s.born, tint: s.tint, stub: s.cross && stub > 0.5 });
+    sparks.push({ key: s.key, group: s.group, from: s.from, to: together ? s.from : s.to, curve, born: s.born, tint: s.tint, stub: s.cross && stub > 0.5 });
   }
   return { scene: { lights, wires, halos, sparks, covers, spots }, tails, here };
 }

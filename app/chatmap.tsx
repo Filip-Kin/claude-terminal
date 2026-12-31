@@ -605,7 +605,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     if (alpha > 0 || m.a === focus || m.b === focus) paintLinks.push(link(m.a, m.b, alpha, "--accent", false, m.back));
   }
   const tintOfKind: Record<string, string> = { read: "--cm-p4", merge: "--cm-p2", write: "--accent" };
-  const paintSparks = pulses.map((p): PaintSpark => ({ key: p.key, from: p.event.from, to: p.event.to, born: p.born, tint: tintOfKind[p.event.kind] ?? "--accent", cross: groupOf(p.event.from) !== groupOf(p.event.to) }));
+  const paintSparks = pulses.map((p): PaintSpark => ({ key: p.key, group: groupOf(p.event.from), from: p.event.from, to: p.event.to, born: p.born, tint: tintOfKind[p.event.kind] ?? "--accent", cross: groupOf(p.event.from) !== groupOf(p.event.to) }));
   useLayoutEffect(() => {
     input.current = { items, hubs: paintHubs, links: paintLinks, sparks: paintSparks, marked, active, size, narrow: size.w <= NARROW };
     parts.current = elements(worldRef.current!);
