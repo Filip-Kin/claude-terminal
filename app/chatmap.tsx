@@ -16,7 +16,7 @@ import { hubUnder, matching, TAP_MS } from "./map-tap";
 import { LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
 import { WEIGHTS, type MapData, type MapEvent, type MapObject, type MapStatus } from "./map-model";
 
-const HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 250, PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000;
+const NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 250, PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000;
 
 // What the map was when it was last left (a chat opened from it, the list mode): it comes back as it was.
 type Kept = { data: MapData; view: View; level: Level; laid: GraphLayout; size: Size; hot: Map<string, number>; fitted: boolean; moved: boolean };
@@ -114,7 +114,7 @@ function Item({ object, look, at, from, status, weight, stack, label, still, onT
   return (
     <div data-drift={still ? undefined : object.id} className={`cm-slot${found ? " found" : ""}${born ? " bloom" : ""}${still ? " still" : ""}${lit ? " lit" : ""}${into ? " merging" : ""}`} style={style}>
       <div className={`cm-item cm-${look.shape} ${status}${object.direct ? " direct" : ""}${object.dim ? " dim" : ""}${stack ? " stack" : ""}`}
-        style={{ "--w": weight, ...(window_ ? { transform: `scale(${grow})` } : {}) } as React.CSSProperties}
+        style={{ "--w": weight, ...(window_ ? { transform: `scale(${grow})`, "--g": grow } : {}) } as React.CSSProperties}
         data-kind={object.kind} data-tap={"object:" + object.id} data-drag={window_ ? undefined : object.id} role="button" tabIndex={0} aria-label={object.label} title={[object.label, object.sub].filter(Boolean).join(" · ")}
         onKeyDown={(e) => { if (e.key === "Enter") onTap(); }}>
         <Pill status={status} />
@@ -336,7 +336,12 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   }, [shape, level, tall, pinned]);
   const fitted = useRef<boolean | null>(kept?.fitted ?? null); // the screen's shape the view was last fitted to
   const world = () => boundsOf([...laid.hubs.values()].map((h) => ({ x: h.x - h.r, y: h.y - h.r, w: 2 * h.r, h: 2 * h.r })));
-  const fitAll = () => fitRect(world(), size, 0, K_MID - 0.02); // the whole map is the far level
+  // A fitted view keeps clear of the fixed controls on a narrow screen: menu and layers above, counts below.
+  const fitClear = (rect: Rect, min: number, max: number): View => {
+    const narrow = size.w <= NARROW, top = narrow ? 56 : 0, v = fitRect(rect, { w: size.w, h: size.h - (narrow ? top + 44 : 0) }, min, max);
+    return { ...v, y: v.y - top / v.k };
+  };
+  const fitAll = () => fitClear(world(), 0, K_MID - 0.02); // the whole map is the far level
   const clusterRect = (id: string): Rect => {
     const hub = laid.hubs.get(id)!;
     return boundsOf([hubBox(hub, hubSize(byId.get(id)!)), ...(members.get(id) ?? []).flatMap((o) => { const p = laid.at.get(o.id), l = lookAt(o, level); return p && l ? [{ ...p, w: l.w, h: l.h }] : []; })]);
@@ -344,9 +349,9 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   // the view that shows a hub's chats, or one object in it, in the layout on screen
   const target = (hub: string, object?: string): View | null => {
     const o = object ? byId.get(object) : undefined, p = object ? laid.at.get(object) : undefined, l = o ? lookAt(o, level) : null;
-    if (p && l) return fitRect({ ...p, w: l.w, h: l.h }, size, K_NEAR + 0.05, 1);
+    if (p && l) return fitClear({ ...p, w: l.w, h: l.h }, K_NEAR + 0.05, 1);
     if (!laid.hubs.has(hub)) return null;
-    const rect = clusterRect(hub), v = fitRect(rect, size, K_MID + 0.12, K_NEAR - 0.1);
+    const rect = clusterRect(hub), v = fitClear(rect, K_MID + 0.12, K_NEAR - 0.1);
     // more than fits keeps the hub in the middle
     return rect.h * v.k > size.h || rect.w * v.k > size.w ? fitRect(hubBox(laid.hubs.get(hub)!, hubSize(byId.get(hub)!)), size, v.k, v.k) : v;
   };
