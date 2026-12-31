@@ -1045,7 +1045,7 @@ body.theme-light .sc-deal-high { background: rgba(192, 57, 43, .12); color: var(
 .cm-root { position: fixed; inset: 0; z-index: 400; overflow: hidden; background: var(--bg); color: var(--text); user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
 .cm-svg { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
 .cm-svg:active { cursor: grabbing; }
-.cm-tree { fill: none; stroke: var(--line); stroke-width: 1; opacity: .5; }
+.cm-tree { fill: none; stroke: var(--line); stroke-width: 1; opacity: .7; }
 .cm-msg { fill: none; stroke: var(--accent); stroke-width: 1.8; }
 #cm-arrow path { fill: var(--accent); }
 .cm-travel { fill: var(--accent); pointer-events: none; }
