@@ -39,7 +39,9 @@ import { folded, typedStore, type TypedStore } from "./app-typed";
 import { family, parentOf } from "./self-usage.ts";
 import { HOME_ID, circleContext, circleInfo, circleOf, circlePaths, readNotes, readRoots, recordStore, setCircleContext, stateRoots, type CircleConfig, type CircleDef } from "./circles.ts";
 import type { ChatTail } from "./chat-tail.ts";
-import { artifactStore } from "./map-artifacts.ts";
+import { chatScan } from "./map-scan.ts";
+import { repoStore, type RepoState } from "./map-git.ts";
+import { repoMap, thin } from "./map-repos.ts";
 import { weightOf, type MapData, type MapLink, type MapObject } from "./app/map-model.ts";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { backgroundIndex, type BackgroundIndex, type IndexedChat } from "./search-index";
@@ -467,9 +469,10 @@ export async function circleStart(ctx: AppCtx, wanted: string): Promise<{ id: st
 }
 // #endregion
 
-const artifacts = artifactStore();
+const scanned = chatScan(), repos = repoStore();
+const REPO_WAIT = 800; // a first read of a repository goes on behind the poll
 const ARTIFACT_WAIT = 800, ARTIFACT_DIM_MS = 24 * 60 * 60_000; // a first read of long chats goes on behind the poll
-export const chatArtifact = (chat: string, key: string) => artifacts.list(chat).find((m) => m.key === key)?.artifact ?? null;
+export const chatArtifact = (chat: string, key: string) => scanned.list(chat).find((m) => m.key === key)?.artifact ?? null;
 export type ChatMapSources = {
   rows?: ChatRow[]; // the open chats
   edges?: Traffic[];
@@ -505,7 +508,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   const scans: Promise<void>[] = [];
   const chats = await Promise.all([...ids].map(async (id): Promise<{ object: MapObject; circle: string }> => {
     const row = rows.get(id), found = findTranscript(ctx, id);
-    if (found) scans.push(artifacts.scan(id, found.path));
+    if (found) scans.push(scanned.scan(id, found.path));
     if (found) await store.scan(id, found.path);
     // last activity as the conversations list has it: the page marks a result nobody has read with it
     let at: number | undefined;
@@ -520,12 +523,12 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
       id, kind: "chat", label: mapLabel(id, name, title), icon: provider, ...(model ? { sub: familyLabel(model) } : {}), group: hubId(circle),
       status: row?.waiting ? "waiting" : row?.busy ? "busy" : row ? "idle" : "off",
       open: { chat: id }, ...(store.has(id) ? { direct: true } : {}), ...(at ? { at } : {}),
-      ...(lines ? { detail: { lines: lines.lines, ...(phase ? { rows: [{ label: phase, value: lines.detail }] } : {}) } } : {}),
+      ...(lines ? { detail: { lines: lines.lines, ...(lines.ops?.some(Boolean) ? { ops: lines.ops } : {}), ...(phase ? { rows: [{ label: phase, value: lines.detail }] } : {}) } } : {}),
     }) };
   }));
   const objects = chats.map((c) => c.object);
   await Promise.race([Promise.all(scans), new Promise((done) => setTimeout(done, ARTIFACT_WAIT))]);
-  const writes = chats.flatMap(({ object: chat }) => artifacts.list(chat.id).map((m) => {
+  const writes = chats.flatMap(({ object: chat }) => scanned.list(chat.id).map((m) => {
     const id = `art:${chat.id}:${m.key}`;
     objects.push(weigh({ id, kind: "artifact", label: m.artifact.title, sub: ARTIFACT_LABELS[m.artifact.kind], group: chat.group, at: m.at, ...(now - m.at > ARTIFACT_DIM_MS ? { dim: true } : {}), open: { chat: chat.id, artifact: m.key } }));
     return { ts: m.at, from: chat.id, to: id, kind: "write" };
@@ -538,11 +541,23 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     circles.add(c.circle);
     objects.push(weigh({ id: c.id, kind: "past-chat", label: c.title, icon: chatProvider(c.id), group: hubId(c.circle), status: "off", dim: true, open: { chat: c.id }, ...(store.has(c.id) ? { direct: true } : {}), at: c.mtime }));
   }
+  // one hub per repository: the first circle whose root is in it, listed projects before folders
+  const wanted = [...circles].filter((c) => c !== HOME_ID).sort((a, b) => Number(a.startsWith("dir:")) - Number(b.startsWith("dir:")))
+    .flatMap((circle) => { const info = circleInfo(circle, defs, ctx.defaultCwd); return info ? [{ circle, root: info.root }] : []; });
+  const reads = wanted.map((w) => ({ ...w, done: repos.read(w.root).done }));
+  await Promise.race([Promise.all(reads.map((r) => r.done)), new Promise((done) => setTimeout(done, REPO_WAIT))]);
+  const byHub = new Map<string, RepoState>(), seen = new Set<string>();
+  for (const r of reads) {
+    const state = repos.peek(r.root);
+    if (state && !seen.has(state.common)) { seen.add(state.common); byHub.set(hubId(r.circle), state); }
+  }
+  const git = repoMap(byHub, chats.map((c) => ({ id: c.object.id, cwd: rows.get(c.object.id)?.cwd, touches: scanned.touches(c.object.id) })), now, MAP_WINDOW_MS);
+  objects.push(...git.objects.map(weigh));
   const notes = readNotes(paths.memory, defs);
   for (const circle of circles) for (const n of notes.get(circle) ?? []) {
     objects.push(weigh({ id: `note:${n.file}`, kind: "note", label: n.name, group: hubId(circle), dim: true, ...(n.description ? { detail: { rows: [{ label: n.name, value: n.description }] } } : {}) }));
   }
-  const links: MapLink[] = objects.map((o) => ({ from: o.group!, to: o.id, kind: "member" }));
+  const links: MapLink[] = [...objects.map((o) => ({ from: o.group!, to: o.id, kind: "member" })), ...git.links];
   for (const o of objects) {
     if (o.kind === "artifact") { links.push({ from: o.open!.chat, to: o.id, kind: "made" }); continue; }
     const p = o.open ? parentOf(o.id) : null;
@@ -555,7 +570,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     objects.push({ id, kind: "project", label: circleInfo(circle, defs, ctx.defaultCwd)?.name ?? circle, weight: weightOf({ members: members.get(id) }) });
   }
   const sent = edges.map(({ ts, from: a, to: b, kind }) => ({ ts, from: a, to: b, kind }));
-  return { objects, links, events: [...sent, ...writes.filter((w) => w.ts >= now - MAP_WINDOW_MS)], now };
+  return { objects, links, events: [...sent, ...thin([...writes, ...git.events].filter((w) => w.ts >= now - MAP_WINDOW_MS))], now };
 }
 // #endregion
 async function chatModels(ctx: AppCtx): Promise<ChatModel[]> {

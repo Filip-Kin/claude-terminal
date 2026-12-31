@@ -5,7 +5,7 @@ export type Shape = "node" | "window";
 // One anatomy for every object: a round node (glyph, name, kind label, rings), or a window with its lines.
 // w, h: the place the layout keeps for it. disc: the node's width. grow: the share of its size it is drawn
 // at, from weight 0 to 1.
-export type Look = { shape: Shape; w: number; h: number; disc: number; grow: [number, number]; gap?: number }; // gap: room kept around it
+export type Look = { shape: Shape; w: number; h: number; disc: number; grow: [number, number]; gap?: number; always?: boolean }; // gap: room kept around it. always: a window also while idle
 export type Kind = {
   far?: Look; mid?: Look; near?: Look; // none: not drawn at that level
   tap: "open" | "view" | "info" | "zoom"; // view: the artifact viewer
@@ -26,6 +26,9 @@ export const KINDS: Record<string, Kind> = {
   chat: { mid: { shape: "node", w: AGENT_W, h: AGENT_H, disc: 72, grow: [0.6, 1] }, near: { shape: "window", w: CARD_W, h: CARD_H, disc: 0, grow: [0.85, 1], gap: 40 }, tap: "open", icon: "chat", title: "Chat" },
   "past-chat": { near: leaf, tap: "open", icon: "past-chat", title: "Past chat" },
   artifact: { near: { ...leaf, disc: 36 }, tap: "view", icon: "artifact", title: "Artifact" },
+  branch: { mid: { ...leaf, disc: 40 }, near: { ...leaf, disc: 40 }, tap: "info", icon: "branch" },
+  // the branches not shown on their own: a count, and their names once there is room
+  "branch-stack": { mid: { ...leaf, disc: 40 }, near: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "branch" },
   note: { near: leaf, tap: "info", icon: "note", title: "Note" },
 };
 const OTHER: Kind = { mid: leaf, near: leaf, tap: "info", icon: "generic" }; // a kind this page does not know yet
@@ -42,7 +45,7 @@ export function tintOf(hub: string): number {
 // rank: of the links into an object, the highest is the line drawn to it. folds: a tree of these deeper
 // than one folds into its parent at the mid level.
 export type LinkKind = { rank: number; folds?: boolean; faint?: boolean };
-export const LINKS: Record<string, LinkKind> = { parent: { rank: 2, folds: true }, made: { rank: 2 }, member: { rank: 1, faint: true } };
+export const LINKS: Record<string, LinkKind> = { parent: { rank: 2, folds: true }, made: { rank: 2 }, on: { rank: 1.5 }, member: { rank: 1, faint: true } };
 // Events that are a chat's own work on a thing, not a message between chats.
-export const WORK_EVENTS: ReadonlySet<string> = new Set(["write"]);
+export const WORK_EVENTS: ReadonlySet<string> = new Set(["write", "read", "merge"]);
 export const linkOf = (kind: string): LinkKind => LINKS[kind] ?? { rank: 0 };

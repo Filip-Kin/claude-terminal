@@ -13,7 +13,7 @@ import { HUB_H, HUB_W, WORK_EVENTS, kindOf, linkOf, tintOf, type Level, type Loo
 import { Glyph, hasGlyph } from "./map-icons";
 import { WEIGHTS, type MapData, type MapEvent, type MapObject, type MapStatus } from "./map-model";
 
-const POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 250, PULSE_MS = 600, FLASH_MS = 3000;
+const POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 250, PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000;
 
 // What the map was when it was last left (a chat opened from it, the list mode): it comes back as it was.
 type Kept = { data: MapData; view: View; level: Level; laid: GraphLayout; size: Size; hot: Map<string, number>; fitted: boolean; moved: boolean };
@@ -80,10 +80,10 @@ const Flight = ({ d }: { d: string }) => (
 
 // #region objects
 // A window's lines, newest at the bottom; a line that is new slides in.
-function Lines({ lines }: { lines: string[] }) {
+function Lines({ lines, ops }: { lines: string[]; ops?: string[] }) {
   const kept = useRef<TailLine[]>([]);
   const keyed = useMemo(() => (kept.current = carryKeys(kept.current, lines)), [lines.join("\n")]);
-  return <div className="cm-lines">{keyed.map((l) => <div key={l.key} className="cm-line">{l.text}</div>)}</div>;
+  return <div className="cm-lines">{keyed.map((l, i) => <div key={l.key} className={ops?.[i] ? `cm-line ${ops[i]}` : "cm-line"}>{l.text}</div>)}</div>;
 }
 
 const tint = (hub: string) => ({ "--tint": `var(--cm-p${tintOf(hub)})` });
@@ -106,17 +106,18 @@ function Disc_({ object, size, load }: { object: MapObject; size: number; load?:
   );
 }
 
-type NodeProps = { object: MapObject; look: Look; at: Point; from: Point | null; status: MapStatus; weight: number; stack: boolean; label: string; still: boolean; lit: boolean; onTap: () => void };
+type NodeProps = { object: MapObject; look: Look; at: Point; from: Point | null; status: MapStatus; weight: number; stack: boolean; label: string; still: boolean; lit: boolean; onTap: () => void; into?: Point }; // into: the branch it was just merged into, from here
 // One object as a node or a window. `from`: where it blooms from when it first appears.
-function Item({ object, look, at, from, status, weight, stack, label, still, onTap, lit }: NodeProps) {
+function Item({ object, look, at, from, status, weight, stack, label, still, onTap, lit, into }: NodeProps) {
   const [born] = useState(from);
   const grow = look.grow[0] + (look.grow[1] - look.grow[0]) * weight, window_ = look.shape === "window", rows = object.detail?.rows ?? [];
   const style = {
     transform: `translate(${at.x}px, ${at.y}px)`, width: look.w, height: look.h, zIndex: 1 + Math.round(weight * 10), ...tint(object.group ?? object.id),
+    ...(into ? { "--mx": `${into.x}px`, "--my": `${into.y}px` } : {}),
     ...(born ? { "--fx": `${born.x - at.x - look.w / 2}px`, "--fy": `${born.y - at.y - look.h / 2}px` } : {}),
   } as React.CSSProperties;
   return (
-    <div className={`cm-slot${born ? " bloom" : ""}${still ? " still" : ""}${lit ? " lit" : ""}`} style={style}>
+    <div className={`cm-slot${born ? " bloom" : ""}${still ? " still" : ""}${lit ? " lit" : ""}${into ? " merging" : ""}`} style={style}>
       <div className={`cm-item cm-${look.shape} ${status}${object.direct ? " direct" : ""}${object.dim ? " dim" : ""}${stack ? " stack" : ""}`}
         style={{ "--w": weight, ...(window_ ? { transform: `scale(${grow})` } : {}) } as React.CSSProperties}
         data-tap={"object:" + object.id} data-drag={window_ ? undefined : object.id} role="button" tabIndex={0} aria-label={object.label} title={[object.label, object.sub].filter(Boolean).join(" · ")}
@@ -129,7 +130,7 @@ function Item({ object, look, at, from, status, weight, stack, label, still, onT
               <span className="cm-name">{object.label}</span>
               {object.sub && <span className="cm-model">{object.sub}</span>}
             </div>
-            <Lines lines={object.detail?.lines ?? []} />
+            <Lines lines={object.detail?.lines ?? []} ops={object.detail?.ops} />
             <div className={"cm-phase" + (status === "waiting" ? " waiting" : "")}>{status === "waiting" ? "Waiting" : rows.map((r) => [r.label, r.value].filter(Boolean).join(" · ")).join("  ")}</div>
           </>
         ) : (
@@ -493,6 +494,11 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     const mx = (a.centre.x + b.centre.x) / 2 - (b.centre.y - a.centre.y) * 0.06, my = (a.centre.y + b.centre.y) / 2 + (b.centre.x - a.centre.x) * 0.06;
     return `M${a.centre.x} ${a.centre.y}Q${mx} ${my} ${b.centre.x} ${b.centre.y}`;
   };
+  // a branch just merged: how far it is from the branch that took it
+  const mergedInto = new Map((data?.events ?? []).flatMap((e): [string, Point][] => {
+    const a = e.kind === "merge" && data!.now - e.ts < MERGE_SHOWN_MS ? placeOf(e.from) : null, b = a ? placeOf(e.to) : null;
+    return a && b ? [[e.from, { x: b.centre.x - a.centre.x, y: b.centre.y - a.centre.y }]] : [];
+  }));
   const composing = composer ? byId.get(composer) : undefined;
   const lit = focus ? neighbours(focus, [...links.filter((l) => !linkOf(l.kind).faint), ...(data?.events ?? [])]) : null;
   const hover = (e: React.PointerEvent) => {
@@ -556,7 +562,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
             const folded_ = stacks.get(o.id) ?? [o], parent = top.get(o.id)?.from, from = placeOf(parent && drawn.has(parent) ? parent : o.group!);
             return <Item key={o.id} object={o} look={look} at={spot} from={from?.centre ?? null} still={drag?.id === o.id} weight={o.weight} stack={folded_.length > 1} lit={!!lit?.has(o.id)}
               status={mostUrgent(folded_.map((x) => x.status))} label={o.sub ?? (level === "near" ? kindOf(o.kind).title ?? "" : "")}
-              onTap={() => openObject(o.id, { x: 0, y: 0 })} />;
+              into={mergedInto.get(o.id)} onTap={() => openObject(o.id, { x: 0, y: 0 })} />;
           })}
           {level !== "far" && hubs.map((h) => { const hub = laid.hubs.get(h.id); return hub ? hubNode(h, hub) : null; })}
         </div>

@@ -13,7 +13,7 @@ export type MapObject = {
   at?: number;             // last activity, ms
   direct?: boolean;        // a person writes to it: its result is "ready" until it is read
   open?: { chat: string; artifact?: string }; // artifact: one the chat wrote, by its key
-  detail?: { lines?: string[]; rows?: { label: string; value: string }[] };
+  detail?: { lines?: string[]; ops?: string[]; rows?: { label: string; value: string }[] };
 };
 export type MapLink = { from: string; to: string; kind: string };
 export type MapEvent = { ts: number; from: string; to: string; kind: string };

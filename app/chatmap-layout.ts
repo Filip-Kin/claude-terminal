@@ -122,7 +122,7 @@ export const attention = (status: MapStatus | undefined): boolean => status === 
 // level even if its kind waits for the near one.
 export function lookAt(o: Pick<MapObject, "kind" | "status"> & { awake?: boolean }, level: Level): Look | null {
   const k = kindOf(o.kind), look = k[level] ?? (level === "mid" && attention(o.status) ? k.near ?? null : null);
-  return look?.shape === "window" && o.awake === false && k.mid ? k.mid : look;
+  return look?.shape === "window" && !look.always && o.awake === false && k.mid ? k.mid : look;
 }
 export const AWAKE_MS = 10 * 60_000;
 // Does it deserve a window now: it works, waits or has a result, or a person writes to it and it is open. Once

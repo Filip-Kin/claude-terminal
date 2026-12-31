@@ -2,7 +2,7 @@ import { test, expect, afterAll } from "bun:test";
 import { appendFileSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpTracker } from "./tmpdirs";
-import { artifactStore, keep, madeIn, PER_CHAT } from "./map-artifacts";
+import { chatScan, keep, madeIn, touched, touchesIn, PER_CHAT } from "./map-scan";
 
 const tmp = tmpTracker();
 afterAll(tmp.clean);
@@ -28,9 +28,19 @@ test("the newest are kept, one per body", () => {
 test("a later scan adds what was appended", async () => {
   const path = join(tmp.dir("ct-art-"), "t.jsonl");
   writeFileSync(path, reply(page("one")) + "\n");
-  const store = artifactStore();
+  const store = chatScan();
   await store.scan("c", path);
   appendFileSync(path, reply(page("two"), "2026-12-31T11:00:00Z") + "\n");
   await store.scan("c", path);
   expect(store.list("c").map((m) => m.artifact.title)).toEqual(["two", "one"]);
+});
+
+test("the files a tool call touches, by what it does", () => {
+  expect(touched("Edit", { file_path: "a.ts" }, "/r")).toEqual({ op: "write", path: "/r/a.ts" });
+  expect(touched("Grep", { pattern: "x" }, "/r")).toEqual({ op: "read", path: "/r" });
+  expect(touched("Bash", { command: "cd /w && git add -A && git commit -qm x" }, "/r")).toEqual({ op: "write", path: "/w" });
+  expect(touched("Bash", { command: "git -C ../w commit -m x" }, "/r")).toEqual({ op: "write", path: "/w" });
+  expect(touched("Bash", { command: "git log" }, "/r")).toBeNull();
+  const line = JSON.stringify({ type: "assistant", timestamp: "2026-12-31T10:00:00Z", cwd: "/r", message: { content: [{ type: "tool_use", name: "Read", input: { file_path: "/r/b" } }] } });
+  expect(touchesIn(line)).toEqual([{ at: Date.parse("2026-12-31T10:00:00Z"), op: "read", path: "/r/b" }]);
 });

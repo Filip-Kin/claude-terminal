@@ -1074,6 +1074,9 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 /* an object: its place (cm-slot) moves and blooms */
 .cm-slot { transition: transform .4s ease; pointer-events: none; }
 .cm-slot.still { transition: none; }
+/* a merged branch slides into the one that took it, then comes back to its own place */
+.cm-slot.merging .cm-item { animation: cm-merge 1.8s ease-in-out; }
+@keyframes cm-merge { 55% { translate: var(--mx) var(--my); scale: .45; opacity: .35; } 75% { translate: var(--mx) var(--my); scale: .45; opacity: 0; } 76% { translate: 0 0; } 100% { translate: 0 0; scale: 1; opacity: 1; } }
 .cm-slot.bloom { animation: cm-bloom .4s ease-out backwards; }
 @keyframes cm-bloom { from { translate: var(--fx) var(--fy); scale: .25; opacity: 0; } }
 .cm-item { position: relative; box-sizing: border-box; display: flex; flex-direction: column; cursor: pointer; outline: none; pointer-events: auto; }
@@ -1105,6 +1108,8 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-lines { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden; padding: 0 8px; font: 11px/14px var(--mono); -webkit-mask-image: linear-gradient(transparent, #000 22px); mask-image: linear-gradient(transparent, #000 22px); }
 .cm-line { flex: none; overflow-wrap: anywhere; color: var(--text-2); padding-top: 2px; animation: cm-in .15s ease-out; }
 .cm-line:last-child { color: var(--text); }
+.cm-line.write { color: var(--accent); }
+.cm-line.read { color: var(--cm-p4); }
 .cm-phase { flex: none; height: 17px; padding: 0 8px; font: 11px/16px var(--mono); color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cm-phase.waiting { color: #a78bfa; }
 @keyframes cm-in { from { opacity: 0; transform: translateY(8px); } }
