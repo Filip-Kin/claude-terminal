@@ -30,22 +30,25 @@ export function parseBranches(refs: string, merged: string): Branch[] {
 }
 
 export type Shown = { name: string; sub: "Default" | "Worktree" | "Branch"; at: number; path?: string; dim: boolean };
-// What gets its own object: the default branch, every worktree, and the newest branches of the last day.
-// `rest` are the names folded into one "Branches" object, newest first.
-export function shownBranches(repo: Repo, now: number): { shown: Shown[]; rest: string[] } {
-  const byName = new Map(repo.branches.map((b) => [b.name, b]));
-  const out = new Map<string, Shown>();
-  const add = (name: string, sub: Shown["sub"], path?: string) => {
-    if (out.has(name)) return;
-    const at = byName.get(name)?.at ?? 0;
-    out.set(name, { name, sub, at, ...(path ? { path } : {}), dim: sub === "Branch" || now - at > RECENT_MS });
-  };
-  if (repo.main) add(repo.main, "Default", repo.worktrees.find((w) => w.branch === repo.main)?.path);
-  for (const w of repo.worktrees) add(w.branch ?? basename(w.path), "Worktree", w.path);
-  const newest = [...repo.branches].sort((a, b) => b.at - a.at);
+// A worktree goes by its branch, else by its folder.
+export const treeName = (w: Worktree): string => w.branch ?? basename(w.path);
+// What gets its own object: the default branch, and a branch or worktree a chat is wired to (`wired`, by name)
+// or with a commit in the last day (the newest RECENT_MAX of those). `rest` are the names of all others,
+// worktrees included, newest first: they are one "Branches" object.
+export function shownBranches(repo: Repo, now: number, wired: ReadonlySet<string> = new Set()): { shown: Shown[]; rest: string[] } {
+  const commit = new Map(repo.branches.map((b) => [b.name, b.at]));
+  const trees = new Map(repo.worktrees.map((w) => [treeName(w), w.path]));
+  const all = [...new Set([...commit.keys(), ...trees.keys()])].sort((a, b) => (commit.get(b) ?? 0) - (commit.get(a) ?? 0));
+  const shown: Shown[] = [], rest: string[] = [];
   let recent = 0;
-  for (const b of newest) if (!out.has(b.name) && now - b.at <= RECENT_MS && recent < RECENT_MAX) { add(b.name, "Branch"); recent++; }
-  return { shown: [...out.values()], rest: newest.filter((b) => !out.has(b.name)).map((b) => b.name) };
+  for (const name of all) {
+    const at = commit.get(name) ?? 0, path = trees.get(name), fresh = now - at <= RECENT_MS;
+    const own = name === repo.main || wired.has(name) || (fresh && recent++ < RECENT_MAX);
+    if (!own) { rest.push(name); continue; }
+    const sub = name === repo.main ? "Default" : path ? "Worktree" : "Branch";
+    shown.push({ name, sub, at, ...(path ? { path } : {}), dim: !fresh && !wired.has(name) });
+  }
+  return { shown: shown.sort((a, b) => Number(b.sub === "Default") - Number(a.sub === "Default")), rest };
 }
 
 // The worktree a path lies in; the deepest one, as worktrees can sit inside each other.

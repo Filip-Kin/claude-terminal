@@ -19,6 +19,13 @@ export type MapLink = { from: string; to: string; kind: string };
 export type MapEvent = { ts: number; from: string; to: string; kind: string };
 export type MapData = { objects: MapObject[]; links: MapLink[]; events: MapEvent[]; now: number };
 
+// The names in a stack object's window: the newest STACK_LINES, newest at the bottom, under a count of the others.
+export const STACK_LINES = 8;
+export function stackLines(newestFirst: readonly string[]): string[] {
+  const more = newestFirst.length - STACK_LINES;
+  return [...(more > 0 ? [`+${more}`] : []), ...newestFirst.slice(0, STACK_LINES).reverse()];
+}
+
 // #region weight — tune here
 export const WEIGHTS = {
   floor: 0.1,       // an idle object

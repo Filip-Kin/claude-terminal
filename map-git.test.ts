@@ -17,13 +17,13 @@ test("porcelain worktrees and refs", () => {
   expect(worktreeAt("/ab/f", [{ path: "/a", head: "", branch: "main" }])).toBeNull();
 });
 
-test("200 branches: default, worktrees and a capped number of new ones; the rest is one stack", () => {
+test("200 branches: default, a capped number of new ones and the wired ones; the rest is one stack", () => {
   const now = 1_000 * 86_400_000;
   const branches = Array.from({ length: 200 }, (_, i) => ({ name: "b" + i, tip: "t", at: now - (i < 30 ? i * 1000 : 3 * 86_400_000 + i), merged: false }));
   const repo = { common: "/r/.git", main: "main", worktrees: [{ path: "/r", head: "t", branch: "main" }, { path: "/r-old", head: "t", branch: "b150" }], branches: [{ name: "main", tip: "t", at: now - 5 * 86_400_000, merged: true }, ...branches] };
-  const { shown, rest } = shownBranches(repo, now);
+  const { shown, rest } = shownBranches(repo, now, new Set(["b150"]));
   expect(shown.length).toBe(2 + RECENT_MAX);
-  expect(shown.slice(0, 2).map((s) => [s.name, s.sub])).toEqual([["main", "Default"], ["b150", "Worktree"]]);
+  expect([shown[0].name, shown[0].sub, shown.find((s) => s.name === "b150")?.sub]).toEqual(["main", "Default", "Worktree"]);
   expect(rest.length).toBe(201 - shown.length);
   expect(rest[0]).toBe("b12");
 });

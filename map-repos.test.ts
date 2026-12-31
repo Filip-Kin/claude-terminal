@@ -24,3 +24,16 @@ test("one event a second on a wire", () => {
   const e = (ts: number, to = "b") => ({ ts, from: "a", to, kind: "write" });
   expect(thin([e(0), e(500), e(1200), e(100, "c")]).map((x) => x.ts)).toEqual([0, 1200, 100]);
 });
+
+test("25 worktrees, 2 of them active: the default, those two and one stack", () => {
+  const trees = Array.from({ length: 25 }, (_, i) => ({ path: `/w${i}`, head: "t", branch: `t${i}` }));
+  const many: RepoState = {
+    common: "/r/.git", main: "main", merges: [], worktrees: [{ path: "/r", head: "t", branch: "main" }, ...trees],
+    branches: [{ name: "main", tip: "t", at: 0, merged: true }, ...trees.map((w, i) => ({ name: w.branch, tip: "t", at: i === 3 ? now : 0, merged: false }))],
+  };
+  const out = repoMap(new Map([["project:p", many]]), [{ id: "c", touches: [{ at: now - 5, op: "write", path: "/w9/a" }] }], now, 3_600_000);
+  expect(out.objects.map((o) => o.label)).toEqual(["main", "t3", "t9", "Branches"]);
+  expect(out.objects.at(-1)?.sub).toBe("23");
+  expect(out.objects.at(-1)?.detail?.lines?.length).toBe(9);
+  expect(out.objects.find((o) => o.label === "t9")?.dim).toBeUndefined();
+});

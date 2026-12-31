@@ -29,6 +29,7 @@ export const KINDS: Record<string, Kind> = {
   branch: { mid: { ...leaf, disc: 40 }, near: { ...leaf, disc: 40 }, tap: "info", icon: "branch" },
   // the branches not shown on their own: a count, and their names once there is room
   "branch-stack": { mid: { ...leaf, disc: 40 }, near: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "branch" },
+  "past-stack": { near: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "past-chat" },
   note: { near: leaf, tap: "info", icon: "note", title: "Note" },
 };
 const OTHER: Kind = { mid: leaf, near: leaf, tap: "info", icon: "generic" }; // a kind this page does not know yet

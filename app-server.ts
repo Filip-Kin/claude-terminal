@@ -42,7 +42,7 @@ import type { ChatTail } from "./chat-tail.ts";
 import { chatScan } from "./map-scan.ts";
 import { repoStore, type RepoState } from "./map-git.ts";
 import { repoMap, thin } from "./map-repos.ts";
-import { weightOf, type MapData, type MapLink, type MapObject } from "./app/map-model.ts";
+import { stackLines, weightOf, type MapData, type MapLink, type MapObject } from "./app/map-model.ts";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { backgroundIndex, type BackgroundIndex, type IndexedChat } from "./search-index";
 import { metaLine } from "./chat-meta";
@@ -418,7 +418,7 @@ function circleResolver(ctx: AppCtx, defs: CircleDef[], cwd: (id: string) => str
 // Closed chats per circle, newest first: the dim chips. Built off the whole list, so it is kept for
 // PAST_TTL and rebuilt behind the next poll, not in it.
 type PastChat = { id: string; circle: string; title: string; mtime: number };
-const PAST_PER_CIRCLE = 12, PAST_SPARE = 12, PAST_FOLDERS = 600, PAST_TTL = 20_000, PAST_WAIT = 800; // spare: some are open or talking
+const PAST_SHOWN = 5, PAST_PER_CIRCLE = 12, PAST_SPARE = 12, PAST_FOLDERS = 600, PAST_TTL = 20_000, PAST_WAIT = 800; // spare: some are open or talking
 const pastCache = new Map<string, { at: number; busy: Promise<void> | null; chats: PastChat[] | null }>();
 async function scanPast(ctx: AppCtx): Promise<PastChat[]> {
   const paths = circlePaths(ctx.circles), defs = readRoots(paths.roots);
@@ -533,13 +533,14 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     objects.push(weigh({ id, kind: "artifact", label: m.artifact.title, sub: ARTIFACT_LABELS[m.artifact.kind], group: chat.group, at: m.at, ...(now - m.at > ARTIFACT_DIM_MS ? { dim: true } : {}), open: { chat: chat.id, artifact: m.key } }));
     return { ts: m.at, from: chat.id, to: id, kind: "write" };
   }));
-  const shown = new Map<string, number>(), circles = new Set([...defs.map((d) => d.id), HOME_ID, ...chats.map((c) => c.circle)]);
-  for (const c of await pastChats(ctx, now, PAST_WAIT)) {
-    const n = shown.get(c.circle) ?? 0;
-    if (ids.has(c.id) || n >= PAST_PER_CIRCLE) continue;
-    shown.set(c.circle, n + 1);
-    circles.add(c.circle);
-    objects.push(weigh({ id: c.id, kind: "past-chat", label: c.title, icon: chatProvider(c.id), group: hubId(c.circle), status: "off", dim: true, open: { chat: c.id }, ...(store.has(c.id) ? { direct: true } : {}), at: c.mtime }));
+  const past = new Map<string, PastChat[]>(), circles = new Set([...defs.map((d) => d.id), HOME_ID, ...chats.map((c) => c.circle)]);
+  for (const c of await pastChats(ctx, now, PAST_WAIT)) if (!ids.has(c.id)) past.set(c.circle, [...(past.get(c.circle) ?? []), c]);
+  for (const [circle, list] of past) {
+    circles.add(circle);
+    for (const c of list.slice(0, PAST_SHOWN)) objects.push(weigh({ id: c.id, kind: "past-chat", label: c.title, icon: chatProvider(c.id), group: hubId(circle), status: "off", dim: true, open: { chat: c.id }, ...(store.has(c.id) ? { direct: true } : {}), at: c.mtime }));
+    const rest = list.slice(PAST_SHOWN);
+    // the scan stops at a circle's cap, so a count that reaches it is a floor
+    if (rest.length) objects.push(weigh({ id: `past:${circle}`, kind: "past-stack", label: "Past chats", sub: list.length >= PAST_PER_CIRCLE + PAST_SPARE ? `${rest.length}+` : String(rest.length), group: hubId(circle), dim: true, detail: { lines: stackLines(rest.map((c) => c.title)) } }));
   }
   // one hub per repository: the first circle whose root is in it, listed projects before folders
   const wanted = [...circles].filter((c) => c !== HOME_ID).sort((a, b) => Number(a.startsWith("dir:")) - Number(b.startsWith("dir:")))

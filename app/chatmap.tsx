@@ -120,7 +120,7 @@ function Item({ object, look, at, from, status, weight, stack, label, still, onT
     <div className={`cm-slot${born ? " bloom" : ""}${still ? " still" : ""}${lit ? " lit" : ""}${into ? " merging" : ""}`} style={style}>
       <div className={`cm-item cm-${look.shape} ${status}${object.direct ? " direct" : ""}${object.dim ? " dim" : ""}${stack ? " stack" : ""}`}
         style={{ "--w": weight, ...(window_ ? { transform: `scale(${grow})` } : {}) } as React.CSSProperties}
-        data-tap={"object:" + object.id} data-drag={window_ ? undefined : object.id} role="button" tabIndex={0} aria-label={object.label} title={[object.label, object.sub].filter(Boolean).join(" · ")}
+        data-kind={object.kind} data-tap={"object:" + object.id} data-drag={window_ ? undefined : object.id} role="button" tabIndex={0} aria-label={object.label} title={[object.label, object.sub].filter(Boolean).join(" · ")}
         onKeyDown={(e) => { if (e.key === "Enter") onTap(); }}>
         <Pill status={status} />
         {window_ ? (
@@ -412,6 +412,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     if (!g?.at.delete(e.pointerId) || g.at.size) return;
     gesture.current = null;
     clearTimeout(hold.current);
+    if (e.pointerType !== "mouse") setFocus(null); // a finger that is gone holds nothing
     if (drag) { // it stays where it was let go
       const o = byId.get(drag.id), hub = laid.hubs.get(o?.group ?? ""), l = o ? lookAt(o, level) : null;
       if (hub && l) {
@@ -503,6 +504,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const lit = focus ? neighbours(focus, [...links.filter((l) => !linkOf(l.kind).faint), ...(data?.events ?? [])]) : null;
   const hover = (e: React.PointerEvent) => {
     if (e.pointerType !== "mouse" || gesture.current) return;
+    if (e.type === "pointerleave") { setFocus(null); return; } // off the map: everything readable again
     const tap = (e.target as Element).closest("[data-tap]")?.getAttribute("data-tap");
     setFocus(tap?.startsWith("object:") ? tap.slice("object:".length) : null);
   };
@@ -526,7 +528,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     // the app's own swipe (sidebar in and out) does not reach the map
     <Marks.Provider value={markOf}>
     <div className={`cm-root ${level}${focus ? " focusing" : ""}`} role="region" aria-label="Map" onTouchStart={(e) => e.stopPropagation()}>
-      <div ref={stageRef} className="cm-stage" onPointerOver={hover} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerEnd} onPointerCancel={onPointerEnd} onClick={onClick}>
+      <div ref={stageRef} className="cm-stage" onPointerOver={hover} onPointerLeave={hover} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerEnd} onPointerCancel={onPointerEnd} onClick={onClick}>
         <div ref={worldRef} className="cm-world">
           {level !== "far" && hubs.map((h) => {
             const hub = laid.hubs.get(h.id);
