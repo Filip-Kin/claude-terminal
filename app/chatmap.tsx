@@ -86,10 +86,10 @@ const Pill = ({ status }: { status: MapStatus }) => (status === "waiting" ? <spa
 // A provider's own mark (the one the model picker shows); null: no such provider.
 export type MarkOf = (provider: string) => React.ReactNode;
 const Marks = React.createContext<MarkOf>(() => null);
-// An object's glyph: its provider's mark, a glyph of its own icon name, else its kind's.
+// An object's glyph: its provider's mark, a glyph or image of its own `icon`, else its kind's (by its type where the kind has one).
 function Icon({ object }: { object: MapObject }) {
   const mark = React.useContext(Marks)(object.icon ?? "");
-  return mark ? <span className="cm-mark">{mark}</span> : <Glyph name={object.icon && hasGlyph(object.icon) ? object.icon : kindOf(object.kind).icon} />;
+  return mark ? <span className="cm-mark">{mark}</span> : <Glyph name={object.icon && hasGlyph(object.icon) ? object.icon : kindOf(object.kind).bySub?.[object.sub ?? ""] ?? kindOf(object.kind).icon} />;
 }
 // The round node every object is: its glyph in a status ring, and a load ring round that.
 function Disc_({ object, size, load }: { object: MapObject; size: number; load?: number }) {
