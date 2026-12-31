@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import {
-  ageOpacity, bestPerRow, between, familyPath, boundsOf, carryKeys, chipKey, discRect, fitRect, foldTree, layoutCircle, layoutMap, layoutTree, levelFor, links, mostUrgent, nodeLabel, noteKey, packCircles, parentPath, statusOf, zoomAt,
+  ageOpacity, bestPerRow, between, causeOf, familyPath, boundsOf, carryKeys, chipKey, discRect, fitRect, foldTree, layoutCircle, layoutMap, layoutTree, levelFor, links, mostUrgent, nodeLabel, noteKey, packCircles, parentPath, statusOf, zoomAt,
   CARD_H, CARD_W, CHIP_H, CHIP_W, K_MAX, K_MID, K_NEAR, NODE_H, NODE_W, PAD, PACK_GAP, R_MIN, type Rect,
 } from "./chatmap-layout";
 
@@ -139,7 +139,7 @@ test("a worker tree deeper than one folds into its parent", () => {
 });
 
 test("a stack's status is the most urgent in it", () => {
-  const s = (open: boolean, busy = false, waiting = false) => statusOf({ open, busy, waiting });
+  const s = (open: boolean, busy = false, waiting = false) => statusOf({ id: "a", open, busy, waiting, typed: false });
   expect(mostUrgent([s(false), s(true), s(true, true)])).toBe("busy");
   expect(mostUrgent([s(true, true), s(true, true, true)])).toBe("waiting");
   expect(mostUrgent([])).toBe("closed");
@@ -169,4 +169,20 @@ test("a block of children gets one line and an outline, a single row the org cha
   const box = { w: 100, h: 50, gy: 40 }, row = [{ x: 0, y: 90 }, { x: 110, y: 90 }];
   expect(familyPath({ x: 55, y: 0 }, row, box)).toBe(parentPath({ x: 55, y: 0 }, row, box));
   expect(familyPath({ x: 55, y: 0 }, [...row, { x: 0, y: 160 }], box)).toBe("M105 50V80M-10 80H220M-10 80V220H220V80");
+});
+
+test("a result is ready on a chat a person wrote in, finished and unread; waiting wins", () => {
+  const n = { id: "a", open: true, busy: false, waiting: false, typed: true, mtime: 5 }, unread = (_: string, mtime: number) => mtime > 3;
+  expect(statusOf(n, unread)).toBe("ready");
+  expect(statusOf({ ...n, open: false }, unread)).toBe("ready");
+  expect(statusOf({ ...n, busy: true }, unread)).toBe("busy");
+  expect(statusOf({ ...n, waiting: true }, unread)).toBe("waiting");
+  expect(statusOf({ ...n, typed: false }, unread)).toBe("idle"); // a worker nobody wrote in
+  expect(statusOf({ ...n, mtime: 2 }, unread)).toBe("idle");
+  expect(mostUrgent(["busy", "ready"])).toBe("ready");
+  expect(mostUrgent(["ready", "waiting"])).toBe("waiting");
+  const c = (status: "ready" | "waiting" | "busy", mtime: number) => ({ status, mtime });
+  expect(causeOf([c("ready", 1), c("ready", 9), c("busy", 20)])).toEqual(c("ready", 9));
+  expect(causeOf([c("ready", 9), c("waiting", 1)])).toEqual(c("waiting", 1));
+  expect(causeOf([c("busy", 1)])).toBeNull();
 });

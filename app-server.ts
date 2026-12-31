@@ -490,7 +490,11 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   const nodes = await Promise.all([...ids].map(async (id): Promise<MapNode> => {
     const row = rows.get(id), found = findTranscript(ctx, id), parent = parentOf(id);
     if (found) await store.scan(id, found.path);
-    const tree = { id, parent: parent && parent !== id && ids.has(parent) ? parent : null, typed: store.has(id), circle: await circleFor(id) };
+    // last activity as the conversations list has it: the map marks a result nobody has read with it
+    let mtime: number | undefined;
+    if (found) try { const st = statSync(found.path); mtime = Date.now() - st.mtimeMs < RECENT_MS ? await lastActivityMs(found.path, st.size, st.mtimeMs) : st.mtimeMs; }
+    catch (e) { console.error(`[chat-map] activity not read: ${found.path}`, (e as Error).message); }
+    const tree = { id, parent: parent && parent !== id && ids.has(parent) ? parent : null, typed: store.has(id), circle: await circleFor(id), ...(mtime ? { mtime } : {}) };
     if (row) {
       const lines = tails ? tail(id) : null;
       return { ...tree, name: row.name, title: row.title, model: row.model, provider: row.provider, open: true, busy: row.busy, waiting: row.waiting, ...(lines ? { tail: lines } : {}) };

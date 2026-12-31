@@ -6,7 +6,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import {
   CARD_H, CARD_W, CHIP_H, CHIP_W, K_MID, K_NEAR, MID_H, PAD,
   ageOpacity, between, boundsOf, carryKeys, chatLabel, chipKey, discCurve, discRect, fitRect, foldTree, layoutMap, levelFor, links, messageCurve,
-  mostUrgent, noteKey, familyPath, statusOf, zoomAt,
+  causeOf, mostUrgent, noteKey, familyPath, statusOf, zoomAt,
   type Disc, type Level, type MapData, type MapLayout, type MapNode, type MapNote, type MapTail, type Point, type Rect, type Size, type Status, type TailLine, type View,
 } from "./chatmap-layout";
 
@@ -73,18 +73,19 @@ function Card({ node, at, level, status, stack, model, still, onOpen }: CardProp
   );
 }
 
-const Chip = ({ at, tap, label, kind }: { at: Point; tap: string; label: string; kind: "past" | "note" }) => (
-  <div className={`cm-chip ${kind}`} style={{ transform: `translate(${at.x}px, ${at.y}px)`, width: CHIP_W, height: CHIP_H }} data-tap={tap} role="button" tabIndex={0} title={label}>
+const Chip = ({ at, tap, label, kind, status }: { at: Point; tap: string; label: string; kind: "past" | "note"; status?: Status }) => (
+  <div className={`cm-chip ${kind}${status ? " " + status : ""}`} style={{ transform: `translate(${at.x}px, ${at.y}px)`, width: CHIP_W, height: CHIP_H }} data-tap={tap} role="button" tabIndex={0} title={label}>
     <span>{label}</span>
   </div>
 );
 // #endregion
 
 // #region composer
-export type StartInCircle = (text: string, circle: string) => Promise<string | null>; // null: started; else the reason
+// `now`: the server's clock, so a result of this chat counts as unread from here. null: started; else the reason.
+export type StartInCircle = (text: string, circle: string, now: number) => Promise<string | null>;
 let draft = { circle: "", text: "" }; // kept when the map closes on the way to a chat
 
-function Composer({ circle, name, start, onStarted, onClose }: { circle: string; name: string; start: StartInCircle; onStarted: () => void; onClose: () => void }) {
+function Composer({ circle, name, now, start, onStarted, onClose }: { circle: string; name: string; now: number; start: StartInCircle; onStarted: () => void; onClose: () => void }) {
   const [text, setText] = useState(draft.circle === circle ? draft.text : "");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -94,7 +95,7 @@ function Composer({ circle, name, start, onStarted, onClose }: { circle: string;
   const send = async () => {
     if (sending || !text.trim()) return;
     setSending(true); setError(null);
-    const why = await start(text.trim(), circle);
+    const why = await start(text.trim(), circle, now);
     setSending(false);
     if (why === null) { write(""); onStarted(); } else setError(why);
   };
@@ -117,9 +118,12 @@ function Composer({ circle, name, start, onStarted, onClose }: { circle: string;
 
 // What the pointers are doing: one drags the scene or a card, two pinch.
 type Gesture = { at: Map<number, Point>; node: string | null; start: Point; origin: Point; moved: boolean; pinched: boolean };
-type Props = { onClose: () => void; onOpen: (id: string) => void; onStart: StartInCircle; modelName: (model: string) => string };
+type Props = {
+  onClose: () => void; onOpen: (id: string, mtime?: number) => void; onStart: StartInCircle; modelName: (model: string) => string;
+  unread: (id: string, mtime: number) => boolean; // the sidebar's definition
+};
 
-export default function ChatMapOverlay({ onClose, onOpen, onStart, modelName }: Props) {
+export default function ChatMapOverlay({ onClose, onOpen, onStart, modelName, unread }: Props) {
   const [level, setLevel] = useState<Level>("far");
   const { data, error, pull } = useChatMap(level === "near");
   const rootRef = useRef<HTMLDivElement>(null), stageRef = useRef<HTMLDivElement>(null), worldRef = useRef<HTMLDivElement>(null);
@@ -254,7 +258,14 @@ export default function ChatMapOverlay({ onClose, onOpen, onStart, modelName }: 
     for (const [id, up] of shownAs) out.set(up, [...(out.get(up) ?? []), id]);
     return out;
   }, [shownAs]);
-  const urgency = useMemo(() => new Map(circles.map((c) => [c.id, mostUrgent(live.filter((n) => n.circle === c.id).map(statusOf))])), [data]);
+  // recomputed each render: a read marker changes without new data
+  const status = new Map(nodes.map((n) => [n.id, statusOf(n, unread)]));
+  const stateOf = (id: string): Status => status.get(id) ?? "closed";
+  const circleState = new Map(circles.map((c) => {
+    const mine = nodes.filter((n) => n.circle === c.id);
+    return [c.id, { urgent: mostUrgent(mine.map((n) => stateOf(n.id))), cause: causeOf(mine.map((n) => ({ id: n.id, past: n.past, mtime: n.mtime, status: stateOf(n.id) }))) }];
+  }));
+  const open = (id: string) => onOpen(id, byId.get(id)?.mtime);
   // #endregion
 
   // #region pointers
@@ -315,11 +326,14 @@ export default function ChatMapOverlay({ onClose, onOpen, onStart, modelName }: 
     if (!hit) return;
     moved.current = true;
     const [kind, id] = [hit.tap.slice(0, hit.tap.indexOf(":")), hit.tap.slice(hit.tap.indexOf(":") + 1)];
-    if (kind === "chat") onOpen(id);
+    if (kind === "chat") open(id);
     else if (kind === "disc") {
       // to the circle's chats, else the circle; more than fits shows its top
       const c = laid.circles.get(id);
       if (!c) return;
+      const cause = circleState.get(id)?.cause;
+      const spot = cause ? (cause.past ? laid.chips.get(chipKey(cause.id)) : at.get(cause.id)) : undefined;
+      if (cause && spot) { fly(fitRect({ ...spot, w: cause.past ? CHIP_W : CARD_W, h: cause.past ? CHIP_H : CARD_H }, size, K_NEAR + 0.05, 1)); return; }
       const mine = live.flatMap((n) => { const p = n.circle === id ? laid.nodes.get(n.id) : undefined; return p ? [{ ...p, w: CARD_W, h: CARD_H }] : []; });
       const to = mine.length ? boundsOf(mine) : discRect(c), v = fitRect(to, size, K_MID + 0.15, K_NEAR - 0.1);
       fly(to.h * v.k > size.h - PAD.top - PAD.bottom ? { ...v, y: to.y - PAD.top / v.k } : v);
@@ -368,10 +382,10 @@ export default function ChatMapOverlay({ onClose, onOpen, onStart, modelName }: 
   for (const { n, p } of cards) if (n.parent && byId.get(n.parent)?.circle === n.circle) families.set(n.parent, [...(families.get(n.parent) ?? []), p]);
 
   const disc = (id: string, name: string, c: Disc) => (
-    <div key={id} className={`cm-disc ${urgency.get(id) ?? "closed"}`} style={{ transform: `translate(${c.x - c.r}px, ${c.y - c.r}px)`, width: 2 * c.r, height: 2 * c.r }}
+    <div key={id} className={`cm-disc ${circleState.get(id)?.urgent ?? "closed"}`} style={{ transform: `translate(${c.x - c.r}px, ${c.y - c.r}px)`, width: 2 * c.r, height: 2 * c.r }}
       data-tap={"disc:" + id} role="button" tabIndex={0} aria-label={name}>
       <span className="cm-disc-label" style={{ maxWidth: `calc(${2 * c.r}px / var(--u))` }}>
-        {(urgency.get(id) === "busy" || urgency.get(id) === "waiting") && <span className="cm-dot" />}
+        {["busy", "ready", "waiting"].includes(circleState.get(id)?.urgent ?? "") && <span className="cm-dot" />}
         {name}
       </span>
     </div>
@@ -386,7 +400,7 @@ export default function ChatMapOverlay({ onClose, onOpen, onStart, modelName }: 
           {circles.map((c) => {
             const d = laid.circles.get(c.id);
             if (!d) return null;
-            return level === "far" ? disc(c.id, c.name, d) : <div key={c.id} className="cm-ring" style={{ transform: `translate(${d.x - d.r}px, ${d.y - d.r}px)`, width: 2 * d.r, height: 2 * d.r }} />;
+            return level === "far" ? disc(c.id, c.name, d) : <div key={c.id} className={`cm-ring ${circleState.get(c.id)?.urgent ?? "closed"}`} style={{ transform: `translate(${d.x - d.r}px, ${d.y - d.r}px)`, width: 2 * d.r, height: 2 * d.r }} />;
           })}
           <svg className="cm-svg" width="1" height="1">
             <defs>
@@ -406,11 +420,15 @@ export default function ChatMapOverlay({ onClose, onOpen, onStart, modelName }: 
             ))}
           </svg>
           {level === "near" && circles.flatMap((c) => c.notes.map((n) => { const p = laid.chips.get(noteKey(n.file)); return p ? <Chip key={noteKey(n.file)} at={p} tap={"note:" + n.file} label={n.name} kind="note" /> : null; }))}
-          {level === "near" && nodes.map((n) => { const p = n.past ? laid.chips.get(chipKey(n.id)) : undefined; return p ? <Chip key={chipKey(n.id)} at={p} tap={"chat:" + n.id} label={n.title} kind="past" /> : null; })}
+          {level !== "far" && nodes.map((n) => {
+            // past chats show at the near level; one with a result nobody read shows from the mid level
+            const p = n.past && (level === "near" || stateOf(n.id) === "ready") ? laid.chips.get(chipKey(n.id)) : undefined;
+            return p ? <Chip key={chipKey(n.id)} at={p} tap={"chat:" + n.id} label={n.title} kind="past" status={stateOf(n.id) === "ready" ? "ready" : undefined} /> : null;
+          })}
           {cards.map(({ n, p }) => {
             const members = stacks.get(n.id) ?? [n.id];
-            return <Card key={n.id} node={n} at={p} level={level} stack={members.length > 1} still={dragging === n.id} onOpen={onOpen}
-              status={mostUrgent(members.flatMap((m) => { const x = byId.get(m); return x ? [statusOf(x)] : []; }))} model={n.model ? modelName(n.model) : ""} />;
+            return <Card key={n.id} node={n} at={p} level={level} stack={members.length > 1} still={dragging === n.id} onOpen={open}
+              status={mostUrgent(members.map(stateOf))} model={n.model ? modelName(n.model) : ""} />;
           })}
           {level !== "far" && circles.map((c) => {
             const d = laid.circles.get(c.id);
@@ -443,7 +461,7 @@ export default function ChatMapOverlay({ onClose, onOpen, onStart, modelName }: 
           <span>Messages {data.edges.length}</span>
         </div>
       )}
-      {composer && <Composer key={composer} circle={composer} name={circles.find((c) => c.id === composer)?.name ?? composer} start={onStart} onStarted={pull} onClose={() => setComposer(null)} />}
+      {composer && <Composer key={composer} circle={composer} name={circles.find((c) => c.id === composer)?.name ?? composer} now={data?.now ?? Date.now()} start={onStart} onStarted={pull} onClose={() => setComposer(null)} />}
     </div>
   );
 }

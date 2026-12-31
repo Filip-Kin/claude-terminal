@@ -1084,6 +1084,12 @@ body.theme-light .sc-deal-high { background: rgba(192, 57, 43, .12); color: var(
 .closed .cm-dot { visibility: hidden; }
 .busy .cm-dot { background: var(--accent); animation: ctdot 1.4s ease-in-out infinite; }
 .waiting .cm-dot { background: #A855F7; box-shadow: 0 0 0 4px color-mix(in srgb, #A855F7 30%, transparent); }
+/* attention, at every zoom: a steady ring for a result nobody read, a slow pulse for a chat that needs an answer */
+.cm-disc.ready, .cm-ring.ready, .cm-card.ready, .cm-chip.ready { outline: calc(3px * var(--u)) solid var(--accent); outline-offset: calc(2px * var(--u)); }
+.ready .cm-dot { background: var(--accent); }
+.cm-disc.waiting, .cm-ring.waiting, .cm-card.waiting { outline: calc(3px * var(--u)) solid #A855F7; animation: cm-need 2.4s ease-in-out infinite; }
+@keyframes cm-need { 0%, 100% { outline-offset: calc(1px * var(--u)); outline-color: #A855F7; } 50% { outline-offset: calc(7px * var(--u)); outline-color: color-mix(in srgb, #A855F7 25%, transparent); } }
+@media (prefers-reduced-motion: reduce) { .cm-disc.waiting, .cm-ring.waiting, .cm-card.waiting { animation: none; } }
 .cm-chip { display: flex; align-items: center; padding: 0 10px; border-radius: 999px; border: 1px solid var(--line); color: var(--text-3); font-size: 12px; cursor: pointer; }
 .cm-chip span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cm-chip.past { background: var(--bg-2); }

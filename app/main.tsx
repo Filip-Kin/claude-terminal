@@ -36,6 +36,7 @@ import { findHitIndex, mergeTitleMatches } from "./search-match";
 import { buildConvTree, leadWorker, workersOf, type TreeNode } from "./conv-tree";
 import { stripLeadingTitle, thoughtText } from "./thought-text";
 import { initPlugins, WidgetCard, PluginToolCard, isPluginTool, cachedPluginThemes, usePluginThemes, setHostBridge, PluginPanelButtons, PluginComposerButtons, PluginSettings, PluginManager, PluginFrame, transformPrompt } from "./pluginhost";
+import { isUnread } from "./unread";
 const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
 const ChatMapOverlay = React.lazy(() => import("./chatmap"));
 
@@ -2802,7 +2803,7 @@ function App() {
   // Mark the open conversation read on open and whenever its turn finishes (busy flips off).
   // Re-mark on convs updates too: after a turn finishes, refreshConvs bumps the active conversation's
   // mtime a beat later — without this, switching away right then would show it falsely unread.
-  useEffect(() => { if (activeId && !busy) markRead(activeId, convs); }, [activeId, busy, convs, markRead]);
+  useEffect(() => { if (activeId && !busy && !mapOpen) markRead(activeId, convs); }, [activeId, busy, convs, markRead, mapOpen]); // under the map it is not read
   useEffect(() => { itemsRef.current = items; }, [items]); // for the context estimate
   // Persist the composer draft under the current conversation as it changes (so a switch or reload keeps
   // it). activeIdRef holds the live conversation id; a new chat saves under the "__new__" key.
@@ -3975,7 +3976,7 @@ function App() {
   // A chat started on the map: the new-chat page's picks, in a circle. The cid stays with a text that failed,
   // so a retry of a send that did arrive is not a second chat. null: started; else why not.
   const mapSends = useRef(new Map<string, string>());
-  const startInCircle = useCallback(async (text: string, circle: string): Promise<string | null> => {
+  const startInCircle = useCallback(async (text: string, circle: string, now: number): Promise<string | null> => {
     if (!navigator.onLine) return "offline";
     const key = `${circle}\n${text}`, cid = mapSends.current.get(key) ?? newId();
     mapSends.current.set(key, cid);
@@ -3983,6 +3984,7 @@ function App() {
       const r = await withTimeout(api.start({ text: transformPrompt(text), circle, cid, model: modelRef.current || undefined, effort: effortRef.current || undefined }));
       if (!r?.id) { if (r?.code === "plan") openConnect(r.provider); return String(r?.error ?? "not sent"); }
       mapSends.current.delete(key);
+      markRead(r.id, [{ sessionId: r.id, title: "", cwd: null, mtime: now }]); // written here, so its result counts as unread
       refreshConvs();
       return null;
     } catch (e) { console.error("[chatmap] not started:", e); return (e as Error).message || "not sent"; }
@@ -4069,8 +4071,7 @@ function App() {
     if (st?.waiting) return "waiting";
     if (st?.busy) return "thinking";
     void readTick; // re-read lastRead when it bumps
-    const lr = lastReadRef.current[c.sessionId];
-    if (c.sessionId !== activeId && lr != null && c.mtime > lr) return "unread";
+    if (isUnread(c.sessionId, c.mtime, lastReadRef.current, activeId)) return "unread";
     return null;
   };
   const STATUS_LABEL: Record<string, string> = { queued: "Queued — will send", thinking: "Thinking…", waiting: "Waiting for your input", unread: "Unread activity" };
@@ -4346,7 +4347,8 @@ function App() {
       )}
       {mapOpen && (
         <React.Suspense fallback={null}>
-          <ChatMapOverlay modelName={shortModel} onStart={startInCircle} onClose={closeMap} onOpen={(id) => { closeMap(); setDrawer(false); void loadConv(id); }} />
+          <ChatMapOverlay modelName={shortModel} onStart={startInCircle} onClose={closeMap} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
+            onOpen={(id, mtime) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); closeMap(); setDrawer(false); void loadConv(id); }} />
         </React.Suspense>
       )}
       <aside className="sidebar">

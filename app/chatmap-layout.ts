@@ -190,9 +190,20 @@ export function levelFor(k: number, prev: Level | null): Level {
   return k >= K_MID - (prev === "mid" || prev === "near" ? K_HYST : 0) ? "mid" : "far";
 }
 
-export type Status = "waiting" | "busy" | "idle" | "closed";
-const URGENCY: Status[] = ["waiting", "busy", "idle", "closed"];
-export const statusOf = (n: Pick<MapNode, "open" | "busy" | "waiting">): Status => (n.waiting ? "waiting" : n.busy ? "busy" : n.open ? "idle" : "closed");
+// "waiting": it needs an answer. "ready": a chat a person wrote in has finished and nobody has read it.
+export type Status = "waiting" | "ready" | "busy" | "idle" | "closed";
+const URGENCY: Status[] = ["waiting", "ready", "busy", "idle", "closed"];
+export function statusOf(n: Pick<MapNode, "id" | "open" | "busy" | "waiting" | "typed" | "mtime">, unread: (id: string, mtime: number) => boolean = () => false): Status {
+  if (n.waiting) return "waiting";
+  if (n.busy) return "busy";
+  if (n.typed && n.mtime != null && unread(n.id, n.mtime)) return "ready";
+  return n.open ? "idle" : "closed";
+}
+// The chat a circle's ring comes from: one that waits, else the newest finished one.
+export function causeOf<T extends { status: Status; mtime?: number }>(chats: T[]): T | null {
+  const of = (s: Status) => chats.filter((c) => c.status === s).sort((a, b) => (b.mtime ?? 0) - (a.mtime ?? 0))[0];
+  return of("waiting") ?? of("ready") ?? null;
+}
 export const mostUrgent = (all: Status[]): Status => URGENCY.find((s) => all.includes(s)) ?? "closed";
 
 // At the mid level a worker tree deeper than one folds: chat -> the card that stands for it (itself when
