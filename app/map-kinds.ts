@@ -12,6 +12,7 @@ export type Kind = {
   far?: Look; mid?: Look; near?: Look; // none: not drawn at that level
   tap: "open" | "view" | "info" | "zoom"; // view: the artifact viewer
   icon: string;                        // map-icons.tsx; an object's own `icon` wins
+  bySub?: Record<string, string>;      // the glyph by the object's `sub`, where that names its type
   layer?: Layer;                       // map-layers.ts: the toggle that hides it; none: always drawn
   rows?: boolean;                      // a hub: its detail.rows under its name
   churns?: boolean;                    // comes and goes all the time: where not drawn, it re-settles nothing
@@ -31,17 +32,18 @@ export const KINDS: Record<string, Kind> = {
   // a window holds text: it grows little, else a quiet chat could not be read
   chat: { layer: "agents", mid: { shape: "node", w: AGENT_W, h: AGENT_H, disc: 72, grow: [0.6, 1] }, near: { shape: "window", w: CARD_W, h: CARD_H, disc: 0, grow: [0.85, 1], gap: 40 }, tap: "open", icon: "chat", title: "Chat" },
   "past-chat": { layer: "agents", near: leaf, tap: "open", icon: "past-chat", title: "Past chat" },
-  artifact: { layer: "files", near: { ...leaf, disc: 36 }, tap: "view", icon: "artifact", title: "Artifact" },
-  branch: { layer: "files", mid: { ...leaf, disc: 40 }, near: { ...leaf, disc: 40 }, tap: "info", icon: "branch" },
+  artifact: { layer: "files", near: { ...leaf, disc: 36 }, tap: "view", icon: "artifact",
+    bySub: { Page: "artifact-html", Component: "artifact-html", Script: "artifact-html", Image: "artifact-image", Diagram: "artifact-chart", Document: "artifact-file" }, title: "Artifact" },
+  branch: { layer: "files", mid: { ...leaf, disc: 40 }, near: { ...leaf, disc: 40 }, tap: "info", icon: "branch", bySub: { Worktree: "worktree" } },
   // the branches not shown on their own: a count, and their names once there is room
-  "branch-stack": { layer: "files", mid: { ...leaf, disc: 40 }, near: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "branch" },
-  "past-stack": { layer: "agents", near: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "past-chat" },
+  "branch-stack": { layer: "files", mid: { ...leaf, disc: 40 }, near: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "stack" },
+  "past-stack": { layer: "agents", near: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "stack" },
   machine: { layer: "machines", far: star, mid: hub, near: hub, tap: "zoom", icon: "generic", rows: true },
   network: { layer: "machines", far: star, mid: hub, near: hub, tap: "zoom", icon: "network" },
   container: { layer: "machines", near: { ...leaf, disc: 36 }, tap: "info", icon: "container", title: "Container" },
-  "container-stack": { layer: "machines", near: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "container" },
+  "container-stack": { layer: "machines", near: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "stack" },
   process: { layer: "machines", near: { ...leaf, disc: 32 }, tap: "info", icon: "process", title: "Process", churns: true },
-  device: { layer: "machines", mid: { ...leaf, disc: 40 }, near: { ...leaf, disc: 40 }, tap: "info", icon: "generic", title: "Device" },
+  device: { layer: "machines", mid: { ...leaf, disc: 40 }, near: { ...leaf, disc: 40 }, tap: "info", icon: "device", title: "Device" },
   note: { layer: "files", near: leaf, tap: "info", icon: "note", title: "Note" },
 };
 const OTHER: Kind = { mid: leaf, near: leaf, tap: "info", icon: "generic" }; // a kind this page does not know yet
