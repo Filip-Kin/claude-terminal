@@ -1,105 +1,20 @@
-// The chat map's geometry (app/chatmap.tsx): the circles, the trees in them, the view (pan and zoom, and
-// what each zoom level shows) and the message lines.
-export type MapTail = { lines: string[]; phase: string; detail: string };
-export type MapNode = { id: string; name: string; title: string; model: string; provider: string; open: boolean; busy: boolean; waiting: boolean; parent: string | null; typed: boolean; circle: string; past?: boolean; mtime?: number; tail?: MapTail };
-export type MapNote = { file: string; name: string; description: string };
-export type MapCircle = { id: string; name: string; root: string; notes: MapNote[] };
-export type MapEdge = { ts: number; from: string; to: string; kind: "message" | "spawn"; chars: number };
-export type MapData = { circles: MapCircle[]; nodes: MapNode[]; edges: MapEdge[]; now: number };
+// The chat map's geometry (app/chatmap.tsx): the force-directed cluster, the view (pan and zoom, and what
+// each zoom level shows) and the message lines. It works on objects and links (map-model.ts); what a kind
+// looks like is map-kinds.ts's to say.
+import { kindOf, linkOf, CARD_W, HUB_H, HUB_W, MID_H, type Level, type Look } from "./map-kinds";
+import type { MapEvent, MapLink, MapObject, MapStatus } from "./map-model";
 export type Point = { x: number; y: number };
 export type View = { x: number; y: number; k: number }; // x, y: the scene point at the top left of the screen
 export type Size = { w: number; h: number };
 export type Rect = Point & Size; // x, y: the top left corner
-export type Box = { w: number; h: number; gx: number; gy: number };
-
-export const NODE_W = 150, NODE_H = 44, GAP_X = 24, GAP_Y = 70;
-const NODE: Box = { w: NODE_W, h: NODE_H, gx: GAP_X, gy: GAP_Y };
-// The boxes on the map. A card's slot is the size of the near level's window; the mid level draws its top.
-export const CARD_W = 220, CARD_H = 160, MID_H = 72, CHIP_W = 170, CHIP_H = 26;
-const CARD: Box = { w: CARD_W, h: CARD_H, gx: 24, gy: 56 };
+export const BODY_GAP = 18;
 export const K_MIN = 0.02, K_MAX = 3;
 
-// #region tree
-type Unit = { w: number; h: number; anchor: number; put: (left: number, y: number) => void }; // anchor: where the parent's line ends, from `left`
-
-// Top left corner of every node. A layered tree: roots side by side at the top, children centred under their
-// parent. `perRow` is how many boxes wide a group of siblings may get: childless ones past that stack in a
-// block, and subtrees go on shelves below it, so what folds away at the mid level lies at the bottom. Infinity: every sibling in one row.
-export function layoutTree(nodes: Pick<MapNode, "id" | "parent">[], perRow = Infinity, box: Box = NODE): Map<string, Point> {
-  const { w: BW, h: BH, gx: GX, gy: GY } = box;
-  const ids = new Set(nodes.map((n) => n.id)), kids = new Map<string, string[]>(), roots: string[] = [];
-  for (const n of nodes) {
-    if (n.parent && n.parent !== n.id && ids.has(n.parent)) kids.set(n.parent, [...(kids.get(n.parent) ?? []), n.id]);
-    else roots.push(n.id);
-  }
-  const out = new Map<string, Point>(), seen = new Set<string>();
-  const widest = perRow * (BW + GX) - GX;
-
-  const subtree = (id: string): Unit => {
-    seen.add(id);
-    const below = row((kids.get(id) ?? []).filter((c) => !seen.has(c)));
-    const w = Math.max(BW, below.w), shift = (w - below.w) / 2;
-    const anchor = below.w ? shift + below.anchor : w / 2;
-    return { w, h: BH + (below.h ? GY + below.h : 0), anchor, put: (left, y) => { out.set(id, { x: left + anchor - BW / 2, y }); below.put(left + shift, y + BH + GY); } };
-  };
-  const block = (leaves: string[]): Unit => {
-    for (const id of leaves) seen.add(id);
-    const cols = Math.min(perRow, leaves.length), w = cols * (BW + GX) - GX;
-    return { w, h: Math.ceil(leaves.length / cols) * (BH + GX) - GX, anchor: w / 2, put: (left, y) => leaves.forEach((id, i) => {
-      const r = Math.floor(i / cols), inRow = Math.min(cols, leaves.length - r * cols);
-      out.set(id, { x: left + (w - (inRow * (BW + GX) - GX)) / 2 + (i % cols) * (BW + GX), y: y + r * (BH + GX) });
-    }) };
-  };
-  function row(siblings: string[]): Unit {
-    const leaves = siblings.filter((id) => !kids.has(id));
-    const units = leaves.length > perRow ? [block(leaves), ...siblings.filter((id) => kids.has(id)).map(subtree)] : siblings.map(subtree);
-    const shelves: { units: { u: Unit; left: number }[]; w: number; h: number }[] = [];
-    for (const u of units) {
-      let s = shelves.at(-1);
-      if (!s || s.w + GX + u.w > widest) shelves.push(s = { units: [], w: -GX, h: 0 });
-      s.units.push({ u, left: s.w + GX });
-      s.w += GX + u.w;
-      s.h = Math.max(s.h, u.h);
-    }
-    const w = Math.max(0, ...shelves.map((s) => s.w));
-    const h = shelves.reduce((sum, s) => sum + s.h, 0) + Math.max(0, shelves.length - 1) * GY;
-    const top = shelves[0];
-    const anchor = top ? (w - top.w) / 2 + (top.units[0].u.anchor + top.units.at(-1)!.left + top.units.at(-1)!.u.anchor) / 2 : 0;
-    return { w, h, anchor, put: (left, y) => {
-      for (const s of shelves) {
-        for (const x of s.units) x.u.put(left + (w - s.w) / 2 + x.left, y);
-        y += s.h + GY;
-      }
-    } };
-  }
-
-  row(roots).put(0, 0);
-  // chats that name each other as starter have no root: the first of them becomes one
-  let right = Math.max(-GX, ...[...out.values()].map((p) => p.x + BW));
-  for (const n of nodes) {
-    if (seen.has(n.id)) continue;
-    const u = subtree(n.id);
-    u.put(right + GX, 0);
-    right += GX + u.w;
-  }
-  return out;
-}
-
-// The width of the groups that shows this tree largest on a screen of this shape. A tree that fits anyway keeps its rows.
-export function bestPerRow(nodes: Pick<MapNode, "id" | "parent">[], size: Size, box: Box = NODE): number {
-  let best = Infinity, scale = 0;
-  for (const perRow of [Infinity, 12, 10, 8, 6, 5, 4, 3, 2]) {
-    const all = [...layoutTree(nodes, perRow, box).values()];
-    if (!all.length) break;
-    const b = boundsOf(all.map((p) => ({ ...p, w: box.w, h: box.h })));
-    const k = Math.min(size.w / b.w, size.h / b.h, 1);
-    if (k > scale * 1.001) { best = perRow; scale = k; }
-  }
-  return best;
-}
-// #endregion
-
-// #region circles
+// #region graph
+// The map is a force-directed cluster: a hub per project, its chats and notes held to it (and a chat to the
+// chat that started it) by springs, everything pushed apart by the size of the box it is drawn as. Each
+// project settles by itself, then the projects settle against each other. Nothing is random and nothing
+// moves on screen while it settles: the same input gives the same places.
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 export function boundsOf(rects: Rect[]): Rect {
   if (!rects.length) return { x: 0, y: 0, w: 0, h: 0 };
@@ -107,82 +22,199 @@ export function boundsOf(rects: Rect[]): Rect {
   for (const r of rects) { x0 = Math.min(x0, r.x); y0 = Math.min(y0, r.y); x1 = Math.max(x1, r.x + r.w); y1 = Math.max(y1, r.y + r.h); }
   return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
 }
-const hits = (a: Rect, b: Rect, gap: number) => a.x < b.x + b.w + gap && b.x < a.x + a.w + gap && a.y < b.y + b.h + gap && b.y < a.y + a.h + gap;
+const seedOf = (s: string): number => { let h = 2166136261; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619); return (h >>> 0) / 4294967296; };
 
-export const R_MIN = 360, R_STEP = 80; // no disc too small to tap; radii in steps, so a chip more or less moves nothing
-const RIM = 48;
-// One circle, its centre at 0,0: the live chats as a tree in the middle, the chips on rings around it,
-// each at the first free place going outwards from the top. Positions are top left corners.
-export function layoutCircle(live: Pick<MapNode, "id" | "parent">[], chips: string[], size: Size): { r: number; nodes: Map<string, Point>; chips: Map<string, Point> } {
-  const tree = layoutTree(live, bestPerRow(live, size, CARD), CARD);
-  const at = boundsOf([...tree.values()].map((p) => ({ ...p, w: CARD_W, h: CARD_H })));
-  const nodes = new Map([...tree].map(([id, p]) => [id, { x: p.x - at.x - at.w / 2, y: p.y - at.y - at.h / 2 }]));
-  const taken: Rect[] = tree.size ? [{ x: -at.w / 2, y: -at.h / 2, w: at.w, h: at.h }] : [];
-  const placed = new Map<string, Point>();
-  let next = 0;
-  for (let ring = 0; next < chips.length; ring += 17) {
-    const steps = ring ? Math.ceil((2 * Math.PI * ring) / 24) : 1;
-    for (let i = 0; i < steps && next < chips.length; i++) {
-      // out from the top, to one side and the other in turn
-      const turn = ((i % 2 ? 1 : -1) * Math.ceil(i / 2) * 2 * Math.PI) / steps - Math.PI / 2;
-      const rect = { x: Math.round(Math.cos(turn) * ring - CHIP_W / 2), y: Math.round(Math.sin(turn) * ring - CHIP_H / 2), w: CHIP_W, h: CHIP_H };
-      if (taken.some((t) => hits(rect, t, 8))) continue;
-      taken.push(rect);
-      placed.set(chips[next++], { x: rect.x, y: rect.y });
+export type Body = { key: string; w: number; h: number; pin?: Point }; // pin and positions: the centre, from the hub
+export type Spring = [string, string]; // two bodies, or a body and the hub
+type Dot = { x: number; y: number; w: number; h: number; q: number; fixed: boolean };
+
+// Pushes two overlapping boxes apart along the shorter way out; false: they do not overlap.
+function part(a: Dot, b: Dot): boolean {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const ox = (a.w + b.w) / 2 + BODY_GAP - Math.abs(dx), oy = (a.h + b.h) / 2 + BODY_GAP - Math.abs(dy);
+  if (ox <= 0.01 || oy <= 0.01 || (a.fixed && b.fixed)) return false;
+  const sa = a.fixed ? 0 : b.fixed ? 1 : 0.5, sb = 1 - sa;
+  if (ox < oy) { const push = (dx < 0 ? -1 : 1) * ox; a.x -= push * sa; b.x += push * sb; }
+  else { const push = (dy < 0 ? -1 : 1) * oy; a.y -= push * sa; b.y += push * sb; }
+  return true;
+}
+const touches = (a: Dot, b: Dot) => Math.abs(b.x - a.x) < (a.w + b.w) / 2 && Math.abs(b.y - a.y) < (a.h + b.h) / 2;
+
+// One project: its hub at 0,0. Every link is a spring, so what has more links sits nearer the middle.
+// `from`: where the bodies were, so a change moves little. A pinned body stays.
+export function settleCluster(hub: string, bodies: Body[], springs: Spring[] = [], from: ReadonlyMap<string, Point> = new Map()): { at: Map<string, Point>; r: number } {
+  const index = new Map([[hub, 0], ...bodies.map((b, i): [string, number] => [b.key, i + 1])]);
+  const ties = springs.flatMap(([a, b]) => { const i = index.get(a), j = index.get(b); return i !== undefined && j !== undefined && i !== j ? [[i, j] as const] : []; });
+  const dots: Dot[] = [{ x: 0, y: 0, w: HUB_W, h: HUB_H, q: 60, fixed: true }, ...bodies.map((b, i) => {
+    const turn = i * 2.399963 + seedOf(b.key), out = 170 + 46 * Math.sqrt(i); // golden angle: an even first spread
+    const start = b.pin ?? from.get(b.key) ?? { x: Math.cos(turn) * out * 1.3, y: Math.sin(turn) * out };
+    return { x: start.x, y: start.y, w: b.w, h: b.h, q: Math.sqrt(b.w * b.h) / 2, fixed: !!b.pin };
+  })];
+  const n = dots.length, ticks = from.size ? 80 : 220;
+  for (let t = 0; t < ticks; t++) {
+    const alpha = 1 - t / ticks;
+    for (const [i, j] of ties) {
+      const a = dots[i], b = dots[j], dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 1;
+      const pull = ((d - (a.q + b.q) * 0.9 - 40) / d) * 0.05 * alpha;
+      if (!a.fixed) { a.x += dx * pull; a.y += dy * pull; }
+      if (!b.fixed) { b.x -= dx * pull; b.y -= dy * pull; }
+    }
+    for (const a of dots) if (!a.fixed) { a.x -= a.x * 0.012 * alpha; a.y -= a.y * 0.016 * alpha; } // a weak, even gravity
+    for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
+      const a = dots[i], b = dots[j], dx = b.x - a.x, dy = b.y - a.y, d2 = Math.max(400, dx * dx + dy * dy);
+      const push = (a.q * b.q * 0.9 * alpha) / (d2 * Math.sqrt(d2));
+      if (!a.fixed) { a.x -= dx * push; a.y -= dy * push; }
+      if (!b.fixed) { b.x += dx * push; b.y += dy * push; }
+      part(a, b);
     }
   }
-  const far = Math.max(0, ...taken.map((t) => Math.hypot(Math.max(Math.abs(t.x), Math.abs(t.x + t.w)), Math.max(Math.abs(t.y), Math.abs(t.y + t.h)))));
-  return { r: Math.max(R_MIN, Math.ceil((far + RIM) / R_STEP) * R_STEP), nodes, chips: placed };
+  for (let pass = 0, moved = true; moved && pass < 120; pass++) {
+    moved = false;
+    for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) if (part(dots[i], dots[j])) moved = true;
+  }
+  // a crowd that will not give way: the later body walks outwards to free room
+  for (let i = 1; i < n; i++) {
+    const a = dots[i];
+    if (a.fixed || !dots.slice(0, i).some((b) => touches(a, b))) continue;
+    const turn = Math.atan2(a.y, a.x);
+    for (let d = Math.hypot(a.x, a.y); dots.slice(0, i).some((b) => touches(a, b)); d += 24) { a.x = Math.cos(turn) * d; a.y = Math.sin(turn) * d; }
+  }
+  const at = new Map(bodies.map((b, i) => [b.key, { x: dots[i + 1].x, y: dots[i + 1].y }]));
+  const r = Math.max(0, ...dots.map((d) => Math.hypot(Math.abs(d.x) + d.w / 2, Math.abs(d.y) + d.h / 2)));
+  return { at, r };
 }
 
-export const PACK_GAP = 70;
-// Circles on the plane without overlap, the busy ones first and so nearest the centre, then by size. The
-// cluster takes the screen's shape (aspect = width / height). The same input gives the same places.
-export function packCircles(items: { id: string; r: number; hot: number }[], aspect: number): Map<string, Point> {
-  const a = clamp(aspect, 0.4, 2.5), out = new Map<string, Point>(), placed: { x: number; y: number; r: number }[] = [];
-  for (const c of [...items].sort((p, q) => q.hot - p.hot || q.r - p.r || p.id.localeCompare(q.id))) {
-    const free = (x: number, y: number) => placed.every((p) => Math.hypot(p.x - x, p.y - y) >= p.r + c.r + PACK_GAP);
-    let spot: Point | null = free(0, 0) ? { x: 0, y: 0 } : null;
-    for (let d = 60; !spot; d += 60) { // ellipses of the screen's shape, outwards
-      const rx = d * Math.sqrt(a), ry = d / Math.sqrt(a), steps = Math.ceil((2 * Math.PI * Math.max(rx, ry)) / 90);
+export const HUB_GAP = 90;
+export type HubIn = { id: string; r: number; hot: number; members: Point[] }; // members: centres, from the hub
+// The projects on the plane: busy ones first and so nearest the middle, then by size. Each takes the free
+// place nearest to where it was (`from`), else to the middle, in the screen's shape. No two overlap, and
+// every member stays nearer its own hub than any other.
+export function settleHubs(items: HubIn[], aspect: number, from: ReadonlyMap<string, Point> = new Map()): Map<string, Point> {
+  const a = clamp(aspect, 0.4, 2.5), out = new Map<string, Point>(), placed: (HubIn & Point)[] = [];
+  const own = (p: HubIn & Point, other: Point) => p.members.every((m) => Math.hypot(m.x, m.y) < Math.hypot(p.x + m.x - other.x, p.y + m.y - other.y));
+  const order = [...items].sort((p, q) => q.hot - p.hot || q.r - p.r || p.id.localeCompare(q.id));
+  for (const c of order) {
+    const free = (x: number, y: number) => placed.every((p) => {
+      const d = Math.hypot(p.x - x, p.y - y);
+      return d >= p.r + c.r + HUB_GAP && (d > 2 * Math.max(p.r, c.r) || (own(p, { x, y }) && own({ ...c, x, y }, p)));
+    });
+    const want = from.get(c.id) ?? { x: 0, y: 0 }, turn0 = seedOf(c.id) * 2 * Math.PI;
+    let spot: Point | null = free(want.x, want.y) ? want : null;
+    for (let d = 50; !spot; d += 50) { // ellipses of the screen's shape, outwards
+      const rx = d * Math.sqrt(a), ry = d / Math.sqrt(a), steps = Math.ceil((2 * Math.PI * Math.max(rx, ry)) / 110);
       for (let i = 0; i < steps && !spot; i++) {
-        const t = (2 * Math.PI * i) / steps + Math.PI, x = rx * Math.cos(t), y = ry * Math.sin(t);
+        const t = turn0 + (2 * Math.PI * i) / steps, x = want.x + rx * Math.cos(t), y = want.y + ry * Math.sin(t);
         if (free(x, y)) spot = { x, y };
       }
     }
-    placed.push({ ...spot, r: c.r });
+    placed.push({ ...c, ...spot });
     out.set(c.id, spot);
   }
   return out;
 }
 
 export type Disc = Point & { r: number }; // x, y: the centre
-export type MapLayout = { circles: Map<string, Disc>; nodes: Map<string, Point>; chips: Map<string, Point> };
-export const noteKey = (file: string): string => "n:" + file;
-export const chipKey = (id: string): string => "p:" + id;
-// The whole map: live chats (and the recent talkers) as trees inside their circle, past chats and notes as
-// chips around them. `hot`: 2 busy, 1 open, else 0, taken when the map opened so that nothing jumps later.
-export function layoutMap(circles: Pick<MapCircle, "id" | "notes">[], nodes: Pick<MapNode, "id" | "parent" | "circle" | "past">[], hot: ReadonlyMap<string, number>, size: Size): MapLayout {
-  const parts = circles.map((c) => {
-    const mine = nodes.filter((n) => n.circle === c.id);
-    const chips = [...mine.filter((n) => n.past).map((n) => chipKey(n.id)), ...c.notes.map((n) => noteKey(n.file))];
-    return { id: c.id, ...layoutCircle(mine.filter((n) => !n.past), chips, size) };
+export type Cluster = { id: string; hot: number; count: number; bodies: Body[]; springs: Spring[] }; // count: members not dimmed
+export type GraphLayout = { hubs: Map<string, Disc>; at: Map<string, Point> }; // at: top left corners
+
+export const attention = (status: MapStatus | undefined): boolean => status === "waiting" || status === "ready";
+// How an object is drawn at a level; null: not at this one. One that wants attention shows from the mid
+// level even if its kind waits for the near one.
+export function lookAt(o: Pick<MapObject, "kind" | "status">, level: Level): Look | null {
+  const k = kindOf(o.kind);
+  return k[level] ?? (level === "mid" && attention(o.status) ? k.near ?? null : null);
+}
+// Each object's line: the highest-ranking link into it.
+export function topLinks(links: MapLink[]): Map<string, MapLink> {
+  const out = new Map<string, MapLink>();
+  for (const l of links) { const had = out.get(l.to); if (!had || linkOf(l.kind).rank > linkOf(had.kind).rank) out.set(l.to, l); }
+  return out;
+}
+// The card that stands for each object at the mid level (itself when shown): a tree of folding links deeper
+// than one folds into its parent. Only links within one group count.
+export function folded(objects: Pick<MapObject, "id" | "group">[], links: MapLink[]): Map<string, string> {
+  const group = new Map(objects.map((o) => [o.id, o.group]));
+  const up = new Map(links.filter((l) => linkOf(l.kind).folds && group.get(l.from) === group.get(l.to)).map((l) => [l.to, l.from]));
+  return foldTree(objects.map((o) => ({ id: o.id, parent: up.get(o.id) ?? null })));
+}
+// What a level draws of each hub and its members. Weight plays no part: it never moves anything.
+export function clustersFor(level: Level, objects: MapObject[], links: MapLink[], hot: ReadonlyMap<string, number> = new Map(), pins: ReadonlyMap<string, Point> = new Map()): Cluster[] {
+  const members = new Map<string, MapObject[]>(), shownAs = level === "mid" ? folded(objects, links) : null;
+  for (const o of objects) if (o.group) members.set(o.group, [...(members.get(o.group) ?? []), o]);
+  return objects.filter((o) => !o.group).map((hub) => {
+    const mine = members.get(hub.id) ?? [];
+    const bodies = mine.flatMap((o): Body[] => {
+      const look = lookAt(o, level);
+      return !look || (shownAs && shownAs.get(o.id) !== o.id) ? [] : [{ key: o.id, w: look.w, h: look.h, ...(pins.has(o.id) ? { pin: pins.get(o.id) } : {}) }];
+    });
+    const here = new Set([hub.id, ...bodies.map((b) => b.key)]);
+    const springs = links.flatMap((l): Spring[] => (here.has(l.from) && here.has(l.to) ? [[l.from, l.to]] : []));
+    return { id: hub.id, hot: hot.get(hub.id) ?? 0, count: mine.filter((o) => !o.dim).length, bodies, springs };
   });
-  const at = packCircles(parts.map((p) => ({ id: p.id, r: p.r, hot: hot.get(p.id) ?? 0 })), size.w / Math.max(1, size.h));
-  const out: MapLayout = { circles: new Map(), nodes: new Map(), chips: new Map() };
+}
+// A hub's size at the far level, and the radius its glowing node is drawn at when it weighs most.
+export const farRadius = (count: number): number => 300 + 70 * Math.sqrt(count);
+export const nodeRadius = (count: number): number => farRadius(count) * 0.55;
+
+// The places for one level, warm-started from the layout on screen.
+export function layoutGraph(clusters: Cluster[], level: Level, aspect: number, prev?: GraphLayout): GraphLayout {
+  const parts = clusters.map((c) => {
+    const hub = prev?.hubs.get(c.id), from = new Map<string, Point>();
+    if (hub) for (const b of c.bodies) { const p = prev!.at.get(b.key); if (p) from.set(b.key, { x: p.x + b.w / 2 - hub.x, y: p.y + b.h / 2 - hub.y }); }
+    const s = level === "far" ? { at: new Map<string, Point>(), r: farRadius(c.count) } : settleCluster(c.id, c.bodies, c.springs, from);
+    return { ...c, at: s.at, r: level === "far" ? s.r : Math.max(s.r, 220) };
+  });
+  // the old arrangement, grown or shrunk to the new sizes
+  const sizes = parts.filter((p) => prev?.hubs.has(p.id));
+  const grow = sizes.length ? sizes.reduce((sum, p) => sum + p.r, 0) / sizes.reduce((sum, p) => sum + prev!.hubs.get(p.id)!.r, 0) : 1;
+  const mid = sizes.length ? { x: sizes.reduce((sum, p) => sum + prev!.hubs.get(p.id)!.x, 0) / sizes.length, y: sizes.reduce((sum, p) => sum + prev!.hubs.get(p.id)!.y, 0) / sizes.length } : { x: 0, y: 0 };
+  const from = new Map(sizes.map((p) => { const h = prev!.hubs.get(p.id)!; return [p.id, { x: (h.x - mid.x) * grow, y: (h.y - mid.y) * grow }]; }));
+  const spots = settleHubs(parts.map((p) => ({ id: p.id, r: p.r, hot: p.hot, members: [...p.at.values()] })), aspect, from);
+  const out: GraphLayout = { hubs: new Map(), at: new Map() };
   for (const p of parts) {
-    const c = at.get(p.id)!;
-    out.circles.set(p.id, { x: c.x, y: c.y, r: p.r });
-    for (const [id, q] of p.nodes) out.nodes.set(id, { x: c.x + q.x, y: c.y + q.y });
-    for (const [key, q] of p.chips) out.chips.set(key, { x: c.x + q.x, y: c.y + q.y });
+    const c = spots.get(p.id)!;
+    out.hubs.set(p.id, { x: c.x, y: c.y, r: p.r });
+    for (const b of p.bodies) { const q = p.at.get(b.key)!; out.at.set(b.key, { x: c.x + q.x - b.w / 2, y: c.y + q.y - b.h / 2 }); }
   }
   return out;
 }
+// The layout moved as a whole so that what was nearest `point` stays where it is: the view does not jump.
+export function anchored(next: GraphLayout, prev: GraphLayout | undefined, point: Point): GraphLayout {
+  if (!prev) return next;
+  let best: { d: number; dx: number; dy: number } | null = null;
+  const offer = (old: Point, now: Point | undefined) => {
+    const d = Math.hypot(old.x - point.x, old.y - point.y);
+    if (now && (!best || d < best.d)) best = { d, dx: old.x - now.x, dy: old.y - now.y };
+  };
+  for (const [id, h] of prev.hubs) offer(h, next.hubs.get(id));
+  for (const [key, p] of prev.at) offer(p, next.at.get(key));
+  const shift = best as { dx: number; dy: number } | null;
+  if (!shift) return next;
+  const move = <T extends Point>(m: Map<string, T>) => new Map([...m].map(([k, p]) => [k, { ...p, x: p.x + shift.dx, y: p.y + shift.dy }]));
+  return { hubs: move(next.hubs), at: move(next.at) };
+}
 export const discRect = (c: Disc): Rect => ({ x: c.x - c.r, y: c.y - c.r, w: 2 * c.r, h: 2 * c.r });
+
+// The soft shape behind a project's members: their hull with room around it, its corners rounded off.
+export function blobPath(rects: Rect[], pad: number): string {
+  const pts = rects.flatMap((r) => Array.from({ length: 8 }, (_, i) => {
+    const t = (i * Math.PI) / 4, cos = Math.cos(t), sin = Math.sin(t);
+    return { x: r.x + r.w / 2 + (Math.sign(Math.round(cos * 1e6)) * r.w) / 2 + cos * pad, y: r.y + r.h / 2 + (Math.sign(Math.round(sin * 1e6)) * r.h) / 2 + sin * pad };
+  })).sort((a, b) => a.x - b.x || a.y - b.y);
+  if (!pts.length) return "";
+  const cross = (o: Point, a: Point, b: Point) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+  const half = (all: Point[]) => {
+    const h: Point[] = [];
+    for (const p of all) { while (h.length > 1 && cross(h[h.length - 2], h[h.length - 1], p) <= 0) h.pop(); h.push(p); }
+    return h.slice(0, -1);
+  };
+  const hull = [...half(pts), ...half([...pts].reverse())];
+  const at = (i: number) => hull[i % hull.length], mid = (i: number) => `${Math.round((at(i).x + at(i + 1).x) / 2)} ${Math.round((at(i).y + at(i + 1).y) / 2)}`;
+  return `M${mid(0)}` + hull.map((_, i) => `Q${Math.round(at(i + 1).x)} ${Math.round(at(i + 1).y)} ${mid(i + 1)}`).join("") + "Z";
+}
 // #endregion
 
 // #region levels
-export type Level = "far" | "mid" | "near";
 export const K_MID = 0.3, K_NEAR = 0.75, K_HYST = 0.05;
 // A level is left downwards only K_HYST under the zoom that entered it, so a pinch at the edge does not flicker.
 export function levelFor(k: number, prev: Level | null): Level {
@@ -191,24 +223,23 @@ export function levelFor(k: number, prev: Level | null): Level {
 }
 
 // "waiting": it needs an answer. "ready": a chat a person wrote in has finished and nobody has read it.
-export type Status = "waiting" | "ready" | "busy" | "idle" | "closed";
-const URGENCY: Status[] = ["waiting", "ready", "busy", "idle", "closed"];
-export function statusOf(n: Pick<MapNode, "id" | "open" | "busy" | "waiting" | "typed" | "mtime">, unread: (id: string, mtime: number) => boolean = () => false): Status {
-  if (n.waiting) return "waiting";
-  if (n.busy) return "busy";
-  if (n.typed && n.mtime != null && unread(n.id, n.mtime)) return "ready";
-  return n.open ? "idle" : "closed";
+const URGENCY: MapStatus[] = ["waiting", "ready", "busy", "idle", "off"];
+// A finished result of an object a person writes to is "ready" until it is read; the page knows what was read.
+export function statusOf(o: Pick<MapObject, "status" | "direct" | "at" | "open">, unread: (chat: string, at: number) => boolean = () => false): MapStatus {
+  const s = o.status ?? "off";
+  if (s === "waiting" || s === "busy") return s;
+  return o.direct && o.at != null && o.open && unread(o.open.chat, o.at) ? "ready" : s;
 }
-// The chat a circle's ring comes from: one that waits, else the newest finished one.
-export function causeOf<T extends { status: Status; mtime?: number }>(chats: T[]): T | null {
-  const of = (s: Status) => chats.filter((c) => c.status === s).sort((a, b) => (b.mtime ?? 0) - (a.mtime ?? 0))[0];
+export const mostUrgent = (all: MapStatus[]): MapStatus => URGENCY.find((s) => all.includes(s)) ?? "off";
+// What a hub's ring comes from: a member that waits, else the newest finished one.
+export function causeOf<T extends { status: MapStatus; at?: number }>(all: T[]): T | null {
+  const of = (s: MapStatus) => all.filter((c) => c.status === s).sort((a, b) => (b.at ?? 0) - (a.at ?? 0))[0];
   return of("waiting") ?? of("ready") ?? null;
 }
-export const mostUrgent = (all: Status[]): Status => URGENCY.find((s) => all.includes(s)) ?? "closed";
 
 // At the mid level a worker tree deeper than one folds: chat -> the card that stands for it (itself when
 // shown). Parents outside the list count as none.
-export function foldTree(nodes: Pick<MapNode, "id" | "parent">[]): Map<string, string> {
+export function foldTree(nodes: { id: string; parent: string | null }[]): Map<string, string> {
   const parent = new Map(nodes.map((n) => [n.id, n.parent]));
   return new Map(nodes.map((n) => {
     const chain = [n.id];
@@ -257,11 +288,11 @@ export function between(a: View, b: View, t: number, size: Size): View {
 
 // #region message lines
 export const WINDOW_MS = 60 * 60_000;
-export type Link = { key: string; a: string; b: string; back: boolean; ts: number; count: number };
-// One line per pair of chats. `back`: the newest message went from b to a.
-export function links(edges: MapEdge[]): Link[] {
-  const out = new Map<string, Link>();
-  for (const e of edges) {
+export type Wire = { key: string; a: string; b: string; back: boolean; ts: number; count: number };
+// One line per pair that sent something. `back`: the newest went from b to a.
+export function wires(events: MapEvent[]): Wire[] {
+  const out = new Map<string, Wire>();
+  for (const e of events) {
     if (e.from === e.to) continue;
     const [a, b] = e.from < e.to ? [e.from, e.to] : [e.to, e.from], key = `${a} ${b}`, back = e.from === b;
     const l = out.get(key) ?? { key, a, b, back, ts: 0, count: 0 };
@@ -271,10 +302,10 @@ export function links(edges: MapEdge[]): Link[] {
   }
   return [...out.values()];
 }
-// The messages that came in since the last answer: those newer than the newest one seen. `seen` null is
-// the first answer, whose messages are history and do not pulse.
-export function newEdges(edges: MapEdge[], seen: number | null, now: number): { fresh: MapEdge[]; seen: number } {
-  return { fresh: seen === null ? [] : edges.filter((e) => e.ts > seen), seen: Math.max(seen ?? now, ...edges.map((e) => e.ts)) };
+// What came in since the last answer: newer than the newest one seen. `seen` null is the first answer,
+// which is history and does not pulse.
+export function newEvents(events: MapEvent[], seen: number | null, now: number): { fresh: MapEvent[]; seen: number } {
+  return { fresh: seen === null ? [] : events.filter((e) => e.ts > seen), seen: Math.max(seen ?? now, ...events.map((e) => e.ts)) };
 }
 export const ageOpacity = (age: number): number => 0.55 - 0.4 * clamp(age / WINDOW_MS, 0, 1);
 
@@ -296,7 +327,7 @@ function curve(a: Point, b: Point, back: boolean, edgeA: (to: Point) => Point, e
   return { d: `M${from.x} ${from.y}Q${c.x} ${c.y} ${to.x} ${to.y}`, mid: { x: 0.25 * s.x + 0.5 * c.x + 0.25 * e.x, y: 0.25 * s.y + 0.5 * c.y + 0.25 * e.y } };
 }
 // Between two cards (top left corners).
-export function messageCurve(pa: Point, pb: Point, back: boolean, box: Size = { w: NODE_W, h: NODE_H }): { d: string; mid: Point } {
+export function messageCurve(pa: Point, pb: Point, back: boolean, box: Size = { w: CARD_W, h: MID_H }): { d: string; mid: Point } {
   const a = { x: pa.x + box.w / 2, y: pa.y + box.h / 2 }, b = { x: pb.x + box.w / 2, y: pb.y + box.h / 2 };
   return curve(a, b, back, (to) => border(a, to, box), (to) => border(b, to, box));
 }
@@ -306,28 +337,4 @@ export function discCurve(a: Disc, b: Disc, back: boolean): { d: string; mid: Po
   // bowed by the open space between the rims: a bow from the centres' distance loops back between near circles
   return curve(a, b, back, rim(a), rim(b), clamp((Math.hypot(b.x - a.x, b.y - a.y) - a.r - b.r) * 0.2, 0, 160));
 }
-// The org chart's lines from one chat to the chats it started: a trunk down, a bus halfway to the first row
-// below, and a drop into every child. A child on a further row hangs from the same bus at its own x.
-export function parentPath(parent: Point, children: Point[], box: Pick<Box, "w" | "h" | "gy"> = NODE): string {
-  const x = parent.x + box.w / 2, bus = parent.y + box.h + box.gy / 2, xs = children.map((c) => c.x + box.w / 2);
-  const drops = children.map((c, i) => `M${xs[i]} ${bus}V${c.y}`).join("");
-  return `M${x} ${parent.y + box.h}V${bus}M${Math.min(x, ...xs)} ${bus}H${Math.max(x, ...xs)}${drops}`;
-}
-// #endregion
-
-// The lines from one chat to the chats it started: an org chart while they stand in one row; a block of
-// several rows gets one line to an outline around it, so that no line runs through a card.
-export function familyPath(parent: Point, children: Point[], box: Pick<Box, "w" | "h" | "gy">): string {
-  if (new Set(children.map((c) => c.y)).size < 2) return parentPath(parent, children, box);
-  const all = boundsOf(children.map((c) => ({ ...c, w: box.w, h: box.h }))), pad = 10, x = parent.x + box.w / 2;
-  const top = all.y - pad, left = all.x - pad, right = all.x + all.w + pad, bottom = all.y + all.h + pad;
-  return `M${x} ${parent.y + box.h}V${top}M${Math.min(x, left)} ${top}H${Math.max(x, right)}M${left} ${top}V${bottom}H${right}V${top}`;
-}
-
-// #region labels
-const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1).trimEnd() + "…" : s);
-// The chat's name, else its title: a name made of provider and id says nothing.
-export const chatLabel = (n: Pick<MapNode, "id" | "name" | "title">): string =>
-  n.name && !n.name.endsWith(`-${n.id.slice(0, 8)}`) ? n.name : n.title || n.name;
-export const nodeLabel = (n: Pick<MapNode, "id" | "name" | "title">): string => cut(chatLabel(n), 19);
 // #endregion

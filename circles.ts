@@ -8,7 +8,6 @@ import { basename, join } from "path";
 export type CircleConfig = { roots?: string; state?: string; memory?: string };
 export type CircleNote = { file: string; name: string; description: string };
 export type CircleDef = { id: string; roots: string[]; rules: string[] };
-export type Circle = { id: string; name: string; root: string; notes: CircleNote[] };
 export const HOME_ID = "home", HOME_NAME = "Home";
 const DIR = "dir:";
 

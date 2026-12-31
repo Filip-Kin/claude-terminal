@@ -9,9 +9,10 @@ const tmp = tmpTracker();
 afterAll(tmp.clean);
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+type Obj = { id: string; kind: string; label: string; group?: string; status?: string; dim?: boolean; direct?: boolean; weight: number; open?: { chat: string }; detail?: { lines?: string[]; rows?: { label: string; value: string }[] } };
+type Map_ = { objects: Obj[]; links: { from: string; to: string; kind: string }[]; events: { from: string; to: string }[]; now: number };
 interface Result {
-  map: { circles: { id: string; name: string; root: string; notes: { file: string; name: string; description: string }[] }[]; nodes: { id: string; name: string; title: string; open: boolean; parent: string | null; typed: boolean; circle: string; past?: boolean; tail?: { lines: string[] } }[]; edges: { from: string; to: string }[]; now: number };
-  open: Result["map"]; block: { id: string; cwd: string; block: string } | null; unknown: unknown;
+  map: Map_; open: Map_; block: { id: string; cwd: string; block: string } | null; unknown: unknown;
   kept: number; first: number; recent: number;
 }
 
@@ -60,25 +61,29 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
   expect(r.kept).toBe(2000);
   expect(r.first).toBe(5);
 
-  const nodes = new Map(r.map.nodes.filter((n) => !n.past).map((n) => [n.id, n]));
-  expect(r.map.edges.map((e) => [e.from, e.to])).toEqual([[id(2), id(3)]]);
-  // 2 and 3 from the edge, then 1 and 0 above 2; 9 above 3 is nowhere to be found
-  expect([...nodes.keys()].sort()).toEqual([0, 1, 2, 3].map(id));
-  for (const e of r.map.edges) { expect(nodes.has(e.from)).toBe(true); expect(nodes.has(e.to)).toBe(true); }
-  for (const n of r.map.nodes) if (n.parent) expect(nodes.has(n.parent)).toBe(true);
-  expect(nodes.get(id(2))).toMatchObject({ name: "worker-two", title: "chat 2", open: false, parent: id(1), typed: false });
-  expect(nodes.get(id(0))).toMatchObject({ parent: null, typed: true });
-  expect(nodes.get(id(3))?.parent).toBeNull();
+  const of = (m: Map_, kind: string) => m.objects.filter((o) => o.kind === kind);
+  const chats = new Map(of(r.map, "chat").map((o) => [o.id, o]));
+  expect(r.map.events.map((e) => [e.from, e.to])).toEqual([[id(2), id(3)]]);
+  // 2 and 3 from the event, then 1 and 0 above 2; 9 above 3 is nowhere to be found
+  expect([...chats.keys()].sort()).toEqual([0, 1, 2, 3].map(id));
+  const all = new Set(r.map.objects.map((o) => o.id));
+  for (const e of [...r.map.events, ...r.map.links]) { expect(all.has(e.from)).toBe(true); expect(all.has(e.to)).toBe(true); }
+  for (const o of r.map.objects) if (o.group) expect(all.has(o.group)).toBe(true);
+  expect(chats.get(id(2))).toMatchObject({ label: "worker-two", status: "off", open: { chat: id(2) } });
+  expect(chats.get(id(2))?.direct).toBeUndefined();
+  expect(chats.get(id(0))).toMatchObject({ direct: true, label: "chat 0" });
+  expect(chats.get(id(0))!.weight).toBeGreaterThan(chats.get(id(1))!.weight);
+  expect(r.map.links.filter((l) => l.kind === "parent").map((l) => [l.from, l.to]).sort()).toEqual([[id(0), id(1)], [id(1), id(2)]]);
 
-  // circles: chat 0 touched the project, 1 and 2 follow their starter; 4 is a past chat of Home
-  expect([0, 1, 2].map((n) => nodes.get(id(n))?.circle)).toEqual(["coc-bot", "coc-bot", "coc-bot"]);
-  expect(r.map.nodes.filter((n) => n.past).map((n) => [n.id, n.circle, n.title, n.open])).toEqual([[id(4), "home", "chat 4", false]]);
-  expect(r.map.circles.map((c) => c.id)).toEqual(["coc-bot", "home"]);
-  expect(r.map.circles[0]).toEqual({ id: "coc-bot", name: "coc-bot", root: proj, notes: [{ file: "project_coc_bot.md", name: "coc", description: "the bot" }] });
+  // projects: chat 0 touched this one, 1 and 2 follow their starter; 4 is a past chat of Home
+  expect([0, 1, 2].map((n) => chats.get(id(n))?.group)).toEqual(Array(3).fill("project:coc-bot"));
+  expect(of(r.map, "past-chat").map((o) => [o.id, o.group, o.label, o.dim])).toEqual([[id(4), "project:home", "chat 4", true]]);
+  expect(of(r.map, "project").map((o) => [o.id, o.label])).toEqual([["project:coc-bot", "coc-bot"], ["project:home", "Home"]]);
+  expect(of(r.map, "note")).toEqual([{ id: "note:project_coc_bot.md", kind: "note", label: "coc", group: "project:coc-bot", dim: true, weight: 0.1, detail: { rows: [{ label: "coc", value: "the bot" }] } }]);
   expect(JSON.stringify(r.map)).not.toContain("BODY");
-  // tails: open chats only, and only when asked
-  expect(r.map.nodes.some((n) => n.tail)).toBe(false);
-  expect(r.open.nodes.filter((n) => n.tail).map((n) => n.id)).toEqual([id(1)]);
+  // lines: open chats only, and only when asked
+  expect(r.map.objects.some((o) => o.detail?.lines)).toBe(false);
+  expect(r.open.objects.filter((o) => o.detail?.lines).map((o) => [o.id, o.status, o.detail?.rows])).toEqual([[id(1), "busy", [{ label: "Thinking", value: "" }]]]);
   // a chat started in the circle: its root, and pointers to the note and the newest chats
   expect(r.block?.cwd).toBe(proj);
   expect(r.block?.block).toContain(join(memory, "project_coc_bot.md"));

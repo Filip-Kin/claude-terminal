@@ -1,129 +1,12 @@
 import { test, expect } from "bun:test";
 import {
-  ageOpacity, newEdges, bestPerRow, between, causeOf, familyPath, boundsOf, carryKeys, chipKey, discRect, fitRect, foldTree, layoutCircle, layoutMap, layoutTree, levelFor, links, mostUrgent, nodeLabel, noteKey, packCircles, parentPath, statusOf, zoomAt,
-  CARD_H, CARD_W, CHIP_H, CHIP_W, K_MAX, K_MID, K_NEAR, NODE_H, NODE_W, PAD, PACK_GAP, R_MIN, type Rect,
+  ageOpacity, anchored, between, blobPath, boundsOf, carryKeys, causeOf, clustersFor, fitRect, folded, foldTree, layoutGraph, levelFor, lookAt, mostUrgent, newEvents, settleCluster, settleHubs, statusOf, topLinks, wires, zoomAt,
+  HUB_GAP, K_MAX, K_MID, K_NEAR, PAD, type Body, type GraphLayout, type Rect, type Spring,
 } from "./chatmap-layout";
+import { CARD_H, CARD_W, CHIP_H, CHIP_W, HUB_H, HUB_W, MID_H } from "./map-kinds";
+import { weightOf, WEIGHTS, type MapObject } from "./map-model";
 
 const n = (id: string, parent: string | null = null) => ({ id, parent });
-type At = Map<string, { x: number; y: number }>;
-const overlaps = (at: At) => {
-  const all = [...at.entries()], out: string[] = [];
-  for (const [i, [a, p]] of all.entries()) for (const [b, q] of all.slice(i + 1)) if (Math.abs(p.x - q.x) < NODE_W && Math.abs(p.y - q.y) < NODE_H) out.push(`${a} ${b}`);
-  return out;
-};
-
-test("a root's three children are centred under it", () => {
-  const at = layoutTree([n("r"), n("a", "r"), n("b", "r"), n("c", "r")]);
-  expect([at.get("a")!.x, at.get("b")!.x, at.get("c")!.x]).toEqual([0, 174, 348]);
-  expect(at.get("r")).toEqual({ x: 174, y: 0 });
-  expect(at.get("a")!.y).toBe(114);
-});
-
-test("two roots stand side by side", () => {
-  const at = layoutTree([n("a"), n("b")]);
-  expect(at.get("a")).toEqual({ x: 0, y: 0 });
-  expect(at.get("b")).toEqual({ x: 174, y: 0 });
-});
-
-test("a deep chain goes straight down", () => {
-  const at = layoutTree([n("a"), n("b", "a"), n("c", "b"), n("d", "c")]);
-  expect(["a", "b", "c", "d"].map((id) => at.get(id))).toEqual([0, 114, 228, 342].map((y) => ({ x: 0, y })));
-});
-
-const twenty = [n("super"), n("lead", "super"), n("lead2", "super"), n("solo"), ...Array.from({ length: 12 }, (_, i) => n("w" + i, "lead2")), n("x", "lead"), n("y", "lead"), n("y1", "y"), n("z", "solo")];
-
-test("no two boxes overlap on 20 chats, in one row or in blocks", () => {
-  expect(twenty.length).toBe(20);
-  for (const perRow of [Infinity, 12, 6, 4, 3, 2, 1]) {
-    const at = layoutTree(twenty, perRow);
-    expect(at.size).toBe(20);
-    expect(overlaps(at)).toEqual([]);
-  }
-});
-
-test("many workers stack in a block, which keeps the tree narrow", () => {
-  const width = (at: At) => Math.max(...[...at.values()].map((p) => p.x)) + NODE_W;
-  expect(width(layoutTree(twenty, 2))).toBeLessThan(width(layoutTree(twenty)) / 2);
-});
-
-test("the grouping follows the screen; a small tree keeps its rows", () => {
-  const phone = { w: 390, h: 844 }, size = (perRow: number) => fitRect(boundsOf([...layoutTree(twenty, perRow).values()].map((p) => ({ ...p, w: NODE_W, h: NODE_H }))), phone).k;
-  expect(size(bestPerRow(twenty, phone))).toBeGreaterThan(size(Infinity) * 1.5);
-  expect(bestPerRow([n("r"), n("a", "r"), n("b", "r")], { w: 1440, h: 900 })).toBe(Infinity);
-});
-
-test("chats that started each other are still placed", () => {
-  const at = layoutTree([n("a", "b"), n("b", "a"), n("c")]);
-  expect(at.size).toBe(3);
-  expect(overlaps(at)).toEqual([]);
-});
-
-test("a parent's lines: one trunk, a bus over its children, one drop into each", () => {
-  // two children on the first row, one on the row below
-  const d = parentPath({ x: 174, y: 0 }, [{ x: 0, y: 114 }, { x: 348, y: 114 }, { x: 0, y: 182 }]);
-  expect(d.match(/M[^M]+/g)).toEqual([
-    "M249 44V79", // trunk
-    "M75 79H423", // bus, first child's x to last
-    "M75 79V114", "M423 79V114", "M75 79V182",
-  ]);
-});
-
-test("one line per pair: newest direction, count, fresh per direction", () => {
-  const e = (ts: number, from: string, to: string) => ({ ts, from, to, kind: "message" as const, chars: 1 });
-  expect(links([e(1000, "a", "b"), e(500_000, "b", "a"), e(400_000, "a", "b")])).toEqual([{ key: "a b", a: "a", b: "b", back: true, ts: 500_000, count: 3 }]);
-  expect(ageOpacity(0)).toBeCloseTo(0.55);
-  expect(ageOpacity(60 * 60_000)).toBeCloseTo(0.15);
-});
-
-test("a label is the name, or the title where the name is only provider and id", () => {
-  expect(nodeLabel({ id: "abcdef12-0", name: "coc-super", title: "T" })).toBe("coc-super");
-  expect(nodeLabel({ id: "abcdef12-0", name: "claude-abcdef12", title: "Fix the backup monitor alert" })).toBe("Fix the backup mon…");
-});
-
-const screens = [{ w: 1440, h: 900 }, { w: 390, h: 844 }];
-const overlapping = (rects: Rect[]) => rects.flatMap((a, i) => rects.slice(i + 1).filter((b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h).map((b) => [a, b]));
-const corners = (r: Rect) => [[r.x, r.y], [r.x + r.w, r.y], [r.x, r.y + r.h], [r.x + r.w, r.y + r.h]];
-
-test("a circle holds its tree and its chips, none on another", () => {
-  for (const size of screens) for (const [live, count] of [[twenty, 12], [[], 180], [twenty, 180], [[n("a")], 0], [[], 0]] as const) {
-    const c = layoutCircle([...live], Array.from({ length: count }, (_, i) => "c" + i), size);
-    const rects = [...[...c.nodes.values()].map((p) => ({ ...p, w: CARD_W, h: CARD_H })), ...[...c.chips.values()].map((p) => ({ ...p, w: CHIP_W, h: CHIP_H }))];
-    expect(c.chips.size).toBe(count);
-    expect(c.nodes.size).toBe(live.length);
-    expect(overlapping(rects)).toEqual([]);
-    for (const r of rects) for (const [x, y] of corners(r)) expect(Math.hypot(x, y)).toBeLessThan(c.r);
-    expect(c.r).toBeGreaterThanOrEqual(R_MIN);
-  }
-});
-
-const items = Array.from({ length: 30 }, (_, i) => ({ id: "c" + i, r: R_MIN + (i % 5) * 160, hot: i === 29 ? 2 : i % 9 === 0 ? 1 : 0 }));
-
-test("circles do not overlap, take the screen's shape and hold still", () => {
-  for (const aspect of [1.6, 0.46]) {
-    const at = packCircles(items, aspect);
-    expect(at.size).toBe(30);
-    for (const [i, a] of items.entries()) for (const b of items.slice(i + 1)) {
-      const p = at.get(a.id)!, q = at.get(b.id)!;
-      expect(Math.hypot(p.x - q.x, p.y - q.y)).toBeGreaterThanOrEqual(a.r + b.r + PACK_GAP - 1e-6);
-    }
-    const all = boundsOf(items.map((c) => discRect({ ...at.get(c.id)!, r: c.r })));
-    expect(all.w > all.h).toBe(aspect > 1);
-    expect(at.get("c29")).toEqual({ x: 0, y: 0 }); // the busy one in the middle
-    expect([...packCircles([...items].reverse(), aspect)].sort()).toEqual([...at].sort());
-  }
-});
-
-test("the whole map: every member lies inside its circle, past chats and notes as chips", () => {
-  const node = (id: string, circle: string, parent: string | null = null, past = false) => ({ id, circle, parent, past });
-  const circles = [{ id: "a", notes: [{ file: "m.md", name: "m", description: "" }] }, { id: "b", notes: [] }];
-  const nodes = [node("1", "a"), node("2", "a", "1"), node("3", "b", "1"), node("4", "a", null, true)];
-  const m = layoutMap(circles, nodes, new Map(), screens[0]);
-  expect([...m.nodes.keys()].sort()).toEqual(["1", "2", "3"]);
-  expect([...m.chips.keys()].sort()).toEqual([noteKey("m.md"), chipKey("4")].sort());
-  const inside = (p: { x: number; y: number }, w: number, h: number, id: string) => { const c = m.circles.get(id)!; for (const [x, y] of corners({ ...p, w, h })) expect(Math.hypot(x - c.x, y - c.y)).toBeLessThan(c.r); };
-  inside(m.nodes.get("1")!, CARD_W, CARD_H, "a"); inside(m.nodes.get("2")!, CARD_W, CARD_H, "a"); inside(m.nodes.get("3")!, CARD_W, CARD_H, "b");
-  for (const p of m.chips.values()) inside(p, CHIP_W, CHIP_H, "a");
-});
 
 test("zoom levels, each left 0.05 under where it was entered", () => {
   expect([levelFor(0.1, null), levelFor(K_MID, "far"), levelFor(K_NEAR, "mid"), levelFor(2, "far")]).toEqual(["far", "mid", "near", "near"]);
@@ -136,13 +19,6 @@ test("a worker tree deeper than one folds into its parent", () => {
   const f = foldTree([n("r"), n("a", "r"), n("b", "a"), n("c", "b"), n("d", "r"), n("e", "gone")]);
   expect([...f]).toEqual([["r", "r"], ["a", "a"], ["b", "a"], ["c", "a"], ["d", "d"], ["e", "e"]]);
   expect(foldTree([n("a", "b"), n("b", "a")]).size).toBe(2);
-});
-
-test("a stack's status is the most urgent in it", () => {
-  const s = (open: boolean, busy = false, waiting = false) => statusOf({ id: "a", open, busy, waiting, typed: false });
-  expect(mostUrgent([s(false), s(true), s(true, true)])).toBe("busy");
-  expect(mostUrgent([s(true, true), s(true, true, true)])).toBe("waiting");
-  expect(mostUrgent([])).toBe("closed");
 });
 
 test("a window's lines keep their keys, so only a new one slides in", () => {
@@ -165,34 +41,138 @@ test("zoom keeps the point under the pointer; a fit centres the rectangle within
   expect(between(f, f, 0.5, size).x).toBeCloseTo(f.x);
 });
 
-test("a block of children gets one line and an outline, a single row the org chart", () => {
-  const box = { w: 100, h: 50, gy: 40 }, row = [{ x: 0, y: 90 }, { x: 110, y: 90 }];
-  expect(familyPath({ x: 55, y: 0 }, row, box)).toBe(parentPath({ x: 55, y: 0 }, row, box));
-  expect(familyPath({ x: 55, y: 0 }, [...row, { x: 0, y: 160 }], box)).toBe("M105 50V80M-10 80H220M-10 80V220H220V80");
+
+const box = (key: string, w: number, h: number): Body => ({ key, w, h });
+const cards = [box("super", CARD_W, CARD_H), ...Array.from({ length: 14 }, (_, i) => box("w" + i, CARD_W, CARD_H))];
+const springs: Spring[] = [["hub", "super"], ...cards.slice(1).map((c, i): Spring => [i < 12 ? "super" : "hub", c.key])];
+const chips = Array.from({ length: 180 }, (_, i) => box("n" + i, CHIP_W, CHIP_H));
+const overlapping = (rects: Rect[]) => rects.flatMap((a, i) => rects.slice(i + 1).filter((b) => a.x < b.x + b.w - 0.5 && b.x < a.x + a.w - 0.5 && a.y < b.y + b.h - 0.5 && b.y < a.y + a.h - 0.5).map((b) => [a, b]));
+const rectsOf = (bodies: Body[], at: Map<string, { x: number; y: number }>) => bodies.map((b) => ({ x: at.get(b.key)!.x - b.w / 2, y: at.get(b.key)!.y - b.h / 2, w: b.w, h: b.h }));
+
+test("a settled project: no boxes overlap, the hub's included, and it is the same every time", () => {
+  for (const bodies of [cards, chips, [...cards, ...chips], [box("a", CARD_W, MID_H)], []]) {
+    const s = settleCluster("hub", bodies, springs);
+    expect(s.at.size).toBe(bodies.length);
+    expect(overlapping([{ x: -HUB_W / 2, y: -HUB_H / 2, w: HUB_W, h: HUB_H }, ...rectsOf(bodies, s.at)])).toEqual([]);
+    for (const r of rectsOf(bodies, s.at)) expect(Math.hypot(Math.abs(r.x + r.w / 2) + r.w / 2, Math.abs(r.y + r.h / 2) + r.h / 2)).toBeLessThanOrEqual(s.r + 0.5);
+    expect([...settleCluster("hub", bodies, springs).at]).toEqual([...s.at]);
+  }
+}, 30_000);
+
+test("more links pull nearer the middle; a change moves what was there little; a pinned box stays", () => {
+  const many = Array.from({ length: 24 }, (_, i) => box("b" + i, CARD_W, MID_H)), ties: Spring[] = many.map((b) => ["hub", b.key]);
+  const linked = settleCluster("hub", many, [...ties, ...Array.from({ length: 8 }, (_, i): Spring => ["b17", "b" + i])]);
+  const far = (at: Map<string, { x: number; y: number }>, key: string) => Math.hypot(at.get(key)!.x, at.get(key)!.y);
+  expect(far(linked.at, "b17")).toBeLessThan(far(settleCluster("hub", many, ties).at, "b17"));
+  const first = settleCluster("hub", cards, springs), more = settleCluster("hub", [...cards, box("new", CARD_W, CARD_H)], [...springs, ["super", "new"]], first.at);
+  const moved = cards.map((b) => Math.hypot(more.at.get(b.key)!.x - first.at.get(b.key)!.x, more.at.get(b.key)!.y - first.at.get(b.key)!.y)).sort((a, b) => a - b);
+  expect(moved[Math.floor(moved.length / 2)]).toBeLessThan(CARD_W);
+  const pinned = settleCluster("hub", cards.map((b) => (b.key === "w3" ? { ...b, pin: { x: 900, y: -700 } } : b)), springs);
+  expect(pinned.at.get("w3")).toEqual({ x: 900, y: -700 });
 });
 
-test("a result is ready on a chat a person wrote in, finished and unread; waiting wins", () => {
-  const n = { id: "a", open: true, busy: false, waiting: false, typed: true, mtime: 5 }, unread = (_: string, mtime: number) => mtime > 3;
-  expect(statusOf(n, unread)).toBe("ready");
-  expect(statusOf({ ...n, open: false }, unread)).toBe("ready");
-  expect(statusOf({ ...n, busy: true }, unread)).toBe("busy");
-  expect(statusOf({ ...n, waiting: true }, unread)).toBe("waiting");
-  expect(statusOf({ ...n, typed: false }, unread)).toBe("idle"); // a worker nobody wrote in
-  expect(statusOf({ ...n, mtime: 2 }, unread)).toBe("idle");
+const hubs = Array.from({ length: 30 }, (_, i) => {
+  const r = 250 + (i % 5) * 150 + (i === 7 ? 1400 : 0);
+  return { id: "c" + i, r, hot: i === 29 ? 2 : 0, members: Array.from({ length: 6 }, (_, k) => ({ x: Math.cos(k) * r * 0.95, y: Math.sin(k) * r * 0.95 })) };
+});
+
+test("projects do not overlap, members are nearest their own hub, and places hold", () => {
+  for (const aspect of [1.6, 0.46]) {
+    const at = settleHubs(hubs, aspect);
+    for (const [i, a] of hubs.entries()) for (const b of hubs.slice(i + 1)) {
+      const p = at.get(a.id)!, q = at.get(b.id)!;
+      expect(Math.hypot(p.x - q.x, p.y - q.y)).toBeGreaterThanOrEqual(a.r + b.r + HUB_GAP - 1e-6);
+    }
+    for (const a of hubs) for (const m of a.members) {
+      const p = { x: at.get(a.id)!.x + m.x, y: at.get(a.id)!.y + m.y };
+      for (const b of hubs) if (b !== a) expect(Math.hypot(m.x, m.y)).toBeLessThan(Math.hypot(p.x - at.get(b.id)!.x, p.y - at.get(b.id)!.y));
+    }
+    expect(at.get("c29")).toEqual({ x: 0, y: 0 }); // the busy one in the middle
+    expect([...settleHubs([...hubs].reverse(), aspect)].sort()).toEqual([...at].sort());
+    expect([...settleHubs(hubs, aspect, at)].sort()).toEqual([...at].sort()); // already there: nothing moves
+  }
+});
+
+const obj = (id: string, kind: string, over: Partial<MapObject> = {}): MapObject => ({ id, kind, label: id, weight: 0.1, ...(kind === "project" ? {} : { group: "project:a" }), ...over });
+const objects = [obj("project:a", "project"), obj("1", "chat"), obj("2", "chat"), obj("3", "chat"), obj("4", "past-chat", { dim: true }), obj("5", "past-chat", { dim: true, status: "ready" }), obj("m", "note", { dim: true }), obj("z", "machine")];
+const parent = (from: string, to: string) => ({ from, to, kind: "parent" });
+const links = [...objects.slice(1).map((o) => ({ from: "project:a", to: o.id, kind: "member" })), parent("1", "2"), parent("2", "3")];
+
+test("what each level draws, by kind; one that wants attention shows early; an unknown kind is a chip", () => {
+  const keys = (level: "far" | "mid" | "near") => clustersFor(level, objects, links)[0].bodies.map((b) => b.key);
+  expect(keys("far")).toEqual([]);
+  expect(keys("mid")).toEqual(["1", "2", "5", "z"]);
+  expect(keys("near")).toEqual(["1", "2", "3", "4", "5", "m", "z"]);
+  expect(clustersFor("mid", objects, links)[0].count).toBe(4);
+  expect([...folded(objects, links)].find(([id]) => id === "3")?.[1]).toBe("2");
+  expect(topLinks(links).get("3")).toEqual(parent("2", "3"));
+  expect(topLinks(links).get("1")?.kind).toBe("member");
+  expect(lookAt(obj("x", "note"), "mid")).toBeNull();
+});
+
+test("weight never moves anything", () => {
+  const heavy = objects.map((o, i) => ({ ...o, weight: (i % 3) / 2 }));
+  for (const level of ["far", "mid", "near"] as const)
+    expect(layoutGraph(clustersFor(level, heavy, links), level, 1.6)).toEqual(layoutGraph(clustersFor(level, objects, links), level, 1.6));
+});
+
+test("weight: waiting over ready over busy over what a person writes to over idle", () => {
+  const w = [weightOf({ status: "waiting" }), weightOf({ status: "ready" }), weightOf({ status: "busy", direct: true }), weightOf({ status: "idle", direct: true }), weightOf({ status: "idle" })];
+  expect([...w].sort((a, b) => b - a)).toEqual(w);
+  expect(w[4]).toBe(WEIGHTS.floor);
+  expect(weightOf({ status: "off", direct: true, idleMs: 30 * 24 * 3_600_000 })).toBeCloseTo(WEIGHTS.floor);
+  expect(weightOf({ events: 100 })).toBeCloseTo(WEIGHTS.floor + WEIGHTS.eventMax);
+  expect(weightOf({ members: 10 })).toBeGreaterThan(weightOf({ members: 2 }));
+  expect(weightOf({ status: "busy", direct: true, events: 100, members: 100 })).toBe(1);
+});
+
+test("a new layout keeps what was under the point where it was", () => {
+  const prev: GraphLayout = { hubs: new Map([["a", { x: 100, y: 100, r: 1 }], ["b", { x: 900, y: 0, r: 1 }]]), at: new Map() };
+  const next: GraphLayout = { hubs: new Map([["a", { x: 0, y: 0, r: 2 }], ["b", { x: 50, y: 50, r: 2 }]]), at: new Map([["n", { x: 5, y: 5 }]]) };
+  const out = anchored(next, prev, { x: 880, y: 10 });
+  expect(out.hubs.get("b")).toEqual({ x: 900, y: 0, r: 2 });
+  expect(out.at.get("n")).toEqual({ x: 855, y: -45 });
+  expect(anchored(next, undefined, { x: 0, y: 0 })).toBe(next);
+});
+
+test("the blob goes round every member", () => {
+  const rects = [{ x: 0, y: 0, w: 100, h: 50 }, { x: 400, y: 300, w: 100, h: 50 }];
+  const d = blobPath(rects, 40), xy = [...d.matchAll(/(-?\d+) (-?\d+)/g)].map((m) => ({ x: +m[1], y: +m[2] }));
+  const all = boundsOf(xy.map((p) => ({ ...p, w: 0, h: 0 })));
+  expect(all.x).toBeLessThan(0); expect(all.y).toBeLessThan(0);
+  expect(all.x + all.w).toBeGreaterThan(500); expect(all.y + all.h).toBeGreaterThan(350);
+  expect(blobPath([], 40)).toBe("");
+});
+test("a result is ready on an object a person writes to, finished and unread; waiting wins", () => {
+  const o = { status: "idle" as const, direct: true, at: 5, open: { chat: "a" } }, unread = (_: string, at: number) => at > 3;
+  expect(statusOf(o, unread)).toBe("ready");
+  expect(statusOf({ ...o, status: "off" }, unread)).toBe("ready");
+  expect(statusOf({ ...o, status: "busy" }, unread)).toBe("busy");
+  expect(statusOf({ ...o, status: "waiting" }, unread)).toBe("waiting");
+  expect(statusOf({ ...o, direct: false }, unread)).toBe("idle"); // a worker nobody wrote to
+  expect(statusOf({ ...o, at: 2 }, unread)).toBe("idle");
   expect(mostUrgent(["busy", "ready"])).toBe("ready");
   expect(mostUrgent(["ready", "waiting"])).toBe("waiting");
-  const c = (status: "ready" | "waiting" | "busy", mtime: number) => ({ status, mtime });
+  expect(mostUrgent([])).toBe("off");
+  const c = (status: "ready" | "waiting" | "busy", at: number) => ({ status, at });
   expect(causeOf([c("ready", 1), c("ready", 9), c("busy", 20)])).toEqual(c("ready", 9));
   expect(causeOf([c("ready", 9), c("waiting", 1)])).toEqual(c("waiting", 1));
   expect(causeOf([c("busy", 1)])).toBeNull();
 });
 
+const event = (ts: number, from = "a", to = "b") => ({ ts, from, to, kind: "message" });
+
+test("one wire per pair: newest direction and count, fading with age", () => {
+  expect(wires([event(1000), event(500_000, "b", "a"), event(400_000)])).toEqual([{ key: "a b", a: "a", b: "b", back: true, ts: 500_000, count: 3 }]);
+  expect(ageOpacity(0)).toBeCloseTo(0.55);
+  expect(ageOpacity(60 * 60_000)).toBeCloseTo(0.15);
+});
+
 test("only what arrives while the map is open pulses, once", () => {
-  const e = (ts: number) => ({ ts, from: "a", to: "b", kind: "message" as const, chars: 1 });
-  const first = newEdges([e(10), e(20)], null, 100);
+  const first = newEvents([event(10), event(20)], null, 100);
   expect(first).toEqual({ fresh: [], seen: 100 });
-  expect(newEdges([e(10), e(20)], first.seen, 104).fresh).toEqual([]);
-  const next = newEdges([e(20), e(102)], first.seen, 108);
-  expect(next).toEqual({ fresh: [e(102)], seen: 102 });
-  expect(newEdges([e(20), e(102)], next.seen, 112).fresh).toEqual([]);
+  expect(newEvents([event(10), event(20)], first.seen, 104).fresh).toEqual([]);
+  const next = newEvents([event(20), event(102)], first.seen, 108);
+  expect(next).toEqual({ fresh: [event(102)], seen: 102 });
+  expect(newEvents([event(20), event(102)], next.seen, 112).fresh).toEqual([]);
 });
