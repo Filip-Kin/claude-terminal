@@ -18,6 +18,18 @@ export function thin(events: readonly MapEvent[]): MapEvent[] {
   return [...wires.values()].flat();
 }
 
+// path -> the branch it is in, kept as long as the state it was read from: the same paths come at every poll.
+const named = new WeakMap<RepoState, Map<string, string | null>>();
+function namer(repo: RepoState): (path: string) => string | null {
+  let known = named.get(repo);
+  if (!known) named.set(repo, (known = new Map()));
+  return (path) => {
+    let name = known.get(path);
+    if (name === undefined) { const w = worktreeAt(path, repo.worktrees); known.set(path, (name = w ? treeName(w) : null)); }
+    return name;
+  };
+}
+
 type Out = { objects: Omit<MapObject, "weight">[]; links: MapLink[]; events: MapEvent[] };
 // `repos`: hub id -> its repository, one hub per repository.
 export function repoMap(repos: ReadonlyMap<string, RepoState>, chats: readonly RepoChat[], now: number, windowMs: number): Out {
@@ -25,7 +37,7 @@ export function repoMap(repos: ReadonlyMap<string, RepoState>, chats: readonly R
   for (const [hub, repo] of repos) {
     const key = hub.slice(hub.indexOf(":") + 1), idOf = (name: string) => `branch:${key}:${name}`;
     // what each chat works in: where its tool calls were, else its folder (or every chat started at the root hangs on main)
-    const nameOf = (path: string): string | null => { const w = worktreeAt(path, repo.worktrees); return w ? treeName(w) : null; };
+    const nameOf = namer(repo);
     const work = chats.map((chat) => {
       const touched = chat.touches.flatMap((t) => { const name = now - t.at <= TOUCH_MS ? nameOf(t.path) : null; return name ? [{ ...t, name }] : []; });
       const home = !touched.length && chat.cwd ? nameOf(chat.cwd) : null;

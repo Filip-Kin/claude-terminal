@@ -2,6 +2,7 @@
 // its transcript, appended bytes only.
 import { homedir } from "os";
 import { resolve } from "path";
+import { stat } from "fs/promises";
 import { opOf, type Op } from "./chat-tail.ts";
 import { parseAssistant, type Artifact } from "./app/artifact-parse.ts";
 import { newState, readAppended, type ReadState } from "./transcript-lines.ts";
@@ -59,19 +60,27 @@ export function touchesIn(line: string): Touch[] {
 }
 // #endregion
 
-export function chatScan() {
-  const chats = new Map<string, { st: ReadState; made: Made[]; touches: Touch[]; busy: Promise<void> }>();
+const UNUSED_MS = 10 * 60_000; // a chat nobody asked about this long is let go
+
+export function chatScan(clock: () => number = Date.now) {
+  const chats = new Map<string, { st: ReadState; made: Made[]; touches: Touch[]; busy: Promise<void>; seen: string; used: number }>();
   const scan = (id: string, path: string): Promise<void> => {
-    const k = chats.get(id) ?? { st: newState(), made: [] as Made[], touches: [] as Touch[], busy: Promise.resolve() };
+    const now = clock();
+    for (const [other, old] of chats) if (now - old.used > UNUSED_MS) chats.delete(other);
+    const k = chats.get(id) ?? { st: newState(), made: [] as Made[], touches: [] as Touch[], busy: Promise.resolve(), seen: "", used: now };
     chats.set(id, k);
+    k.used = now;
     k.busy = k.busy.then(async () => { // one reader per chat
+      const st = await stat(path), seen = `${path} ${st.ino} ${st.size} ${st.mtimeMs}`;
+      if (seen === k.seen) return;
       await readAppended(path, k.st, (l) => {
         const found = madeIn(l), more = touchesIn(l);
         if (found.length) k.made = keep(k.made, found);
         if (more.length) k.touches = [...k.touches, ...more].slice(-TOUCHES);
       }, () => { k.made = []; k.touches = []; });
+      k.seen = seen;
     }).catch((e) => console.error("[map-scan] scan failed:", id, e));
     return k.busy;
   };
-  return { scan, list: (id: string): Made[] => chats.get(id)?.made ?? [], touches: (id: string): Touch[] => chats.get(id)?.touches ?? [] };
+  return { scan, list: (id: string): Made[] => chats.get(id)?.made ?? [], touches: (id: string): Touch[] => chats.get(id)?.touches ?? [], size: () => chats.size };
 }

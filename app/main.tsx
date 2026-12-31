@@ -3995,18 +3995,18 @@ function App() {
   // A chat started on the map: the new-chat page's picks, in a circle. The cid stays with a text that failed,
   // so a retry of a send that did arrive is not a second chat. null: started; else why not.
   const mapSends = useRef(new Map<string, string>());
-  const startInCircle = useCallback(async (text: string, circle: string, now: number): Promise<string | null> => {
-    if (!navigator.onLine) return "offline";
+  const startInCircle = useCallback(async (text: string, circle: string, now: number): Promise<{ id: string } | { error: string }> => {
+    if (!navigator.onLine) return { error: "offline" };
     const key = `${circle}\n${text}`, cid = mapSends.current.get(key) ?? newId();
     mapSends.current.set(key, cid);
     try {
       const r = await withTimeout(api.start({ text: transformPrompt(text), circle, cid, model: modelRef.current || undefined, effort: effortRef.current || undefined }));
-      if (!r?.id) { if (r?.code === "plan") openConnect(r.provider); return String(r?.error ?? "not sent"); }
+      if (!r?.id) { if (r?.code === "plan") openConnect(r.provider); return { error: String(r?.error ?? "not sent") }; }
       mapSends.current.delete(key);
       markRead(r.id, [{ sessionId: r.id, title: "", cwd: null, mtime: now }]); // written here, so its result counts as unread
       refreshConvs();
-      return null;
-    } catch (e) { console.error("[chatmap] not started:", e); return (e as Error).message || "not sent"; }
+      return { id: String(r.id) };
+    } catch (e) { console.error("[chatmap] not started:", e); return { error: (e as Error).message || "not sent" }; }
   }, []);
   const modelLabel = modelEntry?.label || prettyModel(model);
   // A built-in Claude model keeps the mark even when no list carries its row (a retired version).

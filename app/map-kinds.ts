@@ -59,6 +59,4 @@ export function tintOf(hub: string): number {
 // than one comes out of its parent after it.
 export type LinkKind = { rank: number; folds?: boolean; faint?: boolean };
 export const LINKS: Record<string, LinkKind> = { parent: { rank: 2, folds: true }, made: { rank: 2 }, on: { rank: 1.5 }, runs: { rank: 2 }, holds: { rank: 2 }, net: { rank: 1 }, member: { rank: 1, faint: true } };
-// Events that are a chat's own work on a thing, not a message between chats.
-export const WORK_EVENTS: ReadonlySet<string> = new Set(["write", "read", "merge"]);
 export const linkOf = (kind: string): LinkKind => LINKS[kind] ?? { rank: 0 };

@@ -23,7 +23,7 @@ import { MAX_HOOK_BYTES, pullPush, signatureOk } from "./github-hook.ts";
 import { setProviderSampleDb } from "./provider-ration.ts";
 import { currentModel } from "./tab-model.ts";
 import { createUsageBoard } from "./usage-board.ts";
-import { appRoutes, findTranscript, tellChat, runnableModel, spawnRefusal, startSpawned, startSearch, type AppCtx } from "./app-server.ts";
+import { appRoutes, findTranscript, tellChat, runnableModel, spawnRefusal, startSpawned, startSearch, warmApp, type AppCtx } from "./app-server.ts";
 import { MAX_UPLOAD_BYTES, MAX_UPLOAD_LABEL } from "./app/limits.ts";
 import { bodyGuard } from "./upload-stream.ts";
 import { initSubscriptionResume } from "./subscription-resume.ts";
@@ -486,6 +486,7 @@ const appCtx: AppCtx = {
   },
 };
 try { startSearch(appCtx); } catch (e) { console.error("[search] not set up:", e); }
+setTimeout(() => void warmApp(appCtx).catch((e) => console.error("[warm] not read:", e)), 1000).unref();
 // Status push: one coalesced, silently-updating notification while agents work, which is also the
 // service worker's wake-up to pull transcript deltas into the offline cache. Android-only by design
 // (see the `cadence` flag above). Cadence is a battery-vs-freshness dial: at 15s the cache is never
