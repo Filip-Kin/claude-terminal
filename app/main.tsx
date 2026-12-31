@@ -4009,6 +4009,10 @@ function App() {
   }, [models]);
   // The line under a held message (what it waits for and what it will run on, from the picks as they
   // are now) and under one that was held (what it ran on). The plan is named only to a person with one.
+  const providerMark = (provider: string): React.ReactNode => {
+    const svg = provider === "claude" ? CLAUDE_ICON : [...models, ...moreModels].find((m) => m.provider === provider)?.icon;
+    return svg ? <ModelIcon svg={svg} /> : null;
+  };
   const shortModel = (id: string) => {
     const all = [...models, ...moreModels], entry = all.find((m) => runsModel(m, canonicalModelId(id, all)));
     if (entry?.provider) return [entry.label, entry.efforts?.find((e) => e.model === id)?.label].filter(Boolean).join(" ");
@@ -4434,7 +4438,7 @@ function App() {
       <main className="main">
         {mapOpen && (
           <React.Suspense fallback={null}>
-            <ChatMapOverlay modelName={shortModel} onStart={startInCircle} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
+            <ChatMapOverlay markOf={providerMark} onStart={startInCircle} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
               onOpen={(id, mtime) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); setMapPeek(true); void loadConv(id); }} />
           </React.Suspense>
         )}

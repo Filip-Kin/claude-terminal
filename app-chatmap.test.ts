@@ -9,7 +9,7 @@ const tmp = tmpTracker();
 afterAll(tmp.clean);
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
-type Obj = { id: string; kind: string; label: string; group?: string; status?: string; dim?: boolean; direct?: boolean; weight: number; open?: { chat: string }; detail?: { lines?: string[]; rows?: { label: string; value: string }[] } };
+type Obj = { icon?: string; sub?: string; id: string; kind: string; label: string; group?: string; status?: string; dim?: boolean; direct?: boolean; weight: number; open?: { chat: string }; detail?: { lines?: string[]; rows?: { label: string; value: string }[] } };
 type Map_ = { objects: Obj[]; links: { from: string; to: string; kind: string }[]; events: { from: string; to: string }[]; now: number };
 interface Result {
   map: Map_; open: Map_; block: { id: string; cwd: string; block: string } | null; unknown: unknown;
@@ -43,7 +43,7 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
     ctx.circles = { roots: h + "../roots.txt", state: h + "../state", memory: h + "../memory" };
     ctx.defaultCwd = process.env.HOME;
     const map = await chatMap(ctx, now);
-    const open = await chatMap(ctx, now, { rows: [{ id: "${id(1)}", title: "one", provider: "claude", model: "m", busy: true, waiting: false, cwd: process.env.HOME, name: "one" }], edges: [], tail: () => ({ lines: ["hello"], phase: "thinking", detail: "" }) }, true);
+    const open = await chatMap(ctx, now, { rows: [{ id: "${id(1)}", title: "one", provider: "claude", model: "claude-opus-5-6", busy: true, waiting: false, cwd: process.env.HOME, name: "one" }], edges: [], tail: () => ({ lines: ["hello"], phase: "thinking", detail: "" }) }, true);
     const { circleStart } = await import("./app-server");
     const block = await circleStart(ctx, "coc-bot"), unknown = await circleStart(ctx, "nope");
     const recent = chats.recentTraffic(now - 60_000).length;
@@ -81,6 +81,8 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
   expect(of(r.map, "project").map((o) => [o.id, o.label])).toEqual([["project:coc-bot", "coc-bot"], ["project:home", "Home"]]);
   expect(of(r.map, "note")).toEqual([{ id: "note:project_coc_bot.md", kind: "note", label: "coc", group: "project:coc-bot", dim: true, weight: 0.1, detail: { rows: [{ label: "coc", value: "the bot" }] } }]);
   expect(JSON.stringify(r.map)).not.toContain("BODY");
+  // the provider family is the glyph, the model family the small label
+  expect(r.open.objects.find((o) => o.id === id(1))).toMatchObject({ icon: "claude", sub: "Opus" });
   // lines: open chats only, and only when asked
   expect(r.map.objects.some((o) => o.detail?.lines)).toBe(false);
   expect(r.open.objects.filter((o) => o.detail?.lines).map((o) => [o.id, o.status, o.detail?.rows])).toEqual([[id(1), "busy", [{ label: "Thinking", value: "" }]]]);

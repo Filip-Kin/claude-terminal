@@ -1,7 +1,7 @@
 // The chat map's geometry (app/chatmap.tsx): the force-directed cluster, the view (pan and zoom, and what
 // each zoom level shows) and the message lines. It works on objects and links (map-model.ts); what a kind
 // looks like is map-kinds.ts's to say.
-import { kindOf, linkOf, CARD_W, HUB_H, HUB_W, MID_H, type Level, type Look } from "./map-kinds";
+import { kindOf, linkOf, AGENT_H, AGENT_W, HUB_H, HUB_W, type Level, type Look } from "./map-kinds";
 import type { MapEvent, MapLink, MapObject, MapStatus } from "./map-model";
 export type Point = { x: number; y: number };
 export type View = { x: number; y: number; k: number }; // x, y: the scene point at the top left of the screen
@@ -24,14 +24,14 @@ export function boundsOf(rects: Rect[]): Rect {
 }
 const seedOf = (s: string): number => { let h = 2166136261; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619); return (h >>> 0) / 4294967296; };
 
-export type Body = { key: string; w: number; h: number; pin?: Point }; // pin and positions: the centre, from the hub
+export type Body = { key: string; w: number; h: number; gap?: number; pin?: Point }; // pin and positions: the centre, from the hub
 export type Spring = [string, string]; // two bodies, or a body and the hub
-type Dot = { x: number; y: number; w: number; h: number; q: number; fixed: boolean };
+type Dot = { x: number; y: number; w: number; h: number; q: number; gap: number; fixed: boolean };
 
 // Pushes two overlapping boxes apart along the shorter way out; false: they do not overlap.
 function part(a: Dot, b: Dot): boolean {
   const dx = b.x - a.x, dy = b.y - a.y;
-  const ox = (a.w + b.w) / 2 + BODY_GAP - Math.abs(dx), oy = (a.h + b.h) / 2 + BODY_GAP - Math.abs(dy);
+  const gap = Math.max(a.gap, b.gap), ox = (a.w + b.w) / 2 + gap - Math.abs(dx), oy = (a.h + b.h) / 2 + gap - Math.abs(dy);
   if (ox <= 0.01 || oy <= 0.01 || (a.fixed && b.fixed)) return false;
   const sa = a.fixed ? 0 : b.fixed ? 1 : 0.5, sb = 1 - sa;
   if (ox < oy) { const push = (dx < 0 ? -1 : 1) * ox; a.x -= push * sa; b.x += push * sb; }
@@ -45,10 +45,10 @@ const touches = (a: Dot, b: Dot) => Math.abs(b.x - a.x) < (a.w + b.w) / 2 && Mat
 export function settleCluster(hub: string, bodies: Body[], springs: Spring[] = [], from: ReadonlyMap<string, Point> = new Map()): { at: Map<string, Point>; r: number } {
   const index = new Map([[hub, 0], ...bodies.map((b, i): [string, number] => [b.key, i + 1])]);
   const ties = springs.flatMap(([a, b]) => { const i = index.get(a), j = index.get(b); return i !== undefined && j !== undefined && i !== j ? [[i, j] as const] : []; });
-  const dots: Dot[] = [{ x: 0, y: 0, w: HUB_W, h: HUB_H, q: 60, fixed: true }, ...bodies.map((b, i) => {
+  const dots: Dot[] = [{ x: 0, y: 0, w: HUB_W, h: HUB_H, q: 60, gap: BODY_GAP, fixed: true }, ...bodies.map((b, i) => {
     const turn = i * 2.399963 + seedOf(b.key), out = 170 + 46 * Math.sqrt(i); // golden angle: an even first spread
     const start = b.pin ?? from.get(b.key) ?? { x: Math.cos(turn) * out * 1.3, y: Math.sin(turn) * out };
-    return { x: start.x, y: start.y, w: b.w, h: b.h, q: Math.sqrt(b.w * b.h) / 2, fixed: !!b.pin };
+    return { x: start.x, y: start.y, w: b.w, h: b.h, q: Math.sqrt(b.w * b.h) / 2, gap: b.gap ?? BODY_GAP, fixed: !!b.pin };
   })];
   const n = dots.length, ticks = from.size ? 80 : 220;
   for (let t = 0; t < ticks; t++) {
@@ -120,14 +120,28 @@ export type GraphLayout = { hubs: Map<string, Disc>; at: Map<string, Point> }; /
 export const attention = (status: MapStatus | undefined): boolean => status === "waiting" || status === "ready";
 // How an object is drawn at a level; null: not at this one. One that wants attention shows from the mid
 // level even if its kind waits for the near one.
-export function lookAt(o: Pick<MapObject, "kind" | "status">, level: Level): Look | null {
-  const k = kindOf(o.kind);
-  return k[level] ?? (level === "mid" && attention(o.status) ? k.near ?? null : null);
+export function lookAt(o: Pick<MapObject, "kind" | "status"> & { awake?: boolean }, level: Level): Look | null {
+  const k = kindOf(o.kind), look = k[level] ?? (level === "mid" && attention(o.status) ? k.near ?? null : null);
+  return look?.shape === "window" && o.awake === false && k.mid ? k.mid : look;
+}
+export const AWAKE_MS = 10 * 60_000;
+// Does it deserve a window now: it works, waits or has a result, or a person writes to it and it is open. Once
+// awake it stays so for AWAKE_MS after the last of that (`last`), so a worker between two turns does not jump.
+export function awake(o: Pick<MapObject, "id" | "status" | "direct">, last: Map<string, number>, now: number): boolean {
+  if (o.status === "busy" || attention(o.status)) { last.set(o.id, now); return true; }
+  if (o.direct && o.status !== "off") return true;
+  return now - (last.get(o.id) ?? -Infinity) < AWAKE_MS;
 }
 // Each object's line: the highest-ranking link into it.
 export function topLinks(links: MapLink[]): Map<string, MapLink> {
   const out = new Map<string, MapLink>();
   for (const l of links) { const had = out.get(l.to); if (!had || linkOf(l.kind).rank > linkOf(had.kind).rank) out.set(l.to, l); }
+  return out;
+}
+// An object and everything one wire away from it: what lights up when it is pointed at.
+export function neighbours(id: string, wires_: { from: string; to: string }[]): Set<string> {
+  const out = new Set([id]);
+  for (const w of wires_) { if (w.from === id) out.add(w.to); if (w.to === id) out.add(w.from); }
   return out;
 }
 // The card that stands for each object at the mid level (itself when shown): a tree of folding links deeper
@@ -145,7 +159,7 @@ export function clustersFor(level: Level, objects: MapObject[], links: MapLink[]
     const mine = members.get(hub.id) ?? [];
     const bodies = mine.flatMap((o): Body[] => {
       const look = lookAt(o, level);
-      return !look || (shownAs && shownAs.get(o.id) !== o.id) ? [] : [{ key: o.id, w: look.w, h: look.h, ...(pins.has(o.id) ? { pin: pins.get(o.id) } : {}) }];
+      return !look || (shownAs && shownAs.get(o.id) !== o.id) ? [] : [{ key: o.id, w: look.w, h: look.h, ...(look.gap ? { gap: look.gap } : {}), ...(pins.has(o.id) ? { pin: pins.get(o.id) } : {}) }];
     });
     const here = new Set([hub.id, ...bodies.map((b) => b.key)]);
     const springs = links.flatMap((l): Spring[] => (here.has(l.from) && here.has(l.to) ? [[l.from, l.to]] : []));
@@ -195,23 +209,6 @@ export function anchored(next: GraphLayout, prev: GraphLayout | undefined, point
 }
 export const discRect = (c: Disc): Rect => ({ x: c.x - c.r, y: c.y - c.r, w: 2 * c.r, h: 2 * c.r });
 
-// The soft shape behind a project's members: their hull with room around it, its corners rounded off.
-export function blobPath(rects: Rect[], pad: number): string {
-  const pts = rects.flatMap((r) => Array.from({ length: 8 }, (_, i) => {
-    const t = (i * Math.PI) / 4, cos = Math.cos(t), sin = Math.sin(t);
-    return { x: r.x + r.w / 2 + (Math.sign(Math.round(cos * 1e6)) * r.w) / 2 + cos * pad, y: r.y + r.h / 2 + (Math.sign(Math.round(sin * 1e6)) * r.h) / 2 + sin * pad };
-  })).sort((a, b) => a.x - b.x || a.y - b.y);
-  if (!pts.length) return "";
-  const cross = (o: Point, a: Point, b: Point) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
-  const half = (all: Point[]) => {
-    const h: Point[] = [];
-    for (const p of all) { while (h.length > 1 && cross(h[h.length - 2], h[h.length - 1], p) <= 0) h.pop(); h.push(p); }
-    return h.slice(0, -1);
-  };
-  const hull = [...half(pts), ...half([...pts].reverse())];
-  const at = (i: number) => hull[i % hull.length], mid = (i: number) => `${Math.round((at(i).x + at(i + 1).x) / 2)} ${Math.round((at(i).y + at(i + 1).y) / 2)}`;
-  return `M${mid(0)}` + hull.map((_, i) => `Q${Math.round(at(i + 1).x)} ${Math.round(at(i + 1).y)} ${mid(i + 1)}`).join("") + "Z";
-}
 // #endregion
 
 // #region levels
@@ -307,7 +304,8 @@ export function wires(events: MapEvent[]): Wire[] {
 export function newEvents(events: MapEvent[], seen: number | null, now: number): { fresh: MapEvent[]; seen: number } {
   return { fresh: seen === null ? [] : events.filter((e) => e.ts > seen), seen: Math.max(seen ?? now, ...events.map((e) => e.ts)) };
 }
-export const ageOpacity = (age: number): number => 0.55 - 0.4 * clamp(age / WINDOW_MS, 0, 1);
+// A wire at rest is quiet: only a fresh event lights it (the pulse).
+export const ageOpacity = (age: number): number => 0.22 - 0.16 * clamp(age / WINDOW_MS, 0, 1);
 
 // Where the line from a box's centre towards `to` leaves the box.
 function border(c: Point, to: Point, box: Size): Point {
@@ -327,7 +325,7 @@ function curve(a: Point, b: Point, back: boolean, edgeA: (to: Point) => Point, e
   return { d: `M${from.x} ${from.y}Q${c.x} ${c.y} ${to.x} ${to.y}`, mid: { x: 0.25 * s.x + 0.5 * c.x + 0.25 * e.x, y: 0.25 * s.y + 0.5 * c.y + 0.25 * e.y } };
 }
 // Between two cards (top left corners).
-export function messageCurve(pa: Point, pb: Point, back: boolean, box: Size = { w: CARD_W, h: MID_H }): { d: string; mid: Point } {
+export function messageCurve(pa: Point, pb: Point, back: boolean, box: Size = { w: AGENT_W, h: AGENT_H }): { d: string; mid: Point } {
   const a = { x: pa.x + box.w / 2, y: pa.y + box.h / 2 }, b = { x: pb.x + box.w / 2, y: pb.y + box.h / 2 };
   return curve(a, b, back, (to) => border(a, to, box), (to) => border(b, to, box));
 }

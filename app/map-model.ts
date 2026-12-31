@@ -4,6 +4,7 @@
 export type MapStatus = "busy" | "waiting" | "ready" | "idle" | "off";
 export type MapObject = {
   id: string; kind: string; label: string; sub?: string;
+  icon?: string;           // over the kind's own glyph (map-icons.tsx)
   group?: string;          // the hub object this one belongs to; a hub has none
   status?: MapStatus;
   load?: number;           // 0..1

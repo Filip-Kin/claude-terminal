@@ -32,7 +32,7 @@ import { writeDigest } from "./setup-digest";
 import { configDir } from "./provider-instructions";
 import { lastRanModel } from "./tab-model";
 import { accountModel, onUnnamedModel, getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, planUsageRefreshing, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, setSetupDigests, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, onAppSession, onProviderTitle, openChats, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier, type Conversation } from "./app-runner";
-import { chatName, recentTraffic, setChatsHost, type ChatModel, type ChatPlan, type ChatRow, type SpawnRequest, type SwitchPicks, type SwitchTarget, type Traffic } from "./chats";
+import { chatName, familyOf, recentTraffic, setChatsHost, type ChatModel, type ChatPlan, type ChatRow, type SpawnRequest, type SwitchPicks, type SwitchTarget, type Traffic } from "./chats";
 import { saidIn, type Said } from "./user-asks";
 import { sessionHolders, heldMessage } from "./session-lock";
 import { folded, typedStore, type TypedStore } from "./app-typed";
@@ -475,6 +475,8 @@ export type ChatMapSources = {
 const PHASE_LABELS: Record<string, string> = { starting: "Starting", waiting: "Sent", thinking: "Thinking", writing: "Writing", tool: "Tool", retrying: "Retrying", limited: "Rate limited", compacting: "Compacting" };
 // The chat's name, else its title: a name made of provider and id says nothing.
 const mapLabel = (id: string, name: string, title: string): string => (name && !name.endsWith(`-${id.slice(0, 8)}`) ? name : title || name);
+// The model's family as the small label under a chat's name: "Opus", "Fable".
+const familyLabel = (model: string) => familyOf(model).replace(/\b[a-z]/g, (c) => c.toUpperCase());
 const hubId = (circle: string) => `project:${circle}`;
 // The map's objects, links and events (app/map-model.ts): a project per circle, its chats and notes.
 export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSources = {}, tails = false): Promise<MapData> {
@@ -508,7 +510,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     const model = row ? row.model : modelChoices?.[id] ?? (found ? closedModel(found.path) : "");
     const lines = row && tails ? tail(id) : null, phase = lines ? PHASE_LABELS[lines.phase] : undefined;
     return { circle, object: weigh({
-      id, kind: "chat", label: mapLabel(id, name, title), ...(model ? { sub: model } : {}), group: hubId(circle),
+      id, kind: "chat", label: mapLabel(id, name, title), icon: provider, ...(model ? { sub: familyLabel(model) } : {}), group: hubId(circle),
       status: row?.waiting ? "waiting" : row?.busy ? "busy" : row ? "idle" : "off",
       open: { chat: id }, ...(store.has(id) ? { direct: true } : {}), ...(at ? { at } : {}),
       ...(lines ? { detail: { lines: lines.lines, ...(phase ? { rows: [{ label: phase, value: lines.detail }] } : {}) } } : {}),
@@ -521,7 +523,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     if (ids.has(c.id) || n >= PAST_PER_CIRCLE) continue;
     shown.set(c.circle, n + 1);
     circles.add(c.circle);
-    objects.push(weigh({ id: c.id, kind: "past-chat", label: c.title, group: hubId(c.circle), status: "off", dim: true, open: { chat: c.id }, ...(store.has(c.id) ? { direct: true } : {}), at: c.mtime }));
+    objects.push(weigh({ id: c.id, kind: "past-chat", label: c.title, icon: chatProvider(c.id), group: hubId(c.circle), status: "off", dim: true, open: { chat: c.id }, ...(store.has(c.id) ? { direct: true } : {}), at: c.mtime }));
   }
   const notes = readNotes(paths.memory, defs);
   for (const circle of circles) for (const n of notes.get(circle) ?? []) {

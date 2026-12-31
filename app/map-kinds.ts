@@ -1,30 +1,42 @@
 // The one place that knows the kinds of the chat map: how each is drawn at each zoom level and what a tap
 // on it does, and how each kind of link holds. Layout, zoom, folding, pulses, attention and dimming read this.
 export type Level = "far" | "mid" | "near";
-export type Shape = "node" | "hub" | "card" | "window" | "chip";
-// w, h: the place the layout keeps for it. grow: the share of that place it is drawn at, from weight 0 to 1.
-export type Look = { shape: Shape; w: number; h: number; grow: [number, number] };
+export type Shape = "node" | "window";
+// One anatomy for every object: a round node (glyph, name, kind label, rings), or a window with its lines.
+// w, h: the place the layout keeps for it. disc: the node's width. grow: the share of its size it is drawn
+// at, from weight 0 to 1.
+export type Look = { shape: Shape; w: number; h: number; disc: number; grow: [number, number]; gap?: number }; // gap: room kept around it
 export type Kind = {
   far?: Look; mid?: Look; near?: Look; // none: not drawn at that level
   tap: "open" | "info" | "zoom";
-  dashed?: boolean;
-  modelSub?: boolean;                  // `sub` is a model id
+  icon: string;                        // map-icons.tsx; an object's own `icon` wins
+  title?: string;                      // the small label under the name at the near level, where `sub` is none
   compose?: (id: string) => string;    // a new chat can be started in it: the circle it goes to
 };
-export const CARD_W = 220, CARD_H = 160, MID_H = 72, CHIP_W = 170, CHIP_H = 26, HUB_W = 240, HUB_H = 90;
+export const CARD_W = 220, CARD_H = 160, HUB_W = 190, HUB_H = 150;
+export const AGENT_W = 170, AGENT_H = 116, LEAF_W = 130, LEAF_H = 92;
 
-const node: Look = { shape: "node", w: 0, h: 0, grow: [0.44, 1] };
-const hub: Look = { shape: "hub", w: HUB_W, h: HUB_H, grow: [1, 1] };
-const chip: Look = { shape: "chip", w: CHIP_W, h: CHIP_H, grow: [0.75, 1] };
+// A window is only for what matters now (chatmap-layout.ts lookAt): else the object keeps its mid look.
+const star: Look = { shape: "node", w: 0, h: 0, disc: 0, grow: [0.5, 1] }; // its size comes from its members
+const hub: Look = { shape: "node", w: HUB_W, h: HUB_H, disc: 84, grow: [0.85, 1] };
+const leaf: Look = { shape: "node", w: LEAF_W, h: LEAF_H, disc: 44, grow: [0.7, 1] };
 export const KINDS: Record<string, Kind> = {
-  project: { far: node, mid: hub, near: hub, tap: "zoom", compose: (id) => id.slice(id.indexOf(":") + 1) },
+  project: { far: star, mid: hub, near: hub, tap: "zoom", icon: "project", compose: (id) => id.slice(id.indexOf(":") + 1) },
   // a window holds text: it grows little, else a quiet chat could not be read
-  chat: { mid: { shape: "card", w: CARD_W, h: MID_H, grow: [0.7, 1] }, near: { shape: "window", w: CARD_W, h: CARD_H, grow: [0.85, 1] }, tap: "open", modelSub: true },
-  "past-chat": { near: chip, tap: "open" },
-  note: { near: chip, tap: "info", dashed: true },
+  chat: { mid: { shape: "node", w: AGENT_W, h: AGENT_H, disc: 72, grow: [0.6, 1] }, near: { shape: "window", w: CARD_W, h: CARD_H, disc: 0, grow: [0.85, 1], gap: 40 }, tap: "open", icon: "chat", title: "Chat" },
+  "past-chat": { near: leaf, tap: "open", icon: "past-chat", title: "Past chat" },
+  note: { near: leaf, tap: "info", icon: "note", title: "Note" },
 };
-const OTHER: Kind = { mid: chip, near: chip, tap: "info" }; // a kind this page does not know yet
+const OTHER: Kind = { mid: leaf, near: leaf, tap: "info", icon: "generic" }; // a kind this page does not know yet
 export const kindOf = (kind: string): Kind => KINDS[kind] ?? OTHER;
+
+// A project's colour, the same on every screen: its glow, its wires and the rings in it.
+export const TINTS = 7;
+export function tintOf(hub: string): number {
+  let h = 0;
+  for (let i = 0; i < hub.length; i++) h = (Math.imul(h, 31) + hub.charCodeAt(i)) >>> 0;
+  return h % TINTS;
+}
 
 // rank: of the links into an object, the highest is the line drawn to it. folds: a tree of these deeper
 // than one folds into its parent at the mid level.

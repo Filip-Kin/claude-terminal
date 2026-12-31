@@ -1,9 +1,9 @@
 import { test, expect } from "bun:test";
 import {
-  ageOpacity, anchored, between, blobPath, boundsOf, carryKeys, causeOf, clustersFor, fitRect, folded, foldTree, layoutGraph, levelFor, lookAt, mostUrgent, newEvents, settleCluster, settleHubs, statusOf, topLinks, wires, zoomAt,
+  ageOpacity, awake, neighbours, anchored, between, boundsOf, carryKeys, causeOf, clustersFor, fitRect, folded, foldTree, layoutGraph, levelFor, lookAt, mostUrgent, newEvents, settleCluster, settleHubs, statusOf, topLinks, wires, zoomAt,
   HUB_GAP, K_MAX, K_MID, K_NEAR, PAD, type Body, type GraphLayout, type Rect, type Spring,
 } from "./chatmap-layout";
-import { CARD_H, CARD_W, CHIP_H, CHIP_W, HUB_H, HUB_W, MID_H } from "./map-kinds";
+import { CARD_H, CARD_W, HUB_H, HUB_W, LEAF_H as CHIP_H, LEAF_W as CHIP_W, AGENT_H as MID_H, tintOf, TINTS } from "./map-kinds";
 import { weightOf, WEIGHTS, type MapObject } from "./map-model";
 
 const n = (id: string, parent: string | null = null) => ({ id, parent });
@@ -98,7 +98,7 @@ const objects = [obj("project:a", "project"), obj("1", "chat"), obj("2", "chat")
 const parent = (from: string, to: string) => ({ from, to, kind: "parent" });
 const links = [...objects.slice(1).map((o) => ({ from: "project:a", to: o.id, kind: "member" })), parent("1", "2"), parent("2", "3")];
 
-test("what each level draws, by kind; one that wants attention shows early; an unknown kind is a chip", () => {
+test("what each level draws, by kind; one that wants attention shows early; an unknown kind is a leaf node", () => {
   const keys = (level: "far" | "mid" | "near") => clustersFor(level, objects, links)[0].bodies.map((b) => b.key);
   expect(keys("far")).toEqual([]);
   expect(keys("mid")).toEqual(["1", "2", "5", "z"]);
@@ -135,14 +135,6 @@ test("a new layout keeps what was under the point where it was", () => {
   expect(anchored(next, undefined, { x: 0, y: 0 })).toBe(next);
 });
 
-test("the blob goes round every member", () => {
-  const rects = [{ x: 0, y: 0, w: 100, h: 50 }, { x: 400, y: 300, w: 100, h: 50 }];
-  const d = blobPath(rects, 40), xy = [...d.matchAll(/(-?\d+) (-?\d+)/g)].map((m) => ({ x: +m[1], y: +m[2] }));
-  const all = boundsOf(xy.map((p) => ({ ...p, w: 0, h: 0 })));
-  expect(all.x).toBeLessThan(0); expect(all.y).toBeLessThan(0);
-  expect(all.x + all.w).toBeGreaterThan(500); expect(all.y + all.h).toBeGreaterThan(350);
-  expect(blobPath([], 40)).toBe("");
-});
 test("a result is ready on an object a person writes to, finished and unread; waiting wins", () => {
   const o = { status: "idle" as const, direct: true, at: 5, open: { chat: "a" } }, unread = (_: string, at: number) => at > 3;
   expect(statusOf(o, unread)).toBe("ready");
@@ -164,8 +156,8 @@ const event = (ts: number, from = "a", to = "b") => ({ ts, from, to, kind: "mess
 
 test("one wire per pair: newest direction and count, fading with age", () => {
   expect(wires([event(1000), event(500_000, "b", "a"), event(400_000)])).toEqual([{ key: "a b", a: "a", b: "b", back: true, ts: 500_000, count: 3 }]);
-  expect(ageOpacity(0)).toBeCloseTo(0.55);
-  expect(ageOpacity(60 * 60_000)).toBeCloseTo(0.15);
+  expect(ageOpacity(0)).toBeCloseTo(0.22);
+  expect(ageOpacity(60 * 60_000)).toBeCloseTo(0.06);
 });
 
 test("only what arrives while the map is open pulses, once", () => {
@@ -175,4 +167,33 @@ test("only what arrives while the map is open pulses, once", () => {
   const next = newEvents([event(20), event(102)], first.seen, 108);
   expect(next).toEqual({ fresh: [event(102)], seen: 102 });
   expect(newEvents([event(20), event(102)], next.seen, 112).fresh).toEqual([]);
+});
+
+test("a project keeps its colour", () => {
+  expect(tintOf("project:coc-bot")).toBe(tintOf("project:coc-bot"));
+  for (const id of ["a", "project:home", ""]) expect(tintOf(id)).toBeLessThan(TINTS);
+});
+
+test("a window only for what matters now, kept a while so a worker between turns does not jump", () => {
+  const last = new Map<string, number>(), o = { id: "a", status: "busy" as const, direct: false };
+  expect(awake(o, last, 0)).toBe(true);
+  expect(awake({ ...o, status: "idle" }, last, 9 * 60_000)).toBe(true);
+  expect(awake({ ...o, status: "idle" }, last, 11 * 60_000)).toBe(false);
+  expect(awake({ id: "b", status: "idle", direct: true }, last, 0)).toBe(true);
+  expect(awake({ id: "b", status: "off", direct: true }, last, 0)).toBe(false);
+  expect(lookAt({ kind: "chat", status: "idle", awake: false }, "near")?.shape).toBe("node");
+  expect(lookAt({ kind: "chat", status: "busy", awake: true }, "near")?.shape).toBe("window");
+});
+
+test("windows keep about 40 px between them", () => {
+  const bodies = Array.from({ length: 8 }, (_, i) => ({ key: "w" + i, w: CARD_W, h: CARD_H, gap: 40 }));
+  const s = settleCluster("hub", bodies, bodies.map((b): Spring => ["hub", b.key]));
+  for (const [i, a] of bodies.entries()) for (const b of bodies.slice(i + 1)) {
+    const p = s.at.get(a.key)!, q = s.at.get(b.key)!;
+    expect(Math.abs(p.x - q.x) >= CARD_W + 39 || Math.abs(p.y - q.y) >= CARD_H + 39).toBe(true);
+  }
+});
+
+test("pointing at an object lights what one wire reaches", () => {
+  expect([...neighbours("a", [{ from: "a", to: "b" }, { from: "c", to: "a" }, { from: "b", to: "d" }])].sort()).toEqual(["a", "b", "c"]);
 });

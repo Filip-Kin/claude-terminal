@@ -5,14 +5,15 @@
 // Objects, links and events only (map-model.ts); what a kind looks like and does is map-kinds.ts's to say.
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  ageOpacity, anchored, between, blobPath, boundsOf, carryKeys, causeOf, clustersFor, discCurve, fitRect, folded, layoutGraph, levelFor, lookAt, messageCurve, mostUrgent, newEvents,
+  ageOpacity, anchored, awake, between, boundsOf, neighbours, carryKeys, causeOf, clustersFor, discCurve, fitRect, folded, layoutGraph, levelFor, lookAt, messageCurve, mostUrgent, newEvents,
   nodeRadius, statusOf, topLinks, wires, zoomAt, K_MID, K_NEAR, PAD,
   type Disc, type GraphLayout, type Point, type Rect, type Size, type TailLine, type View,
 } from "./chatmap-layout";
-import { HUB_H, HUB_W, kindOf, linkOf, type Level, type Look } from "./map-kinds";
+import { HUB_H, HUB_W, kindOf, linkOf, tintOf, type Level, type Look } from "./map-kinds";
+import { Glyph, hasGlyph } from "./map-icons";
 import { WEIGHTS, type MapData, type MapEvent, type MapObject, type MapStatus } from "./map-model";
 
-const POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, FLY_MS = 250, PULSE_MS = 600, FLASH_MS = 1200;
+const POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 250, PULSE_MS = 600, FLASH_MS = 3000;
 
 // What the map was when it was last left (a chat opened from it, the list mode): it comes back as it was.
 type Kept = { data: MapData; view: View; level: Level; laid: GraphLayout; size: Size; hot: Map<string, number>; fitted: boolean; moved: boolean };
@@ -85,35 +86,59 @@ function Lines({ lines }: { lines: string[] }) {
   return <div className="cm-lines">{keyed.map((l) => <div key={l.key} className="cm-line">{l.text}</div>)}</div>;
 }
 
-type NodeProps = { object: MapObject; look: Look; at: Point; from: Point | null; status: MapStatus; weight: number; stack: boolean; sub: string; still: boolean; onTap: () => void };
-// One object as a card, a window or a chip. `from`: where it blooms from when it first appears.
-function Item({ object, look, at, from, status, weight, stack, sub, still, onTap }: NodeProps) {
+const tint = (hub: string) => ({ "--tint": `var(--cm-p${tintOf(hub)})` });
+const Pill = ({ status }: { status: MapStatus }) => (status === "waiting" ? <span className="cm-pill waiting">Waiting</span> : status === "ready" ? <span className="cm-pill">✓ Ready</span> : null);
+// A provider's own mark (the one the model picker shows); null: no such provider.
+export type MarkOf = (provider: string) => React.ReactNode;
+const Marks = React.createContext<MarkOf>(() => null);
+// An object's glyph: its provider's mark, a glyph of its own icon name, else its kind's.
+function Icon({ object }: { object: MapObject }) {
+  const mark = React.useContext(Marks)(object.icon ?? "");
+  return mark ? <span className="cm-mark">{mark}</span> : <Glyph name={object.icon && hasGlyph(object.icon) ? object.icon : kindOf(object.kind).icon} />;
+}
+// The round node every object is: its glyph in a status ring, and a load ring round that.
+function Disc_({ object, size, load }: { object: MapObject; size: number; load?: number }) {
+  return (
+    <span className="cm-disc" style={{ width: size, height: size }}>
+      {load !== undefined && <span className="cm-load" style={{ "--load": load } as React.CSSProperties} />}
+      <Icon object={object} />
+    </span>
+  );
+}
+
+type NodeProps = { object: MapObject; look: Look; at: Point; from: Point | null; status: MapStatus; weight: number; stack: boolean; label: string; still: boolean; lit: boolean; onTap: () => void };
+// One object as a node or a window. `from`: where it blooms from when it first appears.
+function Item({ object, look, at, from, status, weight, stack, label, still, onTap, lit }: NodeProps) {
   const [born] = useState(from);
   const grow = look.grow[0] + (look.grow[1] - look.grow[0]) * weight, window_ = look.shape === "window", rows = object.detail?.rows ?? [];
   const style = {
-    transform: `translate(${at.x}px, ${at.y}px)`, width: look.w, height: look.h, zIndex: 1 + Math.round(weight * 10),
+    transform: `translate(${at.x}px, ${at.y}px)`, width: look.w, height: look.h, zIndex: 1 + Math.round(weight * 10), ...tint(object.group ?? object.id),
     ...(born ? { "--fx": `${born.x - at.x - look.w / 2}px`, "--fy": `${born.y - at.y - look.h / 2}px` } : {}),
   } as React.CSSProperties;
   return (
-    <div className={`cm-slot${born ? " bloom" : ""}${still ? " still" : ""}`} style={style}>
-      <div className={`cm-item cm-${look.shape} ${status}${object.direct ? " direct" : ""}${object.dim ? " dim" : ""}${kindOf(object.kind).dashed ? " dashed" : ""}${stack ? " stack" : ""}`}
-        style={{ transform: `scale(${grow})`, "--w": weight } as React.CSSProperties}
-        data-tap={"object:" + object.id} data-drag={look.shape === "card" ? object.id : undefined} role="button" tabIndex={0} aria-label={object.label} title={object.label}
+    <div className={`cm-slot${born ? " bloom" : ""}${still ? " still" : ""}${lit ? " lit" : ""}`} style={style}>
+      <div className={`cm-item cm-${look.shape} ${status}${object.direct ? " direct" : ""}${object.dim ? " dim" : ""}${stack ? " stack" : ""}`}
+        style={{ "--w": weight, ...(window_ ? { transform: `scale(${grow})` } : {}) } as React.CSSProperties}
+        data-tap={"object:" + object.id} data-drag={window_ ? undefined : object.id} role="button" tabIndex={0} aria-label={object.label} title={[object.label, object.sub].filter(Boolean).join(" · ")}
         onKeyDown={(e) => { if (e.key === "Enter") onTap(); }}>
-        {look.shape === "chip" ? <span>{object.label}</span> : (
-          <div className="cm-head" data-drag={window_ ? object.id : undefined}>
-            <span className="cm-dot" />
-            <span className="cm-name">{object.label}</span>
-            {sub && <span className="cm-model">{sub}</span>}
-          </div>
-        )}
-        {window_ && object.detail && (
+        <Pill status={status} />
+        {window_ ? (
           <>
-            <Lines lines={object.detail.lines ?? []} />
+            <div className="cm-head" data-drag={object.id}>
+              <span className="cm-mini"><Icon object={object} /></span>
+              <span className="cm-name">{object.label}</span>
+              {object.sub && <span className="cm-model">{object.sub}</span>}
+            </div>
+            <Lines lines={object.detail?.lines ?? []} />
             <div className={"cm-phase" + (status === "waiting" ? " waiting" : "")}>{status === "waiting" ? "Waiting" : rows.map((r) => [r.label, r.value].filter(Boolean).join(" · ")).join("  ")}</div>
           </>
+        ) : (
+          <>
+            <Disc_ object={object} size={Math.round(look.disc * grow)} load={object.load} />
+            <span className="cm-name">{object.label}</span>
+            {label && <span className="cm-kind">{label}</span>}
+          </>
         )}
-        {object.load !== undefined && <span className="cm-load" style={{ width: `${Math.round(object.load * 100)}%` }} />}
       </div>
     </div>
   );
@@ -159,13 +184,15 @@ function Composer({ circle, name, now, start, onStarted, onClose }: { circle: st
 // What the pointers are doing: one drags the scene or an object, two pinch.
 type Gesture = { at: Map<number, Point>; node: string | null; start: Point; origin: Point; moved: boolean; pinched: boolean };
 type Props = {
-  onMenu: () => void; onOpen: (id: string, at?: number) => void; onStart: StartInCircle; modelName: (model: string) => string;
+  onMenu: () => void; onOpen: (id: string, at?: number) => void; onStart: StartInCircle;
   unread: (id: string, at: number) => boolean; // the sidebar's definition
+  markOf: MarkOf;
 };
+const lastAwake = new Map<string, number>(); // when each object last had reason for a window
 const pins = new Map<string, Point>(); // objects a person dragged, from their hub's centre: for the session
 const hubBox = (h: Disc): Rect => ({ x: h.x - HUB_W / 2, y: h.y - HUB_H / 2, w: HUB_W, h: HUB_H });
 
-export default function ChatMapOverlay({ onMenu, onOpen, onStart, modelName, unread }: Props) {
+export default function ChatMapOverlay({ onMenu, onOpen, onStart, unread, markOf }: Props) {
   const [level, setLevel] = useState<Level>(kept?.level ?? "far");
   const { data, error, pull } = useMapData(level === "near");
   const pulses = usePulses(data);
@@ -179,6 +206,8 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, modelName, unr
   const [composer, setComposer] = useState<string | null>(null); // the hub a new chat is being written for
   const [note, setNote] = useState<({ rows: { label: string; value: string }[] } & Point) | null>(null);
   const [drag, setDrag] = useState<(Point & { id: string }) | null>(null);
+  const [focus, setFocus] = useState<string | null>(null); // the object pointed at: its wires light, the rest dims
+  const hold = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [pinned, setPinned] = useState(0);
   const gesture = useRef<Gesture | null>(null);
   const tapped = useRef<{ tap: string; at: Point } | null>(null);
@@ -260,7 +289,8 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, modelName, unr
   // recomputed each render: a read marker changes without new data
   const objects = raw.map((o) => {
     const status = statusOf(o, unread);
-    return { ...o, status, weight: status === "ready" ? Math.max(o.weight, WEIGHTS.ready) : o.weight };
+    const weight = status === "ready" ? Math.max(o.weight, WEIGHTS.ready) : o.weight;
+    return { ...o, status, weight, awake: awake({ ...o, status }, lastAwake, data?.now ?? 0) };
   });
   const byId = new Map(objects.map((o) => [o.id, o]));
   const hubs = objects.filter((o) => !o.group);
@@ -280,7 +310,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, modelName, unr
 
   // #region layout
   const tall = size.h > size.w;
-  const shape = !data ? "" : [...objects.map((o) => `${o.id}<${o.group ?? ""}:${o.kind}${lookAt(o, level) ? "" : "-"}`).sort(), ...links.map((l) => `${l.from}>${l.to}`).sort()].join(" ");
+  const shape = !data ? "" : [...objects.map((o) => `${o.id}<${o.group ?? ""}:${o.kind}${lookAt(o, level)?.shape ?? "-"}`).sort(), ...links.map((l) => `${l.from}>${l.to}`).sort()].join(" ");
   const shown = useRef<GraphLayout | undefined>(kept?.laid);
   const laid = useMemo(() => {
     if (!shape) return { hubs: new Map(), at: new Map() } as GraphLayout;
@@ -342,18 +372,23 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, modelName, unr
     halt(); setNote(null);
     e.currentTarget.setPointerCapture(e.pointerId);
     const p = local(e), g = gesture.current;
-    if (g) { g.at.set(e.pointerId, p); g.pinched = true; g.node = null; setDrag(null); return; }
+    if (g) { clearTimeout(hold.current); g.at.set(e.pointerId, p); g.pinched = true; g.node = null; setDrag(null); return; }
     const node = el.closest("[data-drag]")?.getAttribute("data-drag") ?? null;
     const hub = node ? laid.hubs.get(byId.get(node)?.group ?? "") : undefined, spot = node ? laid.at.get(node) : undefined;
     gesture.current = { at: new Map([[e.pointerId, p]]), node: hub && spot ? node : null, start: p, origin: spot ?? { x: 0, y: 0 }, moved: false, pinched: false };
     const tap = el.closest("[data-tap]")?.getAttribute("data-tap");
     if (tap) tapped.current = { tap, at: p };
+    clearTimeout(hold.current);
+    setFocus(null);
+    const held = tap?.startsWith("object:") ? tap.slice("object:".length) : null;
+    if (held && e.pointerType !== "mouse") hold.current = setTimeout(() => { setFocus(held); tapped.current = null; if (gesture.current) gesture.current.moved = true; }, HOLD_MS);
   };
   const onPointerMove = (e: React.PointerEvent) => {
     const g = gesture.current, was = g?.at.get(e.pointerId);
     if (!g || !was) return;
     const p = local(e), v = view.current;
     if (g.at.size > 1) {
+      clearTimeout(hold.current);
       moved.current = true;
       const other = [...g.at].find(([id]) => id !== e.pointerId)![1];
       const d0 = Math.hypot(was.x - other.x, was.y - other.y), d1 = Math.hypot(p.x - other.x, p.y - other.y);
@@ -365,6 +400,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, modelName, unr
     if (!g.moved && Math.hypot(p.x - g.start.x, p.y - g.start.y) < TAP_PX) return;
     const from = g.moved ? was : g.start;
     g.moved = true;
+    clearTimeout(hold.current);
     g.at.set(e.pointerId, p);
     if (g.node) setDrag({ id: g.node, x: g.origin.x + (p.x - g.start.x) / v.k, y: g.origin.y + (p.y - g.start.y) / v.k });
     else { moved.current = true; show({ ...v, x: v.x - (p.x - from.x) / v.k, y: v.y - (p.y - from.y) / v.k }); }
@@ -373,6 +409,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, modelName, unr
     const g = gesture.current;
     if (!g?.at.delete(e.pointerId) || g.at.size) return;
     gesture.current = null;
+    clearTimeout(hold.current);
     if (drag) { // it stays where it was let go
       const o = byId.get(drag.id), hub = laid.hubs.get(o?.group ?? ""), l = o ? lookAt(o, level) : null;
       if (hub && l) {
@@ -403,7 +440,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, modelName, unr
     const cut = hit.tap.indexOf(":"), what = hit.tap.slice(0, cut), id = hit.tap.slice(cut + 1);
     if (what === "node") zoomTo(id, hubState.get(id)?.cause?.id === id ? undefined : hubState.get(id)?.cause?.id);
     else if (what === "hub") zoomTo(id);
-    else if (what === "blob") { if (byId.get(id) && kindOf(byId.get(id)!.kind).compose) setComposer(id); }
+    else if (what === "area") { if (byId.get(id) && kindOf(byId.get(id)!.kind).compose) setComposer(id); }
     else if (what === "stack") zoomTo(byId.get(id)?.group ?? "", id);
     else openObject(id, hit.at);
   };
@@ -455,62 +492,79 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, modelName, unr
     return `M${a.centre.x} ${a.centre.y}Q${mx} ${my} ${b.centre.x} ${b.centre.y}`;
   };
   const composing = composer ? byId.get(composer) : undefined;
+  const lit = focus ? neighbours(focus, [...links.filter((l) => !linkOf(l.kind).faint), ...(data?.events ?? [])]) : null;
+  const hover = (e: React.PointerEvent) => {
+    if (e.pointerType !== "mouse" || gesture.current) return;
+    const tap = (e.target as Element).closest("[data-tap]")?.getAttribute("data-tap");
+    setFocus(tap?.startsWith("object:") ? tap.slice("object:".length) : null);
+  };
   // #endregion
 
-  const hubLabel = (h: (typeof hubs)[number], className: string, style?: React.CSSProperties) => (
-    <div key={h.id} className={`cm-title ${hubState.get(h.id)?.urgent ?? "off"} ${className}`} style={style} data-tap={"hub:" + h.id}>
-      <span>{h.label}</span>
-      {kindOf(h.kind).compose && <button className="cm-plus" onClick={() => setComposer(h.id)} aria-label="New chat" title="New chat">+</button>}
-    </div>
-  );
-
+  const plus = (h: (typeof hubs)[number]) => kindOf(h.kind).compose && <button className="cm-plus" onClick={() => setComposer(h.id)} aria-label="New chat" title="New chat">+</button>;
+  // a project's own node, from the mid level on
+  const hubNode = (h: (typeof hubs)[number], hub: Disc) => {
+    const state = hubState.get(h.id)!.urgent, look = kindOf(h.kind).mid;
+    return (
+      <div key={h.id} className="cm-slot" style={{ transform: `translate(${hub.x - HUB_W / 2}px, ${hub.y - HUB_H / 2}px)`, width: HUB_W, height: HUB_H, zIndex: 15, ...tint(h.id) } as React.CSSProperties}>
+        <div className={`cm-item cm-node cm-hub ${state}`} data-tap={"hub:" + h.id} role="button" tabIndex={0} aria-label={h.label} onKeyDown={(e) => { if (e.key === "Enter") zoomTo(h.id); }}>
+          <Pill status={state} />
+          <Disc_ object={h} size={look?.disc ?? 0} load={h.load} />
+          <span className="cm-title-row"><span className="cm-name">{h.label}</span>{plus(h)}</span>
+        </div>
+      </div>
+    );
+  };
   return (
     // the app's own swipe (sidebar in and out) does not reach the map
-    <div className={`cm-root ${level}`} role="region" aria-label="Map" onTouchStart={(e) => e.stopPropagation()}>
-      <div ref={stageRef} className="cm-stage" onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerEnd} onPointerCancel={onPointerEnd} onClick={onClick}>
+    <Marks.Provider value={markOf}>
+    <div className={`cm-root ${level}${focus ? " focusing" : ""}`} role="region" aria-label="Map" onTouchStart={(e) => e.stopPropagation()}>
+      <div ref={stageRef} className="cm-stage" onPointerOver={hover} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerEnd} onPointerCancel={onPointerEnd} onClick={onClick}>
         <div ref={worldRef} className="cm-world">
+          {level !== "far" && hubs.map((h) => {
+            const hub = laid.hubs.get(h.id);
+            return hub ? <div key={h.id} className={`cm-area ${hubState.get(h.id)?.urgent ?? "off"}`} data-tap={"area:" + h.id}
+              style={{ transform: `translate(${hub.x - hub.r}px, ${hub.y - hub.r}px)`, width: 2 * hub.r, height: 2 * hub.r, ...tint(h.id) } as React.CSSProperties} /> : null;
+          })}
           <svg className="cm-svg" width="1" height="1">
             <defs>
               <marker id="cm-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto">
                 <path d="M0 0L8 4L0 8z" />
               </marker>
             </defs>
-            {level !== "far" && hubs.map((h) => {
-              const hub = laid.hubs.get(h.id);
-              if (!hub) return null;
-              const d = blobPath([hubBox(hub), ...(members.get(h.id) ?? []).flatMap((o) => { const p = drag?.id === o.id ? drag : laid.at.get(o.id), l = lookAt(o, level); return p && l ? [{ ...p, w: l.w, h: l.h }] : []; })], 50);
-              return <path key={h.id} className={`cm-blob ${hubState.get(h.id)?.urgent ?? "off"}`} d={d} data-tap={"blob:" + h.id} />;
-            })}
-            {ties.map((l) => <path key={`${l.from} ${l.to}`} className={"cm-tie" + (linkOf(l.kind).faint ? " faint" : "")} d={tiePath(l.from, l.to)} />)}
-            {data && messages.map((l) => <path key={l.key} className="cm-msg" d={l.d} opacity={ageOpacity(data.now - l.ts)} markerEnd="url(#cm-arrow)" />)}
+            {ties.map((l) => <path key={`${l.from} ${l.to}`} className={"cm-tie" + (linkOf(l.kind).faint ? " faint" : "") + (l.from === focus || l.to === focus ? " lit" : "")} style={tint(byId.get(l.to)?.group ?? l.to) as React.CSSProperties} d={tiePath(l.from, l.to)} />)}
+            {data && messages.map((l) => <path key={l.key} className={"cm-msg" + (l.a === focus || l.b === focus ? " lit" : "")} d={l.d} opacity={l.a === focus || l.b === focus ? 0.95 : ageOpacity(data.now - l.ts)} markerEnd="url(#cm-arrow)" />)}
             {flights.map((f) => <Flight key={f.key} d={f.d} />)}
           </svg>
           {level === "far" && hubs.map((h) => {
             const hub = laid.hubs.get(h.id);
             if (!hub) return null;
-            const state = hubState.get(h.id)!, look = kindOf(h.kind).far, grow = look ? look.grow[0] + (look.grow[1] - look.grow[0]) * h.weight : 1;
+            const state = hubState.get(h.id)!.urgent, look = kindOf(h.kind).far, grow = look ? look.grow[0] + (look.grow[1] - look.grow[0]) * h.weight : 1;
             const d = 2 * nodeRadius((members.get(h.id) ?? []).filter((o) => !o.dim).length) * grow;
             return (
-              <div key={h.id} className="cm-star" style={{ transform: `translate(${hub.x}px, ${hub.y}px)` }}>
-                <div className={`cm-glow ${state.urgent}`} style={{ width: d, height: d, "--w": h.weight } as React.CSSProperties} data-tap={"node:" + h.id} role="button" tabIndex={0} aria-label={h.label}
-                  onKeyDown={(e) => { if (e.key === "Enter") zoomTo(h.id); }} />
-                <span className="cm-star-label" style={{ top: d / 2 }} data-tap={"node:" + h.id}>{h.label}</span>
+              <div key={h.id} className={`cm-star ${state}`} style={{ transform: `translate(${hub.x}px, ${hub.y}px)`, ...tint(h.id), "--w": h.weight } as React.CSSProperties}>
+                <div className="cm-glow" style={{ width: d, height: d }} data-tap={"node:" + h.id} role="button" tabIndex={0} aria-label={h.label} onKeyDown={(e) => { if (e.key === "Enter") zoomTo(h.id); }}>
+                  <Disc_ object={h} size={Math.round(d * 0.62)} load={h.load} />
+                </div>
+                <span className="cm-star-pill" style={{ top: -d / 2 }}><Pill status={state} /></span>
+                <span className="cm-star-label" style={{ top: d * 0.34 }} data-tap={"node:" + h.id}>{h.label}</span>
               </div>
             );
           })}
           {items.map(({ o, look, spot }) => {
             const folded_ = stacks.get(o.id) ?? [o], parent = top.get(o.id)?.from, from = placeOf(parent && drawn.has(parent) ? parent : o.group!);
-            return <Item key={o.id} object={o} look={look} at={spot} from={from?.centre ?? null} still={drag?.id === o.id} weight={o.weight} stack={folded_.length > 1}
-              status={mostUrgent(folded_.map((x) => x.status))} sub={o.sub ? (kindOf(o.kind).modelSub ? modelName(o.sub) : o.sub) : ""}
+            return <Item key={o.id} object={o} look={look} at={spot} from={from?.centre ?? null} still={drag?.id === o.id} weight={o.weight} stack={folded_.length > 1} lit={!!lit?.has(o.id)}
+              status={mostUrgent(folded_.map((x) => x.status))} label={o.sub ?? (level === "near" ? kindOf(o.kind).title ?? "" : "")}
               onTap={() => openObject(o.id, { x: 0, y: 0 })} />;
           })}
-          {level !== "far" && hubs.map((h) => {
-            const hub = laid.hubs.get(h.id);
-            return hub ? hubLabel(h, "", { left: hub.x, top: hub.y, visibility: here === h.id ? "hidden" : undefined }) : null;
-          })}
+          {level !== "far" && hubs.map((h) => { const hub = laid.hubs.get(h.id); return hub ? hubNode(h, hub) : null; })}
         </div>
       </div>
-      {here && byId.get(here) && hubLabel(byId.get(here)!, "here")}
+      {here && byId.get(here) && (
+        <div className={`cm-title here ${hubState.get(here)?.urgent ?? "off"}`} style={tint(here) as React.CSSProperties}>
+          <span>{byId.get(here)!.label}</span>
+          {plus(byId.get(here)!)}
+        </div>
+      )}
       {note && (
         <div className="cm-note" style={{ left: Math.max(8, Math.min(note.x, size.w - 288)), top: Math.max(8, Math.min(note.y + 12, size.h - 180)) }}>
           {note.rows.map((r) => <React.Fragment key={r.label}><strong>{r.label}</strong>{r.value && <p>{r.value}</p>}</React.Fragment>)}
@@ -528,5 +582,6 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, modelName, unr
       )}
       {composing && <Composer key={composing.id} circle={kindOf(composing.kind).compose!(composing.id)} name={composing.label} now={data!.now} start={onStart} onStarted={pull} onClose={() => setComposer(null)} />}
     </div>
+    </Marks.Provider>
   );
 }
