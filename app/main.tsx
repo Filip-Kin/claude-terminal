@@ -40,6 +40,7 @@ import { buildConvTree, leadWorker, workersOf, type TreeNode } from "./conv-tree
 import { stripLeadingTitle, thoughtText } from "./thought-text";
 import { initPlugins, WidgetCard, PluginToolCard, isPluginTool, cachedPluginThemes, usePluginThemes, setHostBridge, PluginPanelButtons, PluginComposerButtons, PluginSettings, PluginManager, PluginFrame, transformPrompt } from "./pluginhost";
 const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
+const ChatMapOverlay = React.lazy(() => import("./chatmap"));
 
 marked.setOptions({ gfm: true, breaks: true });
 
@@ -2259,6 +2260,7 @@ function App() {
   const heldHere = [...uploadSnap.helds.values()].filter((h) => h.convKey === (activeStore?.id ?? null)).length;
   const [drawer, setDrawer] = useState(false);
   const [wrappedOpen, setWrappedOpen] = useState<boolean>(() => new URLSearchParams(location.search).get("wrapped") === "1");
+  const [mapOpen, setMapOpen] = useState<boolean>(() => new URLSearchParams(location.search).get("map") === "1");
   // Wrapped: the season's year comes from the server (wrappedSeason in wrapped.ts), as does whether it was already opened or dismissed.
   const [wrappedYear, setWrappedYear] = useState<number | null>(null);
   const [wrapPrompt, setWrapPrompt] = useState(false);
@@ -3988,6 +3990,11 @@ function App() {
   const onKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => { if (e.key === "Enter" && !e.shiftKey && !IS_TOUCH) { e.preventDefault(); void doSend(); } };
   const onInput = (e: React.ChangeEvent<HTMLTextAreaElement>) => { setInput(e.target.value); const ta = e.target; ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 220) + "px"; };
 
+  const closeMap = useCallback(() => {
+    setMapOpen(false);
+    const u = new URL(location.href);
+    if (u.searchParams.has("map")) { u.searchParams.delete("map"); history.replaceState(null, "", u); }
+  }, []);
   const modelLabel = modelEntry?.label || prettyModel(model);
   // A built-in Claude model keeps the mark even when no list carries its row (a retired version).
   const modelIcon = modelEntry ? iconOf(modelEntry) : model.startsWith("claude-") ? CLAUDE_ICON : undefined;
@@ -4368,6 +4375,11 @@ function App() {
           <WrappedOverlay year={wrappedYear ?? undefined} onClose={() => { setWrappedOpen(false); if (new URLSearchParams(location.search).get("wrapped")) { const u = new URL(location.href); u.searchParams.delete("wrapped"); history.replaceState(null, "", u); } }} />
         </React.Suspense>
       )}
+      {mapOpen && (
+        <React.Suspense fallback={null}>
+          <ChatMapOverlay modelName={shortModel} onClose={closeMap} onOpen={(id) => { closeMap(); setDrawer(false); void loadConv(id); }} />
+        </React.Suspense>
+      )}
       <aside className="sidebar">
         <div className="sb-head">
           <span className="brand">Claude</span>
@@ -4436,6 +4448,10 @@ function App() {
           <button className="term-link wrapped-link" onClick={() => { setWrappedOpen(true); setDrawer(false); }}>
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M12 3l2.6 5.6 6.1.7-4.5 4.2 1.2 6L12 16.5 6.6 19.5l1.2-6L3.300 9.300l6.100-.7z" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" /></svg>
             Wrapped{wrappedYear ? " " + wrappedYear : ""}
+          </button>
+          <button className="term-link" onClick={() => { setMapOpen(true); setDrawer(false); }}>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"><circle cx="12" cy="5" r="2.5" /><circle cx="5" cy="19" r="2.5" /><circle cx="19" cy="19" r="2.5" /><path d="M10.8 7.2 6.2 16.8M13.2 7.2l4.6 9.6" /></svg>
+            Map
           </button>
           <PluginPanelButtons onOpen={() => setDrawer(false)} />
           <a className="term-link" href="/_phone/">
