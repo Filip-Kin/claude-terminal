@@ -1,19 +1,27 @@
-// The map's light: project glows, wires, node halos and the sparks on the wires, on one canvas under the
-// DOM nodes. It also drifts the nodes, so that a wire and its ends stay together. Drawn at 60 fps while
-// something travels or the view moves, else 30; not at all while the tab is hidden; still with
-// prefers-reduced-motion.
+// The map's light: dust, project light, wires, node halos and the sparks on the wires, on one canvas under
+// the DOM nodes. It also drifts the nodes, so that a wire and its ends stay together. Two canvases: dust,
+// light and wires on one behind, redrawn a few times a second and moved by CSS during a pan; sparks and rings
+// on the one in front, at 60 fps while something travels or the view moves, else 20. A machine that cannot
+// keep up (or has no GPU) gets fewer pixels, no dust and at last no drift. Nothing while the tab is hidden;
+// still with prefers-reduced-motion.
 import type { Point } from "./chatmap-layout";
 
 export type Curve = { a: Point; c: Point; b: Point };
 export type Wire = { from: string; to: string; curve: Curve; tint: string; alphaA: number; alphaB: number; width: number; stub?: boolean }; // stub: only its two ends when long
 export type Light = { x: number; y: number; r: number; tint: string; power: number };
 export type Halo = { id: string; x: number; y: number; rx: number; ry: number; tint: string; power: number; ring?: "waiting" | "ready" | "found" };
-export type Spark = { key: string; from: string; to: string; curve: Curve; born: number; tint: string; stub?: boolean }; // born: performance.now()
+export type Spark = { key: string; from: string; to: string; curve: Curve; born: number; tint: string; stub?: boolean; group?: string }; // born: performance.now(); group: its project, else the nearest light
 export type Cover = { id: string; x: number; y: number; w: number; h: number }; // a window: wires pass under it
 export type Scene = { lights: Light[]; wires: Wire[]; halos: Halo[]; sparks: Spark[]; covers: Cover[]; spots: ReadonlyMap<string, Point> };
 export type ViewNow = { x: number; y: number; k: number };
 
-const TRAVEL_S = 0.62, LINGER_S = 0.8, TAIL = 12, DRIFT_PX = 2.6, IDLE_MS = 33, STUB_PX = 120, UNDER = 0.9;
+const TRAVEL_S = 0.6, LINGER_S = 1.2, COMET = 0.34, BLOOM_S = 0.55, DRIFT_PX = 2.6, WINDOW_DRIFT = 0.35, IDLE_MS = 48, MARGIN_PX = 96, STUB_PX = 120, UNDER = 0.9, DUST = 150;
+const GROUND = 0.25; // the light is soft: it is drawn at this share of the pixels
+const SLOW_MS = 24, WARMUP_MS = 3000;
+// what each level of quality draws: 0 all, 2 the least. layer: how often the back canvas follows the drift
+const LEVELS = [{ dpr: 2, layer: 42, dirty: 0 }, { dpr: 1, layer: 160, dirty: 200 }, { dpr: 0.75, layer: Infinity, dirty: 500 }];
+const LIT_FULL = 4, LIT_MAX = 8; // lit wires in one project: this many at full strength, never more than the second
+const VIOLET = "#a78bfa";
 
 // #region pure
 export function parseCurve(d: string): Curve | null {
@@ -41,24 +49,100 @@ export function hashOf(id: string): number {
   return h;
 }
 // Where an object floats from its place at second `t`, in screen pixels: its own slow period and phase.
-export function driftOf(id: string, t: number): Point {
+export function driftOf(id: string, t: number, amp = DRIFT_PX): Point {
   const h = hashOf(id), turns = 2 + (h % 3), phase = (h % 628) / 100;
-  return { x: Math.sin((t * 6.283 * turns) / 30 + phase) * DRIFT_PX, y: Math.cos((t * 6.283 * (turns + 1)) / 30 + phase * 1.7) * DRIFT_PX };
+  return { x: Math.sin((t * 6.283 * turns) / 30 + phase) * amp, y: Math.cos((t * 6.283 * (turns + 1)) / 30 + phase * 1.7) * amp };
+}
+// A halo's breath at second `t`, -1 to 1: 4 to 6 seconds a breath, each object at its own point in it.
+export function breathOf(id: string, t: number): number {
+  const h = hashOf(id);
+  return Math.sin((t * 6.283) / (4 + (h % 201) / 100) + (h % 628) / 100);
 }
 // A spark `age` seconds old: how far along its wire the head is (null once arrived) and how lit the wire is.
-export function sparkAt(age: number): { head: number | null; glow: number } | null {
-  if (age < 0 || age > TRAVEL_S + LINGER_S) return null;
+export function sparkAt(age: number, linger = LINGER_S): { head: number | null; glow: number } | null {
+  if (age < 0 || age > TRAVEL_S + linger) return null;
   const f = age / TRAVEL_S;
-  return f < 1 ? { head: f * f * (3 - 2 * f), glow: 1 } : { head: null, glow: 1 - (age - TRAVEL_S) / LINGER_S };
+  if (f < 1) return { head: f < 0.5 ? 2 * f * f : 1 - 2 * (1 - f) * (1 - f), glow: 1 };
+  return { head: null, glow: (1 - (age - TRAVEL_S) / linger) ** 1.6 };
+}
+// Which wires of one project stay lit after their sparks arrived. `born` in seconds, `key` names the wire.
+// A wire lit twice counts once; the more are lit, the faster they go dark, and only the newest are kept.
+export function litOf(sparks: readonly { key: string; group: string; born: number }[], now: number): { key: string; glow: number }[] {
+  const groups = new Map<string, Map<string, number>>();
+  for (const s of sparks) {
+    const age = now - s.born;
+    if (age < TRAVEL_S || age > TRAVEL_S + LINGER_S) continue;
+    let wires = groups.get(s.group);
+    if (!wires) groups.set(s.group, (wires = new Map()));
+    wires.set(s.key, Math.max(s.born, wires.get(s.key) ?? -Infinity));
+  }
+  return [...groups.values()].flatMap((wires) => {
+    const share = Math.min(1, LIT_FULL / wires.size);
+    return [...wires].sort((a, b) => b[1] - a[1]).slice(0, LIT_MAX).flatMap(([key, born]) => {
+      const at = sparkAt(now - born, LINGER_S * Math.max(0.4, share));
+      return at && at.glow > 0.01 ? [{ key, glow: at.glow * (0.5 + share / 2) }] : [];
+    });
+  });
+}
+// The light a point stands in: the nearest of the lights whose circle holds it, by name.
+export function groupOf(p: Point, lights: readonly { x: number; y: number; r: number }[]): string {
+  let best = "", near = 1;
+  lights.forEach((l, i) => {
+    const d = Math.hypot(p.x - l.x, p.y - l.y) / l.r;
+    if (d < near) { near = d; best = String(i); }
+  });
+  return best;
+}
+// The quality level after a second or so of frames (milliseconds between them): one down when most ran slow.
+export function levelAfter(level: number, frames: readonly number[]): number {
+  if (!frames.length) return level;
+  const sorted = [...frames].sort((a, b) => a - b);
+  return sorted[sorted.length >> 1] > SLOW_MS ? Math.min(LEVELS.length - 1, level + 1) : level;
+}
+// A colour for strokes on paper: more saturated and darker than the one that glows on a dark ground.
+export function inkOf(r: number, g: number, b: number): [number, number, number] {
+  const mean = (r + g + b) / 3, to = (c: number) => Math.round(Math.max(0, Math.min(255, (mean + (c - mean) * 1.35) * 0.78)));
+  return [to(r), to(g), to(b)];
+}
+// Speck `i` of the dust on a `w` by `h` screen at second `t`, the view centred on world point (cx, cy). The
+// nearer of its three depths moves more with a pan and drifts faster; all of it slower than the objects.
+export function dustAt(i: number, t: number, cx: number, cy: number, w: number, h: number): { x: number; y: number; size: number; alpha: number } {
+  let n = Math.imul(hashOf("dust" + i) ^ 0x5bd1e995, 2654435761) >>> 0; n = (Math.imul(n ^ (n >>> 15), 2246822519) >>> 0);
+  const depth = 1 + (i % 3), wrap = (v: number, m: number) => ((v % m) + m) % m;
+  return {
+    x: wrap((n % 9973) / 9973 * w - cx * 0.05 * depth + t * 0.6 * depth * (n % 2 ? 1 : -1), w),
+    y: wrap(((n >>> 13) % 9967) / 9967 * h - cy * 0.05 * depth - t * 0.35 * depth, h),
+    size: 0.45 + depth * 0.28 + (n % 7) * 0.05,
+    alpha: (0.07 + depth * 0.055) * (1 + 0.45 * Math.sin(t * (0.4 + (n % 9) / 12) + (n % 628) / 100)),
+  };
 }
 // #endregion
 
+// Canvas drawn by the processor: there is no GPU to fill the pixels.
+function noGpu(): boolean {
+  const gl = document.createElement("canvas").getContext("webgl");
+  if (!gl) return true;
+  const info = gl.getExtension("WEBGL_debug_renderer_info");
+  const name = String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
+  gl.getExtension("WEBGL_lose_context")?.loseContext();
+  return /swiftshader|llvmpipe|software/i.test(name);
+}
+
 export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: () => ViewNow) {
-  const g = canvas.getContext("2d")!;
+  const main = canvas.getContext("2d")!, under = document.createElement("canvas"), back = under.getContext("2d")!;
+  const ground = document.createElement("canvas"), floor = ground.getContext("2d")!;
+  under.className = canvas.className; under.setAttribute("aria-hidden", "true");
+  Object.assign(under.style, { position: "absolute", left: "0", top: "0", right: "auto", bottom: "auto", transformOrigin: "0 0", pointerEvents: "none" });
+  canvas.before(under);
   const calm = window.matchMedia("(prefers-reduced-motion: reduce)");
   let scene: Scene = { lights: [], wires: [], halos: [], sparks: [], covers: [], spots: new Map() };
-  let moving: { el: HTMLElement; id: string }[] = [];
+  let moving: { el: HTMLElement; id: string; at?: string }[] = [];
+  let halos = new Map<string, Halo>(), covers = new Map<string, Cover>();
   let size = { w: 0, h: 0, dpr: 1 }, frame = 0, last = 0, dirty = true, seenView = "", themeAt = -1e9, dark = true;
+  let layer: { at: number; x: number; y: number; k: number } | null = null; // when and for which view `under` was drawn
+  let level = noGpu() ? 2 : 0, built = 0, stale = false, mark = ""; // stale: `under` shows an older scene
+  let pace: number[] = [], paced = 0, prev = 0;
+  const began = performance.now();
   const colors = new Map<string, string>(), sprites = new Map<string, HTMLCanvasElement>();
 
   // a theme's colour as rgb "r,g,b"; `tint` is a CSS variable or a colour
@@ -66,131 +150,292 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     let out = colors.get(tint);
     if (out) return out;
     const raw = tint.startsWith("--") ? getComputedStyle(world).getPropertyValue(tint).trim() : tint;
-    g.fillStyle = "#888888"; g.fillStyle = raw;
-    const s = String(g.fillStyle);
+    main.fillStyle = "#888888"; main.fillStyle = raw;
+    const s = String(main.fillStyle);
     out = s.startsWith("#") ? [1, 3, 5].map((i) => parseInt(s.slice(i, i + 2), 16)).join(",") : s.slice(s.indexOf("(") + 1).split(",").slice(0, 3).join(",");
+    if (!dark && tint !== "--bg" && tint !== "--text") { const [r, gr, b] = out.split(",").map(Number); out = inkOf(r, gr, b).join(","); }
     colors.set(tint, out);
     return out;
   };
   const rgba = (tint: string, a: number) => `rgba(${rgb(tint)},${Math.max(0, Math.min(1, a)).toFixed(3)})`;
+  const pale = (tint: string, by: number) => `rgb(${rgb(tint).split(",").map((c) => Math.round(Number(c) + (255 - Number(c)) * by)).join(",")})`;
   // one soft round patch per colour, drawn once: cheap to stamp hundreds of times
   const sprite = (tint: string): HTMLCanvasElement => {
     let s = sprites.get(tint);
     if (s) return s;
     s = document.createElement("canvas"); s.width = s.height = 128;
     const c = s.getContext("2d")!, gr = c.createRadialGradient(64, 64, 0, 64, 64, 64);
-    gr.addColorStop(0, rgba(tint, 1)); gr.addColorStop(0.35, rgba(tint, 0.55)); gr.addColorStop(0.65, rgba(tint, 0.18)); gr.addColorStop(1, rgba(tint, 0));
+    for (let i = 0; i <= 10; i++) { const r = i / 10; gr.addColorStop(r, rgba(tint, (Math.exp(-4.2 * r * r) - Math.exp(-4.2)) / (1 - Math.exp(-4.2)))); }
     c.fillStyle = gr; c.fillRect(0, 0, 128, 128);
     sprites.set(tint, s);
     return s;
   };
-  const stamp = (tint: string, x: number, y: number, rx: number, ry: number, alpha: number) => {
+  const stamp = (g: CanvasRenderingContext2D, tint: string, x: number, y: number, rx: number, ry: number, alpha: number) => {
     if (alpha <= 0.004) return;
     g.globalAlpha = Math.min(1, alpha); g.drawImage(sprite(tint), x - rx, y - ry, rx * 2, ry * 2); g.globalAlpha = 1;
   };
-  const stroke = (q: Curve, style: string | CanvasGradient, width: number) => {
+  const stroke = (g: CanvasRenderingContext2D, q: Curve, style: string | CanvasGradient, width: number) => {
     g.beginPath(); g.moveTo(q.a.x, q.a.y); g.quadraticCurveTo(q.c.x, q.c.y, q.b.x, q.b.y);
     g.strokeStyle = style; g.lineWidth = width; g.stroke();
   };
-
-  const draw = (now: number) => {
-    const v = view(), t = now / 1000, still = calm.matches;
-    if (now - themeAt > 1000) { // the theme can change under the map
-      themeAt = now;
-      const bg = getComputedStyle(world).getPropertyValue("--bg").trim();
-      if (bg) { colors.delete("--bg"); const [r, gr, b] = rgb("--bg").split(",").map(Number); const next = r + gr + b < 384; if (next !== dark) { dark = next; colors.clear(); sprites.clear(); } }
+  const fade = (g: CanvasRenderingContext2D, a: Point, b: Point, stops: [number, string][]) => {
+    const gr = g.createLinearGradient(a.x, a.y, b.x, b.y);
+    for (const [u, c] of stops) gr.addColorStop(u, c);
+    return gr;
+  };
+  // the tail of a spark: a filled sliver along the wire, thin and clear at its end, `half` wide at the head
+  const comet = (g: CanvasRenderingContext2D, q: Curve, u0: number, u1: number, half: number, style: string | CanvasGradient) => {
+    const N = 10, left: Point[] = [], right: Point[] = [];
+    for (let i = 0; i <= N; i++) {
+      const u = u0 + ((u1 - u0) * i) / N, p = along(q, u);
+      const dx = (1 - u) * (q.c.x - q.a.x) + u * (q.b.x - q.c.x), dy = (1 - u) * (q.c.y - q.a.y) + u * (q.b.y - q.c.y), l = Math.hypot(dx, dy) || 1;
+      const wide = half * (i / N) ** 1.4;
+      left.push({ x: p.x - (dy / l) * wide, y: p.y + (dx / l) * wide }); right.push({ x: p.x + (dy / l) * wide, y: p.y - (dx / l) * wide });
     }
-    const px = 1 / v.k; // one screen pixel, in world units
-    const off = (id: string): Point => { if (still || !id) return { x: 0, y: 0 }; const d = driftOf(id, t); return { x: d.x * px, y: d.y * px }; };
-    const box = { x0: v.x - 60 * px, y0: v.y - 60 * px, x1: v.x + (size.w + 60) * px, y1: v.y + (size.h + 60) * px };
+    g.beginPath(); g.moveTo(left[0].x, left[0].y);
+    for (const p of left) g.lineTo(p.x, p.y);
+    for (let i = N; i >= 0; i--) g.lineTo(right[i].x, right[i].y);
+    g.fillStyle = style; g.fill();
+  };
+
+  // what a frame and the layer both need for the view they are drawn for
+  const sight = (v: ViewNow, t: number) => {
+    const px = 1 / v.k, still = calm.matches, fixed = still || level > 1; // px: one screen pixel, in world units
+    const off = (id: string): Point => {
+      if (fixed || !id) return { x: 0, y: 0 };
+      const d = driftOf(id, t, covers.has(id) ? DRIFT_PX * WINDOW_DRIFT : DRIFT_PX); // a window's text stays readable
+      return { x: d.x * px, y: d.y * px };
+    };
+    const m = MARGIN_PX * px;
+    const box = { x0: v.x - m, y0: v.y - m, x1: v.x + size.w * px + m, y1: v.y + size.h * px + m };
     const seen = (x: number, y: number, rx: number, ry: number) => x + rx >= box.x0 && x - rx <= box.x1 && y + ry >= box.y0 && y - ry <= box.y1;
+    // a wire ends on the disc of a node, not on the middle of the node and its name
+    const end = (p: Point, id: string): Point => {
+      const spot = scene.spots.get(id), halo = halos.get(id), d = off(id);
+      const onSpot = !!spot && !!halo && !covers.has(id) && Math.abs(spot.x - p.x) < 1 && Math.abs(spot.y - p.y) < 1;
+      return onSpot ? { x: halo.x + d.x, y: halo.y + d.y } : { x: p.x + d.x, y: p.y + d.y };
+    };
     const moved = (q: Curve, from: string, to: string): Curve => {
-      const a = off(from), b = off(to);
-      return { a: { x: q.a.x + a.x, y: q.a.y + a.y }, b: { x: q.b.x + b.x, y: q.b.y + b.y }, c: { x: q.c.x + (a.x + b.x) / 2, y: q.c.y + (a.y + b.y) / 2 } };
+      const a = end(q.a, from), b = end(q.b, to);
+      return { a, b, c: { x: q.c.x + (a.x - q.a.x + b.x - q.b.x) / 2, y: q.c.y + (a.y - q.a.y + b.y - q.b.y) / 2 } };
     };
     const onScreen = (q: Curve) => seen((Math.min(q.a.x, q.b.x, q.c.x) + Math.max(q.a.x, q.b.x, q.c.x)) / 2, (Math.min(q.a.y, q.b.y, q.c.y) + Math.max(q.a.y, q.b.y, q.c.y)) / 2,
       (Math.max(q.a.x, q.b.x, q.c.x) - Math.min(q.a.x, q.b.x, q.c.x)) / 2, (Math.max(q.a.y, q.b.y, q.c.y) - Math.min(q.a.y, q.b.y, q.c.y)) / 2);
-    const breath = (id: string, speed: number) => (still ? 1 : 1 + 0.18 * Math.sin(t * speed + (hashOf(id) % 628) / 100));
+    return { px, still, fixed, off, seen, moved, onScreen };
+  };
+  const toWorld = (g: CanvasRenderingContext2D, v: ViewNow, margin: number, res = size.dpr) =>
+    g.setTransform(res * v.k, 0, 0, res * v.k, (margin - v.x * v.k) * res, (margin - v.y * v.k) * res);
 
-    g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, canvas.width, canvas.height);
-    g.setTransform(size.dpr * v.k, 0, 0, size.dpr * v.k, -v.x * v.k * size.dpr, -v.y * v.k * size.dpr);
+  // wires pass under windows: they fade out towards one, and what runs below is all but wiped
+  const wipe = (g: CanvasRenderingContext2D, v: ViewNow, off: (id: string) => Point, seen: (x: number, y: number, rx: number, ry: number) => boolean) => {
+    const px = 1 / v.k;
+    g.globalCompositeOperation = "destination-out";
+    for (const c of scene.covers) {
+      const d = off(c.id);
+      if (!seen(c.x + c.w / 2, c.y + c.h / 2, c.w / 2, c.h / 2)) continue;
+      for (const [out, alpha] of [[13, 0.3], [6, 0.45], [0, UNDER]]) {
+        g.fillStyle = `rgba(0,0,0,${alpha})`; g.beginPath(); g.roundRect(c.x + d.x - out * px, c.y + d.y - out * px, c.w + 2 * out * px, c.h + 2 * out * px, 12 + out * px); g.fill();
+      }
+    }
+  };
+
+  // how long an end of a stubbed wire is: what a window hides of it is added, or a loose piece is left
+  const stubLength = (id: string, px: number) => {
+    const c = covers.get(id);
+    return STUB_PX * px + (c ? Math.min(c.w, c.h) / 2 : 0);
+  };
+
+  // #region layer: dust, project light and the wires at rest
+  const drawUnder = (v: ViewNow, t: number) => {
+    const g = back, { px, fixed, off, seen, moved, onScreen } = sight(v, t), res = under.width / (size.w + 2 * MARGIN_PX);
+    g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, under.width, under.height);
     g.globalCompositeOperation = dark ? "lighter" : "source-over"; // on a light ground added light is invisible
     g.lineCap = "round";
-    const ink = dark ? 1 : 1.5;
-    for (const l of scene.lights) if (seen(l.x, l.y, l.r, l.r)) stamp(l.tint, l.x, l.y, l.r * 1.15, l.r * 1.15, l.power * breath(l.tint + l.x, 0.5));
+    toWorld(g, v, MARGIN_PX, res);
     for (const w of scene.wires) {
       const q = moved(w.curve, w.from, w.to);
       if (!onScreen(q)) continue;
-      const cut = w.stub ? stubOf(q, STUB_PX * px) : 0.5;
-      if (cut < 0.5) { // each end points off towards the other, fading out
-        for (const [u0, u1, alpha, near] of [[0, cut, w.alphaA, q.a], [1 - cut, 1, w.alphaB, q.b]] as const) {
+      const ink = (a: number) => Math.min(dark ? 0.72 : 0.82, a * (dark ? 2.3 : 3.2)), a = ink(w.alphaA), b = ink(w.alphaB);
+      const wide = w.width * (dark ? 1.35 : 1.45) * px;
+      const cuts = w.stub ? [stubOf(q, stubLength(w.from, px)), stubOf(q, stubLength(w.to, px))] : [0.5, 0.5];
+      if (cuts[0] < 0.5 && cuts[1] < 0.5) { // each end points off towards the other, fading out
+        for (const [u0, u1, alpha, near] of [[0, cuts[0], a * 0.45, q.a], [1 - cuts[1], 1, b * 0.45, q.b]] as const) {
           const part = segment(q, u0, u1), far = near === q.a ? part.b : part.a;
-          const gr = g.createLinearGradient(near.x, near.y, far.x, far.y);
-          gr.addColorStop(0, rgba(w.tint, alpha * ink)); gr.addColorStop(1, rgba(w.tint, 0));
-          stroke(part, gr, w.width * px);
+          stroke(g, part, fade(g, near, far, [[0, rgba(w.tint, alpha)], [1, rgba(w.tint, 0)]]), wide);
         }
         continue;
       }
-      let style: string | CanvasGradient = rgba(w.tint, w.alphaA * ink);
-      if (Math.abs(w.alphaA - w.alphaB) > 0.03) {
-        const gr = g.createLinearGradient(q.a.x, q.a.y, q.b.x, q.b.y);
-        gr.addColorStop(0, rgba(w.tint, w.alphaA * ink)); gr.addColorStop(1, rgba(w.tint, w.alphaB * ink));
-        style = gr;
-      }
-      const top = Math.max(w.alphaA, w.alphaB);
-      if (top > 0.1) stroke(q, rgba(w.tint, top * 0.16), w.width * 4 * px); // its glow
-      stroke(q, style, w.width * px);
+      const top = Math.max(a, b);
+      if (level < 2) stroke(g, q, rgba(w.tint, top * (dark ? 0.17 : 0.12)), wide * 4.5); // its glow
+      // bright where it leaves its ends, faint in between
+      stroke(g, q, fade(g, q.a, q.b, [[0, rgba(w.tint, a * 1.15)], [0.5, rgba(w.tint, (a + b) * 0.38)], [1, rgba(w.tint, b * 1.15)]]), wide);
     }
-    const scale = Math.min(1.2, 0.7 + v.k * 0.4);
+    wipe(g, v, off, seen);
+    // the light goes behind them, from its own small canvas: a screen full of soft pools costs little there
+    const f = floor;
+    f.setTransform(1, 0, 0, 1, 0, 0); f.clearRect(0, 0, ground.width, ground.height);
+    f.globalCompositeOperation = dark ? "lighter" : "source-over";
+    toWorld(f, v, MARGIN_PX, res * GROUND);
+    // a project's light: a pool at its heart and three lobes that wander, so two projects run into one another
+    const lamp = dark ? 1 : 0.42;
+    for (const l of scene.lights) {
+      if (!seen(l.x, l.y, l.r * 1.6, l.r * 1.6)) continue;
+      const id = l.tint + l.x, pulse = 1 + (fixed ? 0 : 0.1 * breathOf(id, t));
+      const soft = lamp * Math.max(0.4, Math.min(1, 320 / (l.r * v.k))); // a light that fills the screen is a wash
+      stamp(f, l.tint, l.x, l.y, l.r * 1.35, l.r * 1.35, l.power * pulse * soft);
+      for (let i = 0; i < (level < 2 ? 3 : 1); i++) {
+        const turn = (hashOf(id) % 628) / 100 + i * 2.094 + (fixed ? 0 : Math.sin(t / 9 + i) * 0.35), far = l.r * (0.42 + 0.1 * i);
+        stamp(f, l.tint, l.x + Math.cos(turn) * far, l.y + Math.sin(turn) * far, l.r * 0.8, l.r * 0.8, l.power * 0.55 * soft);
+      }
+    }
+    // and one under every object in it
+    for (const h of scene.halos) {
+      const d = off(h.id), window_ = covers.has(h.id), rx = window_ ? h.rx * 1.25 : Math.max(h.rx * 2.1, 46 * px), ry = window_ ? h.ry * 1.3 : Math.max(h.ry * 2.1, 46 * px);
+      if (seen(h.x, h.y, rx, ry)) stamp(f, h.tint, h.x + d.x, h.y + d.y, rx, ry, (0.05 + h.power * (window_ ? 0.06 : 0.14)) * lamp * (v.k > 0.8 ? 0.6 : 1));
+    }
+    for (const h of scene.halos) { // the glow of each node, close round it
+      const d = off(h.id), x = h.x + d.x, y = h.y + d.y;
+      if (!seen(x, y, h.rx * 2, h.ry * 2)) continue;
+      const breath = fixed ? 0 : breathOf(h.id, t), swell = 1 + 0.12 * breath, soft = lamp * (dark ? 1 : 1.35);
+      stamp(f, h.tint, x, y, h.rx * swell, h.ry * swell, h.power * (1 + 0.22 * breath) * soft);
+      if (!covers.has(h.id)) stamp(f, h.tint, x, y, h.rx * 0.68 * swell, h.ry * 0.68 * swell, h.power * 0.5 * soft);
+    }
+    g.setTransform(1, 0, 0, 1, 0, 0); g.globalCompositeOperation = "destination-over"; // each thing goes behind what is drawn
+    g.drawImage(ground, 0, 0, under.width, under.height);
+    if (dark && level === 0) {
+      g.setTransform(res, 0, 0, res, 0, 0);
+      const cx = v.x + size.w / 2 / v.k, cy = v.y + size.h / 2 / v.k, w = size.w + 2 * MARGIN_PX, h = size.h + 2 * MARGIN_PX;
+      const count = Math.round(DUST * Math.min(1, (size.w * size.h) / 1_300_000 + 0.25));
+      for (let i = 0; i < count; i++) {
+        const d = dustAt(i, fixed ? 0 : t, cx, cy, w, h);
+        if (i % 11 === 0) stamp(g, "#c9b8a8", d.x, d.y, d.size * 5, d.size * 5, d.alpha * 0.7);
+        g.fillStyle = `rgba(226,214,204,${d.alpha.toFixed(3)})`; g.fillRect(d.x, d.y, d.size, d.size);
+      }
+    }
+    layer = { at: t, x: v.x, y: v.y, k: v.k };
+    built = performance.now(); stale = false;
+  };
+  // #endregion
+
+  // #region frame: the layer, then sparks, then what stands round the nodes
+  const theme = (now: number) => {
+    if (now - themeAt <= 1000) return; // the theme can change under the map
+    themeAt = now;
+    if (!getComputedStyle(world).getPropertyValue("--bg").trim()) return;
+    colors.delete("--bg");
+    const [r, gr, b] = rgb("--bg").split(",").map(Number), next = r + gr + b < 384;
+    if (next !== dark) { dark = next; colors.clear(); sprites.clear(); layer = null; }
+  };
+
+  const draw = (now: number, fresh: boolean) => {
+    theme(now);
+    const g = main, v = view(), t = now / 1000, { px, still, fixed, off, seen, moved, onScreen } = sight(v, t), q_ = LEVELS[level];
+    stale ||= fresh;
+    const gone = !layer || Math.abs(v.k / layer.k - 1) > (level ? 0.3 : 0.12) || Math.abs(v.x - layer.x) * v.k > MARGIN_PX || Math.abs(v.y - layer.y) * v.k > MARGIN_PX;
+    const settled = !!layer && level > 0 && !shifting && (layer.x !== v.x || layer.y !== v.y || layer.k !== v.k); // redrawn sharp once a pan ends
+    if (gone || settled || (stale && now - built >= q_.dirty) || (!fixed && (t - layer!.at) * 1000 >= q_.layer)) drawUnder(v, t);
+    g.setTransform(1, 0, 0, 1, 0, 0); g.globalCompositeOperation = "source-over"; g.clearRect(0, 0, canvas.width, canvas.height);
+    toWorld(g, v, 0);
+    g.globalCompositeOperation = dark ? "lighter" : "source-over";
+    g.lineCap = "round";
+
+    const scale = Math.max(1, Math.min(1.45, 0.9 + v.k * 0.35));
+    const live: { s: Spark; key: string; group: string; born: number; q: Curve }[] = [];
     for (const s of scene.sparks) {
-      const at = sparkAt((now - s.born) / 1000);
-      if (!at || s.from === s.to) continue;
+      const age = (now - s.born) / 1000;
+      if (s.from === s.to || age < 0 || age > TRAVEL_S + LINGER_S) continue;
       const q = moved(s.curve, s.from, s.to);
+      live.push({ s, q, key: s.from < s.to ? `${s.from} ${s.to}` : `${s.to} ${s.from}`, group: s.group ?? groupOf(s.curve.b, scene.lights), born: s.born / 1000 });
+    }
+    const partsOf = (s: Spark, q: Curve) => { const cut = s.stub ? stubOf(q, Math.max(stubLength(s.from, px), stubLength(s.to, px))) : 0.5; return { cut, parts: cut < 0.5 ? [segment(q, 0, cut), segment(q, 1 - cut, 1)] : [q] }; };
+    const afterglow = new Map(litOf(live, t).map((w) => [w.key, w.glow]));
+    for (const { s, q, key } of live) { // the wire a spark ran on glows on for a while
+      const glow = afterglow.get(key);
+      if (glow === undefined) continue;
+      afterglow.delete(key); // once, however many ran on it
       if (!onScreen(q)) continue;
-      const cut = s.stub ? stubOf(q, STUB_PX * px) : 0.5;
-      for (const part of cut < 0.5 ? [segment(q, 0, cut), segment(q, 1 - cut, 1)] : [q]) {
-        stroke(part, rgba(s.tint, 0.12 * at.glow), 6 * px);
-        stroke(part, rgba(s.tint, 0.75 * at.glow), 1.8 * px);
-      }
-      if (at.head === null || still) continue;
-      const seenAt = (u: number) => cut >= 0.5 || u <= cut || u >= 1 - cut;
-      for (let i = TAIL; i >= 1; i--) { // the tail: smaller and fainter the further back
-        const u = Math.max(0, at.head - i * 0.022);
-        if (!seenAt(u)) continue;
-        const p = along(q, u);
-        g.beginPath(); g.arc(p.x, p.y, (2.6 - i * 0.18) * scale * px, 0, 6.2832); g.fillStyle = rgba(s.tint, (1 - i / (TAIL + 1)) * 0.85); g.fill();
-      }
-      if (!seenAt(at.head)) continue;
-      const head = along(q, at.head);
-      stamp(s.tint, head.x, head.y, 13 * scale * px, 13 * scale * px, 0.9);
-      g.beginPath(); g.arc(head.x, head.y, 2.6 * scale * px, 0, 6.2832); g.fillStyle = dark ? "#fff4ee" : rgba(s.tint, 1); g.fill();
+      const { cut, parts } = partsOf(s, q);
+      parts.forEach((part, i) => {
+        if (cut >= 0.5) {
+          stroke(g, part, rgba(s.tint, (dark ? 0.14 : 0.16) * glow), 9 * px);
+          stroke(g, part, rgba(s.tint, (dark ? 0.6 : 0.8) * glow), 2.2 * px);
+          return;
+        }
+        const [near, far] = i ? [part.b, part.a] : [part.a, part.b]; // a floating piece of wire reads as dirt
+        stroke(g, part, fade(g, near, far, [[0, rgba(s.tint, 0.4 * glow)], [1, rgba(s.tint, 0)]]), 1.4 * px);
+      });
     }
-    // wires pass under windows: what runs below one is all but wiped, whatever the window's own opacity
-    g.globalCompositeOperation = "destination-out";
-    g.fillStyle = `rgba(0,0,0,${UNDER})`;
-    for (const c of scene.covers) {
-      const d = off(c.id);
-      if (seen(c.x + c.w / 2, c.y + c.h / 2, c.w / 2, c.h / 2)) { g.beginPath(); g.roundRect(c.x + d.x, c.y + d.y, c.w, c.h, 12); g.fill(); }
+    for (const { s, q } of live) {
+      const at = sparkAt((now - s.born) / 1000)!;
+      if (at.head === null || !onScreen(q)) continue;
+      const { cut, parts } = partsOf(s, q);
+      if (still) { for (const part of parts) stroke(g, part, rgba(s.tint, 0.6), 1.8 * px); continue; }
+      const head = at.head, seenAt = (u: number) => cut >= 0.5 || u <= cut || u >= 1 - cut;
+      const from = Math.max(0, head - COMET), tip = along(q, head);
+      if (cut >= 0.5 && head > 0.01) { // the wire lights from its start to the head
+        const lit = segment(q, 0, head);
+        stroke(g, lit, fade(g, lit.a, lit.b, [[0, rgba(s.tint, dark ? 0.1 : 0.25)], [1, rgba(s.tint, dark ? 0.7 : 0.95)]]), 2.4 * px);
+      }
+      if (seenAt(head) && seenAt(from) && head - from > 0.005) {
+        const tail = along(q, from);
+        if (level < 2) comet(g, q, from, head, 8.5 * scale * px, fade(g, tail, tip, [[0, rgba(s.tint, 0)], [1, rgba(s.tint, 0.32)]]));
+        comet(g, q, from, head, 4 * scale * px, fade(g, tail, tip, [[0, rgba(s.tint, 0)], [0.55, rgba(s.tint, dark ? 0.7 : 0.9)], [1, dark ? pale(s.tint, 0.55) : rgba(s.tint, 1)]]));
+      }
+      if (!seenAt(head)) continue;
+      stamp(g, s.tint, tip.x, tip.y, 26 * scale * px, 26 * scale * px, dark ? 1 : 0.7);
+      g.beginPath(); g.arc(tip.x, tip.y, 4 * scale * px, 0, 6.2832); g.fillStyle = dark ? pale(s.tint, 0.88) : rgba(s.tint, 1); g.fill();
     }
+    wipe(g, v, off, seen);
+    // the back canvas was drawn for the view of a moment ago: it is moved to this one
+    const l = layer!, zoom = v.k / l.k;
+    under.style.transform = `translate(${((l.x - v.x) * v.k - MARGIN_PX * zoom).toFixed(2)}px, ${((l.y - v.y) * v.k - MARGIN_PX * zoom).toFixed(2)}px) scale(${zoom})`;
     g.globalCompositeOperation = dark ? "lighter" : "source-over";
     for (const h of scene.halos) {
       const d = off(h.id), x = h.x + d.x, y = h.y + d.y;
-      if (!seen(x, y, h.rx * 2, h.ry * 2)) continue;
-      stamp(h.tint, x, y, h.rx * breath(h.id, 0.9), h.ry * breath(h.id, 0.9), h.power);
-      if (h.ring) {
-        for (let i = 0; i < 2; i++) { // two rings that ease outward
-          const f = still ? 0.3 : (t / 1.6 + i / 2) % 1, e = 1 - (1 - f) * (1 - f);
-          g.beginPath(); g.ellipse(x, y, h.rx * 0.55 + e * 30 * px, h.ry * 0.55 + e * 30 * px, 0, 0, 6.2832);
-          g.strokeStyle = rgba(h.ring === "waiting" ? "#a78bfa" : h.ring === "ready" ? "--accent" : "--text", (1 - f) * 0.8); g.lineWidth = 2.5 * px; g.stroke();
-          if (still) break;
-        }
+      if (!h.ring || !seen(x, y, h.rx * 2, h.ry * 2)) continue;
+      const box = covers.get(h.id);
+      // the outline `out` pixels off the node or the window
+      const around = (out: number) => {
+        g.beginPath();
+        if (box) g.roundRect(box.x + d.x - out * px, box.y + d.y - out * px, box.w + 2 * out * px, box.h + 2 * out * px, 12 + out * px);
+        else g.ellipse(x, y, h.rx / 2.2 + out * px, h.ry / 2.2 + out * px, 0, 0, 6.2832);
+      };
+      if (h.ring === "ready") { // a steady warm ring, a soft light going round it
+        for (const [width, alpha] of [[11, 0.1], [6, 0.18], [2.2, 0.85]]) { around(6); g.strokeStyle = rgba("--accent", alpha); g.lineWidth = width * px; g.stroke(); }
+        if (still) continue;
+        const turn = ((t / 4.5 + (hashOf(h.id) % 100) / 100) % 1) * 6.2832, reach = box ? Math.hypot(box.w, box.h) / 2 : h.rx / 2.2 + 6 * px;
+        g.save(); around(6);
+        const sheen = g.createRadialGradient(x + Math.cos(turn) * reach, y + Math.sin(turn) * reach, 0, x + Math.cos(turn) * reach, y + Math.sin(turn) * reach, reach * 0.9);
+        sheen.addColorStop(0, dark ? "rgba(255,222,204,.55)" : "rgba(255,255,255,.9)"); sheen.addColorStop(1, "rgba(255,236,224,0)");
+        g.strokeStyle = sheen; g.lineWidth = 2.6 * px; g.stroke(); g.restore();
+        continue;
+      }
+      const tint = h.ring === "waiting" ? VIOLET : "--text", rings = still ? 1 : 3;
+      for (let i = 0; i < rings; i++) { // ripples that ease outward
+        const f = still ? 0.25 : (t / 2.4 + i / rings + (hashOf(h.id) % 100) / 100) % 1, out = 3 + (1 - (1 - f) * (1 - f)) * 36, a = (1 - f) ** 1.4 * Math.min(1, f * 8);
+        around(out); g.strokeStyle = rgba(tint, a * 0.16); g.lineWidth = 8 * px; g.stroke();
+        g.strokeStyle = rgba(tint, a * 0.85); g.lineWidth = 2 * px; g.stroke();
+      }
+    }
+    for (const { s, q } of live) { // arrival: a small bloom on what received it
+      const since = (now - s.born) / 1000 - TRAVEL_S;
+      if (still || since < 0 || since > BLOOM_S) continue;
+      const f = since / BLOOM_S, e = 1 - (1 - f) ** 3, box = covers.get(s.to), d = off(s.to), r = (10 + e * 20) * scale * px;
+      if (box) {
+        const out = (2 + e * 12) * px;
+        g.beginPath(); g.roundRect(box.x + d.x - out, box.y + d.y - out, box.w + 2 * out, box.h + 2 * out, 12 + out);
+        g.strokeStyle = rgba(s.tint, 0.16 * (1 - f)); g.lineWidth = 10 * px; g.stroke();
+        g.strokeStyle = rgba(s.tint, 0.7 * (1 - f)); g.lineWidth = 1.6 * px; g.stroke();
+      } else if (seen(q.b.x, q.b.y, r * 2, r * 2) && !s.stub) {
+        stamp(g, s.tint, q.b.x, q.b.y, r * 1.7, r * 1.7, 0.75 * (1 - f) ** 2);
+        g.beginPath(); g.arc(q.b.x, q.b.y, r, 0, 6.2832); g.strokeStyle = rgba(s.tint, 0.6 * (1 - f) ** 2); g.lineWidth = 1.5 * px; g.stroke();
       }
     }
     for (const s of scene.sparks) {
       const at = sparkAt((now - s.born) / 1000), spot = scene.spots.get(s.from);
       if (!at || s.from !== s.to || !spot) continue; // work inside what one node stands for: a ripple round it
       const d = off(s.from), r = (26 + (1 - at.glow) * 30) * px;
-      stamp(s.tint, spot.x + d.x, spot.y + d.y, r * 1.6, r * 1.6, at.glow * 0.45);
+      stamp(g, s.tint, spot.x + d.x, spot.y + d.y, r * 1.6, r * 1.6, at.glow * 0.45);
     }
     g.globalCompositeOperation = "source-over";
     // the nodes float with their wires; only those on screen are touched
@@ -198,34 +443,70 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
       const spot = scene.spots.get(m.id);
       if (!spot || !seen(spot.x, spot.y, 200, 150)) continue;
       const d = off(m.id);
-      m.el.style.translate = `${d.x.toFixed(2)}px ${d.y.toFixed(2)}px`;
+      if (fixed) { if (m.el.style.translate) m.el.style.translate = ""; continue; }
+      const step = 0.5 * px, to = `${(Math.round(d.x / step) * step).toFixed(2)}px ${(Math.round(d.y / step) * step).toFixed(2)}px`;
+      if (to !== m.at) m.el.style.translate = m.at = to;
     }
   };
+  // #endregion
+
+  const fit = () => {
+    const dpr = Math.min(LEVELS[level].dpr, window.devicePixelRatio || 1);
+    size.dpr = dpr;
+    canvas.width = Math.round(size.w * dpr); canvas.height = Math.round(size.h * dpr);
+    under.width = Math.round((size.w + 2 * MARGIN_PX) * dpr); under.height = Math.round((size.h + 2 * MARGIN_PX) * dpr);
+    under.style.width = `${size.w + 2 * MARGIN_PX}px`; under.style.height = `${size.h + 2 * MARGIN_PX}px`;
+    ground.width = Math.ceil(under.width * GROUND); ground.height = Math.ceil(under.height * GROUND);
+    layer = null; dirty = true;
+  };
+  let shifting = false, spent: number[] = [];
 
   const tick = (now: number) => {
     frame = requestAnimationFrame(tick);
+    const gap = now - prev;
+    prev = now;
+    if (gap < 1000 && now - began > WARMUP_MS) { pace.push(gap); paced += gap; }
+    if (paced >= 1000) {
+      const next = levelAfter(level, pace);
+      pace = []; paced = 0;
+      if (next !== level) { level = next; fit(); }
+      // what it costs, for whoever looks: the level and the middle time of a draw
+      if (spent.length) canvas.dataset.fx = `level ${level} draw ${[...spent].sort((a, b) => a - b)[spent.length >> 1].toFixed(2)} ms`;
+      spent = [];
+    }
     const v = view(), key = `${v.x} ${v.y} ${v.k}`, live = scene.sparks.some((s) => sparkAt((now - s.born) / 1000));
-    const busy = dirty || live || key !== seenView;
-    if (!busy && (calm.matches || now - last < IDLE_MS)) return;
+    const ended = shifting && key === seenView;
+    shifting = key !== seenView;
+    const busy = dirty || live || shifting || ended;
+    if (!busy && (calm.matches ? !stale : now - last < IDLE_MS)) return;
+    const fresh = dirty;
     last = now; seenView = key; dirty = false;
-    draw(now);
+    const t0 = performance.now();
+    draw(now, fresh);
+    spent.push(performance.now() - t0);
   };
   const run = () => { cancelAnimationFrame(frame); if (!document.hidden) frame = requestAnimationFrame(tick); };
   document.addEventListener("visibilitychange", run);
   run();
 
+  // a load ring eases to its new value (it is the node's CSS that draws it)
+  try { CSS.registerProperty({ name: "--load", syntax: "<number>", inherits: false, initialValue: "0" }); }
+  catch (e) { if ((e as DOMException).name !== "InvalidModificationError") console.error("[map-fx] load rings not eased:", e); } // registered by an earlier map
+
   return {
     scene(next: Scene) {
       scene = next;
+      halos = new Map(next.halos.map((h) => [h.id, h]));
+      covers = new Map(next.covers.map((c) => [c.id, c]));
       moving = [...world.querySelectorAll<HTMLElement>("[data-drift]")].map((el) => ({ el, id: el.dataset.drift! }));
-      dirty = true;
+      if (!calm.matches) for (const el of world.querySelectorAll<HTMLElement>(".cm-load")) el.style.transition = "--load .9s ease-in-out";
+      const shows = `${next.lights.map((l) => [l.x, l.y, l.r, l.tint, l.power])};${next.wires.map((w) => [w.from, w.to, w.tint, w.curve.a.x | 0, w.curve.b.y | 0, (w.alphaA * 25) | 0, (w.alphaB * 25) | 0, w.width, w.stub])};${next.halos.map((h) => [h.id, h.x | 0, h.y | 0, h.tint, h.power, h.ring])};${next.covers.map((c) => [c.x | 0, c.y | 0, c.w | 0, c.h | 0])}`;
+      if (shows !== mark) { mark = shows; dirty = true; }
     },
     resize(w: number, h: number) {
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
-      size = { w, h, dpr };
-      canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
-      dirty = true;
+      size = { ...size, w, h };
+      fit();
     },
-    stop() { cancelAnimationFrame(frame); document.removeEventListener("visibilitychange", run); },
+    stop() { cancelAnimationFrame(frame); document.removeEventListener("visibilitychange", run); under.remove(); },
   };
 }
