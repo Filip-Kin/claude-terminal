@@ -389,7 +389,9 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     }
     // the project and its chats; what surrounds them may reach off the screen
     const near = (members.get(hub) ?? []).flatMap((m) => { const at = laid.at.get(m.id), slot = slotOf(m); return at && slot && roleOf.get(m.id)?.role !== "satellite" ? [{ ...at, w: slot.w, h: slot.h }] : []; });
-    const rect = near.length ? boundsOf([hubBox(h, hubSize(byId.get(hub)!)), ...near]) : clusterRect(hub), open = BLOOM.member[1] / boost(h.r), v = fitClear(rect, open, Math.max(open, 0.75));
+    const rect = near.length ? boundsOf([hubBox(h, hubSize(byId.get(hub)!)), ...near]) : clusterRect(hub), open = BLOOM.member[1] / boost(h.r);
+    // at rest the chats are whole nodes: a tap on a project does not stop halfway into their windows
+    const v = fitClear(rect, open, Math.max(open, FORM[0] / boost(h.r)));
     // more than fits keeps the hub in the middle
     return rect.h * v.k > size.h || rect.w * v.k > size.w ? fitRect(hubBox(h, hubSize(byId.get(hub)!)), size, v.k, v.k) : v;
   };
@@ -533,7 +535,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     const look = o.group ? lookAt(o) : null, c = o.group ? centre(o.id) : null, kind = kindOf(o.kind);
     if (!look || !c) return [];
     const window_ = look.shape === "window", r = roleOf.get(o.id)!;
-    return [{ o, look, id: o.id, hub: o.group!, role: r.role, from: r.from, x: c.x, y: c.y - (window_ ? 0 : 10), w: look.w, h: look.h, window: window_,
+    return [{ o, look, id: o.id, hub: o.group!, role: r.role, from: r.from, live: !!o.open && o.kind === "chat" && o.status !== "off" && !o.dim, x: c.x, y: c.y - (window_ ? 0 : 10), w: look.w, h: look.h, window: window_,
       ring: o.load !== undefined, disc: (window_ ? kind.node?.disc : look.disc) || 44, grow: look.grow[0] + (look.grow[1] - look.grow[0]) * o.weight, weight: o.weight, dim: !!o.dim, status: o.status }];
   });
   const piles = new Set(items.filter((i) => i.from && (i.role === "worker" || i.role === "deep")).map((i) => i.from!));
@@ -605,7 +607,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     if (alpha > 0 || m.a === focus || m.b === focus) paintLinks.push(link(m.a, m.b, alpha, "--accent", false, m.back));
   }
   const tintOfKind: Record<string, string> = { read: "--cm-p4", merge: "--cm-p2", write: "--accent" };
-  const paintSparks = pulses.map((p): PaintSpark => ({ key: p.key, group: groupOf(p.event.from), from: p.event.from, to: p.event.to, born: p.born, tint: tintOfKind[p.event.kind] ?? "--accent", cross: groupOf(p.event.from) !== groupOf(p.event.to) }));
+  const paintSparks = pulses.map((p): PaintSpark => ({ key: p.key, group: groupOf(p.event.from), from: p.event.from, to: p.event.to, born: p.born, tint: tintOfKind[p.event.kind] ?? "--accent" }));
   useLayoutEffect(() => {
     input.current = { items, hubs: paintHubs, links: paintLinks, sparks: paintSparks, marked, active, size, narrow: size.w <= NARROW };
     parts.current = elements(worldRef.current!);

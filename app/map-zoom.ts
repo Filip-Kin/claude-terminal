@@ -15,18 +15,21 @@ export const boost = (r: number): number => clamp(Math.pow(Math.max(1, r) / 900,
 // When what hangs in a project comes out of it: its chats first, then their workers, then theirs, then
 // what surrounds them (past chats, notes, things made).
 export type Role = "member" | "worker" | "deep" | "satellite";
-export const BLOOM: Record<Role, Ramp> = { member: [0.16, 0.42], worker: [0.24, 0.52], deep: [0.32, 0.6], satellite: [0.38, 0.7] };
+export const BLOOM: Record<Role, Ramp> = { member: [0.16, 0.42], worker: [0.24, 0.52], deep: [0.32, 0.6], satellite: [0.36, 0.6] };
 export const HUB: Ramp = [0.14, 0.44];       // the project's glowing node becomes its small one
-export const FORM: Ramp = [0.6, 1];     // a node becomes its window
+export const FORM: Ramp = [0.62, 1.02];     // a node becomes its window
 export const NAME: Ramp = [0.22, 0.4];  // the names under the members
 export const KIND: Ramp = [0.45, 0.66];      // the small label under a name
 export const METERS: Ramp = [0.38, 0.6];
-export const STUB: Ramp = [0.62, 0.92];  // a long wire between projects draws back to its two ends   // a machine's panel
+export const STUB: Ramp = [0.28, 0.55];  // a long wire between projects draws back to its two ends   // a machine's panel
 export const HUB_DISC = 84;
 
-export type Item = { id: string; hub: string; from: string | null; role: Role; x: number; y: number }; // x, y: its settled centre; from: the item it comes out of, else its hub
+// x, y: its settled centre; from: the item it comes out of, else its hub. live: an open chat, which is never
+// folded away: zoomed out it is a dot on a short spoke round its project.
+export type Item = { id: string; hub: string; from: string | null; role: Role; x: number; y: number; live?: boolean };
 export type Drawn = { x: number; y: number; bloom: number; alpha: number; scale: number; form: number };
-export type Disc = { x: number; y: number; r: number };
+export type Disc = { x: number; y: number; r: number; rim?: number }; // rim: the radius its disc is drawn at now
+export const SPOKE_PX = 11, DOT_PX = 10; // how far off its project a dot stands, and how big it is, on screen
 
 // When each object comes out and from what: its depth in the tree of folding links within its project (the
 // chats, then their workers), or with the surroundings if its kind says so and nothing about it asks to be seen.
@@ -55,9 +58,14 @@ export function unfold(items: readonly Item[], hubs: ReadonlyMap<string, Disc>, 
     seen.add(i.id);
     const source = up && !seen.has(up.id) ? place(up, seen) : null;
     const at = source ?? hub, ke = k * boost(hub.r), bloom = smooth(...BLOOM[i.role], ke);
+    let start: { x: number; y: number } = at;
+    if (i.live) { // towards where it will be, just outside the disc
+      const dx = i.x - hub.x, dy = i.y - hub.y, len = Math.hypot(dx, dy) || 1, out = (hub.rim ?? 0) + SPOKE_PX / k;
+      start = { x: hub.x + (dx / len) * out, y: hub.y + (dy / len) * out };
+    }
     const d: Drawn = {
-      x: lerp(at.x, i.x, bloom), y: lerp(at.y, i.y, bloom), bloom,
-      alpha: smooth(0.04, 0.5, bloom), scale: lerp(0.3, 1, bloom), form: smooth(...FORM, ke),
+      x: lerp(start.x, i.x, bloom), y: lerp(start.y, i.y, bloom), bloom,
+      alpha: i.live ? 1 : smooth(0.04, 0.5, bloom), scale: lerp(0.3, 1, bloom), form: smooth(...FORM, ke),
     };
     out.set(i.id, d);
     return d;

@@ -1,7 +1,7 @@
 // One frame of the map: where everything is drawn at this zoom (map-zoom.ts), written straight onto the
 // elements (transforms, opacity and clipping only, so a zoom lays nothing out and renders nothing), and the
 // same places handed to the canvas for wires and light.
-import { FORM, HUB, HUB_DISC, KIND, METERS, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, smooth, unfold, type Disc, type Item, type Role } from "./map-zoom";
+import { DOT_PX, FORM, HUB, HUB_DISC, KIND, METERS, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, smooth, unfold, type Disc, type Item, type Role } from "./map-zoom";
 import { tintOf } from "./map-kinds";
 import type { Cover, Halo, Light, Scene, Spark, Wire } from "./map-fx";
 import type { Point, Size, View } from "./chatmap-layout";
@@ -11,7 +11,7 @@ import type { MapStatus } from "./map-model";
 export type PaintItem = Item & { w: number; h: number; window: boolean; disc: number; ring: boolean; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role };
 export type PaintHub = Disc & { id: string; top: number; count: number; weight: number; status: MapStatus; lively: boolean; ring: boolean; meters: boolean };
 export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean };
-export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string; cross: boolean };
+export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string };
 export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean };
 export type Painted = { scene: Scene; tails: boolean; here: string | null };
 
@@ -27,7 +27,7 @@ export function elements(world: HTMLElement): Elements {
 }
 // A style is written only when it changes.
 const written = new WeakMap<HTMLElement, Record<string, string>>();
-function put(el: HTMLElement | undefined, prop: "transform" | "opacity" | "display" | "clipPath", value: string): void {
+function put(el: HTMLElement | undefined, prop: "transform" | "opacity" | "display" | "clipPath" | "pointerEvents", value: string): void {
   if (!el) return;
   let had = written.get(el);
   if (!had) written.set(el, (had = {}));
@@ -46,7 +46,11 @@ const tintVar = (hub: string) => `--cm-p${tintOf(hub)}`;
 
 export function paint(input: PaintInput, v: View, els: Elements, fresh: ReadonlyMap<string, number>): Painted {
   const k = v.k, u = 1 / k, { size, narrow } = input;
-  const discs = new Map(input.hubs.map((h) => [h.id, h])), drawn = unfold(input.items, discs, k);
+  const discs = new Map(input.hubs.map((h) => {
+    const d = hubDisc(farPx(h.count) * (0.7 + 0.3 * h.weight), 0.85 + 0.15 * h.weight, k, h.r);
+    return [h.id, { ...h, y: lerp(h.y, h.top, smooth(...HUB, k * boost(h.r))), rim: d / 2, centre: h.y }];
+  })), drawn = unfold(input.items, discs, k);
+  const badge = counter(11, k, 10, 16); // a status badge stays readable at every zoom
   const spots = new Map<string, Point>(), lights: Light[] = [], halos: Halo[] = [], wires: Wire[] = [], sparks: Spark[] = [], covers: Cover[] = [];
   const round = new Map<string, { x: number; y: number; r: number; alpha: number }>(); // where a wire ends on each
   const seen = (x: number, y: number, reach: number) => (x + reach - v.x) * k > -80 && (x - reach - v.x) * k < size.w + 80 && (y + reach - v.y) * k > -80 && (y - reach - v.y) * k < size.h + 80;
@@ -54,8 +58,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   let tails = false, here: string | null = null;
 
   for (const h of input.hubs) {
-    const ke = k * boost(h.r), s = smooth(...HUB, ke);
-    const d = hubDisc(farPx(h.count) * (0.7 + 0.3 * h.weight), 0.85 + 0.15 * h.weight, k, h.r), y = lerp(h.y, h.top, s);
+    const ke = k * boost(h.r), s = smooth(...HUB, ke), { y, rim } = discs.get(h.id)!, d = rim * 2;
     round.set(h.id, { x: h.x, y, r: d / 2, alpha: 1 });
     spots.set(h.id, { x: h.x, y });
     const tint = h.status === "waiting" ? "#a78bfa" : tintVar(h.id), ring = ringOf(h.id, h.status);
@@ -64,11 +67,11 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const p = els.get(h.id), shown = seen(h.x, h.y, h.r);
     put(p?.slot, "display", shown ? "" : "none");
     if (!p || !shown) continue;
-    const ls = counter(14, k, 12, 16), pill = Math.min(u, 1.8);
+    const ls = counter(14, k, 12, 16);
     put(p.slot, "transform", at(h.x, y, 1));
     put(p.face, "transform", at(0, 0, d / HUB_DISC));
     put(p.label, "transform", at(0, (d / 2) * (h.ring ? 1.33 : 1) + 5 * ls, ls));
-    put(p.badge, "transform", at(0, -d / 2 - 4 * pill, pill));
+    put(p.badge, "transform", at(0, -d / 2 - 4 * badge, badge));
     const meters = smooth(...METERS, ke);
     fade(p.rows, meters);
     if (p.hit) { put(p.hit, "display", narrow && d * k < 40 ? "" : "none"); put(p.hit, "transform", at(0, 0, u)); }
@@ -81,7 +84,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const d = drawn.get(i.id)!, born = fresh.get(i.id) ?? 1, hub = discs.get(i.hub);
     if (!hub) continue;
     const alpha = d.alpha * born, g = i.grow, W = i.w * g, H = i.h * g, f = i.window ? d.form : 0;
-    const discScale = g * counter(i.disc * g, k, 18, 96) * d.scale, R0 = (i.disc * discScale) / 2;
+    const full = g * counter(i.disc * g, k, 18, 96), discScale = i.live ? lerp(DOT_PX / (i.disc * k), full, d.bloom) : full * d.scale, R0 = (i.disc * discScale) / 2;
     const own = lerp(R0, Math.min(W, H) / 2, f), rim = round.get(i.hub)!.r;
     round.set(i.id, { x: d.x, y: d.y, r: lerp(rim, own, d.alpha), alpha });
     const p = els.get(i.id), shown = alpha >= 0.02 && seen(d.x, d.y, Math.max(W, H) / 2);
@@ -107,8 +110,9 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     put(p.label, "transform", at(0, R0 * (i.ring ? 1.33 : 1) + 4 * u * Math.min(1, k), ls));
     fade(p.label, smooth(...NAME, k * boost(hub.r)) * (1 - smooth(0, 0.3, f)));
     fade(p.kind, smooth(...KIND, k * boost(hub.r)));
-    const pill = Math.min(u, 1.8);
-    put(p.badge, "transform", at(0, -lerp(R0, H / 2, f) - 3 * pill, pill));
+    put(p.badge, "transform", at(0, -lerp(R0, H / 2, f) - 3 * badge, badge));
+    fade(p.badge, smooth(0.45, 0.8, d.bloom)); // a dot says it with its ring
+    put(p.face, "pointerEvents", d.bloom < 0.3 ? "none" : ""); // a tap on a dot is a tap on its project
     put(p.stk, "opacity", num(stackOf(i.id, input.items, drawn)));
     if (p.hit) { put(p.hit, "display", narrow && R0 * 2 * k < 40 && f < 0.5 ? "" : "none"); put(p.hit, "transform", at(0, 0, u)); }
     if (p.frame) {
@@ -132,16 +136,17 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     if (alpha <= 0.005) continue;
     const q = curveBetween(a, b, a.r, b.r, l.tie ? 0.06 : 0.14);
     const curve = l.back ? { a: q.b, c: q.c, b: q.a } : q, from = l.back ? l.b : l.a, to = l.back ? l.a : l.b;
-    const cut = l.cross && !l.focused ? stub : 0; // a long wire cross-fades into its two ends
+    const cut = l.cross && !l.focused ? stub : 0; // zoomed into a project, a wire to another draws back to its ends
+    const dim = 1 - 0.5 * cut;
     for (const [share, short] of [[1 - cut, false], [cut, true]] as const)
-      if (share > 0.01) wires.push({ from, to, curve, tint: l.tint, alphaA: alpha * share, alphaB: alpha * share, width: l.width, stub: short });
+      if (share > 0.01) wires.push({ from, to, curve, tint: l.tint, alphaA: alpha * share * dim, alphaB: alpha * share * dim, width: l.width, stub: short });
   }
   for (const s of input.sparks) {
     const a = round.get(s.from), b = round.get(s.to);
     if (!a || !b) continue;
     const together = Math.hypot(a.x - b.x, a.y - b.y) < 1; // both folded into one place: a ripple round it
     const curve = together ? { a, b: a, c: a } : curveBetween(a, b, a.r, b.r, 0.14);
-    sparks.push({ key: s.key, group: s.group, from: s.from, to: together ? s.from : s.to, curve, born: s.born, tint: s.tint, stub: s.cross && stub > 0.5 });
+    sparks.push({ key: s.key, group: s.group, from: s.from, to: together ? s.from : s.to, curve, born: s.born, tint: s.tint }); // a spark lights its whole wire
   }
   return { scene: { lights, wires, halos, sparks, covers, spots }, tails, here };
 }
