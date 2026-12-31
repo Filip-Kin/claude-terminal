@@ -99,7 +99,7 @@ export type AppEvent =
   | { t: "ask_done"; askId: string; answer: string } // an ask was answered (or cancelled)
   | { t: "widget"; widgetId: string; plugin: string; widget: string; props: Record<string, unknown>; title?: string } // a plug-in widget card waits for the person (show_widget or a plug-in tool)
   | { t: "widget_done"; widgetId: string; result: WidgetResult } // the widget was submitted or cancelled
-  | { t: "user"; text: string; at?: number; cid?: string; midTurn?: boolean; uuid?: string; held?: boolean; ranOn?: { model: string; plan: PlanId } } // an echoed user turn; cid = the sender's client id, so it can match its own echo exactly; midTurn = sent while a turn was running (folded into it, not a turn of its own)
+  | { t: "user"; text: string; at?: number; cid?: string; midTurn?: boolean; uuid?: string; held?: boolean; wait?: "compact"; ranOn?: { model: string; plan: PlanId }; released?: boolean } // wait: held for a compaction, not for the answer; released: held for one, sent on now; an echoed user turn; cid = the sender's client id, so it can match its own echo exactly; midTurn = sent while a turn was running (folded into it, not a turn of its own)
   // Real token accounting for the turn (from the SDK result message): output = tokens Claude
   // actually generated this turn (thinking + text + tool-call args); in/cacheRead = context read.
   | { t: "result"; subtype: string; sessionId: string; costUsd: number; usage?: TurnUsage; error?: string } // error: why a turn stopped, as its engine says it
@@ -787,7 +787,10 @@ export class Conversation {
   private tokenUsed?: string;     // the plan access token the live process was started with
   // Messages sent while a model or plan pick was waiting for the running turn to end. They are not
   // folded into that turn: they run as the next turn, on the new pick (releaseHeld).
-  private held: { text: string; cid?: string; uuid: string; at: number }[] = [];
+  private held: { text: string; cid?: string; uuid: string; at: number; wait?: "compact" }[] = [];
+  // A compaction was asked for or runs. A person's message waits here for its end (endCompaction): the
+  // page used to keep it, and a tab switch or a reload lost it (2026-12-31 14:43).
+  private compacting = false;
   firstText?: string;             // a new chat's first message: its title until the transcript has one
   readonly startedAt = Date.now();
   private runModel?: string;      // the model the live query runs on; a pick waits in pendingModel
@@ -957,6 +960,7 @@ export class Conversation {
     this.phase = phase; this.phaseDetail = detail; this.phaseSince = Date.now();
     this.emit({ t: "status", phase, since: this.phaseSince, ...(detail ? { detail } : {}) });
     if (wasBusy !== this.busy) this.emit({ t: "busy", busy: this.busy });
+    if (turnEnded) this.compacting = false;
     if (turnEnded && this.held.length) void this.releaseHeld();
   }
   private limitsClock?: () => void; // reads the plan's limits while a provider's turn runs
@@ -1028,23 +1032,36 @@ export class Conversation {
     await this.applyPendingModel();
     await this.applyEffort();
     const held = this.held; this.held = [];
-    for (const m of held) this.send(m.text, m.cid, true, m.uuid);
+    for (const m of held) this.send(m.text, m.cid, true, m.uuid, false, !!m.wait);
+  }
+
+  // The compaction ended, well or not: its held messages go into the turn. With a pick still waiting they
+  // stay held for that, until the turn ends.
+  private endCompaction() {
+    this.compacting = false;
+    if (this.pickWaiting()) {
+      for (const m of this.held) if (m.wait) { m.wait = undefined; this.emit(this.heldEvent(m)); }
+      return;
+    }
+    const held = this.held; this.held = [];
+    for (const m of held) this.send(m.text, m.cid, true, m.uuid, false, true);
   }
 
   // The held messages, for the restart record: a restart re-sends them after it wakes the chat.
   heldMessages(): { text: string; cid?: string }[] { return this.held.map(({ text, cid }) => ({ text, ...(cid ? { cid } : {}) })); }
   // The held messages as events, for a screen that opens the chat while they wait (they are in no transcript).
-  heldEvents(): AppEvent[] { return this.held.map(({ text, cid, uuid, at }) => ({ t: "user", text, uuid, at, ...(cid ? { cid } : {}), held: true })); }
+  heldEvents(): AppEvent[] { return this.held.map((m) => this.heldEvent(m)); }
+  private heldEvent({ text, cid, uuid, at, wait }: (typeof this.held)[number]): AppEvent { return { t: "user", text, uuid, at, ...(cid ? { cid } : {}), held: true, ...(wait ? { wait } : {}) }; }
 
   // `release` is the uuid of a held message being run now: it is never held again.
   // `fromChat`: another chat's message (chats.ts).
-  send(text: string, cid?: string, human = false, release?: string, fromChat = false) {
-    if (human && !release && !this.closed && this.running && this.phase !== "idle" && this.pickWaiting()) {
-      const uuid = messageId(cid);
-      const at = Date.now();
-      this.held.push({ text, cid, uuid, at });
-      tlog("held", { conv: this.id });
-      this.emit({ t: "user", text, uuid, at, ...(cid ? { cid } : {}), held: true });
+  // `afterCompact`: the release is a compaction's end, so no pick changed and the bubble names no model.
+  send(text: string, cid?: string, human = false, release?: string, fromChat = false, afterCompact = false) {
+    if (human && !release && !this.closed && this.running && (this.compacting || this.phase !== "idle" && this.pickWaiting())) {
+      const m = { text, cid, uuid: messageId(cid), at: Date.now(), ...(this.compacting ? { wait: "compact" as const } : {}) };
+      this.held.push(m);
+      tlog("held", { conv: this.id, ...(m.wait ? { wait: m.wait } : {}) });
+      this.emit(this.heldEvent(m));
       return;
     }
     // A closed conversation can still be in the map: the reaper skips one that has a watcher, and a
@@ -1091,7 +1108,7 @@ export class Conversation {
     this.runStart = this.log.length; // a new turn begins here (replay boundary for late subscribers)
     const uuid = release ?? messageId(cid);
     if (!human) this.emit({ t: "notice", kind: "info", ...(fromChat ? noticeOf(text) : machineNotice(text)) });
-    else this.emit({ t: "user", text, uuid, ...(cid ? { cid } : {}), ...(midTurn ? { midTurn } : {}), ...(release ? { ranOn: { model: this.turnModel || "", plan: this.plan } } : {}) });
+    else this.emit({ t: "user", text, uuid, ...(cid ? { cid } : {}), ...(midTurn ? { midTurn } : {}), ...(!release ? {} : afterCompact ? { released: true } : { ranOn: { model: this.turnModel || "", plan: this.plan } }) });
     this.setPhase(this.inited ? "waiting" : "starting");
     const msg = userMsg(this.carry(text) + text + "\n\n" + this.turnContext(), human, uuid, fromChat);
     // Arm the hung-query watchdog before dispatching. A dead subprocess answers neither a live waiter
@@ -1654,6 +1671,10 @@ export class Conversation {
     if (this.closed) return;
     const msg: SDKUserMessage = { type: "user", message: { role: "user", content: "/compact" }, parent_tool_use_id: null } as any;
     if (this.waiter) { const w = this.waiter; this.waiter = undefined; w(msg); } else this.queue.push(msg);
+    if (!this.running) return;
+    this.compacting = true;
+    // A compaction that never starts must not hold messages: idle this long after the ask means it did not.
+    setTimeout(() => { if (this.compacting && this.phase === "idle") this.endCompaction(); }, 30_000).unref?.();
   }
 
   close() {
@@ -1964,6 +1985,7 @@ export class Conversation {
           this.emit({ t: "compacting", active: false });
           this.emit({ t: "compact", trigger: md.trigger, preTokens: md.preTokens, postTokens: md.postTokens, durationMs: md.durationMs });
           if (this.phase === "compacting") this.setPhase("waiting");
+          this.endCompaction();
           if (md.postTokens) this.emit({ t: "context", used: md.postTokens, ...(this.ctxMax ? { max: this.ctxMax } : {}) });
           // The one line that says a compaction actually reached the clients: without it a missing
           // "Compacted" card can't be told apart from a compaction that never emitted a boundary.
@@ -1973,8 +1995,8 @@ export class Conversation {
         // compact_result), THEN the compact_boundary above. Drive the banner from it so auto-compaction
         // shows progress too, and surface a failed compaction instead of a silently stuck banner.
         else if (anyM.subtype === "status" && (anyM.status === "compacting" || anyM.compact_result)) {
-          if (anyM.status === "compacting") { this.emit({ t: "compacting", active: true }); this.setPhase("compacting"); }
-          else if (anyM.compact_result === "failed") { this.emit({ t: "compacting", active: false }); this.emit({ t: "notice", kind: "info", text: "Compaction failed: " + (anyM.compact_error || "unknown") }); }
+          if (anyM.status === "compacting") { this.compacting = true; this.emit({ t: "compacting", active: true }); this.setPhase("compacting"); }
+          else if (anyM.compact_result === "failed") { this.emit({ t: "compacting", active: false }); this.emit({ t: "notice", kind: "info", text: "Compaction failed: " + (anyM.compact_error || "unknown") }); if (this.phase === "compacting") this.setPhase("waiting"); this.endCompaction(); }
         }
         // Level signal: the full set of live background tasks after any membership change. REPLACE
         // semantics (never pair the task_started/notification edges). Ambient = CLI housekeeping, not

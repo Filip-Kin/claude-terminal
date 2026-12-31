@@ -224,7 +224,7 @@ type AppEvent =
   | { t: "ask_done"; askId: string; answer: string; _seq?: number }
   | { t: "widget"; widgetId: string; plugin: string; widget: string; props: Record<string, unknown>; title?: string; _seq?: number }
   | { t: "widget_done"; widgetId: string; result: { data: unknown } | { cancelled: true }; _seq?: number }
-  | { t: "user"; text: string; cid?: string; midTurn?: boolean; uuid?: string; held?: boolean; ranOn?: { model: string; plan: string }; _seq?: number }
+  | { t: "user"; text: string; cid?: string; midTurn?: boolean; uuid?: string; held?: boolean; wait?: "compact"; ranOn?: { model: string; plan: string }; released?: boolean; _seq?: number }
   | { t: "convs" }                                                     // the chat list changed (a chat was created): refresh the sidebar
   | { t: "result"; subtype: string; sessionId: string; costUsd: number; usage?: TurnUsage; _seq?: number }
   | { t: "notice"; kind: "task" | "peer" | "info" | "skill" | "error"; text: string; full?: string; from?: string; status?: string; _seq?: number } // full: the whole text, when text is a cut line
@@ -251,7 +251,7 @@ type SubscriptionWin = { utilization: number | null; resetsAt: string | null };
 type Subscription = { available: boolean; subscription: string | null; fiveHour: SubscriptionWin | null; sevenDay: SubscriptionWin | null } | null;
 
 type Item =
-  | { kind: "user"; text: string; at?: number; copied?: boolean; midTurn?: boolean; uuid?: string; held?: boolean; ranOn?: { model: string; plan: string } } // held: waiting for the running answer to end, then runs on the new model or plan pick
+  | { kind: "user"; text: string; at?: number; copied?: boolean; midTurn?: boolean; uuid?: string; held?: boolean; wait?: "compact"; ranOn?: { model: string; plan: string } } // wait: held for a compaction; held: waiting for the running answer to end, then runs on the new model or plan pick
   | { kind: "assistant"; by?: string; text: string; at?: number; usage?: TurnUsage; bid?: string; thought?: Extract<Item, { kind: "thinking" }> } // thought: view only, see showStatusThoughts
   | { kind: "thinking"; text: string; at?: number; tokens?: number; started?: number; elapsed?: number; _peak?: number; _base?: number; bid?: string }
   | { kind: "tool"; id: string; name: string; input: unknown; result?: unknown; isError?: boolean; progress?: { tokens?: number; toolUses?: number; durationMs?: number; lastTool?: string }; done?: "completed" | "failed" | "stopped" }
@@ -536,7 +536,7 @@ function foldEvent(items: Item[], e: AppEvent): Item[] {
       // A loaded skill arrives as a user message that dumps the whole skill file. Render a compact card.
       const sk = skillLoadName(e.text);
       if (sk) return [...items, { kind: "notice", noticeKind: "skill", text: sk }];
-      return [...items, { kind: "user", text: sanitizeUserText(e.text), ...when(e), ...(e.midTurn ? { midTurn: true } : {}), ...(e.uuid ? { uuid: e.uuid } : {}), ...(e.held ? { held: true } : {}), ...(e.ranOn ? { ranOn: e.ranOn } : {}) }];
+      return [...items, { kind: "user", text: sanitizeUserText(e.text), ...when(e), ...(e.midTurn ? { midTurn: true } : {}), ...(e.uuid ? { uuid: e.uuid } : {}), ...(e.held ? { held: true } : {}), ...(e.held && e.wait ? { wait: e.wait } : {}), ...(e.ranOn ? { ranOn: e.ranOn } : {}) }];
     }
     case "text":
     case "text_delta": {
@@ -686,6 +686,7 @@ class ConvStore {
   busy = false;
   cwd: string | null = null;
   compacting = false;
+  private compactLive = false; // the server said so (not only our own click)
   compactStart = 0;
   hydrated = false;     // items loaded from cache or network at least once
   cur = "";             // the server's cursor for the transcript events these items were reduced from
@@ -781,6 +782,9 @@ class ConvStore {
         return;
       case "status": {
         this.phase = e.phase; this.phaseSince = e.since; this.phaseDetail = e.detail;
+        // A page that opened mid-compaction, or missed its end, learns it from the phase.
+        if (e.phase === "compacting") { this.compacting = this.compactLive = true; this.compactStart ||= e.since; }
+        else if (this.compactLive) { this.compacting = this.compactLive = false; this.compactStart = 0; }
         const b = e.phase !== "idle";
         if (b !== this.busy) this.busy = b;
         if (!b) { this.items = freezeOpen(this.items); this.touch(); } else this.signal();
@@ -800,9 +804,9 @@ class ConvStore {
       case "effort": this.effort = e.effort; this.runEffort = e.effort; this.signal(); return;
       case "busy": if (this.busy !== e.busy) { this.busy = e.busy; if (!e.busy) { this.items = freezeOpen(this.items); this.touch(); } else this.signal(); } return;
       case "compacting":
-        this.compacting = e.active; this.compactStart = e.active ? (this.compactStart || Date.now()) : 0; this.signal(); return;
+        this.compacting = this.compactLive = e.active; this.compactStart = e.active ? (this.compactStart || Date.now()) : 0; this.signal(); return;
       case "compact":
-        this.compacting = false; this.compactStart = 0;
+        this.compacting = this.compactLive = false; this.compactStart = 0;
         this.items = applyEvent(this.items, e); this.touch(); this.mgr.hooks?.onContext(this); return;
       case "user": {
         // Our own turn echoed back: matched by the cid we sent (exact), falling back to text for an
@@ -812,12 +816,12 @@ class ConvStore {
         const clean = sanitizeUserText(e.text);
         // A held message, or a held message now running: it is one bubble (by its id) whose state
         // changes. Running, it moves to the end, under the answer it waited for.
-        if (e.held || e.ranOn) {
+        if (e.held || e.ranOn || e.released) {
           const pe = e.cid ? this.pendingEcho.findIndex((p) => p.cid === e.cid) : -1;
           if (pe !== -1) { this.pendingEcho.splice(pe, 1); if (this.sendState === "sending") this.setSendState("delivered"); }
           const at = this.items.findIndex((x) => x.kind === "user" && !!x.uuid && (x.uuid === e.uuid || x.uuid === e.cid));
           const rest = at === -1 ? this.items : [...this.items.slice(0, at), ...this.items.slice(at + 1)];
-          this.items = e.held && at !== -1 ? this.items.map((x, k) => (k === at ? { ...x, held: true } : x)) : applyEvent(e.ranOn ? freezeOpen(rest) : rest, e);
+          this.items = e.held && at !== -1 ? this.items.map((x, k) => (k === at ? { ...x, held: true, wait: e.wait } : x)) : applyEvent(e.held ? rest : freezeOpen(rest), e);
           this.touch(); return;
         }
         const i = e.cid ? this.pendingEcho.findIndex((p) => p.cid === e.cid) : this.pendingEcho.findIndex((p) => p.text === clean);
@@ -1016,7 +1020,8 @@ class ConvStore {
       const it = this.items[i];
       if (it.kind !== "user") break;                    // only a contiguous tail of user turns
       if (seen.has(sanitizeUserText(it.text))) break;   // committed, and so is everything before it
-      out.unshift(it);
+      // The server names every message it still holds: this one it sent on, and we missed that.
+      out.unshift(it.held ? { ...it, held: undefined, wait: undefined } : it);
     }
     return out;
   }
@@ -2020,7 +2025,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
           <UserAttachments images={images} files={files} convId={convId} />
           {body && <div className="bubble-user-text">{body}</div>}
         </div>
-        {note && <div className="user-note">{note}{it.held && onSendNow && <> <a href="#" onClick={(e) => { e.preventDefault(); onSendNow(); }}>Send now</a></>}</div>}
+        {note && <div className="user-note">{note}{it.held && !it.wait && onSendNow && <> <a href="#" onClick={(e) => { e.preventDefault(); onSendNow(); }}>Send now</a></>}</div>}
         {raPill}
         {(it.at || sendStatus) && <div className="msg-time mine">{it.at && <MessageTime at={it.at} />}{sendStatus && <SendTicks state={sendStatus} />}</div>}
       </div>
@@ -2434,10 +2439,6 @@ function App() {
   const onArtifactResizeUp = () => { if (artifactDrag.current) { artifactDrag.current = null; try { localStorage.setItem("ct-artifact-w", String(Math.round(artifactW))); } catch { /* */ } } };
 
   const loadConvRef = useRef<(id: string) => Promise<void>>(async () => {}); // for hooks wired before loadConv is defined
-  // Messages typed DURING a compaction, each bound to the conversation it was typed in. It used to
-  // hold bare strings and the flush sent them to whatever conversation happened to be ON SCREEN, so
-  // switching tabs while a compaction finished delivered your message to the wrong chat, silently.
-  const compactQueue = useRef<{ store: ConvStore; text: string }[]>([]);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const newChatRef = useRef<(() => void) | null>(null); // lets earlier callbacks reset to a blank chat
   const taRef = useRef<HTMLTextAreaElement | null>(null);
@@ -2588,9 +2589,8 @@ function App() {
     // Safety net: if the compact events never arrive (e.g. dropped stream), clear the banner anyway.
     // A real compaction of a full context takes minutes, not seconds (measured: 122s on a 477k-token
     // conversation). At 45s this fired MID-compaction: the banner vanished, the ring refreshed against
-    // pre-compaction numbers, and the messages held for the divider were released above it — which is
-    // what made the "Compacted" card look like it only turned up after the next message.
-    setTimeout(() => { s.endCompactFallback(); refreshContext(s.id); flushCompactRef.current(s); }, 300000);
+    // pre-compaction numbers.
+    setTimeout(() => { s.endCompactFallback(); refreshContext(s.id); }, 300000);
   }, [refreshContext]);
   // Which conversations have an offline message queued (resume target) — drives the queued indicator
   // on EXISTING conversations, not just brand-new offline chats.
@@ -2848,7 +2848,6 @@ function App() {
     window.addEventListener("pagehide", flushNow);
     return () => { document.removeEventListener("visibilitychange", flush); window.removeEventListener("pagehide", flushNow); };
   }, []);
-  const flushCompactRef = useRef<(target?: ConvStore) => void>(() => {}); // assigned once the stores/hooks are wired
 
   // PWA auto-update: the page always runs the current build. The baseline is the build this page
   // actually runs (the hash in its own main-<hash>.js tag), not the first poll: the service worker
@@ -3101,11 +3100,6 @@ function App() {
       onList: refreshConvs,
       onResult: () => setTimeout(refreshConvs, 500),
       onEvent: (store, e) => {
-        // Release messages typed during THIS store's compaction, before the active-store guard below:
-        // a conversation you have switched away from still has to deliver its own held messages.
-        // Deferred a microtask because onEvent runs BEFORE ingest applies the compact card, so the
-        // released turns render after the divider rather than above it.
-        if (e.t === "compact") queueMicrotask(() => flushCompactRef.current(store));
         if (store !== activeStoreRef.current) return;
         for (const fn of voiceSinks.current) { try { fn(e); } catch {} } // feed voice mode
       },
@@ -3155,25 +3149,6 @@ function App() {
     return () => c.removeEventListener("change", onChange);
   }, []);
   useEffect(() => () => manager.closeAll(), []); // close every socket on unmount
-
-  // Messages typed DURING a compaction are held (no optimistic render), then rendered + sent once
-  // that conversation's compaction finishes, so they land BELOW the divider instead of above it.
-  // `target` scopes the flush to one conversation: each message goes back to the store it was typed
-  // in, never to whichever chat is on screen when the compaction happens to end.
-  flushCompactRef.current = (target?: ConvStore) => {
-    const take = compactQueue.current.filter((it) => !target || it.store === target);
-    if (!take.length) return;
-    compactQueue.current = compactQueue.current.filter((it) => !take.includes(it));
-    void (async () => {
-      for (const { store: s, text } of take) {
-        const cid = newId();
-        s.addOptimisticUser(text, cid); // now renders below the compaction divider (card already applied)
-        const body = { text, cid, resume: s.id.startsWith("new-") ? undefined : s.id, model: (s.id.startsWith("new-") ? modelRef.current : s.model) || undefined, effort: (s.id.startsWith("new-") ? effortRef.current : s.effort) || undefined, cwd: cwdRef.current || undefined };
-        try { if (s.connected) { const r = await api.send({ id: s.id, text, cid }); if (r?.code === "ration") s.refused(r, body); } else { const r = await api.start(body); if (r?.id) { manager.rebind(s, r.id); s.connect(false); } else if (r?.error) s.refused(r, body); } }
-        catch { await offline.enqueueSend(body); void refreshQueue(); }
-      }
-    })();
-  };
 
   // Open a conversation: point the view at its store, paint instantly from what we already have (memory
   // -> cache), then reconcile from the network once and connect if it's live. The store holds its items
@@ -3432,9 +3407,6 @@ function App() {
     let s = target ?? activeStoreRef.current;
     const isNewChat = target ? target.id.startsWith("new-") : (!s || s.id.startsWith("pending-"));
     if (isNewChat && !target) { s = manager.ensure("new-" + Date.now().toString(36) + Math.floor(performance.now())); setActiveStore(s); activeStoreRef.current = s; }
-    // During compaction, hold the message ENTIRELY (no optimistic render yet). flushCompact renders +
-    // sends it once the compact card is in place, so it lands BELOW the compaction divider, not above.
-    if (s!.compacting && !s!.id.startsWith("new-")) { compactQueue.current.push({ store: s!, text }); return s!.id; }
     // Stable client id so a redelivery (offline queue OR a timeout requeue) is deduped server-side
     // instead of posting the same turn twice, and so the server's echo of this turn matches it exactly.
     const cid = newId();
@@ -4159,7 +4131,7 @@ function App() {
         const tr = thinkingRun(view, i, liveThinkIdx);
         if (tr) { nodes.push(<ThinkingCard key={"th" + i} it={tr.merged} isLast={false} busy={false} />); i = tr.end - 1; continue; }
         if (i === firstCopied) nodes.push(<div key="copied" className="copied-label">Copied</div>);
-        nodes.push(<MessageBlock key={i} items={view} i={i} busy={busy && to === view.length} day={day} role={roleLabel} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={setArtifact} sendStatus={i === lastUserIdx ? sendState : null} reading={reading?.i === i ? reading.phase : undefined} note={cur.kind !== "user" ? undefined : cur.held ? heldNote : cur.ranOn ? ranNoteAt[i] : undefined} onSendNow={sendHeldNow} />);
+        nodes.push(<MessageBlock key={i} items={view} i={i} busy={busy && to === view.length} day={day} role={roleLabel} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={setArtifact} sendStatus={i === lastUserIdx ? sendState : null} reading={reading?.i === i ? reading.phase : undefined} note={cur.kind !== "user" ? undefined : cur.held ? (cur.wait ? "Queued until compaction ends" : heldNote) : cur.ranOn ? ranNoteAt[i] : undefined} onSendNow={sendHeldNow} />);
         browserCard([cur], i);
         terminalCard([cur], i);
       }
