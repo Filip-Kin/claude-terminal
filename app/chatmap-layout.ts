@@ -148,9 +148,12 @@ export function messageCurve(pa: Point, pb: Point, back: boolean): { d: string; 
   const [from, to] = back ? [e, s] : [s, e];
   return { d: `M${from.x} ${from.y}Q${c.x} ${c.y} ${to.x} ${to.y}`, mid: { x: 0.25 * s.x + 0.5 * c.x + 0.25 * e.x, y: 0.25 * s.y + 0.5 * c.y + 0.25 * e.y } };
 }
-export function parentCurve(parent: Point, child: Point): string {
-  const x0 = parent.x + NODE_W / 2, y0 = parent.y + NODE_H, x1 = child.x + NODE_W / 2, y1 = child.y, m = (y0 + y1) / 2;
-  return `M${x0} ${y0}C${x0} ${m} ${x1} ${m} ${x1} ${y1}`;
+// The org chart's lines from one chat to the chats it started: a trunk down, a bus halfway to the first row
+// below, and a drop into every child. A child on a further row hangs from the same bus at its own x.
+export function parentPath(parent: Point, children: Point[]): string {
+  const x = parent.x + NODE_W / 2, bus = parent.y + NODE_H + GAP_Y / 2, xs = children.map((c) => c.x + NODE_W / 2);
+  const drops = children.map((c, i) => `M${xs[i]} ${bus}V${c.y}`).join("");
+  return `M${x} ${parent.y + NODE_H}V${bus}M${Math.min(x, ...xs)} ${bus}H${Math.max(x, ...xs)}${drops}`;
 }
 // #endregion
 

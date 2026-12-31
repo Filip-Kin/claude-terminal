@@ -2,7 +2,7 @@
 // Loaded on demand (React.lazy in main.tsx). Data: GET /app/api/chat-map, asked again while it is open.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  NODE_H, NODE_W, ageOpacity, bestPerRow, fitView, layoutTree, links, messageCurve, nodeLabel, parentCurve, zoomAt,
+  NODE_H, NODE_W, ageOpacity, bestPerRow, fitView, layoutTree, links, messageCurve, nodeLabel, parentPath, zoomAt,
   type MapData, type MapNode, type Point, type Size, type View,
 } from "./chatmap-layout";
 
@@ -140,6 +140,12 @@ export default function ChatMapOverlay({ onClose, onOpen, modelName }: { onClose
     ...(l.freshBA ? [{ key: l.key + " ba", d: l.d, reverse: !l.back }] : []),
   ]);
 
+  const families = new Map<string, Point[]>(); // starter -> where its chats stand
+  for (const n of nodes) {
+    const p = at.get(n.id);
+    if (p && n.parent) families.set(n.parent, [...(families.get(n.parent) ?? []), p]);
+  }
+
   const node = (n: MapNode) => {
     const p = at.get(n.id);
     if (!p) return null;
@@ -168,9 +174,9 @@ export default function ChatMapOverlay({ onClose, onOpen, modelName }: { onClose
             <path d="M0 0L8 4L0 8z" />
           </marker>
         </defs>
-        {nodes.map((n) => {
-          const p = at.get(n.id), up = n.parent ? at.get(n.parent) : undefined;
-          return p && up ? <path key={n.id} className="cm-tree" d={parentCurve(up, p)} /> : null;
+        {[...families].map(([id, children]) => {
+          const up = at.get(id);
+          return up ? <path key={id} className="cm-tree" d={parentPath(up, children)} /> : null;
         })}
         {lines.map((l) => <path key={l.key} className="cm-msg" d={l.d} opacity={l.opacity} markerEnd="url(#cm-arrow)" />)}
         {nodes.map(node)}

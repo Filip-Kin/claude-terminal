@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { ageOpacity, bestPerRow, fitView, layoutTree, links, nodeLabel, zoomAt, K_MAX, NODE_H, NODE_W, PAD } from "./chatmap-layout";
+import { ageOpacity, bestPerRow, fitView, layoutTree, links, nodeLabel, parentPath, zoomAt, K_MAX, NODE_H, NODE_W, PAD } from "./chatmap-layout";
 
 const n = (id: string, parent: string | null = null) => ({ id, parent });
 type At = Map<string, { x: number; y: number }>;
@@ -53,6 +53,16 @@ test("chats that started each other are still placed", () => {
   const at = layoutTree([n("a", "b"), n("b", "a"), n("c")]);
   expect(at.size).toBe(3);
   expect(overlaps(at)).toEqual([]);
+});
+
+test("a parent's lines: one trunk, a bus over its children, one drop into each", () => {
+  // two children on the first row, one on the row below
+  const d = parentPath({ x: 174, y: 0 }, [{ x: 0, y: 114 }, { x: 348, y: 114 }, { x: 0, y: 182 }]);
+  expect(d.match(/M[^M]+/g)).toEqual([
+    "M249 44V79", // trunk
+    "M75 79H423", // bus, first child's x to last
+    "M75 79V114", "M423 79V114", "M75 79V182",
+  ]);
 });
 
 test("one line per pair: newest direction, count, fresh per direction", () => {
