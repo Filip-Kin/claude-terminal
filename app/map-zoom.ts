@@ -1,0 +1,85 @@
+// Semantic zoom: there is one layout, the fully open one, and everything a zoom changes is a smooth function
+// of k. Nothing here has a threshold: at every k each thing is somewhere between its two ends.
+import type { Curve } from "./map-fx";
+import { attention, topLinks, type Point } from "./chatmap-layout";
+import { kindOf, linkOf } from "./map-kinds";
+import type { MapLink, MapObject } from "./map-model";
+
+const clamp = (v: number, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, v));
+export const smooth = (a: number, b: number, x: number): number => { const t = clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+export const lerp = (a: number, b: number, t: number): number => a + (b - a) * t;
+export type Ramp = readonly [number, number];
+
+// A project with a lot in it opens a little earlier than a small one: its k counts for more.
+export const boost = (r: number): number => clamp(Math.pow(Math.max(1, r) / 900, 0.25), 0.9, 1.2);
+// When what hangs in a project comes out of it: its chats first, then their workers, then theirs, then
+// what surrounds them (past chats, notes, things made).
+export type Role = "member" | "worker" | "deep" | "satellite";
+export const BLOOM: Record<Role, Ramp> = { member: [0.16, 0.42], worker: [0.24, 0.52], deep: [0.32, 0.6], satellite: [0.38, 0.7] };
+export const HUB: Ramp = [0.14, 0.44];       // the project's glowing node becomes its small one
+export const FORM: Ramp = [0.6, 1];     // a node becomes its window
+export const NAME: Ramp = [0.22, 0.4];  // the names under the members
+export const KIND: Ramp = [0.45, 0.66];      // the small label under a name
+export const METERS: Ramp = [0.38, 0.6];
+export const STUB: Ramp = [0.62, 0.92];  // a long wire between projects draws back to its two ends   // a machine's panel
+export const HUB_DISC = 84;
+
+export type Item = { id: string; hub: string; from: string | null; role: Role; x: number; y: number }; // x, y: its settled centre; from: the item it comes out of, else its hub
+export type Drawn = { x: number; y: number; bloom: number; alpha: number; scale: number; form: number };
+export type Disc = { x: number; y: number; r: number };
+
+// When each object comes out and from what: its depth in the tree of folding links within its project (the
+// chats, then their workers), or with the surroundings if its kind says so and nothing about it asks to be seen.
+export function roles(objects: readonly (Pick<MapObject, "id" | "group" | "kind" | "status">)[], links: readonly MapLink[]): Map<string, { role: Role; from: string | null }> {
+  const group = new Map(objects.map((o) => [o.id, o.group]));
+  const inside = links.filter((l) => group.get(l.from) !== undefined && group.get(l.from) === group.get(l.to));
+  const parent = new Map(inside.filter((l) => linkOf(l.kind).folds).map((l) => [l.to, l.from]));
+  const made = topLinks(inside.filter((l) => !linkOf(l.kind).faint));
+  return new Map(objects.flatMap((o) => {
+    if (!o.group) return [];
+    const chain = [o.id];
+    for (let p = parent.get(o.id); p && !chain.includes(p); p = parent.get(p)) chain.push(p);
+    const asks = o.status === "busy" || attention(o.status);
+    const role: Role = kindOf(o.kind).satellite && !asks ? "satellite" : chain.length > 2 ? "deep" : chain.length > 1 ? "worker" : "member";
+    return [[o.id, { role, from: parent.get(o.id) ?? made.get(o.id)?.from ?? null }] as const];
+  }));
+}
+
+// Where everything is drawn at `k`: on the way from where it comes out of to its own place.
+export function unfold(items: readonly Item[], hubs: ReadonlyMap<string, Disc>, k: number): Map<string, Drawn> {
+  const byId = new Map(items.map((i) => [i.id, i])), out = new Map<string, Drawn>();
+  const place = (i: Item, seen: Set<string>): Drawn => {
+    const had = out.get(i.id);
+    if (had) return had;
+    const hub = hubs.get(i.hub) ?? { x: 0, y: 0, r: 0 }, up = i.from ? byId.get(i.from) : undefined;
+    seen.add(i.id);
+    const source = up && !seen.has(up.id) ? place(up, seen) : null;
+    const at = source ?? hub, ke = k * boost(hub.r), bloom = smooth(...BLOOM[i.role], ke);
+    const d: Drawn = {
+      x: lerp(at.x, i.x, bloom), y: lerp(at.y, i.y, bloom), bloom,
+      alpha: smooth(0.04, 0.5, bloom), scale: lerp(0.3, 1, bloom), form: smooth(...FORM, ke),
+    };
+    out.set(i.id, d);
+    return d;
+  };
+  for (const i of items) place(i, new Set());
+  return out;
+}
+
+// The world width of a project's disc: `farPx` on screen while it stands for the whole project, then HUB_DISC.
+export const hubDisc = (farPx: number, grow: number, k: number, r: number): number => lerp(farPx / k, HUB_DISC * grow, smooth(...HUB, k * boost(r)));
+export const farPx = (count: number): number => clamp(14 + 6 * Math.sqrt(count), 14, 56);
+
+// The scale that keeps a `font` px label between `min` and `max` px on screen.
+export const counter = (font: number, k: number, min: number, max: number): number => clamp(font * k, min, max) / (font * k);
+
+// A wire between two round places, rim to rim, bowed to one side by `bow` of its length.
+export function curveBetween(a: Point, b: Point, ra: number, rb: number, bow: number): Curve {
+  const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy) || 1;
+  const c = { x: (a.x + b.x) / 2 - dy * bow, y: (a.y + b.y) / 2 + dx * bow };
+  const rim = (p: Point, r: number): Point => {
+    const d = Math.hypot(c.x - p.x, c.y - p.y) || 1, t = Math.min(r, len * 0.45) / d;
+    return { x: p.x + (c.x - p.x) * t, y: p.y + (c.y - p.y) * t };
+  };
+  return { a: rim(a, ra), c, b: rim(b, rb) };
+}

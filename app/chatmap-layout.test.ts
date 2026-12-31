@@ -1,25 +1,10 @@
 import { test, expect } from "bun:test";
 import {
-  awake, neighbours, anchored, between, boundsOf, carryKeys, causeOf, clustersFor, fitRect, folded, foldTree, layoutGraph, levelFor, lookAt, mostUrgent, newEvents, settleCluster, settleHubs, statusOf, topLinks, wires, zoomAt,
-  HUB_GAP, K_MAX, K_MID, K_NEAR, PAD, type Body, type GraphLayout, type Rect, type Spring,
+  awake, neighbours, keepIn, readPlaces, savePlaces, slotOf, between, boundsOf, carryKeys, causeOf, clustersFor, fitRect, layoutGraph, lookAt, mostUrgent, newEvents, settleCluster, settleHubs, statusOf, topLinks, wires, zoomAt,
+  HUB_GAP, K_MAX, PAD, type Body, type GraphLayout, type Rect, type Spring,
 } from "./chatmap-layout";
 import { CARD_H, CARD_W, HUB_H, HUB_W, LEAF_H as CHIP_H, LEAF_W as CHIP_W, AGENT_H as MID_H, tintOf, TINTS } from "./map-kinds";
 import { weightOf, WEIGHTS, type MapObject } from "./map-model";
-
-const n = (id: string, parent: string | null = null) => ({ id, parent });
-
-test("zoom levels, each left 0.05 under where it was entered", () => {
-  expect([levelFor(0.1, null), levelFor(K_MID, "far"), levelFor(K_NEAR, "mid"), levelFor(2, "far")]).toEqual(["far", "mid", "near", "near"]);
-  expect([levelFor(K_MID - 0.01, "far"), levelFor(K_MID - 0.01, "mid"), levelFor(K_MID - 0.06, "mid")]).toEqual(["far", "mid", "far"]);
-  expect([levelFor(K_NEAR - 0.01, "mid"), levelFor(K_NEAR - 0.01, "near"), levelFor(K_NEAR - 0.06, "near")]).toEqual(["mid", "near", "mid"]);
-  expect(levelFor(K_MID - 0.01, "near")).toBe("mid");
-});
-
-test("a worker tree deeper than one folds into its parent", () => {
-  const f = foldTree([n("r"), n("a", "r"), n("b", "a"), n("c", "b"), n("d", "r"), n("e", "gone")]);
-  expect([...f]).toEqual([["r", "r"], ["a", "a"], ["b", "a"], ["c", "a"], ["d", "d"], ["e", "e"]]);
-  expect(foldTree([n("a", "b"), n("b", "a")]).size).toBe(2);
-});
 
 test("a window's lines keep their keys, so only a new one slides in", () => {
   const one = carryKeys([], ["a", "b", "c"]);
@@ -73,7 +58,7 @@ test("more links pull nearer the middle; a change moves what was there little; a
 
 const hubs = Array.from({ length: 30 }, (_, i) => {
   const r = 250 + (i % 5) * 150 + (i === 7 ? 1400 : 0);
-  return { id: "c" + i, r, hot: i === 29 ? 2 : 0, members: Array.from({ length: 6 }, (_, k) => ({ x: Math.cos(k) * r * 0.95, y: Math.sin(k) * r * 0.95 })) };
+  return { id: "c" + i, r, members: Array.from({ length: 6 }, (_, k) => ({ x: Math.cos(k) * r * 0.95, y: Math.sin(k) * r * 0.95 })) };
 });
 
 test("projects do not overlap, members are nearest their own hub, and places hold", () => {
@@ -87,7 +72,7 @@ test("projects do not overlap, members are nearest their own hub, and places hol
       const p = { x: at.get(a.id)!.x + m.x, y: at.get(a.id)!.y + m.y };
       for (const b of hubs) if (b !== a) expect(Math.hypot(m.x, m.y)).toBeLessThan(Math.hypot(p.x - at.get(b.id)!.x, p.y - at.get(b.id)!.y));
     }
-    expect(at.get("c29")).toEqual({ x: 0, y: 0 }); // the busy one in the middle
+    expect(at.get("c7")).toEqual({ x: 0, y: 0 }); // the largest in the middle
     expect([...settleHubs([...hubs].reverse(), aspect)].sort()).toEqual([...at].sort());
     expect([...settleHubs(hubs, aspect, at)].sort()).toEqual([...at].sort()); // already there: nothing moves
   }
@@ -98,22 +83,25 @@ const objects = [obj("project:a", "project"), obj("1", "chat"), obj("2", "chat")
 const parent = (from: string, to: string) => ({ from, to, kind: "parent" });
 const links = [...objects.slice(1).map((o) => ({ from: "project:a", to: o.id, kind: "member" })), parent("1", "2"), parent("2", "3")];
 
-test("what each level draws, by kind; one that wants attention shows early; an unknown kind is a leaf node", () => {
-  const keys = (level: "far" | "mid" | "near") => clustersFor(level, objects, links)[0].bodies.map((b) => b.key);
-  expect(keys("far")).toEqual([]);
-  expect(keys("mid")).toEqual(["1", "2", "5", "z"]);
-  expect(keys("near")).toEqual(["1", "2", "3", "4", "5", "m", "z"]);
-  expect(clustersFor("mid", objects, links)[0].count).toBe(4);
-  expect([...folded(objects, links)].find(([id]) => id === "3")?.[1]).toBe("2");
+test("the one layout holds everything at its open size; a window only while awake", () => {
+  expect(clustersFor(objects, links)[0].bodies.map((b) => b.key)).toEqual(["1", "2", "3", "4", "5", "m", "z"]);
   expect(topLinks(links).get("3")).toEqual(parent("2", "3"));
   expect(topLinks(links).get("1")?.kind).toBe("member");
-  expect(lookAt(obj("x", "note"), "mid")).toBeNull();
+  expect(lookAt(obj("x", "note"))?.shape).toBe("node");
+  expect(lookAt(obj("x", "chat"))?.shape).toBe("window");
+});
+
+test("a project that did not change keeps its settling", () => {
+  const settled = new Map(), first = layoutGraph(clustersFor(objects, links), 1.6, undefined, settled), kept = settled.get("project:a");
+  layoutGraph(clustersFor(objects, links), 1.6, first, settled);
+  expect(settled.get("project:a")).toBe(kept);
+  layoutGraph(clustersFor(objects.slice(0, -1), links), 1.6, first, settled);
+  expect(settled.get("project:a")).not.toBe(kept);
 });
 
 test("weight never moves anything", () => {
   const heavy = objects.map((o, i) => ({ ...o, weight: (i % 3) / 2 }));
-  for (const level of ["far", "mid", "near"] as const)
-    expect(layoutGraph(clustersFor(level, heavy, links), level, 1.6)).toEqual(layoutGraph(clustersFor(level, objects, links), level, 1.6));
+  expect(layoutGraph(clustersFor(heavy, links), 1.6)).toEqual(layoutGraph(clustersFor(objects, links), 1.6));
 });
 
 test("weight: waiting over ready over busy over what a person writes to over idle", () => {
@@ -126,13 +114,26 @@ test("weight: waiting over ready over busy over what a person writes to over idl
   expect(weightOf({ status: "busy", direct: true, events: 100, members: 100 })).toBe(1);
 });
 
-test("a new layout keeps what was under the point where it was", () => {
-  const prev: GraphLayout = { hubs: new Map([["a", { x: 100, y: 100, r: 1 }], ["b", { x: 900, y: 0, r: 1 }]]), at: new Map() };
-  const next: GraphLayout = { hubs: new Map([["a", { x: 0, y: 0, r: 2 }], ["b", { x: 50, y: 50, r: 2 }]]), at: new Map([["n", { x: 5, y: 5 }]]) };
-  const out = anchored(next, prev, { x: 880, y: 10 });
-  expect(out.hubs.get("b")).toEqual({ x: 900, y: 0, r: 2 });
-  expect(out.at.get("n")).toEqual({ x: 855, y: -45 });
-  expect(anchored(next, undefined, { x: 0, y: 0 })).toBe(next);
+test("the same things give the same places in any order, and what has a place keeps it", () => {
+  const first = layoutGraph(clustersFor(objects, links), 1.6);
+  expect(layoutGraph(clustersFor([...objects].reverse(), [...links].reverse()), 1.6)).toEqual(first);
+  const read = readPlaces(savePlaces(first))!;
+  expect(layoutGraph(clustersFor(objects, links), 1.6, read)).toEqual(first);
+  const more = layoutGraph(clustersFor([...objects, obj("9", "chat")], links), 1.6, read);
+  for (const [id, p] of first.at) expect(more.at.get(id)).toEqual(p);
+  expect(more.hubs.get("project:a")!.x).toBe(first.hubs.get("project:a")!.x);
+  // gone and back: its old place is kept for it
+  const without = layoutGraph(clustersFor(objects.filter((o) => o.id !== "3"), links), 1.6, read);
+  expect(layoutGraph(clustersFor(objects, links), 1.6, readPlaces(savePlaces(without, read))).at.get("3")).toEqual(first.at.get("3"));
+  expect([readPlaces(null), readPlaces("{")]).toEqual([undefined, undefined]);
+  expect(slotOf(obj("x", "chat"))?.shape).toBe("window");
+});
+
+test("the view cannot leave the scene behind", () => {
+  const scene = { x: 0, y: 0, w: 1000, h: 1000 }, size = { w: 400, h: 400 };
+  expect(keepIn({ x: 5000, y: -5000, k: 1 }, scene, size)).toEqual({ x: 900, y: -300, k: 1 });
+  expect(keepIn({ x: 100, y: 100, k: 1 }, scene, size)).toEqual({ x: 100, y: 100, k: 1 });
+  expect(zoomAt({ x: 0, y: 0, k: 0.2 }, 0, 0, 0.01, 0.1).k).toBe(0.1);
 });
 
 test("a result is ready on an object a person writes to, finished and unread; waiting wins", () => {
@@ -179,8 +180,8 @@ test("a window only for what matters now, kept a while so a worker between turns
   expect(awake({ ...o, status: "idle" }, last, 11 * 60_000)).toBe(false);
   expect(awake({ id: "b", status: "idle", direct: true }, last, 0)).toBe(true);
   expect(awake({ id: "b", status: "off", direct: true }, last, 0)).toBe(false);
-  expect(lookAt({ kind: "chat", status: "idle", awake: false }, "near")?.shape).toBe("node");
-  expect(lookAt({ kind: "chat", status: "busy", awake: true }, "near")?.shape).toBe("window");
+  expect(lookAt({ kind: "chat", awake: false })?.shape).toBe("node");
+  expect(lookAt({ kind: "chat", awake: true })?.shape).toBe("window");
 });
 
 test("windows keep about 40 px between them", () => {
