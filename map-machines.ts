@@ -18,7 +18,7 @@ export type MapHosts = { machines?: MachineDef[]; devices?: DeviceDef[] };
 
 const TOP_STAYS_MS = 120_000, TOP_MAX = 8, TOP_PROCS = 5, PER_CHAT = 5, CONTAINERS_SHOWN = 8;
 // Period and deadline of each source, ms.
-export const EVERY = { local: 5000, containers: 15_000, stats: 30_000, ssh: 30_000, url: 15_000, holder: 5000, tailscale: 60_000 };
+export const EVERY = { local: 5000, containers: 15_000, ssh: 30_000, url: 15_000, holder: 5000, tailscale: 60_000 };
 export const DEADLINE = { ssh: 8000, url: 4000, docker: 10_000, holder: 3000, tailscale: 5000 };
 const LOCAL = "machine:local";
 
@@ -122,11 +122,39 @@ export function ownedProcs(procs: readonly Proc[], sessions: ReadonlyMap<number,
 export const containerOf = (cgroup: string): string => cgroup.split("\n").find((l) => /(docker|libpod|crio|cri-containerd)[-/]|\/lxc[./]|kubepods|machine\.slice\//.test(l))?.replace(/^\d+:[^:]*:/, "") ?? "";
 
 // #region pure: containers, networks
-export type Container = { name: string; dir: string; mounts?: string[]; cpu?: number; mem?: number };
-// `docker ps` as name, compose working dir, mounts (untruncated); `docker stats` as name, cpu%, mem%.
-export function parseContainers(ps: string, stats: string): Container[] {
-  const used = new Map(stats.split("\n").map((l) => l.split("\t")).filter((f) => f.length === 3).map(([name, cpu, mem]) => [name, { cpu: parseFloat(cpu) / 100, mem: parseFloat(mem) / 100 }]));
-  return ps.split("\n").filter((l) => l.trim()).map((l) => { const [name, dir = "", mounts = ""] = l.split("\t"), paths = mounts.split(",").filter((m) => m.startsWith("/")); return { name, dir, ...(paths.length ? { mounts: paths } : {}), ...used.get(name) }; });
+export type Container = { name: string; dir: string; mounts?: string[]; id?: string; cpu?: number; mem?: number }; // cpu in cores, mem 0..1
+// `docker ps` as name, compose working dir, mounts (untruncated), id.
+export function parseContainers(ps: string): Container[] {
+  return ps.split("\n").filter((l) => l.trim()).map((l) => {
+    const [name, dir = "", mounts = "", id = ""] = l.split("\t"), paths = mounts.split(",").filter((m) => m.startsWith("/"));
+    return { name, dir, ...(paths.length ? { mounts: paths } : {}), ...(/^[0-9a-f]{64}$/.test(id) ? { id } : {}) };
+  });
+}
+// A container's counters from its cgroup (v2), where the systemd or the cgroupfs driver puts it, also
+// rootless. Reading the files costs nothing; `docker stats` kept the daemon busy for seconds at a time.
+export type Counters = { at: number; cpuUsec: number; mem: number; max?: number };
+const CGROUP = { root: "/sys/fs/cgroup" };
+export function containerCounters(id: string, at: number, root = CGROUP.root): Counters | null {
+  const uid = process.getuid?.() ?? 0;
+  for (const dir of [`${root}/system.slice/docker-${id}.scope`, `${root}/docker/${id}`, `${root}/user.slice/user-${uid}.slice/user@${uid}.service/app.slice/docker-${id}.scope`]) {
+    if (!existsSync(dir)) continue;
+    try {
+      const text = (file: string) => readFileSync(`${dir}/${file}`, "utf8");
+      const usec = /^usage_usec (\d+)/m.exec(text("cpu.stat"))?.[1], used = Number(text("memory.current"));
+      if (usec === undefined || !Number.isFinite(used)) return null;
+      const cache = Number(/^inactive_file (\d+)/m.exec(text("memory.stat"))?.[1] ?? 0), max = Number(text("memory.max"));
+      return { at, cpuUsec: Number(usec), mem: Math.max(0, used - cache), ...(Number.isFinite(max) && max > 0 ? { max } : {}) };
+    } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") failed("map-machines", "cgroup of a container", (e as Error).message); return null; }
+  }
+  return null; // another daemon's host, or a cgroup layout not known: no figure
+}
+// The load between two readings, as `docker stats` states it. No first reading: memory only.
+export function containerUsage(before: Counters | undefined, now: Counters, memTotal: number): { cpu?: number; mem?: number } {
+  const whole = Math.min(now.max ?? Infinity, memTotal || Infinity);
+  return {
+    ...(before && now.at > before.at && now.cpuUsec >= before.cpuUsec ? { cpu: (now.cpuUsec - before.cpuUsec) / 1000 / (now.at - before.at) } : {}),
+    ...(Number.isFinite(whole) ? { mem: now.mem / whole } : {}),
+  };
 }
 // The project whose root holds the folder; the deepest root.
 export function hubOfDir(dir: string, roots: readonly { hub: string; root: string }[]): string | null {
@@ -280,15 +308,20 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
     return { use: measure(here.id, texts.join("\n")) ?? {}, procs: await processes(), lan: lanOf(networkInterfaces()) };
   }, clock, "map-machines local");
   const remotes = remote.map((def) => behind(def.probe!.ssh ? EVERY.ssh : EVERY.url, () => probe(def), clock, `map-machines ${def.id}`));
+  let counted = new Map<string, Counters>();
   const list = behind(EVERY.containers, async () => {
-    if (!Bun.which("docker")) return "";
-    return (await ask("docker ps", ["docker", "ps", "--no-trunc", "--format", '{{.Names}}\t{{.Label "com.docker.compose.project.working_dir"}}\t{{.Mounts}}'], DEADLINE.docker))?.out ?? "";
+    if (!Bun.which("docker")) return [];
+    const ps = (await ask("docker ps", ["docker", "ps", "--no-trunc", "--format", '{{.Names}}\t{{.Label "com.docker.compose.project.working_dir"}}\t{{.Mounts}}\t{{.ID}}'], DEADLINE.docker))?.out ?? "";
+    const boxes = parseContainers(ps), next = new Map<string, Counters>(), memTotal = samples.get(here.id)?.memTotal ?? 0;
+    for (const box of boxes) {
+      const now = box.id ? containerCounters(box.id, clock()) : null;
+      if (!now) continue;
+      next.set(box.id!, now);
+      Object.assign(box, containerUsage(counted.get(box.id!), now, memTotal));
+    }
+    counted = next;
+    return boxes;
   }, clock, "map-machines containers");
-  // the load of each container takes seconds to read: apart from the list, and less often
-  const stats = behind(EVERY.stats, async () => {
-    if (!Bun.which("docker")) return "";
-    return (await ask("docker stats", ["docker", "stats", "--no-stream", "--format", "{{.Name}}\t{{.CPUPerc}}\t{{.MemPerc}}"], DEADLINE.docker))?.out ?? "";
-  }, clock, "map-machines stats");
   const holders = devices.map((d) => behind(EVERY.holder, async () => {
     const r = await ask(`holder of ${d.id}`, ["sh", "-c", d.holder], DEADLINE.holder); // the owner's own command from config.json
     return [d.id, r?.out.trim().split("\n")[0].slice(0, 80) ?? ""] as const;
@@ -297,7 +330,7 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
     if (!Bun.which("tailscale")) return false;
     return !!(await ask("tailscale", ["tailscale", "status", "--json"], DEADLINE.tailscale))?.out.includes('"BackendState": "Running"');
   }, clock, "map-machines tailscale");
-  const sources = [local, ...remotes, list, stats, ...holders, tailscale];
+  const sources = [local, ...remotes, list, ...holders, tailscale];
 
   let asked = -Infinity;
   // The last values; null until this host has been read once.
@@ -306,7 +339,7 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
     if (!host) return null;
     return {
       machines: [{ def: here, up: true, use: host.use }, ...remote.map((def, i) => remotes[i].get() ?? { def, up: null, use: {} })],
-      containers: parseContainers(list.get() ?? "", stats.get() ?? ""),
+      containers: list.get() ?? [],
       procs: host.procs, lan: host.lan, tailscale: tailscale.get() ?? false,
       held: new Map(holders.flatMap((h) => { const v = h.get(); return v?.[1] ? [[v[0], v[1]] as [string, string]] : []; })),
     };
@@ -339,7 +372,7 @@ export function machineMap(snap: Snapshot, devices: readonly DeviceDef[], roots:
   const boxes = snap.containers.map((c) => ({ c, hub: hubOfContainer(c, roots) })).sort((x, y) => Number(!!y.hub) - Number(!!x.hub) || (y.c.cpu ?? 0) - (x.c.cpu ?? 0));
   const own = boxes.filter((b) => b.hub).length + CONTAINERS_SHOWN; // sorted: those of a project, then the busiest
   for (const { c, hub } of boxes.slice(0, own)) {
-    out.objects.push({ id: `container:${c.name}`, kind: "container", label: c.name, group: hub ?? local, ...(c.cpu === undefined ? {} : { load: Math.round(Math.max(c.cpu, c.mem ?? 0) * 100) / 100, sub: `CPU ${Math.round(c.cpu * 100)}%` }) });
+    out.objects.push({ id: `container:${c.name}`, kind: "container", label: c.name, group: hub ?? local, ...(c.cpu === undefined && c.mem === undefined ? {} : { load: Math.round(Math.min(1, Math.max(c.cpu ?? 0, c.mem ?? 0)) * 100) / 100 }), ...(c.cpu === undefined ? {} : { sub: `CPU ${Math.round(c.cpu * 100)}%` }) });
   }
   const rest = boxes.slice(own).map((b) => b.c.name);
   if (rest.length) out.objects.push({ id: "containers:rest", kind: "container-stack", label: "Containers", sub: String(rest.length), group: local, detail: { lines: stackLines(rest) } });

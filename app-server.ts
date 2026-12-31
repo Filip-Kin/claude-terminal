@@ -46,7 +46,7 @@ import { repoMap, thin } from "./map-repos.ts";
 import { machineMap, machineStore, type MapHosts, type Snapshot } from "./map-machines.ts";
 import { stackLines, weightOf, type MapData, type MapLink, type MapObject } from "./app/map-model.ts";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
-import { backgroundIndex, type BackgroundIndex, type IndexedChat } from "./search-index";
+import { backgroundIndex, type BackgroundIndex, type IndexedChat, savedReads, type SavedRead } from "./search-index";
 import { metaLine } from "./chat-meta";
 export { metaLine };
 import { MAX_UPLOAD_BYTES, FILE_TOO_LARGE } from "./app/limits";
@@ -430,7 +430,7 @@ const PAST_SHOWN = 5, PAST_PER_CIRCLE = 12, PAST_SPARE = 12, PAST_FOLDERS = 600,
 const HEAD_BYTES = 256 * 1024, END_BYTES = 128 * 1024;
 let endsRead = new Map<string, { key: string; meta: ConvMeta }>();
 async function endsMeta(path: string, next: typeof endsRead): Promise<ConvMeta> {
-  if (metaCache.has(path)) return convMeta(path); // read before: only what was appended since
+  if (metaCache.has(path) || saved?.(path)) return convMeta(path); // read before: only what was appended since
   let st: ReturnType<typeof statSync>;
   try { st = statSync(path); } catch { return noMeta(); } // gone while listing
   const key = `${st.size} ${st.mtimeMs}`, hit = next.get(path) ?? endsRead.get(path);
@@ -676,6 +676,7 @@ export function chatMapBody(ctx: AppCtx, tails: boolean, focus: string, build: (
 // the first page that asks finds them read.
 export async function warmApp(ctx: AppCtx): Promise<void> {
   const from = Date.now();
+  useSavedReads(ctx);
   await Promise.all([conversationPage(ctx, 0, 40), chatMapBody(ctx, false, "")]); // a file both want is read once
   console.log(`[warm] chat list and map read in ${Date.now() - from} ms`);
 }
@@ -965,6 +966,16 @@ async function listConversations(ctx: AppCtx): Promise<{ path: string; sessionId
   return rows;
 }
 
+// Whether a person typed in a worker chat is read off its whole transcript, gigabytes over all of them. A page
+// waits TYPED_WAIT_MS in all; what is found later folds through the list's own refresh (the `convs` event).
+const TYPED_WAIT_MS = 300;
+let typedQueue: Promise<void> = Promise.resolve();
+async function typedSoon(store: TypedStore, id: string, path: string, until: number): Promise<void> {
+  let late = false;
+  const read = (typedQueue = typedQueue.then(() => store.scan(id, path))).then(() => { if (late && store.has(id)) notifyListChanged(); });
+  const left = until - Date.now();
+  late = !(left > 0 && await Promise.race([read.then(() => true), new Promise<false>((done) => setTimeout(done, left, false))]));
+}
 // One page of the sidebar's chat list.
 async function conversationPage(ctx: AppCtx, offset: number, limit: number) {
   const rows = await listConversations(ctx);
@@ -978,9 +989,10 @@ async function conversationPage(ctx: AppCtx, offset: number, limit: number) {
   // Spawned with no recorded starter and no workers of its own: a worker too (the sidebar's Workers group).
   const spawnedIds = loadSpawned(ctx);
   const loose = (id: string) => id in spawnedIds && !parentOf(id) && family(id).length === 1;
+  const until = Date.now() + TYPED_WAIT_MS;
   const isFolded = async (id: string, path?: string) => {
     const worker = !!parentOf(id) || loose(id);
-    if (worker && path && !store.has(id)) await store.scan(id, path);
+    if (worker && path && !store.has(id)) await typedSoon(store, id, path, until);
     return folded(worker, store.has(id), favIds.has(id));
   };
   // A row for a chat this page's walk does not reach: a favorite, or the chat a worker sits under.
@@ -1072,9 +1084,21 @@ type ConvMeta = { title: string | null; cwd: string | null; first?: string | nul
 interface MetaState { st: ReadState; size: number; mtimeMs: number; meta: Required<ConvMeta>; busy: Promise<unknown> }
 const metaCache = new Map<string, MetaState>();
 const noMeta = (): Required<ConvMeta> => ({ title: null, cwd: null, first: null, aiTitle: null, entry: null, short: null });
-export async function convMeta(path: string): Promise<ConvMeta> {
+// The search index's reads outlive a restart: without them the first list reads gigabytes of transcripts.
+let savedIn = "", saved: ((path: string) => SavedRead | null) | null = null;
+function useSavedReads(ctx: AppCtx): void {
+  if (ctx.searchDb && ctx.searchDb !== savedIn) saved = savedReads(savedIn = ctx.searchDb);
+}
+function metaState(path: string): MetaState {
   let k = metaCache.get(path);
-  if (!k) metaCache.set(path, k = { st: newState(), size: -1, mtimeMs: -1, meta: noMeta(), busy: Promise.resolve() });
+  if (k) return k;
+  const was = saved?.(path);
+  k = was ? { ...was, meta: { ...noMeta(), ...was.meta }, busy: Promise.resolve() } : { st: newState(), size: -1, mtimeMs: -1, meta: noMeta(), busy: Promise.resolve() };
+  metaCache.set(path, k);
+  return k;
+}
+export async function convMeta(path: string): Promise<ConvMeta> {
+  const k = metaState(path);
   const me = k;
   const run = me.busy.catch(() => {}).then(async () => { // one reader per file
     let size = -1, mtimeMs = -1;
@@ -1260,6 +1284,7 @@ const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js
 
 export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promise<Response | null> {
   ensureModelChoices(ctx);
+  useSavedReads(ctx);
   loadAppSessions(ctx); // registers the init hook before any chat can start
   registerChats(ctx);
   // normalize: allow both /app* (router, no strip) and a stray /_ct/app* (prefix strip)

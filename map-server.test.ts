@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "f
 import { join } from "path";
 import { tmpTracker } from "./tmpdirs";
 import { limiter, runCommand } from "./map-run";
-import { DEADLINE, containerOf, jsonUsage, machineMap, machineStore, procName, type Snapshot } from "./map-machines";
+import { DEADLINE, containerCounters, containerOf, containerUsage, jsonUsage, machineMap, machineStore, procName, type Snapshot } from "./map-machines";
 import { GIT, repoStore } from "./map-git";
 import { chatScan } from "./map-scan";
 import { tailRows } from "./chat-tail";
@@ -203,4 +203,70 @@ test("pages that poll at once share one build; a build that throws answers with 
     process.exit(0);
   `, { HOME: home });
   expect(JSON.parse(out.trim().split("\n").at(-1)!)).toEqual({ shared: 1, same: 1, built: 4, first: [], stale: 1 });
+}, 30_000);
+
+test("a container's load from its cgroup, under either driver; unreadable: none", () => {
+  const root = tmp.dir("ct-cg-"), id = "cd".repeat(32);
+  const put = (dir: string, usec: number) => {
+    mkdirSync(dir, { recursive: true });
+    for (const [file, text] of Object.entries({ "cpu.stat": `usage_usec ${usec}\nuser_usec 1\n`, "memory.current": "3000\n", "memory.stat": "anon 1\ninactive_file 1000\n", "memory.max": "max\n" })) writeFileSync(join(dir, file), text);
+  };
+  for (const dir of [`${root}/system.slice/docker-${id}.scope`, `${root}/docker/${"ef".repeat(32)}`]) put(dir, 1_000_000);
+  const a = containerCounters(id, 0, root)!;
+  expect(containerCounters("ef".repeat(32), 0, root)).toEqual(a);
+  put(`${root}/system.slice/docker-${id}.scope`, 16_000_000);
+  expect(containerUsage(a, containerCounters(id, 10_000, root)!, 8000)).toEqual({ cpu: 1.5, mem: 0.25 });
+  expect(containerUsage(undefined, a, 8000)).toEqual({ mem: 0.25 });
+  expect(containerCounters("00".repeat(32), 0, root)).toBeNull();
+});
+
+test("probes stop with the polls: nothing is started after the last one", async () => {
+  const bin = tmp.dir("ct-bin-"), count = join(tmp.dir("ct-count-"), "calls");
+  for (const name of [...FAKES, "git"]) script(bin, name, `echo ${name} >> ${count}`);
+  const { out } = await child(`
+    const { machineStore, EVERY } = await import("./map-machines.ts");
+    const { repoStore } = await import("./map-git.ts");
+    const { readFileSync } = await import("fs");
+    Object.assign(EVERY, { local: 50, containers: 50, ssh: 50, url: 50, holder: 50, tailscale: 50 });
+    const store = machineStore({ machines: [{ id: "far", probe: { ssh: "u@h" } }], devices: [{ id: "cam", holder: "cam-holder" }] }, { sessionsDir: "/nonexistent" });
+    const repos = repoStore();
+    const calls = () => readFileSync(${JSON.stringify(count)}, "utf8").split("\\n").length;
+    for (let i = 0; i < 10; i++) { store.read(); repos.read("/tmp"); await Bun.sleep(60); }
+    await Bun.sleep(300); // what the last poll started ends
+    const then = calls();
+    await Bun.sleep(600); // twelve periods
+    console.log(JSON.stringify({ then, after: calls() }));
+    process.exit(0);
+  `, { PATH: bin });
+  const got = JSON.parse(out.trim().split("\n").at(-1)!) as { then: number; after: number };
+  expect(got.then).toBeGreaterThan(10);
+  expect(got.after).toBe(got.then);
+}, 30_000);
+
+test("what the search index read is what a fresh server starts from; an appended line is still read", async () => {
+  const { SearchIndex } = await import("./search-index");
+  const { metaLine } = await import("./chat-meta");
+  const dir = tmp.dir("ct-saved-"), db = join(dir, "search.db"), path = join(dir, "c.jsonl");
+  const row = (content: string) => JSON.stringify({ type: "user", cwd: "/p", message: { role: "user", content } }) + "\n";
+  writeFileSync(path, row("first words"));
+  const index = new SearchIndex(db, { list: async () => [{ path, sessionId: "c", project: "x", mtime: 1 }], metaLine });
+  await index.sync();
+  index.close();
+  // a title only the index holds shows that the saved read is used, not the file
+  const { Database } = await import("bun:sqlite");
+  const raw = new Database(db);
+  raw.run("UPDATE file SET first = 'from the index'");
+  raw.close();
+  const { out } = await child(`
+    const { convMeta, appRoutes } = await import("./app-server");
+    const { appendFileSync } = await import("fs");
+    const h = ${JSON.stringify(dir)} + "/", path = ${JSON.stringify(path)};
+    await appRoutes(new Request("http://x/none"), "/none", { allowed: () => true, cors: () => ({}), searchDb: h + "search.db", mcpFile: h + "mcp.json", dataDir: h, claudeDir: h });
+    const before = (await convMeta(path)).first;
+    appendFileSync(path, JSON.stringify({ type: "summary", summary: "Later" }) + "\\n");
+    const after = await convMeta(path);
+    console.log(JSON.stringify({ before, cwd: after.cwd, title: after.title }));
+    process.exit(0);
+  `, { HOME: dir });
+  expect(JSON.parse(out.trim().split("\n").at(-1)!)).toEqual({ before: "from the index", cwd: "/p", title: "Later" });
 }, 30_000);
