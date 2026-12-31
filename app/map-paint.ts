@@ -8,8 +8,8 @@ import type { Point, Size, View } from "./chatmap-layout";
 import type { MapStatus } from "./map-model";
 
 // What there is to draw: fixed between two renders.
-export type PaintItem = Item & { w: number; h: number; window: boolean; disc: number; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role };
-export type PaintHub = Disc & { id: string; top: number; count: number; weight: number; status: MapStatus; lively: boolean; meters: boolean };
+export type PaintItem = Item & { w: number; h: number; window: boolean; disc: number; ring: boolean; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role };
+export type PaintHub = Disc & { id: string; top: number; count: number; weight: number; status: MapStatus; lively: boolean; ring: boolean; meters: boolean };
 export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean };
 export type PaintSpark = { key: string; from: string; to: string; born: number; tint: string; cross: boolean };
 export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean };
@@ -67,7 +67,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const ls = counter(14, k, 12, 16), pill = Math.min(u, 1.8);
     put(p.slot, "transform", at(h.x, y, 1));
     put(p.face, "transform", at(0, 0, d / HUB_DISC));
-    put(p.label, "transform", at(0, d / 2 + 5 * ls, ls));
+    put(p.label, "transform", at(0, (d / 2) * (h.ring ? 1.33 : 1) + 5 * ls, ls));
     put(p.badge, "transform", at(0, -d / 2 - 4 * pill, pill));
     const meters = smooth(...METERS, ke);
     fade(p.rows, meters);
@@ -104,7 +104,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     put(p.face, "transform", at(fx_, fy, fs));
     fade(p.face, 1 - smooth(0.75, 1, f));
     const ls = counter(12, k, 11, 15) * d.scale;
-    put(p.label, "transform", at(0, R0 + 4 * u * Math.min(1, k), ls));
+    put(p.label, "transform", at(0, R0 * (i.ring ? 1.33 : 1) + 4 * u * Math.min(1, k), ls));
     fade(p.label, smooth(...NAME, k * boost(hub.r)) * (1 - smooth(0, 0.3, f)));
     fade(p.kind, smooth(...KIND, k * boost(hub.r)));
     const pill = Math.min(u, 1.8);
