@@ -8,7 +8,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import {
   hubSize, awake, between, boundsOf, neighbours, carryKeys, causeOf, clustersFor, fitRect, keepIn, layoutGraph, lookAt, readPlaces, savePlaces, slotOf, K_MIN, mostUrgent, newEvents,
   statusOf, topLinks, wires, zoomAt, PAD,
-  type GraphLayout, type Point, type Rect, type Settled, type Size, type TailLine, type View,
+  type Disc, type GraphLayout, type Point, type Rect, type Settled, type Size, type TailLine, type View,
 } from "./chatmap-layout";
 import { HUB_H, HUB_W, kindOf, linkOf, tintOf, type Look } from "./map-kinds";
 import { Glyph, hasGlyph } from "./map-icons";
@@ -60,7 +60,7 @@ function useMapData(tails: boolean, asked: string | null): { data: MapData | nul
 }
 
 // #region pulses
-type Pulse = { key: string; event: MapEvent };
+type Pulse = { key: string; event: MapEvent; born: number }; // born: performance.now() at which it leaves
 // What is in flight on the wires: each new event for FLASH_MS.
 function usePulses(data: MapData | null): Pulse[] {
   const [pulses, setPulses] = useState<Pulse[]>([]);
