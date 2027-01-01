@@ -86,6 +86,15 @@ test("a note's project: frontmatter, then its file name, then the roots its text
   expect(files(HOME_ID)).toEqual(["project_pets.md"]);
 });
 
+test("a project note goes by its first word when one project alone starts with it", () => {
+  const d = parseRoots("/p/pit-podcast\n/p/pit-tech /r/project-rules/pit-podcast/CLAUDE.md\n/p/fim-av\n/p/coc-bot\n/p/coc-web\n");
+  expect(noteCircle("project_pit_cart_app.md", "cart", d)).toBe("pit-podcast");
+  expect(noteCircle("project_coc_war.md", "war", d)).toBe(HOME_ID); // two projects start with it
+  expect(noteCircle("project_fim_promotion.md", "promotion", d)).toBe(HOME_ID); // an organisation
+  expect(noteCircle("reference_pit_wall.md", "wall", d)).toBe(HOME_ID); // not a project note
+  expect(noteCircle("personal_pit.md", "pit", d)).toBe(HOME_ID);
+});
+
 test("a note is called by its name, never by its file name", () => {
   writeFileSync(join(tmp.dir("ct-label-"), "x"), "");
   expect(noteLabel("project_coc_bot.md", "project_coc_bot", "CoC ADB bot, GitHub Filip-Kin/coc-bot; multi-touch")).toBe("CoC ADB bot");

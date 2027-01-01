@@ -13,7 +13,7 @@ type Obj = { icon?: string; sub?: string; id: string; kind: string; label: strin
 type Map_ = { objects: Obj[]; links: { from: string; to: string; kind: string }[]; events: { from: string; to: string }[]; now: number };
 interface Result {
   map: Map_; open: Map_; asked: Map_; block: { id: string; cwd: string; block: string } | null; unknown: unknown;
-  kept: number; first: number; recent: number;
+  kept: number; first: number; recent: number; polled: Map_; opened: { items: { id: string }[] }; none: number;
 }
 
 test("traffic window and ring cap; every edge end and parent is a node", async () => {
@@ -36,6 +36,8 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
     writeFileSync(join(subs, `agent-${agent}.meta.json`), JSON.stringify({ description: "task " + agent }));
     writeFileSync(join(subs, `agent-${agent}.jsonl`), JSON.stringify({ type: "assistant", message: { model: "claude-sonnet-5-6", stop_reason: "tool_use", content: [{ type: "text", text: "line of " + agent }] } }) + "\n");
   }
+  // twenty notes of Home: eight on the map, twelve in one stack
+  for (let n = 0; n < 20; n++) writeFileSync(join(memory, `personal_${n}.md`), `---\nname: thing ${n}\n---\n`);
   writeFileSync(join(home, ".claude", "claude-app-chat-names.json"), JSON.stringify({ [id(0)]: "sidebar-tree" }));
   writeFileSync(join(home, ".claude", "claude-app-triggers.json"), JSON.stringify({ triggers: [], parents: { [id(1)]: id(0), [id(2)]: id(1), [id(3)]: id(9) } }));
   writeFileSync(join(home, ".claude", "claude-app-spawned.json"), JSON.stringify({ [id(2)]: "worker-two" }));
@@ -56,10 +58,14 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
     const { circleStart } = await import("./app-server");
     const asked = await chatMap(ctx, now, {}, false, "${id(4)}");
     const block = await circleStart(ctx, "coc-bot"), unknown = await circleStart(ctx, "nope");
+    const { appRoutes } = await import("./app-server");
+    const get = (q) => appRoutes(new Request("http://x/app/api/chat-map" + q), "/app/api/chat-map" + q.split("?")[0], ctx);
+    const polled = await (await get("")).json();
+    const opened = await (await get("/stack?id=notes:home")).json(), none = (await get("/stack?id=notes:nope")).status;
     const recent = chats.recentTraffic(now - 60_000).length;
     for (let i = 0; i < chats.TRAFFIC_MAX + 5; i++) log(now + i, "a", "b");
     const all = chats.recentTraffic(0);
-    await Bun.write(h + "out.json", JSON.stringify({ map, open, asked, block, unknown, recent, kept: all.length, first: all[0].ts - now }));
+    await Bun.write(h + "out.json", JSON.stringify({ map, open, asked, block, unknown, recent, polled, opened, none, kept: all.length, first: all[0].ts - now }));
     process.exit(0);
   `;
   const p = Bun.spawn([process.execPath, "-e", script], { cwd: import.meta.dir, env: { ...process.env, HOME: home }, stdout: "ignore", stderr: "pipe" });
@@ -92,17 +98,20 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
   expect([0, 1, 2].map((n) => chats.get(id(n))?.group)).toEqual(Array(3).fill("project:coc-bot"));
   expect(of(r.map, "past-chat").map((o) => [o.id, o.group, o.label, o.dim])).toEqual([[id(4), "project:home", "chat 4", true]]);
   expect(of(r.map, "project").map((o) => [o.id, o.label])).toEqual([["project:coc-bot", "coc-bot"], ["project:home", "Home"]]);
-  expect(of(r.map, "note")).toEqual([{ id: "note:project_coc_bot.md", kind: "note", label: "coc", group: "project:coc-bot", dim: true, weight: 0.1, detail: { rows: [{ label: "coc", value: "the bot" }] } }]);
+  expect(of(r.map, "note").filter((o) => o.group === "project:coc-bot")).toEqual([{ id: "note:project_coc_bot.md", kind: "note", label: "coc", group: "project:coc-bot", dim: true, weight: 0.1, detail: { rows: [{ label: "coc", value: "the bot" }] } }]);
   expect(JSON.stringify(r.map)).not.toContain("BODY");
   // the provider family is the glyph, the model family the small label
   expect(r.open.objects.find((o) => o.id === id(1))).toMatchObject({ icon: "claude", sub: "Opus" });
   // lines: open chats only, and only when asked
-  expect(r.map.objects.some((o) => o.detail?.lines)).toBe(false);
+  expect(r.map.objects.some((o) => o.kind === "chat" && o.detail?.lines)).toBe(false);
   expect(r.open.objects.filter((o) => o.detail?.lines && !o.id.startsWith("sub:")).map((o) => [o.id, o.status, o.detail?.rows])).toEqual([[id(1), "busy", [{ label: "Thinking", value: "" }]]]);
   const agents = r.open.objects.filter((o) => (o as Obj & { inner?: boolean }).inner).sort((a, b) => a.id.localeCompare(b.id));
   expect(agents.map((o) => [o.id, o.kind, o.label, o.sub, o.status, o.group, o.detail?.lines, o.open])).toEqual(["aaaa1", "bbbb2"].map((a) => [
     `sub:${id(1)}:${a}`, "chat", `task ${a}`, "Sonnet", "busy", "project:coc-bot", [`line of ${a}`], { chat: id(1), spawned: `sub:${a}` } as { chat: string }]));
   for (const a of agents) expect(r.open.links).toContainEqual({ from: id(1), to: a.id, kind: "parent" });
+  // a stack's first rows come with the poll, all of them when it is asked for
+  const stack = r.polled.objects.find((o) => o.id === "notes:home") as Obj & { items: unknown[]; sub: string };
+  expect([stack.sub, stack.items.length, r.opened.items.length, r.none]).toEqual(["12", 8, 12, 404]);
   // a chat started in the circle: its root, and pointers to the note and the newest chats
   expect(r.block?.cwd).toBe(proj);
   expect(r.block?.block).toContain(join(memory, "project_coc_bot.md"));

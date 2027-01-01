@@ -155,14 +155,25 @@ function namedIn(texts: string[], defs: CircleDef[]): string | null {
   for (const d of defs) for (const n of namesOf(d)) if (n.length > length && runs.has(n)) { best = d.id; length = n.length; }
   return best;
 }
+// Words that start a project's name and also start notes about other things: an organisation, a domain,
+// ordinary English. Only the full name counts for them.
+const SHARED_WORDS = new Set(["av", "fim", "filipkin", "the", "open", "fake", "guest", "email", "activity", "everything", "landing"]);
+// `project_pit_cart_app`: the one project whose name or root folder starts with "pit"; none where two do.
+function firstWordOf(file: string, defs: CircleDef[]): string | null {
+  const [type, word] = words(file.replace(/\.md$/, ""));
+  if (type !== "project" || !word || SHARED_WORDS.has(word)) return null;
+  const found = defs.filter((d) => [d.id, ...d.roots.map((r) => basename(r))].some((n) => words(n)[0] === word));
+  return found.length === 1 ? found[0].id : null;
+}
 // The project a note is about: the one its frontmatter names, else the one in its file name or name, else
-// the one whose root its text names most often. Else Home.
+// the one whose root its text names most often, else, for a project note, the one its first word starts.
+// Else Home.
 export function noteCircle(file: string, name: string, defs: CircleDef[], about: { project?: string; paths?: string[] } = {}): string {
   const named = (about.project ? namedIn([about.project], defs) : null) ?? namedIn([file.replace(/\.md$/, ""), name], defs);
   if (named) return named;
   const count = new Map<string, number>();
   for (const path of about.paths ?? []) { const d = projectAt(defs, path); if (d) count.set(d.id, (count.get(d.id) ?? 0) + 1); }
-  return [...count].sort((a, b) => b[1] - a[1])[0]?.[0] ?? HOME_ID;
+  return [...count].sort((a, b) => b[1] - a[1])[0]?.[0] ?? firstWordOf(file, defs) ?? HOME_ID;
 }
 const field = (head: string, key: string) => (new RegExp(`^${key}:[ \\t]*(.*)$`, "m").exec(head)?.[1] ?? "").trim().replace(/^"(.*)"$/, "$1");
 const noteHead = byMtime((text) => {

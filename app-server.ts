@@ -45,9 +45,9 @@ import { repoStore, type RepoState } from "./map-git.ts";
 import { repoMap, thin } from "./map-repos.ts";
 import { machineMap, machineStore, type MapHosts, type Snapshot } from "./map-machines.ts";
 import { UNTITLED } from "./app/artifact-parse.ts";
-import { ITEMS_MAX, stackOf, type Stacked } from "./map-run.ts";
+import { ITEMS_MAX, stackOf, type StackItem, type Stacked } from "./map-run.ts";
 import { innerStore } from "./map-inner.ts";
-import { weightOf, type MapData, type MapLink, type MapObject } from "./app/map-model.ts";
+import { STACK_LINES, weightOf, type MapData, type MapLink, type MapObject } from "./app/map-model.ts";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { backgroundIndex, type BackgroundIndex, type IndexedChat, savedReads, type SavedRead } from "./search-index";
 import { metaLine } from "./chat-meta";
@@ -549,6 +549,12 @@ const hostStore = (ctx: AppCtx) => {
 const HOST_WAIT = 800;
 const REPO_WAIT = 800; // a first read of a repository goes on behind the poll
 const ARTIFACT_WAIT = 800, ARTIFACT_DIM_MS = 24 * 60 * 60_000; // a first read of long chats goes on behind the poll
+const stackRows = new WeakMap<AppCtx, Map<string, StackItem[]>>(); // of the last map built
+// Every member of one stack, newest first; null: no such stack. Builds the map where the last one is old.
+export async function chatMapStack(ctx: AppCtx, id: string): Promise<StackItem[] | null> {
+  await chatMapBody(ctx, false, "");
+  return stackRows.get(ctx)?.get(id) ?? null;
+}
 export const chatArtifact = (chat: string, key: string) => scanned.list(chat).find((m) => m.key === key)?.artifact ?? null;
 export type ChatMapSources = {
   rows?: ChatRow[]; // the open chats
@@ -715,6 +721,9 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     objects.push({ id, kind: "project", label: circleInfo(circle, defs, ctx.defaultCwd)?.name ?? circle, weight: weightOf({ members: members.get(id) }) });
   }
   const there = new Set(objects.map((o) => o.id));
+  const full = new Map<string, StackItem[]>();
+  for (const o of objects as Stacked[]) if (o.items) { full.set(o.id, o.items); o.items = o.items.slice(0, STACK_LINES); }
+  stackRows.set(ctx, full);
   const sent = edges.map(({ ts, from: a, to: b, kind }) => ({ ts, from: a, to: b, kind }));
   sent.push(...(snap?.locks ?? []).filter((e) => e.ts >= now - MAP_WINDOW_MS && there.has(e.from) && there.has(e.to)));
   return { objects, links, events: [...sent, ...thin([...spoke, ...writes, ...git.events].filter((w) => w.ts >= now - MAP_WINDOW_MS))], now };
@@ -1836,6 +1845,10 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   if (req.method === "GET" && path === "/app/api/chat-map/artifact") {
     const q = new URL(req.url).searchParams, found = chatArtifact(q.get("chat") ?? "", q.get("id") ?? "");
     return jsonRes(found ?? { error: "Not found" }, ctx, req, found ? 200 : 404);
+  }
+  if (req.method === "GET" && path === "/app/api/chat-map/stack") {
+    const id = new URL(req.url).searchParams.get("id") ?? "", items = await chatMapStack(ctx, id);
+    return jsonRes(items ? { id, items } : { error: "Not found" }, ctx, req, items ? 200 : 404);
   }
   if (req.method === "GET" && path === "/app/api/chat-map") {
     const q = new URL(req.url).searchParams, focus = q.get("focus") ?? "";
