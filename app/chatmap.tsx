@@ -14,7 +14,7 @@ import { HUB_H, HUB_W, kindOf, linkOf, tintOf, type Look } from "./map-kinds";
 import { Glyph, hasGlyph } from "./map-icons";
 import { createFx } from "./map-fx";
 import { partsOf, paint, type Elements, type Here, type PaintHub, type PaintInput, type PaintItem, type PaintLink, type PaintSpark } from "./map-paint";
-import { BLOOM, FORM, HUB_DISC, REST_MS, boost, roles } from "./map-zoom";
+import { BLOOM, FORM, HUB_DISC, READ, REST_MS, boost, roles } from "./map-zoom";
 import { BODY, FRAME, LABEL, createBuilt, levelOf, type Built } from "./map-built";
 import { shared } from "./map-share";
 import { EASE_MS, createEase } from "./map-ease";
@@ -493,12 +493,12 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     if (!h) return null;
     const o = object ? byId.get(object) : undefined, p = object ? laid.at.get(object) : undefined, l = o ? slotOf(o) : null;
     if (o && p && l) {
-      const open = (l.shape === "window" ? FORM[1] : BLOOM[roleOf.get(o.id)?.role ?? "member"][1]) / boost(h.r);
+      const open = (l.shape === "window" ? FORM[1] : Math.max(READ, BLOOM[roleOf.get(o.id)?.role ?? "member"][1])) / boost(h.r);
       return fitClear({ ...p, w: l.w, h: l.h }, open, Math.max(open, 1.1));
     }
     // the project and its chats; what surrounds them may reach off the screen
     const near = (members.get(hub) ?? []).flatMap((m) => { const at = laid.at.get(m.id), slot = slotOf(m); return at && slot && roleOf.get(m.id)?.role !== "satellite" ? [{ ...at, w: slot.w, h: slot.h }] : []; });
-    const rect = near.length ? boundsOf([hubBox(h, hubSize(byId.get(hub)!)), ...near]) : clusterRect(hub), open = BLOOM.member[1] / boost(h.r);
+    const rect = near.length ? boundsOf([hubBox(h, hubSize(byId.get(hub)!)), ...near]) : clusterRect(hub), open = READ / boost(h.r);
     // at rest the chats are whole nodes: a tap on a project does not stop halfway into their windows
     const v = fitClear(rect, open, Math.max(open, FORM[0] / boost(h.r)));
     // more than fits keeps the hub in the middle
@@ -514,7 +514,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const reveal = (id: string) => {
     const o = byId.get(id), p = laid.at.get(id), slot = o ? slotOf(o) : null, h = laid.hubs.get(o?.group ?? "");
     if (!p || !slot || !h) return;
-    const v = view.current, k = Math.max(v.k, BLOOM.member[1] / boost(h.r)), x = p.x + slot.w / 2, y = p.y + slot.h / 2, sx = (x - v.x) * v.k, sy = (y - v.y) * v.k;
+    const v = view.current, k = Math.max(v.k, READ / boost(h.r)), x = p.x + slot.w / 2, y = p.y + slot.h / 2, sx = (x - v.x) * v.k, sy = (y - v.y) * v.k;
     const seen = k === v.k && sx > 60 && sx < size.w - 60 && sy > 80 && sy < size.h * 0.55;
     if (!seen) { moved.current = true; fly({ x: x - size.w / 2 / k, y: y - size.h / 2 / k, k }); }
   };
@@ -646,7 +646,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     const look = o.group ? lookAt(o) : null, c = o.group ? centre(o.id) : null, kind = kindOf(o.kind);
     if (!look || !c) return [];
     const window_ = look.shape === "window", r = roleOf.get(o.id)!, full = slotOf(o)!;
-    return [{ o, look, id: o.id, hub: o.group!, role: r.role, from: r.from, live: !!o.open && o.kind === "chat" && o.status !== "off" && !o.dim, x: c.x, y: c.y, w: full.w, h: full.h, window: window_, morph: full.shape === "window",
+    return [{ o, look, id: o.id, hub: o.group!, chars: o.label.length, role: r.role, from: r.from, live: !!o.open && o.kind === "chat" && o.status !== "off" && !o.dim, x: c.x, y: c.y, w: full.w, h: full.h, window: window_, morph: full.shape === "window",
       ring: o.load !== undefined, disc: kind.node?.disc || look.disc || 44, grow: look.grow[0] + (look.grow[1] - look.grow[0]) * o.weight, weight: o.weight, dim: !!o.dim, status: o.status }];
   });
   const piles = new Set(items.filter((i) => i.from && (i.role === "worker" || i.role === "deep")).map((i) => i.from!));
@@ -700,7 +700,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   for (const p of pulses) { active.add(p.event.from); active.add(p.event.to); }
   const paintHubs = hubs.flatMap((h): PaintHub[] => {
     const at = laid.hubs.get(h.id);
-    return at ? [{ id: h.id, x: at.x, y: at.y, r: at.r, top: at.y - hubSize(h).h / 2 + HUB_DISC / 2 + 4, count: (members.get(h.id) ?? []).filter((o) => !o.dim).length, weight: h.weight,
+    return at ? [{ id: h.id, chars: h.label.length, x: at.x, y: at.y, r: at.r, top: at.y - hubSize(h).h / 2 + HUB_DISC / 2 + 4, count: (members.get(h.id) ?? []).filter((o) => !o.dim).length, weight: h.weight,
       ring: h.load !== undefined, status: hubState.get(h.id)!.urgent, lively: active.has(h.id) || (members.get(h.id) ?? []).some((o) => active.has(o.id)), meters: !!h.detail?.rows?.length }] : [];
   });
   const groupOf = (id: string) => byId.get(id)?.group ?? id;

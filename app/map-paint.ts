@@ -3,6 +3,7 @@
 // same places handed to the canvas for wires and light.
 import { BLOOM, DOT_PX, FORM, HUB, HUB_DISC, KIND, METERS, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, restBy, smooth, unfold, type Disc, type Item, type Role } from "./map-zoom";
 import { tintOf } from "./map-kinds";
+import { clearOf, nameSize, type Box } from "./map-labels";
 import { BODY, FRAME, LABEL, type Need } from "./map-built";
 import type { Ease } from "./map-ease";
 import type { Cover, Halo, Light, Scene, Spark, Wire } from "./map-fx";
@@ -11,8 +12,8 @@ import type { MapStatus } from "./map-model";
 
 // What there is to draw: fixed between two renders.
 // window: one now; morph: of a kind that can be
-export type PaintItem = Item & { w: number; h: number; window: boolean; morph: boolean; disc: number; ring: boolean; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role };
-export type PaintHub = Disc & { id: string; top: number; count: number; weight: number; status: MapStatus; lively: boolean; ring: boolean; meters: boolean };
+export type PaintItem = Item & { chars: number; w: number; h: number; window: boolean; morph: boolean; disc: number; ring: boolean; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role };
+export type PaintHub = Disc & { chars: number; id: string; top: number; count: number; weight: number; status: MapStatus; lively: boolean; ring: boolean; meters: boolean };
 export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean; until?: number }; // until: a message's wire, faded out by then
 export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string };
 export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; rest: boolean; ease: Ease }; // now: the server's clock; at: the frame's; rest: the zoom stands
@@ -80,6 +81,13 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   const need = new Map<string, Need>();
   const held = new Map<string, number>(); // what is still inside the one it comes out of
   for (const i of items) if (i.from && (i.role === "worker" || i.role === "deep")) held.set(i.from, Math.max(held.get(i.from) ?? 0, 1 - (drawn.get(i.id)?.bloom ?? 1)));
+  // names wait for all places: the projects and the windows are there first, then chats, then the rest
+  type Name = { el: HTMLElement; shows: number; box: Box; rank: string };
+  const taken: Box[] = [], names: Name[] = [], kinds: Name[] = [];
+  // a badge keeps its size on screen
+  const badgeAt = (x: number, foot: number, alpha: number): Box => { const s = badge * k, px = (x - v.x) * k, py = (foot - v.y) * k; return { x0: px - 32 * s, y0: py - 18 * s, x1: px + 32 * s, y1: py, alpha }; };
+  const boxAt = (x: number, top: number, w: number, h: number, alpha: number): Box => ({ x0: (x - v.x) * k - w / 2, y0: (top - v.y) * k, x1: (x - v.x) * k + w / 2, y1: (top - v.y) * k + h, alpha });
+  const ranks: Record<Role, number> = { member: 0, worker: 1, deep: 2, satellite: 3 };
   const ringOf = (id: string, status: MapStatus) => (input.marked.has(id) ? "found" as const : status === "waiting" || status === "ready" ? status : undefined);
   let tails = false;
   const pinned: Here[] = [];
@@ -103,7 +111,10 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const ls = counter(14, k, 12, 16);
     put(p.slot, "transform", at(h.x, y, 1));
     put(p.face, "transform", at(0, 0, d / HUB_DISC));
-    put(p.label, "transform", at(0, (d / 2) * (h.ring ? 1.33 : 1) + 5 * ls, ls));
+    const under = (d / 2) * (h.ring ? 1.33 : 1) + 5 * ls, name = nameSize(h.chars, 14);
+    put(p.label, "transform", at(0, under, ls));
+    taken.push(boxAt(h.x, y - d / 2, d * k, d * k, 1), boxAt(h.x, y + under, name.w * ls * k, name.h * ls * k, 1));
+    if (h.status === "waiting" || h.status === "ready") taken.push(badgeAt(h.x, y - d / 2 - 4 * badge, 1));
     put(p.badge, "transform", at(0, -d / 2 - 4 * badge, badge));
     const meters = smooth(...METERS, ke);
     fade(p.rows, meters);
@@ -141,9 +152,17 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     put(p.face, "transform", at(fx_, fy, fs));
     fade(p.face, 1 - smooth(0.75, 1, f));
     const ls = counter(12, k, 11, 15) * d.scale;
-    put(p.label, "transform", at(0, R0 * (i.ring ? 1.33 : 1) + 4 * u * Math.min(1, k), ls));
-    fade(p.label, smooth(...NAME, k * boost(hub.r)) * (1 - smooth(0, 0.3, f)));
-    fade(p.kind, smooth(...KIND, k * boost(hub.r)));
+    const under = R0 * (i.ring ? 1.33 : 1) + 4 * u * Math.min(1, k), shows = smooth(...NAME, k * boost(hub.r)) * (1 - smooth(0, 0.3, f));
+    put(p.label, "transform", at(0, under, ls));
+    if (f > 0.5) taken.push(boxAt(d.x, y - H / 2, W * k, H * k, alpha * f));
+    if (p.label) {
+      const name = nameSize(i.chars, 12), top = y + under, deep = name.h * ls * k, kind = smooth(...KIND, k * boost(hub.r));
+      if (shows < 0.02) fade(p.label, 0);
+      else names.push({ el: p.label, shows, box: { ...boxAt(d.x, top, name.w * ls * k, deep, alpha * shows), of: i.id }, rank: `${ranks[i.role]}${i.id}` });
+      if (kind < 0.02 || shows < 0.02) fade(p.kind, 0);
+      else if (p.kind) kinds.push({ el: p.kind, shows: kind, box: { ...boxAt(d.x, top + deep / k, 48 * ls * k, deep, alpha * shows * kind), of: i.id }, rank: `${ranks[i.role]}${i.id}` });
+    }
+    if (i.status === "waiting" || i.status === "ready") taken.push(badgeAt(d.x, y - lerp(R0, H / 2, f) - 3 * badge, alpha * smooth(0.45, 0.8, d.bloom)));
     put(p.badge, "transform", at(0, -lerp(R0, H / 2, f) - 3 * badge, badge));
     fade(p.badge, smooth(0.45, 0.8, d.bloom)); // a dot says it with its ring
     put(p.face, "pointerEvents", d.bloom < 0.3 ? "none" : ""); // a tap on a dot is a tap on its project
@@ -161,6 +180,11 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
       }
     }
   }
+
+  const byRank = (a: Name, b: Name) => (a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : 0);
+  const all = [...names.sort(byRank), ...kinds.sort(byRank)];
+  const clear = clearOf(all.map((n) => n.box), taken);
+  all.forEach((n, j) => fade(n.el, n.shows * clear[j]));
 
   const stub = smooth(...STUB, k);
   for (const l of input.links) {
