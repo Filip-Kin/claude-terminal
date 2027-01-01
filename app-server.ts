@@ -44,6 +44,7 @@ import { failed, ok } from "./map-run.ts";
 import { repoStore, type RepoState } from "./map-git.ts";
 import { repoMap, thin } from "./map-repos.ts";
 import { machineMap, machineStore, type MapHosts, type Snapshot } from "./map-machines.ts";
+import { UNTITLED } from "./app/artifact-parse.ts";
 import { stackLines, weightOf, type MapData, type MapLink, type MapObject } from "./app/map-model.ts";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { backgroundIndex, type BackgroundIndex, type IndexedChat, savedReads, type SavedRead } from "./search-index";
@@ -459,6 +460,7 @@ async function scanPast(ctx: AppCtx): Promise<PastChat[]> {
   const paths = circlePaths(ctx.circles), defs = readRoots(paths.roots);
   const titles = await loadTitles(ctx.titlesFile), autoTitles = await loadAutoTitles(ctx.autoTitlesFile);
   const out: PastChat[] = [], count = new Map<string, number>();
+  const agents = { ...chosenNames(ctx), ...loadSpawned(ctx) }, typed = typedChats(ctx);
   const full = (circle: string) => (count.get(circle) ?? 0) >= PAST_PER_CIRCLE + PAST_SPARE;
   const rows = await listConversations(ctx);
   const next: typeof endsRead = new Map(), paths_ = new Map(rows.map((r) => [r.sessionId, r.path]));
@@ -481,7 +483,8 @@ async function scanPast(ctx: AppCtx): Promise<PastChat[]> {
     if (!isChat(r.sessionId, meta.entry, ctx) && !titles[r.sessionId]) continue;
     const title = pickTitle(r.sessionId, meta, titles, autoTitles);
     if (!title) continue;
-    out.push({ id: r.sessionId, circle, title: cleanTitle(title), mtime: r.mtime });
+    const label = mapLabel({ id: r.sessionId, provider: chatProvider(r.sessionId), meta, titles, autos: autoTitles, title: cleanTitle(title), agent: agents[r.sessionId], typed: typed.has(r.sessionId) });
+    out.push({ id: r.sessionId, circle, title: label, mtime: r.mtime });
     count.set(circle, (count.get(circle) ?? 0) + 1);
   }
   endsRead = next; // only what this scan looked at is kept
@@ -552,12 +555,19 @@ export type ChatMapSources = {
   hosts?: Snapshot | null; // over the probes; null: no machines on the map
 };
 const PHASE_LABELS: Record<string, string> = { starting: "Starting", waiting: "Sent", thinking: "Thinking", writing: "Writing", tool: "Tool", retrying: "Retrying", limited: "Rate limited", compacting: "Compacting" };
-// The chat's name, else its title: a name made of provider and id says nothing.
-const mapLabel = (id: string, name: string, title: string): string => (name && !name.endsWith(`-${id.slice(0, 8)}`) ? name : title || name);
+// What a chat is called on the map: its title as the sidebar shows it. A spawned worker that has no title of
+// its own, only the first words of its brief, goes by its agent name unless a person writes to it.
+function mapLabel(o: { id: string; provider: string; meta: ConvMeta | null; titles: Record<string, string>; autos: Record<string, string>; title: string; agent?: string; typed: boolean }): string {
+  const { id, meta } = o;
+  const own = o.titles[id] || (o.provider === "claude" ? meta?.aiTitle || o.autos[id] || meta?.title : o.autos[id] || meta?.aiTitle || meta?.title);
+  if (own) return cleanTitle(own);
+  if (o.agent && !o.typed) return o.agent;
+  return shortTitle(o.title) || o.title;
+}
 // The model's family as the small label under a chat's name: "Opus", "Fable".
 const familyLabel = (model: string) => familyOf(model).replace(/\b[a-z]/g, (c) => c.toUpperCase());
 const hubId = (circle: string) => `project:${circle}`;
-const ARTIFACT_LABELS: Record<string, string> = { html: "Page", svg: "Image", react: "Component", js: "Script", mermaid: "Diagram", markdown: "Document" };
+const ARTIFACT_LABELS: Record<string, string> = { ...UNTITLED, react: "Component" };
 // The map's objects, links and events (app/map-model.ts): a project per circle, its chats and notes.
 export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSources = {}, tails = false, asked = ""): Promise<MapData> { // asked: a chat to show even if it is old
   const rows = new Map((from.rows ?? await chatRows(ctx)).map((r) => [r.id, r]));
@@ -579,7 +589,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   const tail = from.tail ?? ((id: string) => get(id)?.tail(TAIL_LINES) ?? null);
   const weigh = (o: Omit<MapObject, "weight">): MapObject => ({ ...o, weight: weightOf({ status: o.status, direct: o.direct, idleMs: o.at === undefined ? 0 : now - o.at, events: traffic.get(o.id) }) });
   const scans: Promise<void>[] = [];
-  const chats = await Promise.all([...ids].map(async (id): Promise<{ object: MapObject; circle: string }> => {
+  const chats = await Promise.all([...ids].map(async (id): Promise<{ object: MapObject; circle: string; named: Omit<Parameters<typeof mapLabel>[0], "typed"> }> => {
     const row = rows.get(id), found = transcriptOf(ctx, id);
     if (found) {
       const reading = Promise.all([scanned.scan(id, found.path, defs), store.scan(id, found.path)]).then(() => {});
@@ -591,11 +601,12 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     catch (e) { console.error(`[chat-map] activity not read: ${found.path}`, (e as Error).message); }
     const provider = row?.provider ?? chatProvider(id);
     const name = row?.name ?? names[id] ?? `${provider}-${id.slice(0, 8)}`;
-    const title = row?.title ?? cleanTitle((found ? pickTitle(id, await convMeta(found.path), titles, autoTitles, provider) : titles[id]) ?? name);
+    const meta = found ? await convMeta(found.path) : null;
+    const title = row?.title ?? cleanTitle((meta ? pickTitle(id, meta, titles, autoTitles, provider) : titles[id]) ?? name);
     const model = row ? row.model : modelChoices?.[id] ?? (found ? closedModel(found.path) : "");
     const lines = row && tails ? tail(id) : null, phase = lines ? PHASE_LABELS[lines.phase] : undefined;
-    return { circle: HOME_ID, object: weigh({
-      id, kind: "chat", label: mapLabel(id, name, title), icon: provider, ...(model ? { sub: familyLabel(model) } : {}),
+    return { circle: HOME_ID, named: { id, provider, meta, titles, autos: autoTitles, title, agent: names[id] }, object: weigh({
+      id, kind: "chat", label: title, icon: provider, ...(model ? { sub: familyLabel(model) } : {}),
       status: row?.waiting ? "waiting" : row?.busy ? "busy" : row ? "idle" : "off",
       open: { chat: id }, ...(store.has(id) ? { direct: true } : {}), ...(at ? { at } : {}),
       ...(lines ? { detail: { lines: lines.lines, ...(lines.ops?.some(Boolean) ? { ops: lines.ops } : {}), ...(phase ? { rows: [{ label: phase, value: lines.detail }] } : {}) } } : {}),
@@ -604,7 +615,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   const objects = chats.map((c) => c.object);
   if (scans.length) await Promise.race([Promise.all(scans), new Promise((done) => setTimeout(done, ARTIFACT_WAIT))]);
   // filed once the transcripts are read: where a chat worked is in them
-  for (const c of chats) { c.circle = await circleFor(c.object.id); c.object.group = hubId(c.circle); }
+  for (const c of chats) { c.circle = await circleFor(c.object.id); c.object.group = hubId(c.circle); c.object.label = mapLabel({ ...c.named, typed: store.has(c.object.id) }); }
   for (const { object } of chats) if (!object.direct && store.has(object.id)) Object.assign(object, weigh({ ...object, direct: true }));
   const writes = chats.flatMap(({ object: chat }) => scanned.list(chat.id).map((m) => {
     const id = `art:${chat.id}:${m.key}`;

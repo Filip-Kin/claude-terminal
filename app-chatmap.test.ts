@@ -28,7 +28,8 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
   // chat 0 started 1, 1 started 2. Chat 3 has no transcript. Chat 4 is nobody's parent and in no edge.
   writeFileSync(join(state, id(0)), `root:${proj}\n`);
   for (const n of [0, 1, 2, 4]) writeFileSync(join(repo, id(n) + ".jsonl"), JSON.stringify({ type: "user", cwd: home, message: { role: "user", content: "chat " + n }, ...(n === 0 ? { origin: { kind: "human" } } : {}) }) + "\n");
-  appendFileSync(join(repo, id(2) + ".jsonl"), JSON.stringify({ type: "assistant", timestamp: new Date().toISOString(), message: { role: "assistant", content: [{ type: "text", text: "```html\n<title>Board</title>\n```" }] } }) + "\n");
+  appendFileSync(join(repo, id(2) + ".jsonl"), JSON.stringify({ type: "assistant", timestamp: new Date().toISOString(), message: { role: "assistant", content: [{ type: "text", text: "```html\n<h1>Board</h1>\n```" }] } }) + "\n");
+  writeFileSync(join(home, ".claude", "claude-app-chat-names.json"), JSON.stringify({ [id(0)]: "sidebar-tree" }));
   writeFileSync(join(home, ".claude", "claude-app-triggers.json"), JSON.stringify({ triggers: [], parents: { [id(1)]: id(0), [id(2)]: id(1), [id(3)]: id(9) } }));
   writeFileSync(join(home, ".claude", "claude-app-spawned.json"), JSON.stringify({ [id(2)]: "worker-two" }));
   const script = `

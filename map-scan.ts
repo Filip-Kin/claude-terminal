@@ -6,7 +6,8 @@ import { resolve } from "path";
 import { stat } from "fs/promises";
 import { projectAt, type CircleDef } from "./circles.ts";
 import { opOf, type Op } from "./chat-tail.ts";
-import { parseAssistant, type Artifact } from "./app/artifact-parse.ts";
+import { parseAssistant, UNTITLED, type Artifact } from "./app/artifact-parse.ts";
+import { HIDDEN_STRIP, shortTitle } from "./user-rows.ts";
 import { newState, readAppended, type ReadState } from "./transcript-lines.ts";
 
 export type Made = { key: string; at: number; artifact: Artifact };
@@ -23,6 +24,21 @@ export function madeIn(line: string): Made[] {
   return (row.message.content as { type?: string; text?: unknown }[]).flatMap((b) => (b.type === "text" && typeof b.text === "string" ? parseAssistant(b.text) : []))
     .flatMap((s) => (s.type === "artifact" && !s.artifact.writing ? [{ key: s.artifact.id.slice(s.artifact.id.indexOf("-") + 1), at, artifact: s.artifact }] : []));
 }
+
+// The first words of what the person asked for in this line; "" for any other line.
+export function askIn(line: string): string {
+  if (!line.includes('"type":"user"') || line.includes('"tool_result"')) return "";
+  let row: { type?: string; isSidechain?: boolean; isMeta?: boolean; message?: { content?: unknown } };
+  try { row = JSON.parse(line); }
+  catch (e) { console.error("[map-scan] line not read:", (e as Error).message); return ""; }
+  if (row.type !== "user" || row.isSidechain || row.isMeta) return "";
+  const c = row.message?.content;
+  const text = typeof c === "string" ? c : Array.isArray(c) ? (c as { type?: string; text?: unknown }[]).map((b) => (b.type === "text" && typeof b.text === "string" ? b.text : "")).join("") : "";
+  const typed = text.replace(HIDDEN_STRIP, "").trim();
+  return typed.startsWith("<") ? "" : shortTitle(typed);
+}
+// A block with no words of its own is called by what was asked for.
+export const askedFor = (m: Made, ask: string): Made => (ask && m.artifact.title === UNTITLED[m.artifact.kind] ? { ...m, artifact: { ...m.artifact, title: ask } } : m);
 
 // The newest PER_CHAT, one per body: a block written again moves to its newer time.
 export function keep(list: readonly Made[], more: readonly Made[]): Made[] {
@@ -136,11 +152,12 @@ export function chatScan(clock: () => number = Date.now) {
     k.busy = k.busy.then(async () => { // one reader per chat
       const st = await stat(path), key = defsKey(defs), seen = `${path} ${st.ino} ${st.size} ${st.mtimeMs} ${key}`;
       if (seen === k.seen) return;
-      const reset = () => { k.made = []; k.touches = []; k.counting = {}; };
+      const reset = () => { k.made = []; k.touches = []; k.counting = {}; k.ask = ""; };
       if (key !== k.defs) { k.st = newState(); k.defs = key; reset(); } // other roots: counted again
       await readAppended(path, k.st, (l) => {
         const found = madeIn(l), more = touchesIn(l);
-        if (found.length) k.made = keep(k.made, found);
+        if (found.length) k.made = keep(k.made, found.map((m) => askedFor(m, k.ask)));
+        k.ask = askIn(l) || k.ask;
         if (more.length) k.touches = [...k.touches, ...more].slice(-TOUCHES);
         workIn(l, defs, k.counting);
       }, reset);

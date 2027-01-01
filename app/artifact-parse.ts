@@ -9,7 +9,7 @@ export interface Artifact {
   kind: ArtifactKind;
   lang: string;        // the original fence info-string language token (lowercased)
   code: string;        // the raw fenced body
-  title: string;       // detected title (html <title>/<h1>, component name) or a kind label
+  title: string;       // detected title (title, heading, first words, component name) or a kind label
   // Set only for "markdown" artifacts, which come from a .md file opened out of the chat rather
   // than from a fence: the conversation whose download route serves the file, and the note's own
   // directory so refs inside it resolve next to the note instead of in the chat's cwd.
@@ -75,23 +75,42 @@ function classifyFence(info: string, code: string): ArtifactKind | null {
   }
 }
 
+// What a block is called when it holds no words of its own.
+export const UNTITLED: Record<ArtifactKind, string> = { html: "Page", svg: "Image", react: "React component", js: "Script", mermaid: "Diagram", markdown: "Document" };
+const TITLE_MAX = 60, TITLE_WORDS = 6;
+const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " ", mdash: "-", ndash: "-", middot: "\u00b7" };
+const plain = (html: string): string => html.replace(/<[^>]+>/g, " ")
+  .replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (all, e: string) => {
+    if (e[0] !== "#") return ENTITIES[e.toLowerCase()] ?? all;
+    const n = e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : Number(e.slice(1));
+    return n <= 0x10ffff ? String.fromCodePoint(n) : all;
+  })
+  .replace(/\s+/g, " ").trim().slice(0, TITLE_MAX).trim();
+// The text of the first match that has any.
+function firstText(code: string, ...patterns: RegExp[]): string {
+  for (const re of patterns) for (const m of code.matchAll(re)) { const text = plain(m[1]); if (text) return text; }
+  return "";
+}
+// A page or a picture: its title, then its headings, then the first words it shows.
+function pageTitle(code: string): string {
+  const shown = code.replace(/<!--[\s\S]*?(?:-->|$)/g, " ").replace(/<(script|style)\b[\s\S]*?(?:<\/\1\s*>|$)/gi, " ");
+  return firstText(shown, /<title[^>]*>([^<]+)<\/title>/gi, /<h1\b[^>]*>([\s\S]*?)<\/h1>/gi, /<h2\b[^>]*>([\s\S]*?)<\/h2>/gi,
+    /<h[3-6]\b[^>]*>([\s\S]*?)<\/h[3-6]>/gi, /<[a-z]+\b[^>]*\b(?:class|id)\s*=\s*["'][^"']*\b(?:title|heading|header)\b[^"']*["'][^>]*>([^<]+)</gi)
+    || plain(shown.replace(/<(?:head)\b[\s\S]*?<\/head>/gi, " ")).split(" ").slice(0, TITLE_WORDS).join(" ");
+}
+
 function detectTitle(kind: ArtifactKind, code: string): string {
-  if (kind === "html" || kind === "js") {
-    const t = code.match(/<title[^>]*>([^<]+)<\/title>/i);
-    if (t?.[1]?.trim()) return t[1].trim();
-    const h = code.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
-    if (h?.[1]) return h[1].replace(/<[^>]+>/g, "").trim() || "HTML";
-    return kind === "js" ? "Script" : "HTML";
-  }
-  if (kind === "svg") return "SVG";
-  if (kind === "mermaid") return "Diagram";
+  if (kind === "html") return pageTitle(code) || UNTITLED.html;
+  if (kind === "js") return firstText(code, /<title[^>]*>([^<]+)<\/title>/gi, /<h1\b[^>]*>([^<]+)<\/h1>/gi, /document\.title\s*=\s*["'`]([^"'`$]+)["'`]/g) || UNTITLED.js;
+  if (kind === "svg") return firstText(code, /<title[^>]*>([^<]+)<\/title>/gi, /<svg\b[^>]*\baria-label\s*=\s*"([^"]+)"/gi, /<text\b[^>]*>([\s\S]*?)<\/text>/gi) || UNTITLED.svg;
+  if (kind === "mermaid") return firstText(code, /^\s*(?:accTitle:|title:?)[ \t]+(.+)$/gm) || UNTITLED.mermaid;
   // react: name the default-exported / App component
   const m =
     code.match(/export\s+default\s+function\s+([A-Za-z_$][\w$]*)/) ||
     code.match(/function\s+([A-Z][\w$]*)\s*\(/) ||
     code.match(/(?:const|let|var)\s+([A-Z][\w$]*)\s*=/) ||
     code.match(/export\s+default\s+([A-Za-z_$][\w$]*)/);
-  return m?.[1] ? `<${m[1]} />` : "React component";
+  return m?.[1] ? `<${m[1]} />` : UNTITLED.react;
 }
 
 // Split an assistant message into ordered segments. Line-based fence scanner (robust to blank lines

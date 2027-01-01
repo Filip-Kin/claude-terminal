@@ -8,6 +8,7 @@ import { limiter, runCommand } from "./map-run";
 import { DEADLINE, containerCounters, containerOf, containerUsage, jsonUsage, machineMap, machineStore, procName, type Snapshot } from "./map-machines";
 import { GIT, repoStore } from "./map-git";
 import { chatScan, workIn, workStore } from "./map-scan";
+import { parseAssistant } from "./app/artifact-parse";
 import { circleOf, parseRoots } from "./circles";
 import { tailRows } from "./chat-tail";
 import { hasGlyph } from "./app/map-icons";
@@ -289,4 +290,26 @@ test("a chat that looked into one project once and worked in another is filed un
   const inside: Record<string, number> = {};
   workIn(JSON.stringify({ type: "assistant", cwd: "/p/homelab", message: { content: [{ type: "tool_use", name: "Bash", input: { command: "git status" } }] } }), defs, inside);
   expect(inside).toEqual({ homelab: 1 });
+});
+
+const titleOf = (lang: string, code: string) => parseAssistant("```" + lang + "\n" + code + "\n```").flatMap((s) => (s.type === "artifact" ? [s.artifact.title] : []))[0];
+
+test("an artifact is called by its title, heading or first words; the kind only when it shows none", () => {
+  expect(titleOf("html", "<div><style>h1{}</style><h1>War <b>plan</b> &amp; loot</h1></div>")).toBe("War plan & loot");
+  expect(titleOf("html", "<title>Board</title><h1>Other</h1>")).toBe("Board");
+  expect(titleOf("html", "<div><h4>A. Size only</h4><p>Position random.</p></div>")).toBe("A. Size only");
+  expect(titleOf("html", "<!-- <h1>no</h1> --><div>Three sketches of the same bot cluster, side by side</div>")).toBe("Three sketches of the same bot");
+  expect(titleOf("html", "<canvas></canvas><script>const a = '<h1>x</h1>';</script>")).toBe("Page");
+  expect(titleOf("svg", '<svg aria-label="Floor plan"><path d="M0"/></svg>')).toBe("Floor plan");
+  expect(titleOf("svg", "<svg><title>Bracket</title></svg>")).toBe("Bracket");
+  expect(titleOf("svg", "<svg/>")).toBe("Image");
+  expect(titleOf("jsx", "export default function Clock() { return <div/>; }")).toBe("<Clock />");
+});
+
+test("a block with no words of its own is called by what was asked for", async () => {
+  const path = join(tmp.dir("ct-ask-"), "a.jsonl");
+  writeFileSync(path, [{ type: "user", message: { content: "show me a spinning cube" } }, { type: "assistant", message: { content: [{ type: "text", text: "```html\n<canvas></canvas>\n```" }] } }].map((r) => JSON.stringify(r)).join("\n") + "\n");
+  const scan = chatScan();
+  await scan.scan("a", path);
+  expect(scan.list("a").map((m) => m.artifact.title)).toEqual(["show me a spinning cube"]);
 });
