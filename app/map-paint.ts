@@ -13,8 +13,9 @@ import type { MapStatus } from "./map-model";
 
 // What there is to draw: fixed between two renders.
 // window: one now; morph: of a kind that can be
-export type PaintItem = Item & { chars: number; w: number; h: number; window: boolean; morph: boolean; disc: number; ring: boolean; dot?: number; circle?: number; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role };
-export type PaintHub = Disc & { far?: Point & { r: number }; lit?: number; chars: number; id: string; top: number; count: number; weight: number; status: MapStatus; lively: boolean; ring: boolean; meters: boolean; load?: number };
+export const WAITING = "#a78bfa", NOTICE = "#38bdf8"; // a question; a notice (styles.css has the same)
+export type PaintItem = Item & { chars: number; w: number; h: number; window: boolean; morph: boolean; disc: number; ring: boolean; dot?: number; circle?: number; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role; noticed?: boolean };
+export type PaintHub = Disc & { far?: Point & { r: number }; lit?: number; chars: number; id: string; top: number; count: number; weight: number; status: MapStatus; noticed?: boolean; lively: boolean; ring: boolean; meters: boolean; load?: number };
 export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean; until?: number }; // until: a message's wire, faded out by then
 export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string };
 export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; rest: boolean; ease: Ease; names?: ReadonlyMap<string, EndName>; hot?: string | null; selected?: ReadonlySet<string>; straight?: boolean; typing?: string | null }; // typing: the window written in, held open. // hot: the wire pointed at. now: the server's clock; at: the frame's; rest: the zoom stands
@@ -117,7 +118,8 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   const badgeAt = (x: number, foot: number, alpha: number, of: string): Box => { const s = badge * k, px = (x - v.x) * k, py = (foot - v.y) * k; return { x0: px - 32 * s, y0: py - 18 * s, x1: px + 32 * s, y1: py, alpha, of }; };
   const boxAt = (x: number, top: number, w: number, h: number, alpha: number): Box => ({ x0: (x - v.x) * k - w / 2, y0: (top - v.y) * k, x1: (x - v.x) * k + w / 2, y1: (top - v.y) * k + h, alpha });
   const ranks: Record<Role, number> = { member: 0, worker: 1, deep: 2, satellite: 3 };
-  const ringOf = (id: string, status: MapStatus) => (input.marked.has(id) ? "found" as const : status === "waiting" || status === "ready" ? status : undefined);
+  const ringOf = (id: string, status: MapStatus, noticed?: boolean) => (input.marked.has(id) ? "found" as const : status === "waiting" && noticed ? "notice" as const : status === "waiting" || status === "ready" ? status : undefined);
+  const asking = (o: { noticed?: boolean }) => (o.noticed ? NOTICE : WAITING);
   let tails = false;
   const pinned: Here[] = [];
 
@@ -125,7 +127,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const ke = k * boost(h.r), R = discs.get(h.id)!.R, y = h.y;
     const born = ease.to(h.id + "\nn", 1, now, seenBefore ? 0 : 1);
     round.set(h.id, { x: h.x, y, r: R, alpha: born });
-    const tint = h.status === "waiting" ? "#a78bfa" : tintVar(h.id), ring = ringOf(h.id, h.status);
+    const tint = h.status === "waiting" ? asking(h) : tintVar(h.id), ring = ringOf(h.id, h.status, h.noticed);
     // the border and the fill go as the circle grows past the screen: inside it is the project's own space
     const past = smooth(0.55, 1.5, (R * k) / Math.min(size.w, size.h));
     lights.push({ x: h.x, y, r: R, tint: tintVar(h.id), power: (h.status === "off" ? 0.05 : h.lively ? 0.2 : 0.1) * (1 - 0.6 * past) });
@@ -173,12 +175,12 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const p = els.get(i.id), shown = input.typing === i.id || (alpha >= 0.02 && seen(d.x, y, Math.max(W, H) / 2));
     if (shown) spots.set(i.id, { x: d.x, y: y }); // the canvas drifts only what is drawn
     put(p?.slot, "display", shown ? "" : "none");
-    const ring = ringOf(i.id, i.status);
+    const ring = ringOf(i.id, i.status, i.noticed);
     if (alpha >= 0.02) {
       if (f > 0) { const w = lerp(2 * R0, W, f), h = lerp(2 * R0, H, f); covers.push({ id: i.id, x: d.x - w / 2, y: y - h / 2, w, h, form: f }); } // form: how far open, for the light round it
       if (!i.dim || ring) {
         const power = (input.active.has(i.id) ? 0.55 : 0.12 + i.weight * 0.25) * lerp(1, 0.6, f) * alpha;
-        halos.push({ id: i.id, x: d.x, y: y, rx: lerp(R0 * 2.3, i.w * 0.75, f), ry: lerp(R0 * 2.3, i.h * 0.8, f), tint: i.status === "waiting" ? "#a78bfa" : tintVar(i.hub), power, ...(ring ? { ring } : {}) });
+        halos.push({ id: i.id, x: d.x, y: y, rx: lerp(R0 * 2.3, i.w * 0.75, f), ry: lerp(R0 * 2.3, i.h * 0.8, f), tint: i.status === "waiting" ? asking(i) : tintVar(i.hub), power, ...(ring ? { ring } : {}) });
       }
     }
     if (i.circle) { // a stack: its ring, and as many of its members as there is room for

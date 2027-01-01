@@ -29,8 +29,13 @@ export function intake(tray: Tray, a: Pick<Answer, "seq" | "notices" | "seen">, 
 }
 export const toasts = (t: Tray): Held[] => t.list.filter((n) => !n.seen && !n.gone);
 export const unseen = (t: Tray): number => t.list.filter((n) => !n.seen).length;
-// The chats with a notice nobody has seen, as one string: the same while they are the same.
-export const noticedIn = (t: Tray): string => [...new Set(t.list.filter((n) => !n.seen).map((n) => n.chat))].sort().join(" ");
+// The chats with a notice nobody has seen, as one string ("chat:q chat:n"): the same while they are the
+// same. q: a question of the chat is among them, which wins over its notices.
+export const noticedIn = (t: Tray): string => {
+  const by = new Map<string, "q" | "n">();
+  for (const n of t.list) if (!n.seen && by.get(n.chat) !== "q") by.set(n.chat, n.kind === "question" ? "q" : "n");
+  return [...by].map(([chat, k]) => `${chat}:${k}`).sort().join(" ");
+};
 export const mark = (t: Tray, ids: string[], patch: { seen?: true; gone?: true }): Tray => ({ ...t, list: t.list.map((n) => (ids.includes(n.id) ? { ...n, ...patch } : n)) });
 
 // #region store

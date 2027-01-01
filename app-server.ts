@@ -586,6 +586,8 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   const names = { ...chosenNames(ctx), ...loadSpawned(ctx) };
   const ids = new Set([...rows.keys(), ...edges.flatMap((e) => [e.from, e.to])]);
   if (asked && !ids.has(asked) && transcriptOf(ctx, asked)) ids.add(asked);
+  // one with a notice or a question nobody has seen is a chat of its own while it has it, not one of "Past chats"
+  for (const n of appNotices()?.since(0).notices ?? []) if (!n.seen && !ids.has(n.chat) && transcriptOf(ctx, n.chat)) ids.add(n.chat);
   for (const id of ids) { // a Set also visits what is added on the way: the whole chain above
     const p = parentOf(id);
     if (p && !ids.has(p) && (names[p] || transcriptOf(ctx, p))) ids.add(p);

@@ -10,11 +10,11 @@ import type { Point } from "./chatmap-layout";
 export type Curve = { a: Point; c: Point; b: Point };
 export type Wire = { from: string; to: string; curve: Curve; tint: string; alphaA: number; alphaB: number; width: number; stub?: number }; // stub: 0 the whole wire, 1 only its two ends when long
 export type Light = { x: number; y: number; r: number; tint: string; power: number };
-export type Halo = { id: string; x: number; y: number; rx: number; ry: number; tint: string; power: number; ring?: "waiting" | "ready" | "found" };
+export type Halo = { id: string; x: number; y: number; rx: number; ry: number; tint: string; power: number; ring?: "waiting" | "notice" | "ready" | "found" };
 export type Spark = { key: string; from: string; to: string; curve: Curve; born: number; tint: string; group?: string }; // born: performance.now(); group: its project, else the nearest light
 export type Cover = { id: string; x: number; y: number; w: number; h: number; form?: number }; // a window: wires pass under it; form: how much of one it is yet, 0 to 1 (none: all)
 // A project's border: a soft circle. fill and line: their strengths. glow: what asks or how loaded it is.
-export type Region = { id: string; x: number; y: number; r: number; tint: string; fill: number; line: number; glow: number; ring?: "waiting" | "ready" | "found" };
+export type Region = { id: string; x: number; y: number; r: number; tint: string; fill: number; line: number; glow: number; ring?: "waiting" | "notice" | "ready" | "found" };
 export type Scene = { regions?: Region[]; lights: Light[]; wires: Wire[]; halos: Halo[]; sparks: Spark[]; covers: Cover[]; spots: ReadonlyMap<string, Point> };
 export type ViewNow = { x: number; y: number; k: number };
 
@@ -27,7 +27,7 @@ const SLOW_MS = 24, WARMUP_MS = 3000, GOOD_SPELLS = 10, CLIMBS = 2;
 // (it moves under 3 px a second, so a step is under half a pixel)
 const LEVELS = [{ dpr: 2, layer: 125, dirty: 0 }, { dpr: 1, layer: 250, dirty: 200 }, { dpr: 0.75, layer: Infinity, dirty: 500 }];
 const LIT_FULL = 4, LIT_MAX = 8; // lit wires in one project: this many at full strength, never more than the second
-const VIOLET = "#a78bfa";
+const VIOLET = "#a78bfa", SKY = "#38bdf8"; // a question; a notice
 
 // #region pure
 export function parseCurve(d: string): Curve | null {
@@ -332,7 +332,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     toWorld(g, v, MARGIN_PX, res);
     for (const o of scene.regions ?? []) {
       if (!seen(o.x, o.y, o.r, o.r)) continue;
-      const mark = o.ring === "waiting" ? VIOLET : o.ring === "ready" ? "--accent" : o.ring === "found" ? "--text" : o.tint;
+      const mark = o.ring === "waiting" ? VIOLET : o.ring === "notice" ? SKY : o.ring === "ready" ? "--accent" : o.ring === "found" ? "--text" : o.tint;
       const circle = () => { g.beginPath(); g.arc(o.x, o.y, o.r, 0, 6.2832); };
       circle(); g.strokeStyle = rgba(mark, o.line); g.lineWidth = (o.ring ? 2.4 : 1.4) * px; g.stroke();
       if (o.glow > 0.01) { circle(); g.strokeStyle = rgba(mark, o.glow * 0.45); g.lineWidth = 9 * px; g.stroke(); }
@@ -454,7 +454,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
         g.strokeStyle = sheen; g.lineWidth = 2.6 * px; g.stroke(); g.restore();
         continue;
       }
-      const tint = h.ring === "waiting" ? VIOLET : "--text", rings = quiet ? 1 : 3;
+      const tint = h.ring === "waiting" ? VIOLET : h.ring === "notice" ? SKY : "--text", rings = quiet ? 1 : 3;
       for (let i = 0; i < rings; i++) { // ripples that ease outward
         const f = quiet ? 0.25 : (t / 2.4 + i / rings + (hashOf(h.id) % 100) / 100) % 1, out = 3 + (1 - (1 - f) * (1 - f)) * 36, a = (1 - f) ** 1.4 * Math.min(1, f * 8);
         around(out); g.strokeStyle = rgba(tint, a * 0.16); g.lineWidth = 8 * px; g.stroke();

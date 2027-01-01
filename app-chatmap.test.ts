@@ -11,7 +11,7 @@ afterAll(tmp.clean);
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 type Obj = { icon?: string; sub?: string; id: string; kind: string; label: string; group?: string; status?: string; dim?: boolean; direct?: boolean; weight: number; open?: { chat: string }; detail?: { lines?: string[]; rows?: { label: string; value: string }[] } };
 type Map_ = { objects: Obj[]; links: { from: string; to: string; kind: string }[]; events: { from: string; to: string }[]; now: number };
-interface Result {
+interface Result { noted: Map_; seen: Map_;
   map: Map_; open: Map_; asked: Map_; block: { id: string; cwd: string; block: string } | null; unknown: unknown;
   kept: number; first: number; recent: number; polled: Map_; opened: { items: { id: string }[] }; none: number;
 }
@@ -62,10 +62,15 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
     const get = (q) => appRoutes(new Request("http://x/app/api/chat-map" + q), "/app/api/chat-map" + q.split("?")[0], ctx);
     const polled = await (await get("")).json();
     const opened = await (await get("/stack?id=notes:home")).json(), none = (await get("/stack?id=notes:nope")).status;
+    const notices = (await import("./chat-notices.ts")).initNotices({ file: h + "notices.json", user: "u", title: async () => "t", worker: async () => false, push: () => {} });
+    const { notice } = await notices.raise("${id(4)}", { title: "done", body: "" });
+    const noted = await chatMap(ctx, now);
+    notices.seen([notice.id]);
+    const seen = await chatMap(ctx, now);
     const recent = chats.recentTraffic(now - 60_000).length;
     for (let i = 0; i < chats.TRAFFIC_MAX + 5; i++) log(now + i, "a", "b");
     const all = chats.recentTraffic(0);
-    await Bun.write(h + "out.json", JSON.stringify({ map, open, asked, block, unknown, recent, polled, opened, none, kept: all.length, first: all[0].ts - now }));
+    await Bun.write(h + "out.json", JSON.stringify({ noted, seen, map, open, asked, block, unknown, recent, polled, opened, none, kept: all.length, first: all[0].ts - now }));
     process.exit(0);
   `;
   const p = Bun.spawn([process.execPath, "-e", script], { cwd: import.meta.dir, env: { ...process.env, HOME: home }, stdout: "ignore", stderr: "pipe" });
@@ -74,6 +79,9 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
   const r = (await Bun.file(join(home, ".claude", "out.json")).json()) as Result;
 
   expect(r.recent).toBe(1);
+  // a past chat with a notice nobody has seen is a chat of its own, and folds back once it is seen
+  const kindOf4 = (m: Map_) => m.objects.find((o) => o.id === id(4))?.kind;
+  expect([kindOf4(r.map), kindOf4(r.noted), kindOf4(r.seen)]).toEqual(["past-chat", "chat", "past-chat"]);
   expect(r.kept).toBe(2000);
   expect(r.first).toBe(5);
 

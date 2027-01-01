@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { hubUnder, matching, titleOpens, chatOf } from "./map-tap";
+import { hubUnder, matching, titleOpens, chatOf, askOf, onlyNoticed } from "./map-tap";
 import { noticedIn } from "./notices.ts";
 
 test("empty space belongs to the closest light it is in, else to Home", () => {
@@ -26,5 +26,18 @@ test("a chat object takes the bell and its unseen notices; a subagent, an artifa
   expect(chatOf({ kind: "chat", open: { chat: "a", spawned: "sub:1" } })).toBeNull();
   expect(chatOf({ kind: "artifact", open: { chat: "a", artifact: "k" } })).toBeNull();
   const held = (chat: string, seen?: boolean) => ({ id: chat + seen, seq: 1, chat, chatTitle: "", kind: "notice" as const, head: "", text: "", user: "", at: 0, ...(seen ? { seen } : {}) });
-  expect(noticedIn({ since: 0, list: [held("b"), held("a"), held("b"), held("c", true)] })).toBe("a b");
+  expect(noticedIn({ since: 0, list: [held("b"), held("a"), held("b"), held("c", true)] })).toBe("a:n b:n");
+  expect(noticedIn({ since: 0, list: [held("a"), { ...held("a"), id: "q", kind: "question" as const }, held("a")] })).toBe("a:q");
+});
+
+test("a question is waiting, a notice is a notice, both are the question; a project the same over its members", () => {
+  const noticed = new Map([["n", "n"], ["q", "q"]]);
+  expect(askOf("idle", ["n"], noticed)).toEqual({ status: "waiting", noticed: true });
+  expect(askOf("idle", ["q"], noticed)).toEqual({ status: "waiting", noticed: false });
+  expect(askOf("waiting", ["n"], noticed)).toEqual({ status: "waiting", noticed: false });
+  expect(askOf("idle", ["x", "n", "q"], noticed)).toEqual({ status: "waiting", noticed: false }); // a stack
+  expect(askOf("busy", ["x"], noticed)).toEqual({ status: "busy", noticed: false });
+  expect(onlyNoticed([{ status: "waiting", noticed: true }, { status: "busy" }])).toBe(true);
+  expect(onlyNoticed([{ status: "waiting", noticed: true }, { status: "waiting" }])).toBe(false);
+  expect(onlyNoticed([{ status: "waiting" }])).toBe(false);
 });

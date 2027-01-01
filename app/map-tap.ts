@@ -1,6 +1,6 @@
 // Where a tap on empty space starts a new chat, and which objects a search text finds.
 import { kindOf } from "./map-kinds";
-import type { MapItem, MapObject } from "./map-model";
+import type { MapItem, MapObject, MapStatus } from "./map-model";
 import type { Disc, Point } from "./chatmap-layout";
 
 export const TAP_MS = 300;
@@ -54,3 +54,14 @@ export function ageOf(at: number | undefined, now: number): string {
 // The chat an object is, where it is one a person has: it takes the finish bell and shows its notices.
 export const chatOf = (o: Pick<MapObject, "kind" | "open" | "inner">): string | null =>
   ((o.kind === "chat" || o.kind === "past-chat") && !o.inner && o.open && !o.open.artifact && !o.open.spawned ? o.open.chat : null);
+// What asks for the person. A question (the chat's own, or a notice of one) is "Waiting"; any other notice
+// is "Notice"; with both, the question. `noticed`: waiting because of a notice only.
+export type Ask = { status: MapStatus; noticed: boolean };
+export function askOf(own: MapStatus, chats: readonly string[], noticed: ReadonlyMap<string, string>): Ask {
+  if (own === "waiting") return { status: own, noticed: false };
+  const kinds = chats.map((c) => noticed.get(c)).filter(Boolean);
+  return kinds.length ? { status: "waiting", noticed: !kinds.includes("q") } : { status: own, noticed: false };
+}
+// A project, over what is in it: one question there wins over every notice.
+export const onlyNoticed = (all: readonly { status?: MapStatus; noticed?: boolean }[]): boolean =>
+  all.some((o) => o.noticed) && all.every((o) => o.status !== "waiting" || !!o.noticed);

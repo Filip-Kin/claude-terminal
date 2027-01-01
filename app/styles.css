@@ -1092,6 +1092,7 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-rows b { font-weight: 600; color: var(--text-2); }
 .cm-pill { display: inline-block; padding: 2px 9px; border-radius: 999px; background: var(--accent); color: #17130f; font-size: 11px; font-weight: 600; white-space: nowrap; }
 .cm-pill.waiting { background: #a78bfa; }
+.cm-pill.noticed { background: #38bdf8; }
 /* a state comes and goes over a moment, as everything on the map does */
 .cm-pill { animation: cm-fade .3s ease-out; transition: opacity .3s, visibility .3s, background-color .3s; }
 .cm-pill.gone { opacity: 0; visibility: hidden; pointer-events: none; }
@@ -1158,10 +1159,18 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-item[data-kind="chat"] .cm-face > .cm-disc::before, .cm-item[data-kind="chat"] .cm-frame::before, .cm-hub .cm-face > .cm-disc::before { content: ""; position: absolute; inset: -10px; border: 5px solid transparent; border-radius: 50%; pointer-events: none; animation: cm-need 2.4s ease-in-out infinite paused; visibility: hidden; transition: border-color .3s, visibility .3s; }
 .cm-item[data-kind="chat"] .cm-frame::before { inset: -7px; border-radius: 17px; }
 .cm-item.waiting .cm-face > .cm-disc::before, .cm-item.waiting .cm-frame::before { border-color: #a78bfa; animation-play-state: running; visibility: visible; }
+/* a notice, not a question: the same mark in its own colour */
+.cm-phase.noticed { color: #38bdf8; }
+.cm-item.waiting.noticed .cm-disc { --tint: #38bdf8; }
+.cm-item.waiting.noticed .cm-face > .cm-disc::before, .cm-item.waiting.noticed .cm-frame::before { border-color: #38bdf8; }
+.cm-stack.waiting .cm-ring { border: 3px solid #a78bfa; }
+.cm-stack.waiting.noticed .cm-ring { border-color: #38bdf8; }
+.cm-ring-name .cm-pill { margin-left: 6px; }
 @keyframes cm-need { 50% { opacity: .2; scale: 1.08; } }
 .cm-title { position: absolute; z-index: 20; display: flex; align-items: center; gap: 6px; padding: 9px 14px; white-space: nowrap; background: var(--bg-2); border: 1px solid var(--tint); border-radius: 999px; font-size: 13px; font-weight: 600; }
 .cm-title.here { opacity: 0; pointer-events: none; left: 50%; top: calc(10px + env(safe-area-inset-top)); transform: translateX(-50%); max-width: calc(100% - 120px); }
 .cm-title.here span { overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 640px) { :root[data-cm-title] .nt-stack { margin-top: 44px; max-height: calc(var(--nt-room, 60dvh) - 44px); } } /* the toasts start under the pinned name */
 /* names along the selected object's wires: one size on screen, a dark edge round the letters */
 .cm-names { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; z-index: 2; }
 .cm-names text { font-size: 12px; font-weight: 600; fill: var(--text); stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; paint-order: stroke; pointer-events: auto; cursor: pointer; }
@@ -1170,7 +1179,6 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-slot.picked .cm-face > .cm-disc, .cm-slot.picked .cm-frame, .cm-slot.picked .cm-ring, .cm-slot.picked .cm-label > .cm-name { box-shadow: 0 0 0 2px var(--text), 0 0 18px 4px color-mix(in srgb, var(--tint) 80%, transparent); }
 /* quiet by default: a wire is at full strength when something runs on it, or its object is pointed at */
 .cm-root.focusing .cm-slot:not(.lit) .cm-item:not(.cm-hub) { opacity: .34; }
-@media (max-width: 640px) { :root[data-cm-title] .nt-stack { margin-top: 44px; max-height: calc(var(--nt-room, 60dvh) - 44px); } } /* the toasts start under the pinned name */
 #cm-arrow path { fill: var(--accent); }
 .cm-mark { display: flex; width: 56%; height: 56%; }
 .cm-mark .model-icon { flex: 1; width: 100%; height: 100%; }
