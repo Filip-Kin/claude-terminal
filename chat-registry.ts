@@ -58,21 +58,6 @@ export class ChatRegistry<T extends RegistryEntry> {
     return true;
   }
 
-  // Replace the entry at `key` with `c`, closing and dropping any prior entry first.
-  replace(key: string, c: T): boolean {
-    if (!key || c.dropped) {
-      console.error(`[registry] replace refused: ${key || "(empty)"} dropped=${c.dropped}`);
-      return false;
-    }
-    const prev = this.byKey.get(key);
-    if (prev && prev !== c) {
-      prev.close();
-      this.drop(prev);
-    }
-    this.byKey.set(key, c);
-    return true;
-  }
-
   // Remove a closed conversation from every key and permanently mark it dropped.
   // Never drops a non-closed conversation: close it first (or use discard).
   drop(c: T): boolean {
@@ -116,10 +101,6 @@ export class ChatRegistry<T extends RegistryEntry> {
 
   releaseRun(c: T): void {
     this.active.delete(c);
-  }
-
-  isActive(c: T): boolean {
-    return this.active.has(c);
   }
 
   all(): T[] {

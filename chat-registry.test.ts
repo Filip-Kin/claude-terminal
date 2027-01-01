@@ -40,7 +40,6 @@ test("drop refuses a non-closed conversation; discard closes then drops all keys
   expect(conv.dropped).toBe(true);
   expect(reg.get("temp-1")).toBeUndefined();
   expect(reg.get("real-1")).toBeUndefined();
-  expect(reg.isActive(conv)).toBe(false);
   expect(reg.claimRun(conv)).toBe("dropped");
 });
 
@@ -70,21 +69,6 @@ test("alias never displaces a live conversation and cleans up a closed one", () 
   expect(reg.get("id-a")).toBe(b);
 });
 
-test("replace closes and drops the previous entry and refuses a dropped replacement", () => {
-  const reg = new ChatRegistry<FakeConv>();
-  const { conv: a } = reg.getOrCreate("s3", (id) => new FakeConv(id));
-  const b = new FakeConv("s3");
-  expect(reg.replace("s3", b)).toBe(true);
-  expect(a.isClosed()).toBe(true);
-  expect(a.dropped).toBe(true);
-  expect(reg.get("s3")).toBe(b);
-
-  const c = new FakeConv("s3");
-  c.dropped = true;
-  expect(reg.replace("s3", c)).toBe(false);
-  expect(reg.get("s3")).toBe(b);
-});
-
 test("claimRun enforces at most one live process per id even for unregistered or mutated objects", () => {
   const reg = new ChatRegistry<FakeConv>();
   const { conv: a } = reg.getOrCreate("s4", (id) => new FakeConv(id));
@@ -92,7 +76,6 @@ test("claimRun enforces at most one live process per id even for unregistered or
 
   const twin = new FakeConv("s4");
   expect(reg.claimRun(twin)).toBe("duplicate");
-  expect(reg.isActive(twin)).toBe(false);
 
   // Even after releasing active run, another non-closed registered conversation blocks a twin.
   reg.releaseRun(a);
@@ -102,5 +85,4 @@ test("claimRun enforces at most one live process per id even for unregistered or
   reg.discard("s4");
   expect(reg.claimRun(a)).toBe("dropped");
   expect(reg.claimRun(twin)).toBe("ok");
-  expect(reg.isActive(twin)).toBe(true);
 });
