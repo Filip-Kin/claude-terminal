@@ -40,12 +40,13 @@ import { buildConvTree, leadWorker, workersOf, type TreeNode } from "./conv-tree
 import { stripLeadingTitle, thoughtText } from "./thought-text";
 import { initPlugins, WidgetCard, PluginToolCard, isPluginTool, cachedPluginThemes, usePluginThemes, setHostBridge, PluginPanelButtons, PluginComposerButtons, PluginSettings, PluginManager, PluginFrame, transformPrompt } from "./pluginhost";
 import { isUnread } from "./unread";
-import { NoticeToasts, NoticeTray, PushKinds, WatchBell, WatchMenuItem } from "./notices.tsx";
+import { NoticeToasts, NoticeTray, PushKinds } from "./notices.tsx";
 import { pullNotices, useHiddenUnseen } from "./notices.ts";
 const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
 const ChatMapOverlay = React.lazy(() => import("./chatmap"));
 import { loadDraft, onDraft, pastedImages, saveDraft, setAttached } from "./composer-store";
 import { MapComposer, useMapDrop, type PanelAt } from "./map-composer";
+import { askScroll, openAskAt } from "./map-ask";
 import { sendOutcome, type SayApi } from "./map-say";
 import { opensChat } from "./landing";
 import { createNav } from "./nav";
@@ -86,6 +87,7 @@ function UploadChip({ u, onRemove, onRetry }: { u: Upload; onRemove?: () => void
   );
 }
 
+const ASK_LAND_MS = 10_000; // a card that comes later than this does not move the reader
 // A message sent while its files were still uploading: a pending bubble in its own chat.
 function HeldSends({ convKey }: { convKey: string | null }) {
   const snap = useUploads();
@@ -3037,6 +3039,7 @@ function App() {
   // Before the effects below, which read the thread's height.
   useLayoutEffect(() => { if (unsized.size) { sizeChunks(unsized); unsized.clear(); } });
 
+  const landAsk = useRef(0); // until when the panel may still scroll to its open question
   // autoscroll: jump to the end when a conversation is opened, else follow while the trail is on.
   // useLayoutEffect (pre-paint) so a cache->network reconcile re-pins to the bottom BEFORE the browser
   // paints — otherwise the reconcile paints near the top and this yanks it down a second time (the
@@ -3044,7 +3047,21 @@ function App() {
   useLayoutEffect(() => {
     const el = scrollRef.current; if (!el) return;
     const list = panelOn ? mapPanel : null;
-    if (listIn.current !== list) { listIn.current = list; forceBottom.current = true; } // the list moved into or out of the panel
+    if (listIn.current !== list) { listIn.current = list; forceBottom.current = true; landAsk.current = list && "chat" in list ? Date.now() + ASK_LAND_MS : 0; } // the list moved into or out of the panel
+    // The composer opens on the question its chat waits on. The card may come after the list does (the
+    // network, after the cache) and may stand above the mounted tail.
+    if (landAsk.current > Date.now() && !highlightRef.current) {
+      const at = openAskAt(items);
+      if (at >= 0 && items.length - at >= visible) { setVisible(items.length - at + 2); return; }
+      const card = at >= 0 ? el.querySelector<HTMLElement>("[data-open-ask]") : null;
+      if (card) {
+        landAsk.current = 0; forceBottom.current = false; trail.stop(); setAtBottom(false);
+        const go = () => { if (!trail.following && card.isConnected) el.scrollTop = askScroll(el.scrollTop, card.getBoundingClientRect(), el.getBoundingClientRect()); };
+        go(); requestAnimationFrame(go); setTimeout(go, 300); // what is above is measured as it comes into view
+        return;
+      }
+      if (!trail.following && !forceBottom.current) landAsk.current = 0; // the reader moved: the view is theirs
+    }
     if (highlightRef.current) {
       const blocks = Array.from(el.querySelectorAll(".thread > :not(.chunk), .chunk > *"));
       const found: Element | null = blocks[findHitIndex(blocks.map((n) => n.textContent || ""), highlightRef.current)] ?? null;
@@ -4309,7 +4326,6 @@ function App() {
           : <svg className="conv-ic" width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M21 11.5a8.5 8.5 0 0 1-9 8.32 8.5 8.5 0 0 1-3.6-.8L3 20l1.3-3.9A8.5 8.5 0 1 1 21 11.5z" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>}
         <span className={"conv-title" + (status === "unread" ? " unread" : "")}>{c.title}</span>
         {pill}
-        <WatchBell id={c.sessionId} />
         <button className={"conv-star" + (fav ? " on" : "")} onClick={(e) => { e.stopPropagation(); toggleFav(c.sessionId); }} aria-label={fav ? "Unfavorite" : "Favorite"} title={fav ? "Unfavorite" : "Favorite"}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill={fav ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26" /></svg>
         </button>
@@ -4866,7 +4882,6 @@ function App() {
               )}
             </div>
           )}
-          {isRealConv && <WatchBell id={activeId!} place="top" />}
           {browserReady && <button className="icon-btn browser-btn" aria-label="Browser" title="Browser" aria-pressed={!!browserView} onClick={() => setSide(browserView ? null : { browser: { chat: activeId } })}><GlobeIcon size={20} /></button>}
           {terminalReady && <button className={"icon-btn terminal-btn" + (browserReady ? "" : " first")} aria-label="Terminal" title="Terminal" aria-pressed={!!terminalView} onClick={() => setSide(terminalView ? null : { terminal: { chat: activeId } })}><TerminalIcon size={20} /></button>}
         </div>
@@ -4938,7 +4953,6 @@ function App() {
           <div className="ctx-menu" style={{ top: Math.min(convMenu.y, window.innerHeight - 200), left: Math.min(convMenu.x, window.innerWidth - 180) }}>
             <button onClick={() => renameConv(convMenu.id, convMenu.title)}>Rename</button>
             <button onClick={() => { toggleFav(convMenu.id); setConvMenu(null); }}>{convMenu.fav ? "Unfavorite" : "Favorite"}</button>
-            <WatchMenuItem id={convMenu.id} onDone={() => setConvMenu(null)} />
             <button className="ctx-danger" onClick={() => deleteConv(convMenu.id)}>Delete</button>
           </div>
         </>

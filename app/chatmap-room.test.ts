@@ -42,14 +42,17 @@ const zoom = (i: number) => K0 * Math.pow(K1 / K0, i / STEPS);
 const worlds: [string, World][] = [["the live map", live], ["30 projects, one with 300 things", synthetic()]];
 const laid = new Map(worlds.map(([name, w]) => [name, lay(w)]));
 
-test("from far out a project is its mark, with no circle, on either screen", () => {
+test("from far out a project with no live chat is its mark, with no circle, on either screen", () => {
   for (const [name, w] of worlds) for (const size of SCREENS) {
     const k = size.w > 640 ? 0.09 : 0.05, out = arrange(input(w, laid.get(name)!, size), k);
     for (const h of out.hubs) {
       expect(h.born).toBeLessThan(0.02);
-      if (!h.dials) expect(2 * h.R * k).toBeLessThanOrEqual(76); // a mark (farPx, larger for one that calls), never a circle
+      // a mark (farPx, larger for one that calls), never a circle; one with live chats has a close outline round them
+      if (!h.dials) expect(2 * h.R * k).toBeLessThanOrEqual(h.live ? 140 : 76);
     }
-    expect(out.spread).toBe(1); // and nothing has moved from where the marks stand
+    // nothing has moved from where the marks stand, but where an outline would have met its neighbour
+    expect(out.spread).toBeLessThan(1.25);
+    expect(arrange(input({ ...w, objects: w.objects.map((o) => ({ ...o, status: "idle" as const })) }, laid.get(name)!, size), k).spread).toBe(1);
   }
 }, 30_000);
 

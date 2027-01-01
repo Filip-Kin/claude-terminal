@@ -1,32 +1,15 @@
-// Notices on screen: the toasts, the tray in the sidebar header, the finish bell and the push kinds in
+// Notices on screen: the toasts, the tray in the sidebar header and the push kinds in
 // Settings. The state is in notices.ts.
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { clearTray, FINISH_MS, hideToast, LABEL, seeNotices, seeOpen, setOpenChat, setPush, toasts, toggleWatch, unseen, useNoticeStore, useWatched, type Held, type PushPrefs } from "./notices.ts";
+import { clearTray, LABEL, seeNotices, seeOpen, setOpenChat, setPush, toasts, unseen, useNoticeStore, type Held, type PushPrefs } from "./notices.ts";
 
-export { toggleWatch, useWatched }; // for the map
 const SHOWN = 3;
-const Bell = ({ on, size = 14 }: { on?: boolean; size?: number }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill={on ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+const Bell = () => (
+  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" /><path d="M13.7 21a2 2 0 0 1-3.4 0" />
   </svg>
 );
-const LABEL_BELL = "Finish notice";
-
-// `place`: a sidebar row, or the chat's top bar.
-export function WatchBell({ id, place = "row" }: { id: string; place?: "row" | "top" }) {
-  const on = useWatched().has(id);
-  return (
-    <button className={(place === "top" ? "icon-btn nt-bell-top" : "nt-bell") + (on ? " on" : "")} aria-label={LABEL_BELL} title={LABEL_BELL} aria-pressed={on}
-      onClick={(e) => { e.stopPropagation(); toggleWatch(id); }}>
-      <Bell on={on} size={place === "top" ? 19 : 14} />
-    </button>
-  );
-}
-export function WatchMenuItem({ id, onDone }: { id: string; onDone: () => void }) {
-  const on = useWatched().has(id);
-  return <button aria-pressed={on} onClick={() => { toggleWatch(id); onDone(); }}>{LABEL_BELL}{on ? " ✓" : ""}</button>;
-}
 
 const clock = (at: number) => new Date(at).toLocaleString(undefined, { ...(Date.now() - at < 20 * 3600_000 ? {} : { month: "short", day: "numeric" }), hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 const line = (n: Held) => [n.kind === "notice" ? n.head : "", n.text].filter(Boolean).join(": ");
@@ -41,15 +24,6 @@ function Body({ n }: { n: Held }) {
 }
 
 function Toast({ n, onOpen }: { n: Held; onOpen: (chat: string) => void }) {
-  // A finish leaves by itself, counted only while the page is in view. Everything else waits for the person.
-  useEffect(() => {
-    if (n.kind !== "finished") return;
-    let t: ReturnType<typeof setTimeout> | undefined;
-    const arm = () => { clearTimeout(t); if (document.visibilityState === "visible") t = setTimeout(() => hideToast(n.id), FINISH_MS); };
-    arm();
-    document.addEventListener("visibilitychange", arm);
-    return () => { clearTimeout(t); document.removeEventListener("visibilitychange", arm); };
-  }, [n.id, n.kind]);
   return (
     <div className={"nt-toast k-" + n.kind} role="status">
       <button className="nt-open" onClick={() => { seeNotices([n.id]); onOpen(n.chat); }}><Body n={n} /></button>
@@ -116,7 +90,7 @@ export function NoticeTray({ onOpen }: { onOpen: (chat: string) => void }) {
   return (
     <>
       <button className="sb-gear nt-tray-btn" aria-label="Notices" title="Notices" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
-        <Bell size={17} />
+        <Bell />
         {count > 0 && <span className="nt-count">{count > 99 ? "99+" : count}</span>}
       </button>
       {open && createPortal(

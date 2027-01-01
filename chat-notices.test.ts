@@ -1,5 +1,5 @@
 // Notices (chat-notices.ts): the store, and in a child process with its own HOME the real notify_user and
-// ask_user tools, the finish bell through a real turn and the route. A stand-in for the SDK's query().
+// ask_user tools through a real turn and the route. A stand-in for the SDK's query().
 import { test, expect, mock } from "bun:test";
 import { join } from "path";
 import { tmpTracker } from "./tmpdirs";
@@ -52,29 +52,27 @@ if (!process.env.CT_NOTICES_CHILD) {
     expect(statusNotification({ ...p, idle: true }, [], { ...PUSH_DEFAULTS, finished: true })).toMatchObject({ silent: true });
   });
 
-  test("the finish bell fires once and turns itself off; background work keeps it", async () => {
-    const { n } = make();
-    expect(await n.turnEnded("c1", { ok: true, line: "Done", holds: false })).toBeNull(); // no bell
-    n.watch("c1", true);
-    expect(await n.turnEnded("c1", { ok: true, line: "Waiting on agents", holds: true })).toBeNull();
-    expect(await n.turnEnded("c1", { ok: true, line: "<title>T</title>\n## Done: **42**\nmore", holds: false })).toMatchObject({ kind: "finished", text: "Done: 42" });
-    expect(n.since(0).watched).toEqual([]);
-    expect(await n.turnEnded("c1", { ok: true, line: "Again", holds: false })).toBeNull();
-    n.watch("c1", true);
-    expect(await n.turnEnded("c1", { ok: false, line: "API Error", holds: false })).toMatchObject({ kind: "stopped" });
-  });
-
-  test("a worker's question is a notice only with its bell on; an answer marks it seen", async () => {
+  test("a worker's question raises nothing; any other chat's does, and an answer marks it seen", async () => {
     const { n } = make(["w"]);
     expect(await n.question("w", "Go on?")).toBeNull();
-    n.watch("w", true);
-    const q = await n.question("w", "Go on?");
+    const q = await n.question("c1", "Go on?");
     expect(q).toMatchObject({ kind: "question", text: "Go on?" });
-    n.answered("w");
+    n.answered("c1");
     expect(n.since(0).seen).toEqual([q!.id]);
   });
 
-  test("the notify_user and ask_user tools, the bell and the route (child process with its own HOME)", async () => {
+  test("a turn's end raises nothing, and a state file from the finish bell's time is read without it", async () => {
+    const { n } = make();
+    expect(await n.turnEnded("c1", { ok: true, line: "Done", holds: false })).toBeNull();
+    expect(n.since(0).notices).toEqual([]);
+    const file = join(tmp.dir("ct-notices-old-"), "n.json");
+    await Bun.write(file, JSON.stringify({ seq: 2, watch: ["c1"], push: {}, list: [{ id: "a", seq: 1, chat: "c1", kind: "finished" }, { id: "b", seq: 2, chat: "c1", kind: "notice" }] }));
+    const old = createNotices({ file, user: "filip", title: async () => "", worker: async () => false, push: () => {} });
+    expect(old.since(0).notices.map((x) => x.id)).toEqual(["b"]);
+    expect(Object.keys(old.since(0))).not.toContain("watched");
+  });
+
+  test("the notify_user and ask_user tools and the route (child process with its own HOME)", async () => {
     const home = tmp.dir("ct-notices-home-");
     const p = Bun.spawn([process.execPath, "test", "./chat-notices.test.ts"], {
       cwd: import.meta.dir, stdout: "pipe", stderr: "pipe",
@@ -120,24 +118,21 @@ if (!process.env.CT_NOTICES_CHILD) {
     (await app.appRoutes(new Request("http://x" + path, { method: body ? "POST" : "GET", headers: { "remote-user": user }, ...(body ? { body: JSON.stringify(body) } : {}) }), path.split("?")[0], ctx))!;
   const until = async (check: () => boolean) => { for (let i = 0; !check() && i < 400; i++) await Bun.sleep(10); expect(check()).toBe(true); };
 
-  test("a turn: one notice under the server's chat id, one question, one finish", async () => {
+  test("a turn: one notice under the server's chat id and one question, nothing at its end", async () => {
     const c = runner.getOrCreate(null, { cwd: HOME, notifier: (i) => void notices.question(i.sessionId, i.question) });
-    expect((await route("/app/api/notices", { watch: { id: c.id, on: true } })).status).toBe(200);
     c.send("go", undefined, true);
     await until(() => notices.since(0).notices.length === 2);
     const first = (await (await route("/app/api/notices?since=0")).json()) as Got;
     expect(calls).toEqual(["Sent"]);
     expect(first.notices.map((n) => [n.kind, n.chat])).toEqual([["notice", c.id], ["question", c.id]]);
-    expect(first.watched).toEqual([c.id]);
     const ask = (c as unknown as { log: { t: string; askId: string }[] }).log.find((e) => e.t === "ask")!; // log is private
     expect(c.answerAsk(ask.askId, "Yes")).toBe(true);
-    await until(() => notices.since(0).notices.length === 3);
+    await until(() => !c.statusInfo().busy);
+    await Bun.sleep(100);
     const next = (await (await route(`/app/api/notices?since=${first.seq}`)).json()) as Got;
-    expect(next.notices.map((n) => [n.kind, n.text])).toEqual([["finished", "Shipped."]]);
+    expect(next.notices).toEqual([]);
     expect(next.seen).toEqual([first.notices[1].id]); // answered
-    expect(next.watched).toEqual([]);
-    expect(((await (await route(`/app/api/notices?since=${next.seq}`)).json()) as Got).notices).toEqual([]);
-    expect(pushed.map((p) => p.tag?.split("-")[0])).toEqual(["notice", "ask", "notice"]);
+    expect(pushed.map((p) => p.tag?.split("-")[0])).toEqual(["notice", "ask"]);
     c.close();
   });
 
