@@ -162,6 +162,14 @@ export function arrange(input: Pick<PaintInput, "items" | "hubs" | "size" | "nar
     return s === 1 && !by ? o : { ...o, x: o.x + h.x * (s - 1) + (by?.x ?? 0), y: o.y + h.y * (s - 1) + (by?.y ?? 0) };
   };
   const items = input.items.map((i) => { const h = marks.get(i.hub); return h ? moved(i, h) : i; });
+  // a circle is drawn round its cards too. Only drawn: the spread and the pushes above know nothing of them,
+  // so a card that comes or goes moves no project
+  for (const i of input.items) {
+    const h = marks.get(i.hub);
+    if (!i.card || !h || !h.born) continue;
+    const d = drawn.get(i.id)!, out = Math.hypot(d.x - h.x, d.y - h.y) + Math.hypot(CARD_FACE.w, CARD_FACE.h) / 2;
+    h.R = Math.max(h.R, lerp(h.R, out, h.born * smooth(0.3, 0.62, k * boost(h.r))));
+  }
   for (const i of input.items) { const h = marks.get(i.hub), d = drawn.get(i.id); if (h && d) drawn.set(i.id, moved(d, h)); }
   return { hubs: [...marks.values()].map((h) => { const to = moved(h, h); return { ...to, top: h.top + to.y - h.y }; }), items, drawn, spread: s, push };
 }
@@ -431,12 +439,13 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   // #region pinned cards (map-card.ts)
   // Important first, so that it keeps its place and the lesser move. The controls along the top are kept clear.
   const controls: Obstacle = { x0: narrow ? 0 : size.w - 360, y0: -size.h, x1: size.w + 360, y1: 52 };
-  const laidCards: (Box & Obstacle)[] = [], docked = new Map<string, number>(), marks_ = new Map<string, number>();
+  const laidCards: (Box & Obstacle)[] = [], leaders: { hub: string; id: string; alpha: number }[] = [], docked = new Map<string, number>(), marks_ = new Map<string, number>();
   for (const i of cards.sort((a, b) => b.card! - a.card! || (a.id < b.id ? -1 : 1))) {
     const hub = discs.get(i.hub)!, born = Math.min(fresh.get(i.id) ?? 1, i.born), ring = round.get(i.hub)!;
     const s = cardShow(i.card as 1 | 2 | 3, k * boost(hub.r), hubOpen.get(i.hub)!, narrow), w = CARD_FACE.w * s.scale, h = CARD_FACE.h * s.scale;
     const p = els.get(i.id), reach = (w + h) * u;
-    let x = (i.x - v.x) * k, y = (i.y - v.y) * k;
+    const own = drawn.get(i.id)!; // where its slot is drawn: on a narrow screen further out, as its chat is
+    let x = (own.x - v.x) * k, y = (own.y - v.y) * k;
     if (s.home < 1) { // over its project's mark, one above the other
       const up = docked.get(i.hub) ?? 0;
       docked.set(i.hub, up + h + 6);
@@ -470,6 +479,10 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     put(p?.slot, "display", shown ? "" : "none");
     if (alpha >= 0.02 && onScreen) laidCards.push({ ...box, alpha, of: i.id });
     if (!p || !shown) continue;
+    // its chat's line says whose it is; where that chat is not out, a card away from its place gets a line to its project
+    const astray = Math.max(1 - s.home, smooth(12, 60, Math.hypot(cx - own.x, cy - own.y) * k));
+    const said = Math.max(0, ...input.links.flatMap((l) => (l.b === i.id && l.a !== i.hub ? [drawn.get(l.a)?.alpha ?? 0] : [])));
+    if (alpha * astray * (1 - said) > 0.02) leaders.push({ hub: i.hub, id: i.id, alpha: 0.4 * alpha * astray * (1 - said) });
     spots.set(i.id, { x: cx, y: cy });
     put(p.face, "transform", at(cx, cy, s.scale * u));
     fade(p.face, alpha);
@@ -501,6 +514,11 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const dim = 1 - 0.5 * cut;
     const shade = eased("sel\n" + key, l.alpha) / (l.alpha || 1), wide = eased("sel\nw" + key, l.width);
     tied.set(key, { from, to, curve, tint: l.tint, alphaA: alpha * dim * shade, alphaB: alpha * dim * shade, width: wide, stub: cut });
+  }
+  for (const l of leaders) {
+    const a = round.get(l.hub)!, b = round.get(l.id)!, key = `${l.hub}\t${l.id}\tcard`;
+    linked.add(key);
+    if (Math.hypot(a.x - b.x, a.y - b.y) > a.r + b.r) tied.set(key, { from: l.hub, to: l.id, curve: curveBetween(a, b, a.r, b.r, 0.06), tint: tintVar(l.hub), alphaA: l.alpha, alphaB: l.alpha, width: 1.1, stub: 0 });
   }
   let trails = trailsOf.get(ease);
   if (!trails) trailsOf.set(ease, (trails = { wires: createTrail<Wire>(ease, "wire"), halos: createTrail<Halo>(ease, "halo"), lights: createTrail<Light>(ease, "light") }));

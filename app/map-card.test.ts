@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
-import { CARD_FACE, CARD_SLOT, cardLinks, cardShow, clockText, etaText, keepOff, progressText, sparkline, type Card, type Obstacle } from "./map-card";
+import { CARD_FACE, CARD_SLOT, cardShow, clockText, etaText, keepOff, lastValue, progressText, spanText, sparkline, type Card, type Obstacle } from "./map-card";
 import { clustersFor, layoutGraph } from "./chatmap-layout";
 import { tapAction } from "./map-tap";
+import { arrange, type PaintHub, type PaintItem } from "./map-paint";
 import type { MapLink, MapObject } from "./map-model";
 
 const info: Card = { id: "v", chat: "c1", chatTitle: "Export", project: "a", kind: "progress", title: "Video export", value: 43, max: 100, unit: "%", importance: 3, at: 0, until: 1 };
@@ -11,7 +12,7 @@ const base: MapObject[] = [
   ...[1, 2, 3, 4].map((i): MapObject => ({ id: `chat:${i}`, kind: "chat", label: `c${i}`, weight: 0.5, group: "project:a" })),
   { id: "chat:5", kind: "chat", label: "c5", weight: 0.5, group: "project:b" },
 ];
-const link: MapLink = { from: "chat:2", to: "card:v", kind: "made" };
+const link: MapLink = { from: "chat:2", to: "card:v", kind: "card" };
 const lay = (objects: MapObject[], links: MapLink[], prev?: ReturnType<typeof layoutGraph>) => layoutGraph(clustersFor(objects, links), 1.2, prev);
 
 test("a card that appears, updates or leaves moves nothing else", () => {
@@ -77,12 +78,30 @@ test("card text: 24-hour ETA, counts, sparkline", () => {
   expect(etaText(now - 1, now).left).toBe("due");
   expect(progressText({ value: 4, max: 9, unit: "steps" })).toBe("4 / 9 steps");
   expect(progressText({ value: 43, max: 100, unit: "%" })).toBe("43%");
-  expect(sparkline([{ t: 0, v: 0 }, { t: 10, v: 10 }], 100, 30)).toBe("0.0,29.0 100.0,1.0");
-  expect(sparkline([{ t: 0, v: 1 }], 100, 30)).toBe("");
+});
+test("a series is drawn against time, with its span and last value", () => {
+  expect(sparkline({ t0: 0, t: [0, 1, 10], v: [0, 10, 0] }, 100, 30)).toBe("0.0,29.0 10.0,1.0 100.0,29.0");
+  expect(sparkline({ t0: 0, dt: 5, v: [0, 10, 0] }, 100, 30)).toBe("0.0,29.0 50.0,1.0 100.0,29.0");
+  expect(sparkline({ t0: 0, t: [], v: [1] }, 100, 30)).toBe("");
+  expect(sparkline(undefined, 100, 30)).toBe("");
+  expect(spanText({ t0: 0, t: [0, 6 * 86_400], v: [1, 2] })).toBe("6 d");
+  expect(spanText({ t0: 0, dt: 3600, v: [1, 2, 3] })).toBe("2 h");
+  expect(spanText(undefined)).toBe("");
+  expect(lastValue({ value: 7, p: { t0: 0, v: [1, 2] } })).toBe(7);
+  expect(lastValue({ p: { t0: 0, v: [1, 2] } })).toBe(2);
 });
 test("a tap on a card is one on its chat", () => {
   expect(tapAction(card)).toEqual({ do: "panel", chat: "c1", name: "Export" });
 });
-test("a card's line runs from its chat", () => {
-  expect(cardLinks([{ from: "card:v", to: "chat:2", kind: "made" }, link])).toEqual([link, link]);
+test("an open circle is drawn round its card; spread, pushes and every other place stay", () => {
+  const hub: PaintHub = { id: "project:a", chars: 1, x: 0, y: 0, r: 300, top: 0, count: 1, weight: 1, ring: false, status: "off", lively: false, dials: false };
+  const item = (id: string, x: number, more: Partial<PaintItem> = {}): PaintItem => ({ id, hub: hub.id, from: null, role: "member", x, y: 0, chars: 1, w: 186, h: 118, window: false, morph: false, disc: 44, ring: false, grow: 1, weight: 0.5, dim: false, status: "off", ...more });
+  const run = (items: PaintItem[]) => arrange({ hubs: [hub, { ...hub, id: "project:b", x: 2000 }], items, size: { w: 1440, h: 900 }, narrow: false }, 1);
+  const without = run([item("chat:1", 100)]), withIt = run([item("chat:1", 100), item("card:v", 600, { card: 3 })]);
+  expect(withIt.spread).toBe(without.spread);
+  expect(withIt.items[0]).toEqual(without.items[0]);
+  expect(withIt.drawn.get("chat:1")).toEqual(without.drawn.get("chat:1"));
+  expect([withIt.hubs[0].x, withIt.hubs[0].y]).toEqual([without.hubs[0].x, without.hubs[0].y]);
+  expect(withIt.hubs[0].R).toBeGreaterThan(600);
+  expect(without.hubs[0].R).toBeLessThan(600);
 });

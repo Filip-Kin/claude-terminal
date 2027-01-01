@@ -1,7 +1,7 @@
 // A pinned card as it stands on the chat map: the card itself and, for when it is too small to read, its mark
 // on the project's circle. The painter (map-paint.ts) places both. Nothing here takes the focus.
 import React, { useState, useSyncExternalStore } from "react";
-import { CARD_FACE, MARK_PX, etaText, lastValue, percentText, progressText, share, sparkline, valueText, type Card } from "./map-card";
+import { CARD_FACE, MARK_PX, etaText, lastValue, percentText, progressText, share, spanText, sparkline, valueText, type Card } from "./map-card";
 
 export type CardEnv = { now: () => number; removed: () => void };
 export const CardContext = React.createContext<CardEnv>({ now: () => Date.now(), removed: () => {} });
@@ -38,8 +38,9 @@ function Body({ card }: { card: Card }) {
   const last = lastValue(card);
   return (
     <>
-      <div className="cc-row">{title}<b className="cc-last">{valueText(last)}{card.unit && <small>{card.unit}</small>}</b></div>
-      <svg className="cc-spark" viewBox="0 0 150 30" preserveAspectRatio="none" role="img" aria-label={card.title}><polyline points={sparkline(card.points ?? [], 150, 30)} /></svg>
+      {title}
+      <div className="cc-row"><b className="cc-last">{valueText(last)}{card.unit && <small>{card.unit}</small>}</b></div>
+      <svg className="cc-spark" viewBox="0 0 150 30" preserveAspectRatio="none" role="img" aria-label={card.title}><polyline points={sparkline(card.p, 150, 30)} /></svg>
     </>
   );
 }
@@ -81,7 +82,7 @@ export function CardFace({ card, object }: { card: Card; object: string }) {
       <div className={`cm-card k-${card.kind}${tone}`} data-el="face" data-tap={"card:" + object} role="button" tabIndex={0} aria-label={`${card.title}: ${card.chatTitle}`} title={[card.title, hint, card.chatTitle].filter(Boolean).join("\n")}
         style={{ width: CARD_FACE.w, height: CARD_FACE.h, left: -CARD_FACE.w / 2, top: -CARD_FACE.h / 2 }}>
         <Body card={card} />
-        <div className="cc-chat">{failed ? <span className="cc-failed" role="alert">{failed}</span> : card.chatTitle}</div>
+        <div className="cc-chat">{failed ? <span className="cc-failed" role="alert">{failed}</span> : <><span>{card.chatTitle}</span>{card.kind === "series" && <em>{spanText(card.p)}</em>}</>}</div>
         <button type="button" className="cc-x" aria-label="Remove card" title="Remove card" disabled={busy} onMouseDown={(e) => e.preventDefault()} onClick={(e) => { e.stopPropagation(); void dismiss(); }}>×</button>
       </div>
       <span className={"cm-card-mark" + tone} data-el="badge" data-tap={"card:" + object} title={[card.title, hint].filter(Boolean).join("\n")}><Mark card={card} /></span>

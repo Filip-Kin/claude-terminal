@@ -39,7 +39,6 @@ import { chatFocus } from "./map-focus";
 import { flowing, flowStarts } from "./map-flow";
 import { unsent, withShared, type Shared } from "./map-shared";
 import { inUse, LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
-import { cardLinks } from "./map-card";
 import { CardContext, CardFace, type CardEnv } from "./map-pinned.tsx";
 import { WEIGHTS, type MapData, type MapEvent, type MapItem, type MapObject, type MapStatus } from "./map-model";
 
@@ -784,7 +783,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   const selectRef = useRef<(id: string) => void>(() => {});
   const select = useCallback((id: string | null, row: string | null = null, byPerson = true) => { if (id) readRef.current(id); tell.current(id, row, byPerson); picked.current = id; pickedMember.current = row; setSelected(id); setMember(row); dirty.current = true; }, []);
   // #region what is on the map
-  const raw = data?.objects ?? NONE.objects, links = useMemo(() => cardLinks(data?.links ?? NONE.links), [data?.links]);
+  const raw = data?.objects ?? NONE.objects, links = data?.links ?? NONE.links;
   if (typing.current && data) lastAwake.set(typing.current, data.now);
   // asked each render: a read marker changes without new data, and a window closes by the clock
   const noticedSig = useNoticed();
@@ -821,7 +820,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   // The screen's shape, not the stage's: the room the composer takes (also where the map is opened again
   // beside it) is no new screen, and nothing is laid out or fitted again for it.
   const tall = window.innerHeight > window.innerWidth;
-  const all = live?.objects ?? NONE.objects, allLinks = useMemo(() => cardLinks(live?.links ?? NONE.links), [live?.links]);
+  const all = live?.objects ?? NONE.objects, allLinks = live?.links ?? NONE.links;
   const shape = useMemo(() => (!all.length ? "" : [...all.map((o) => `${o.id}<${o.group ?? ""}:${o.kind}:${hubSize(o).w}`).sort(), ...allLinks.map((l) => `${l.from}>${l.to}`).sort()].join(" ")), [all, allLinks]);
   const shown = useRef<GraphLayout | undefined>(kept?.laid);
   const [sent, setSent_] = useState(0), placesV = sharedPlaces?.v ?? -1, laidV = useRef(placesV);

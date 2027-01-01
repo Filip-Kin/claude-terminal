@@ -1394,15 +1394,17 @@ a.chat-chip, .md a.chat-chip { text-decoration: none; color: inherit; background
 .cm-card.t-warn, .cm-card.t-bad { border-color: var(--tone); }
 .cm-card .cc-title { min-width: 0; flex: 0 0 auto; padding-right: 14px; font-size: 13px; font-weight: 600; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow-wrap: anywhere; }
 .cm-card .cc-chat { margin-top: auto; font-size: 11px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cm-card .cc-chat:has(em) { display: flex; gap: 6px; }
+.cm-card .cc-chat span:has(+ em) { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.cm-card .cc-chat em { flex: none; font-style: normal; font-variant-numeric: tabular-nums; }
 .cc-bar { flex: 0 0 6px; margin-top: 3px; border-radius: 3px; background: var(--line); overflow: hidden; }
 .cc-bar span { display: block; height: 100%; background: var(--tone, var(--accent)); transform-origin: 0 50%; transition: transform .5s ease; }
 .cc-row { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; min-width: 0; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .cc-eta { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text-2); font-size: 11.5px; }
 .cc-number { font-size: 28px; line-height: 1.1; font-weight: 700; color: var(--tone, var(--text)); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; }
 .cc-number small, .cc-last small { margin-left: 3px; font-size: 11px; font-weight: 500; color: var(--text-2); }
-.cm-card.k-series .cc-row { padding-right: 14px; }
-.cm-card.k-series .cc-title { padding-right: 0; -webkit-line-clamp: 1; line-clamp: 1; }
-.cc-spark { display: block; width: 100%; height: 34px; flex: 0 0 34px; }
+.cm-card.k-series .cc-title { -webkit-line-clamp: 1; line-clamp: 1; }
+.cc-spark { display: block; width: 100%; height: 30px; flex: 0 0 30px; }
 .cc-spark polyline { fill: none; stroke: var(--tone, var(--tint)); stroke-width: 1.5; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
 .cc-status { display: flex; align-items: center; gap: 7px; min-width: 0; margin-top: 2px; }
 .cc-dot { flex: 0 0 9px; width: 9px; height: 9px; border-radius: 50%; background: var(--tone, var(--text-3)); }

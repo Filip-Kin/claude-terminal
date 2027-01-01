@@ -6,17 +6,14 @@ export type CardTone = "ok" | "warn" | "bad" | "info";
 export type Card = {
   id: string; chat: string; chatTitle: string; project: string; kind: "progress" | "number" | "status" | "series";
   title: string; text?: string; value?: number; max?: number; unit?: string; eta?: number; tone?: CardTone;
-  importance: 1 | 2 | 3; points?: { t: number; v: number }[]; at: number; until: number;
+  importance: 1 | 2 | 3; p?: Series; at: number; until: number;
 };
-
-// A card's line runs from its chat to the card, whichever way the server sent it: the other way round the
-// chat would count as coming out of the card.
-export const cardLinks = <L extends { from: string; to: string }>(links: L[]): L[] =>
-  (links.some((l) => l.from.startsWith("card:")) ? links.map((l) => (l.from.startsWith("card:") ? { ...l, from: l.to, to: l.from } : l)) : links);
+// A series as the map object carries it (cards.ts compactSeries): seconds from t0 (ms), or evenly dt apart.
+export type Series = { t0: number; dt?: number; t?: number[]; v: number[] };
 
 // #region size
-export const CARD_FACE = { w: 170, h: 96 };           // world units; on screen no bigger than this many px
-export const CARD_SLOT = { w: 186, h: 110 };          // the room the layout keeps for one
+export const CARD_FACE = { w: 170, h: 104 };           // world units; on screen no bigger than this many px
+export const CARD_SLOT = { w: 186, h: 118 };          // the room the layout keeps for one
 export const MARK_PX = 16;
 const smooth = (a: number, b: number, x: number): number => { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
@@ -71,18 +68,26 @@ export const percentText = (c: Pick<Card, "value" | "max">): string => `${Math.f
 export const progressText = (c: Pick<Card, "value" | "max" | "unit">): string =>
   (c.unit && c.unit !== "%" && c.max !== undefined ? `${num(c.value ?? 0)} / ${num(c.max)} ${c.unit}` : percentText(c));
 export const valueText = (v: number | undefined): string => (v === undefined ? "–" : num(v));
-export const lastValue = (c: Pick<Card, "value" | "points">): number | undefined => c.points?.[c.points.length - 1]?.v ?? c.value;
+export const lastValue = (c: Pick<Card, "value" | "p">): number | undefined => c.value ?? c.p?.v[c.p.v.length - 1];
 export const clockText = (at: number): string => new Date(at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 export function etaText(eta: number, now: number): { at: string; left: string } {
   const min = Math.ceil((eta - now) / 60_000);
   const left = min <= 0 ? "due" : min < 60 ? `in ${min} min` : min < 48 * 60 ? `in ${Math.floor(min / 60)} h ${min % 60} min` : `in ${Math.floor(min / 1440)} d`;
   return { at: clockText(eta), left };
 }
+const seconds = (p: Series, i: number): number => p.t?.[i] ?? i * (p.dt ?? 0);
+// How long the series spans: "6 d", "5 h", "12 min"; nothing under a minute.
+export function spanText(p: Series | undefined): string {
+  if (!p || p.v.length < 2) return "";
+  const min = (seconds(p, p.v.length - 1) - seconds(p, 0)) / 60;
+  return min >= 1440 ? `${Math.round(min / 1440)} d` : min >= 60 ? `${Math.round(min / 60)} h` : min >= 1 ? `${Math.round(min)} min` : "";
+}
 // A series as the points of an SVG polyline in a w by h box: time across, value up.
-export function sparkline(points: readonly { t: number; v: number }[], w: number, h: number): string {
-  if (points.length < 2) return "";
-  let t0 = Infinity, t1 = -Infinity, v0 = Infinity, v1 = -Infinity;
-  for (const p of points) { t0 = Math.min(t0, p.t); t1 = Math.max(t1, p.t); v0 = Math.min(v0, p.v); v1 = Math.max(v1, p.v); }
-  return points.map((p) => `${(((p.t - t0) / (t1 - t0 || 1)) * w).toFixed(1)},${(v1 === v0 ? h / 2 : h - 1 - ((p.v - v0) / (v1 - v0)) * (h - 2)).toFixed(1)}`).join(" ");
+export function sparkline(p: Series | undefined, w: number, h: number): string {
+  if (!p || p.v.length < 2) return "";
+  const first = seconds(p, 0), span = seconds(p, p.v.length - 1) - first || 1;
+  let v0 = Infinity, v1 = -Infinity;
+  for (const v of p.v) { v0 = Math.min(v0, v); v1 = Math.max(v1, v); }
+  return p.v.map((v, i) => `${(((seconds(p, i) - first) / span) * w).toFixed(1)},${(v1 === v0 ? h / 2 : h - 1 - ((v - v0) / (v1 - v0)) * (h - 2)).toFixed(1)}`).join(" ");
 }
 // #endregion
