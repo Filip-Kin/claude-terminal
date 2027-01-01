@@ -305,12 +305,8 @@ function Dials({ object }: { object: MapObject }) {
         <Dial value={cpu} r={136} width={26} />
         <Dial value={mem} r={102} width={26} />
         <g data-el="nums">
-          {cpu !== undefined && <text className={"cm-num " + loadLevel(cpu)} x={0} y={20} textAnchor="middle">{percent(cpu)}</text>}
-          {mem !== undefined && <text className={"cm-num second " + loadLevel(mem)} x={0} y={66} textAnchor="middle">{percent(mem)}</text>}
-        </g>
-        <g data-el="caps">
-          {cpu !== undefined && <text className="cm-cap" x={-18} y={19} textAnchor="end">CPU</text>}
-          {mem !== undefined && <text className="cm-cap" x={-18} y={65} textAnchor="end">MEM</text>}
+          {cpu !== undefined && <text className={"cm-num " + loadLevel(cpu)} x={0} y={20} textAnchor="middle"><tspan className="cm-cap">CPU </tspan>{percent(cpu)}</text>}
+          {mem !== undefined && <text className={"cm-num second " + loadLevel(mem)} x={0} y={66} textAnchor="middle"><tspan className="cm-cap">MEM </tspan>{percent(mem)}</text>}
         </g>
         <g data-el="io">
           {io.map((d) => (

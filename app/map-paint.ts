@@ -26,7 +26,7 @@ export type Here = { id: string; alpha: number }; // the project the screen is i
 // How many of a stack's members there is room for at this zoom: a handful, then dozens.
 export const stackShown = (ke: number): number => (ke < 0.22 ? 0 : [24, 48, 96].filter((n) => ke >= 0.3 * Math.cbrt(n / 12)).pop() ?? 12);
 // #region elements
-type Parts = { slot: HTMLElement; face?: HTMLElement; disc?: HTMLElement; label?: HTMLElement; kind?: HTMLElement; frame?: HTMLElement; say?: HTMLElement; region?: HTMLElement; badge?: HTMLElement; hit?: HTMLElement; stk?: HTMLElement; lines: HTMLElement[]; nums?: HTMLElement; caps?: HTMLElement; io?: HTMLElement };
+type Parts = { slot: HTMLElement; face?: HTMLElement; disc?: HTMLElement; label?: HTMLElement; kind?: HTMLElement; frame?: HTMLElement; say?: HTMLElement; region?: HTMLElement; badge?: HTMLElement; hit?: HTMLElement; stk?: HTMLElement; lines: HTMLElement[]; nums?: HTMLElement; io?: HTMLElement };
 export type Elements = Map<string, Parts>;
 export function partsOf(slot: HTMLElement): Parts {
   const parts: Parts = { slot, lines: [...slot.querySelectorAll<HTMLElement>(".cm-line")] };
@@ -198,8 +198,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
       put(p.face, "transform", at(0, 0, markR / DIAL_R));
       const across = d * k;
       fade(p.nums, smooth(...SHOW.numbers, across));
-      fade(p.caps, smooth(...SHOW.names, across));
-      p.slot.classList.toggle("named", across >= SHOW.names[0]); // the numbers make room for their names
+      p.slot.classList.toggle("named", across >= SHOW.names[0]); // each number takes its name in front of it, in the same line of text
       fade(p.io, smooth(...SHOW.io, across));
     } else {
       put(p.face, "transform", at(0, 0, d / HUB_DISC));

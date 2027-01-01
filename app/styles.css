@@ -1258,11 +1258,13 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-dials text { fill: var(--text); font-weight: 700; font-variant-numeric: tabular-nums; }
 .cm-dials .cm-num { font-size: 52px; transition: translate .2s; }
 .cm-dials .cm-num.second { font-size: 44px; }
-.cm-slot.named .cm-dials .cm-num { font-size: 44px; translate: 28px 0; }
-.cm-slot.named .cm-dials .cm-num.second { font-size: 36px; }
+.cm-slot.named .cm-dials .cm-num { font-size: 40px; translate: 0 -4px; }
+.cm-slot.named .cm-dials .cm-num.second { font-size: 33px; translate: 0 -8px; }
 .cm-dials .cm-num.warm { fill: #e3a33c; }
 .cm-dials .cm-num.hot { fill: #ec5a4f; }
 .cm-dials .cm-cap { font-size: 17px; font-weight: 600; fill: var(--text-2); }
+.cm-dials .cm-num .cm-cap { display: none; }
+.cm-slot.named .cm-dials .cm-num .cm-cap { display: inline; }
 .cm-dials .cm-io-n { font-size: 29px; }
 .cm-dials .cm-io-u { font-size: 18px; font-weight: 600; fill: var(--text); }
 .cm-dials [data-el="io"] .cm-cap { font-size: 22px; fill: var(--text); }
