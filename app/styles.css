@@ -1306,12 +1306,14 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 /* #endregion */
 
 /* #region map composer: the chat view's messages and box beside the chat map (map-composer.tsx) */
-.mc-panel { flex: 0 0 420px; min-width: 0; display: flex; flex-direction: column; background: var(--bg); border-left: 1px solid var(--line); }
+.mc-panel { position: relative; flex: 0 0 420px; min-width: 0; display: flex; flex-direction: column; background: var(--bg); border-left: 1px solid var(--line); }
 .mc-head { flex: none; display: flex; align-items: center; gap: 8px; padding: calc(6px + env(safe-area-inset-top)) 8px 6px 14px; border-bottom: 1px solid var(--line-2); }
 .mc-title { flex: 1; min-width: 0; font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mc-model { flex: none; max-width: 40%; font-size: 12px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mc-close { flex: none; width: 36px; height: 36px; border: 0; border-radius: 8px; background: none; color: var(--text-2); font-size: 22px; line-height: 1; }
 .mc-close:hover { background: var(--bg-3); color: var(--text); }
+.mc-grip { position: absolute; z-index: 2; left: -4px; top: 0; bottom: 0; width: 9px; cursor: col-resize; touch-action: none; }
+.mc-grip:hover, .mc-grip:active { background: linear-gradient(to right, transparent 3px, var(--line) 3px, var(--line) 6px, transparent 6px); }
 .mc-panel .scroll { min-height: 0; }
 .mc-panel .thread { padding: 14px 14px 8px; }
 .mc-panel .empty { display: none; }
@@ -1323,6 +1325,7 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 @media (max-width: 820px) {
   .mc-panel { position: fixed; z-index: 30; left: 0; right: 0; bottom: auto; border-left: 0; border-top: 1px solid var(--line); border-radius: 16px 16px 0 0; box-shadow: 0 -10px 30px rgba(0, 0, 0, .35); overflow: hidden; }
   .mc-head { padding-top: 6px; }
+  .mc-grip { display: none; }
   .mc-panel .as-strip, .mc-panel .td-panel { display: none; } /* the sheet's height is the messages' */
   .mc-close, .mc-full { width: 44px; height: 44px; }
   :root[data-mc="full"] .mc-panel { border-radius: 0; }

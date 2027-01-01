@@ -46,6 +46,7 @@ const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: 
 const ChatMapOverlay = React.lazy(() => import("./chatmap"));
 import { loadDraft, onDraft, pastedImages, saveDraft, setAttached } from "./composer-store";
 import { MapComposer, useMapDrop, type PanelAt } from "./map-composer";
+import { rowPick } from "./map-row";
 import { askScroll, openAskAt, writing } from "./map-ask";
 import { sendOutcome, type SayApi } from "./map-say";
 import { opensChat } from "./landing";
@@ -2323,11 +2324,9 @@ function App() {
   const [mapSpawned, setMapSpawned] = useState<{ chat: string; agent: string } | null>(null);
   const closeSpawned = useCallback(() => setMapSpawned(null), []);
   const [mapAt, setMapAt] = useState<{ view: View; n: number } | null>(null); // where Back or Forward puts it
-  // Over the map a chat row in the sidebar shows the chat there first; the same row again opens it.
+  // Over the map a chat row in the sidebar flies the map to it (map-row.ts).
   const [mapGo, setMapGo] = useState<{ id: string; n: number } | null>(null);
   const [mapEnter, setMapEnter] = useState(0);
-  const mapPicked = useRef<string | null>(null);
-  useEffect(() => { if (!mapOpen) mapPicked.current = null; }, [mapOpen]);
   // Wrapped: the season's year comes from the server (wrappedSeason in wrapped.ts), as does whether it was already opened or dismissed.
   const [wrappedYear, setWrappedYear] = useState<number | null>(null);
   const [wrapPrompt, setWrapPrompt] = useState(false);
@@ -4296,18 +4295,15 @@ function App() {
     return () => window.removeEventListener("popstate", onPop);
   }, []);
   const pickChat = (id: string, find?: string) => {
-    if (mapOpen && mapPicked.current !== id) {
-      mapPicked.current = id;
-      setMapGo((go) => ({ id, n: (go?.n ?? 0) + 1 }));
-      setDrawer(false);
-      return;
-    }
-    mapPicked.current = null;
+    const pick = rowPick(mapOpen, panelOn);
+    if (pick.fly) { setMapGo((go) => ({ id, n: (go?.n ?? 0) + 1 })); setDrawer(false); }
+    if (pick.panel) { composeRef.current({ chat: id }); if (find) highlightRef.current = find; }
+    if (!pick.view) return;
     nav.open(id, mapView.current);
     setChatShown(true);
     void loadConv(id, find);
   };
-  const openNotice = (id: string) => { mapPicked.current = id; setMapSpawned(null); pickChat(id); setDrawer(false); }; // the chat itself, also from the map
+  const openNotice = (id: string) => { setMapSpawned(null); nav.open(id, mapView.current); setChatShown(true); void loadConv(id); setDrawer(false); }; // the chat itself, also from the map
   const renderConv = (c: Conv, depth = 0, pill: React.ReactNode = null) => {
     const nest = depth ? " nested" : "";
     const indent = depth ? ({ "--depth": Math.min(depth, 3) } as React.CSSProperties) : undefined;

@@ -785,7 +785,12 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   // the scene: every hub with at least the light round it
   const world = (k: number) => boundsOf(hubsAt(k).map(([id, h]) => discRect({ ...h, r: Math.max(h.r, farRadius(id)) })));
   // A fitted view keeps clear of the fixed controls on a narrow screen: menu and layers above, counts below.
-  const inset = () => (size.w <= NARROW ? { top: 56, h: size.h - 100 } : { top: 0, h: size.h });
+  // on a phone, what the panel's sheet leaves of the stage, if it leaves any
+  const inset = () => {
+    if (size.w > NARROW) return { top: 0, h: size.h };
+    const sheet = document.querySelector(".mc-panel"), foot = sheet && stageRef.current ? sheet.getBoundingClientRect().top - stageRef.current.getBoundingClientRect().top : size.h;
+    return { top: 56, h: foot > 200 && foot < size.h ? foot - 64 : size.h - 100 };
+  };
   const fitClear = (rect: Rect, min: number, max: number): View => {
     const { top, h } = inset(), v = fitRect(rect, { w: size.w, h }, min, max);
     return { ...v, y: v.y - top / v.k };
@@ -1091,10 +1096,18 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     const want = wanted.current;
     if (!want || !data || !laid.hubs.size) return;
     const o = objects.find((x) => x.id === want.id || (x.open?.chat === want.id && !x.open.artifact));
-    if (!o) { if (asked !== want.id) setAsked(want.id); return; }
+    if (!o) {
+      // an old chat folded in a stack: to the stack, its dot picked
+      const held = (m: MapItem) => m.open?.chat === want.id && !m.open.artifact, stack = objects.find((x) => x.items?.some(held)), item = stack?.items?.find(held);
+      if (!stack || !item) { if (asked !== want.id) setAsked(want.id); return; }
+      wanted.current = null;
+      lastAwake.set(stack.id, data.now);
+      zoomTo(stack.group ?? "", stack.id); select(null, `${stack.id}\t${item.id}`);
+      return;
+    }
     wanted.current = null;
     lastAwake.set(o.id, data.now); // shown as a window or card while looked at
-    if (want.stay) reveal(o.id); else if (o.group) zoomTo(o.group, o.id); else if (goAsking(o.id)) return; else zoomTo(o.id);
+    if (want.stay) reveal(o.id); else if (o.group) { zoomTo(o.group, o.id); select(o.id); } else if (goAsking(o.id)) return; else zoomTo(o.id);
     setFound(o.id);
   }, [went, data, laid]);
   useEffect(() => {
@@ -1223,6 +1236,8 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
       return all.length ? { left: Math.min(...all.map((r) => r.left)), top: Math.min(...all.map((r) => r.top)), right: Math.max(...all.map((r) => r.right)), bottom: Math.max(...all.map((r) => r.bottom)) } : null;
     };
     const before = around();
+    // picked in the sidebar just now: the flight there (below) places it, no pan of this one's own
+    if (goTo && "chat" in panel && goTo.id === panel.chat && goTo.n !== took.current.go) return;
     const t = setTimeout(() => {
       const r = around() ?? before, sheet = document.querySelector<HTMLElement>(".mc-panel");
       if (!r) return;
