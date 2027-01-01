@@ -88,11 +88,14 @@ export function leadingQuotes(text: string, chat: string): { quotes: Quote[]; he
   return { quotes, head: text.slice(0, at), rest: text.slice(at) };
 }
 // Any other text that looks like a quote is defused before a model reads it.
-export const defuse = (text: string): string => text.replace(/<(?=\s*\/?\s*user-quote)/gi, "‹");
+export const defuse = (text: string): string => text.replace(/<(?=\s*\/?\s*(?:user-quote|ref-quotes))/gi, "‹");
 export function guardQuotes(text: string, chat: string): string {
   const { head, rest } = leadingQuotes(text, chat);
   return head + defuse(rest);
 }
+// The quotes the app adds behind a message the person typed, for the references in it. Hidden from their own
+// bubble and from every reader of what they typed (HIDDEN_STRIP).
+export const refBlock = (blocks: string): string => (blocks ? `\n\n<ref-quotes>\n${blocks.trimEnd()}\n</ref-quotes>` : "");
 export const shown = (q: Quote): ShownQuote => ({ user: q.user, words: q.words, ...(q.asked ? { context: q.asked, asked: true } : q.context ? { context: q.context } : {}), at: q.typedAt, chat: q.source.title, ...(q.via.length ? { via: q.via.map((v) => v.name) } : {}) });
 // #endregion
 

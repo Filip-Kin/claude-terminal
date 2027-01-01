@@ -104,7 +104,9 @@ async function sentTo(path: string): Promise<{ quoteIds: Set<string>; refs: Set<
     const content = queued ? queued.prompt : o.message?.content;
     if (blocksOf(content).some((b) => b.type === "tool_result")) continue;
     const text = textOfContent(content);
-    if (text.startsWith("<user-quote ")) for (const m of text.matchAll(QUOTE_ID)) quoteIds.add(m[1]);
+    // in front of another chat's message, or added behind a typed one for its references
+    const added = text.startsWith("<user-quote ") ? text : (queued ? queued.origin ?? o.origin : o.origin)?.kind === "human" ? /<ref-quotes>[\s\S]*?<\/ref-quotes>/.exec(text)?.[0] ?? "" : "";
+    for (const m of added.matchAll(QUOTE_ID)) quoteIds.add(m[1]);
     for (const m of text.matchAll(REF_RE)) refs.add(m[0]);
   }
   return { quoteIds, refs };
@@ -149,7 +151,10 @@ function subjectOf(kind: Subject, choices: Choice[]): (s: string) => boolean {
 }
 
 type Verdict = boolean | null; // null: says nothing on it
+// What a card returns when nobody answered it. Never a person's words, wherever it was stored.
+const NO_ANSWER = /^\((?:the user did not answer|conversation closed|ask_user needs)\b/;
 function judge(said: Said, target: string, choices: Choice[], about: (s: string) => boolean): Verdict {
+  if (NO_ANSWER.test(said.text)) return null;
   let named: string[] = [], refused: string[] = [], any = false, none = false;
   const idsIn = (s: string) => choices.filter((c) => names(s, c)).map((c) => c.id);
   for (const raw of said.text.split(/(?<=[.!?])\s+|\n+/)) {

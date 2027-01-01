@@ -32,7 +32,7 @@ import { writeDigest } from "./setup-digest";
 import { configDir } from "./provider-instructions";
 import { lastRanModel } from "./tab-model";
 import { accountModel, onUnnamedModel, getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, planUsageRefreshing, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, setSetupDigests, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, onAppSession, onProviderTitle, openChats, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier, type Conversation } from "./app-runner";
-import { chatName, familyOf, recentTraffic, setChatsHost, type ChatModel, type ChatPlan, type ChatRow, type SpawnRequest, type SwitchPicks, type SwitchTarget, type Traffic } from "./chats";
+import { chatName, familyOf, refQuotes, recentTraffic, setChatsHost, type ChatModel, type ChatPlan, type ChatRow, type SpawnRequest, type SwitchPicks, type SwitchTarget, type Traffic } from "./chats";
 import { chatRecord, emptyRecord, saidIn, type Said } from "./user-asks";
 import { noteTap, useQuoteFile } from "./user-quotes";
 import { sessionHolders, heldMessage } from "./session-lock";
@@ -784,6 +784,12 @@ export async function tellChat(ctx: AppCtx, id: string, text: string): Promise<s
   if (refused) return refused.body.error;
   open.send(text, undefined, false, undefined, true);
   return null;
+}
+// A message a person sent from the page: the messages its references point at go with it (chats.ts).
+async function attachRefs(ctx: AppCtx, c: Conversation, text: string): Promise<void> {
+  registerChats(ctx);
+  try { c.attachRefs(text, await refQuotes(c, text)); }
+  catch (e) { console.error("[quotes] references not resolved:", e); } // the message still goes
 }
 function registerChats(ctx: AppCtx) {
   useQuoteFile(join(dirname(ctx.mcpFile), "claude-app-quotes.jsonl"));
@@ -2020,13 +2026,14 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       if (connect) return jsonRes({ error: connect, code: "plan", provider: other }, ctx, req, 409);
     }
     const effort = typeof b.effort === "string" ? asEffort(b.effort) : resume ? effortChoice(resume) : undefined;
-    if (existing) { tlog("accept", { route: "start", conv: existing.id, cid: shortCid(b.cid), chars: text.length, mode: "resumed-live" }); existing.setClientTz(b.tz); if (typeof b.effort === "string") await existing.setEffort(effort); existing.send(text, typeof b.cid === "string" ? b.cid : undefined, human); if (human) typedChats(ctx).add(existing.id); dedupRecord(b.cid, existing.id); return jsonRes({ id: existing.id, resumed: true }, ctx, req); }
+    if (existing) { tlog("accept", { route: "start", conv: existing.id, cid: shortCid(b.cid), chars: text.length, mode: "resumed-live" }); existing.setClientTz(b.tz); if (typeof b.effort === "string") await existing.setEffort(effort); if (human) await attachRefs(ctx, existing, text); existing.send(text, typeof b.cid === "string" ? b.cid : undefined, human); if (human) typedChats(ctx).add(existing.id); dedupRecord(b.cid, existing.id); return jsonRes({ id: existing.id, resumed: true }, ctx, req); }
     // The chat's plan: the sender's pick, else the plan this chat was last set to, else the selection.
     const plan: string | undefined = typeof b.plan === "string" ? b.plan : resume ? planChoices[resume] : undefined;
     const conv = getOrCreate(resume || unstarted?.id || null, { cwd, model, plan, effort, resume, spawnName: resume ? loadSpawned(ctx)[resume] : undefined, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile });
     tlog("accept", { route: "start", conv: conv.id, cid: shortCid(b.cid), chars: text.length, mode: resume ? "resume" : "new" });
     conv.setClientTz(b.tz);
     if (circle) { circlesOfChats(ctx).set(conv.id, circle.id); setCircleContext(conv.id, circle.block); }
+    if (human) await attachRefs(ctx, conv, text);
     void conv.run(text, typeof b.cid === "string" ? b.cid : undefined, human);
     if (human) typedChats(ctx).add(conv.id);
     dedupRecord(b.cid, conv.id);
@@ -2046,7 +2053,9 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     if (dedupSeen(b.cid)) { tlog("dedup", { route: "send", conv: conv.id, cid: shortCid(b.cid) }); return jsonRes({ ok: true, id: conv.id, deduped: true }, ctx, req); } // redelivery -> ack, don't re-send
     tlog("accept", { route: "send", conv: conv.id, cid: shortCid(b.cid), chars: rawText.length });
     conv.setClientTz(b.tz);
-    conv.send(b.voice ? decorateVoiceTurn(rawText, b.voice) : rawText, typeof b.cid === "string" ? b.cid : undefined, b.human === true); // voice mode -> append the brief/TTS directive
+    const sent = b.voice ? decorateVoiceTurn(rawText, b.voice) : rawText;
+    if (b.human === true) await attachRefs(ctx, conv, sent);
+    conv.send(sent, typeof b.cid === "string" ? b.cid : undefined, b.human === true); // voice mode -> append the brief/TTS directive
     if (b.human === true) typedChats(ctx).add(conv.id);
     dedupRecord(b.cid, conv.id);
     return jsonRes({ ok: true, id: conv.id }, ctx, req);
@@ -2079,6 +2088,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const text = b.voice ? decorateVoiceTurn(rawText, b.voice) : rawText;
     tlog("accept", { route: "edit", conv: conv.id, cid: shortCid(b.cid), chars: text.length, uuid });
     conv.setClientTz(b.tz);
+    await attachRefs(ctx, conv, text); // the edit box is a person typing
     const rewind = await conv.editTurn(points.forkAtUuid, points.rewindToUuid, text, typeof b.cid === "string" ? b.cid : undefined, points.dropped);
     dedupRecord(b.cid, conv.id);
     return jsonRes({ ok: true, id: conv.id, rewind }, ctx, req);
@@ -2194,7 +2204,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const answer = String(b.answer ?? "");
     if (!conv || !askId) return jsonRes({ error: "id + askId required" }, ctx, req, 400);
     const card = conv.listPendingAsks().find((a) => a.askId === askId);
-    const ok = conv.answerAsk(askId, answer);
+    const ok = conv.answerAsk(askId, answer, b.human === true);
     // a person's answer from the page can be quoted to another chat (user-quotes.ts); an approval card is not a question
     if (ok && b.human === true && card && !card.approval) noteTap(conv.id, card.question, answer);
     return jsonRes({ ok }, ctx, req);

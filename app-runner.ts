@@ -28,7 +28,7 @@ import { hookBlockNotice, hookBlockedPrompt } from "./chat-meta.ts";
 export { hookBlockNotice, hookBlockedPrompt };
 import { tailRows, type ChatTail } from "./chat-tail.ts";
 import { classifyUserRow, HIDDEN_STRIP, noticeBody, noticeOf, RESUME_PROMPT_RE, skillLoadName, textOfContent, type RowState } from "./user-rows.ts";
-import { guardQuotes, leadingQuotes, quotesRenamed, shown, type ShownQuote } from "./user-quotes.ts";
+import { defuse, guardQuotes, leadingQuotes, quotesRenamed, shown, type ShownQuote } from "./user-quotes.ts";
 import { sessionHolders, heldMessage } from "./session-lock.ts";
 import { transcriptLines } from "./transcript-lines.ts";
 import { typedText, type Said } from "./user-asks.ts";
@@ -1056,8 +1056,8 @@ export class Conversation {
       this.emit({ t: "user", text, uuid, at, ...(cid ? { cid } : {}), held: true });
       return;
     }
-    // Only a delivered quote may look like one (user-quotes.ts).
-    if (!human) text = guardQuotes(text, this.id);
+    // Only the app writes a quote (user-quotes.ts): a delivered one stays, anything else like it is defused.
+    text = human ? defuse(text) : guardQuotes(text, this.id);
     // A closed conversation can still be in the map: the reaper skips one that has a watcher, and a
     // client tab reconnects to it. Dropping the turn here meant messages were "accepted" and then
     // silently never ran (a chat closed overnight would not start in the morning). Reopen instead:
@@ -1104,7 +1104,7 @@ export class Conversation {
     if (!human) this.emit({ t: "notice", kind: "info", ...(fromChat ? chatNotice(text, this.id) : machineNotice(text)) });
     else this.emit({ t: "user", text, uuid, ...(cid ? { cid } : {}), ...(midTurn ? { midTurn } : {}), ...(release ? { ranOn: { model: this.turnModel || "", plan: this.plan } } : {}) });
     this.setPhase(this.inited ? "waiting" : "starting");
-    const msg = userMsg(this.carry(text) + text + "\n\n" + this.turnContext(), human, uuid, fromChat);
+    const msg = userMsg(this.carry(text) + text + (human ? this.refBlocks.get(text) ?? "" : "") + "\n\n" + this.turnContext(), human, uuid, fromChat);
     // Arm the hung-query watchdog before dispatching. A dead subprocess answers neither a live waiter
     // nor the queue, and its dead inputGen is parked exactly at the waiter below, so the healthy-path
     // early return must be covered too. handle() clears this the instant any real message arrives.
@@ -1217,6 +1217,12 @@ export class Conversation {
     const text = typedText(raw);
     if (text) this.said.push({ text, at: Date.now(), ...(question === undefined ? {} : { question }) });
     if (this.said.length > 200) this.said.shift();
+  }
+  // The quotes for the references in a typed message (chats.ts refQuotes), added where the model reads it.
+  private refBlocks = new Map<string, string>(); // by that message's text
+  attachRefs(text: string, block: string): void {
+    const key = defuse(text);
+    if (block) this.refBlocks.set(key, block); else this.refBlocks.delete(key);
   }
   private planWaits = false;   // the plan pick came from switch_chat: it waits for background work, a person's does not
   private switchNext?: string; // the text that wakes the chat once the switch can apply
@@ -1569,9 +1575,11 @@ export class Conversation {
   }
 
   // The user tapped an option (or dismissed) for an ask_user prompt.
-  answerAsk(askId: string, answer: string): boolean {
-    const resolve = this.pendingAsks.get(askId);
+  // person: the answer came from the page with a person behind it. Only that counts as their word (`said`).
+  answerAsk(askId: string, answer: string, person = false): boolean {
+    const resolve = this.pendingAsks.get(askId), card = this.pendingAskMeta.get(askId);
     if (!resolve) return false;
+    if (person && card && !card.approval) this.noteSaid(answer, card.question);
     this.pendingAsks.delete(askId);
     this.pendingAskMeta.delete(askId);
     this.emit({ t: "ask_done", askId, answer });
@@ -1630,7 +1638,6 @@ export class Conversation {
               // No one is streaming this conversation -> ping the owner so the turn doesn't hang unseen.
               if (!this.hasSubscribers()) { try { this.notifier?.({ sessionId: this.id, question: args.question, multiSelect: args.multiSelect, allowText: args.allowText }); } catch {} }
             });
-            this.noteSaid(answer, args.question);
             return { content: [{ type: "text" as const, text: answer }] };
           },
         ),
@@ -1695,7 +1702,7 @@ export class Conversation {
   }
   private async *inputGen(first?: string, cid?: string, human = false, fromChat = false): AsyncGenerator<SDKUserMessage> {
     if (first !== undefined) {
-      if (!human) first = guardQuotes(first, this.id);
+      first = human ? defuse(first) : guardQuotes(first, this.id);
       this.currentTurnText = first; // re-sent if the subscription limit cuts this opening turn off
       this.currentTurnHuman = human;
       this.currentTurnFromChat = fromChat;
@@ -1707,7 +1714,7 @@ export class Conversation {
       // the conversation's first turn: a Claude chat is asked for a title, a provider's plug-in supplies one
       if (this.provider) this.takeTitle = true; else { this.titleScan = true; this.titleBuf = ""; }
       const ask = this.provider ? "" : TITLE_DIRECTIVE + "\n\n";
-      const msg = userMsg(this.carry(first) + first + "\n\n" + ask + this.turnContext(), human, uuid, fromChat);
+      const msg = userMsg(this.carry(first) + first + (human ? this.refBlocks.get(first) ?? "" : "") + "\n\n" + ask + this.turnContext(), human, uuid, fromChat);
       // A setup chat's built-in message is stamped as the app's, so it reopens as a notice, not as typed.
       this.turnUuid = uuid;
       yield !human && setupChatOf(this.id) ? { ...msg, origin: { kind: "channel" as const, server: "setup" } } : msg;

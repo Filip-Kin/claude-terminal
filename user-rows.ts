@@ -88,7 +88,7 @@ export function classifyUserRow(txt: string, origin: Origin, isMeta: boolean, st
 // #region row text, shared with the transcript readers
 // Machine-added blocks appended to a user turn. Stripped everywhere a turn is displayed, compared
 // or replayed, so the user only ever sees what they actually typed.
-export const HIDDEN_STRIP = /\s*<(voice-mode|turn-context|title-request|prior-conversation|circle-context)(?: [^>]*)?>[\s\S]*?<\/\1>\s*/g;
+export const HIDDEN_STRIP = /\s*<(voice-mode|turn-context|title-request|prior-conversation|circle-context|ref-quotes)(?: [^>]*)?>[\s\S]*?<\/\1>\s*/g;
 
 // A list title cut from a chat's first message, for a provider chat that nothing else has named: its
 // first line without the machine-added parts, up to six words.

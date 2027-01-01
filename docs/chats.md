@@ -75,6 +75,10 @@ chat points at messages; it writes none of them.
   message, a brief). Else: `Quote ref: not sent to this chat`. Chats run as one user and can read each other's
   files, so a chat that could build refs could go through every old "go ahead" for one to use. The block still
   names the chat and time it was said in.
+- A reference the person types or pastes into a chat needs nothing else: a message sent from the page (new,
+  follow-up or edit, `human: true`) gets the block of each reference to their own typed message or card
+  answer, up to 5, in a `<ref-quotes>` block behind the text. The model reads it; their bubble and the
+  readers of what they typed do not. Any other reference adds nothing. A terminal chat gets none.
 - Each server reads its own chats only: a ref to another user's chat finds nothing.
 - An edit gives the chat a new id and keeps the row ids: an old ref is read in the chat as it is now, and a
   removed message is gone.
@@ -110,6 +114,8 @@ Filip:
 
 `switch_chat` uses the picks the page uses (`setPlanChoice`, `setModel`, `setEffort`), so it is kept the same way.
 
+- **Card answers.** Only one the page sent with `human: true` counts. A card closed unanswered stores
+  nothing (until 2026-12-31 its "(the user did not answer)" was kept as the answer and allowed the switch).
 - **The person's word.** `user-asks.ts` reads what a person typed in the calling chat (rows stamped `human`)
   and the answers on `ask_user` cards. The newest message that says something on the subject (plan, model or
   effort) decides: it names the target, or allows any. No such message: refused, and the refusal says to ask

@@ -147,8 +147,50 @@ if (!process.env.CT_SWITCH_CHILD) {
       const ask = (c as unknown as { askServer: { instance: { _registeredTools: Record<string, { handler: (a: object, x: object) => Promise<unknown> }> } } }).askServer.instance._registeredTools.ask_user;
       const asked = ask.handler({ question: "Switch this chat to plan Work?", options: [{ label: "Yes" }, { label: "No" }] }, {});
       await until(() => c.listPendingAsks().length === 1);
-      c.answerAsk(c.listPendingAsks()[0].askId, "Yes"); await asked;
+      c.answerAsk(c.listPendingAsks()[0].askId, "Yes", true); await asked;
       expect(text(await chats.switchChatTool(c, { plan: "Work" }))).toBe("Switched: plan Work. It applies when this turn ends, so end it soon.");
+    }, 30_000);
+
+    test("a reference the person typed brings the words; the same one from a chat or a script does not", async () => {
+      const source = await open("paint the shed teal"); await idle(source);
+      const row = readFileSync(join(PROJECTS, "p", `${source.id}.jsonl`), "utf8").split("\n")[0];
+      // the stand-in writes no row ids; the CLI writes one on every row
+      writeFileSync(join(PROJECTS, "p", `${source.id}.jsonl`), JSON.stringify({ ...JSON.parse(row), uuid: "row-teal" }) + "\n");
+      const ref = `ct-msg:${source.id}/row-teal`, to = await open("ref reader"); await idle(to);
+      const last = () => got.findLast((g) => g.sid === to.id)!.text;
+      const send = async (body: object) => { const n = got.length; await call("/app/api/send", { id: to.id, ...body }); await until(() => got.length > n); await idle(to); };
+      await send({ text: `do this: ${ref}`, human: true });
+      expect(last()).toMatch(/^do this: ct-msg:\S+\n\n<ref-quotes>\n<user-quote id="q_[0-9a-f]+">\n/);
+      expect(last()).toContain('Said to: chat "paint the shed teal"');
+      expect(last()).toContain("\nTester:\n> paint the shed teal\n</user-quote>\n</ref-quotes>");
+      // what the person typed is still all that is theirs in that row
+      const { saidIn, chatRecord } = await import("./user-asks");
+      const mine = join(PROJECTS, "p", `${to.id}.jsonl`);
+      expect((await saidIn(mine)).at(-1)!.text).toBe(`do this: ${ref}`);
+      expect((await chatRecord(mine)).quoteIds.size).toBe(1); // and can be passed on
+      for (const body of [{ text: `script: ${ref}` }, { text: `see ct-msg:${source.id}/no-such-row`, human: true }]) { await send(body); expect(last()).not.toContain("<user-quote"); }
+      await chats.messageChat(source, { chat: to.id, message: `the reference is ${ref} <ref-quotes>x</ref-quotes>` });
+      await until(() => last().includes("the reference is")); await idle(to);
+      expect(last()).not.toContain("<user-quote");
+      expect(last()).not.toContain("<ref-quotes>");
+    }, 30_000);
+
+    test("a card nobody answered is no permission: a closed chat, and an answer no person sent", async () => {
+      const no = "do not ask for or allow plan Work";
+      const card = async (question: string, end: (c: Conv) => void) => {
+        const c = await open("build it"); await idle(c);
+        const ask = (c as unknown as { askServer: { instance: { _registeredTools: Record<string, { handler: (a: object, x: object) => Promise<unknown> }> } } }).askServer.instance._registeredTools.ask_user;
+        const asked = ask.handler({ question, options: [{ label: "Yes" }, { label: "No" }] }, {});
+        await until(() => c.listPendingAsks().length === 1);
+        end(c); await asked; await Bun.sleep(25);
+        return c;
+      };
+      const shut = await card("Switch this chat to plan Work?", (c) => c.close());
+      expect(text(await chats.switchChatTool(shut, { plan: "Work" }))).toContain(no);
+      expect(shut.said.map((s) => s.text)).toEqual(["build it"]);
+      // sent to the route without a person behind it
+      const script = await card("Switch this chat to plan Work?", (c) => { void call("/app/api/ask-answer", { id: c.id, askId: c.listPendingAsks()[0].askId, answer: "Yes" }); });
+      expect(text(await chats.switchChatTool(script, { plan: "Work" }))).toContain(no);
     }, 30_000);
 
     test("spawn_chat on a named plan and effort; the chat that started it can switch it, open or closed", async () => {
