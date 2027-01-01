@@ -6,7 +6,7 @@ import { tintOf } from "./map-kinds";
 import { clearOf, nameSize, type Box } from "./map-labels";
 import { BODY, FRAME, LABEL, type Need } from "./map-built";
 import { createTrail, type Ease, type Trail } from "./map-ease";
-import { edgeTags, endTags, wireKey, type EndName, type Tag } from "./map-wires";
+import { alongNames, wireKey, type Along, type EndName } from "./map-wires";
 import type { Cover, Halo, Light, Region, Scene, Spark, Wire } from "./map-fx";
 import { hubAt, type Point, type Size, type View } from "./chatmap-layout";
 import type { MapStatus } from "./map-model";
@@ -17,8 +17,8 @@ export type PaintItem = Item & { chars: number; w: number; h: number; window: bo
 export type PaintHub = Disc & { far?: Point & { r: number }; lit?: number; chars: number; id: string; top: number; count: number; weight: number; status: MapStatus; lively: boolean; ring: boolean; meters: boolean };
 export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean; until?: number }; // until: a message's wire, faded out by then
 export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string };
-export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; rest: boolean; ease: Ease; names?: ReadonlyMap<string, EndName>; hot?: string | null; typing?: string | null }; // typing: the window written in, held open. // hot: the wire pointed at. now: the server's clock; at: the frame's; rest: the zoom stands
-export type Painted = { scene: Scene; tails: boolean; here: Here | null; need: Map<string, Need>; spread: Map<string, number>; tags: Tag[]; inside: Map<string, number> }; // inside: how many of each stack's members show. spread: by hub, for a drag. tags: names at the ends of wires
+export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; rest: boolean; ease: Ease; names?: ReadonlyMap<string, EndName>; hot?: string | null; selected?: ReadonlySet<string>; straight?: boolean; typing?: string | null }; // typing: the window written in, held open. // hot: the wire pointed at. now: the server's clock; at: the frame's; rest: the zoom stands
+export type Painted = { scene: Scene; tails: boolean; here: Here | null; need: Map<string, Need>; spread: Map<string, number>; tags: Along[]; inside: Map<string, number> }; // inside: how many of each stack's members show. spread: by hub, for a drag. tags: names at the ends of wires
 export type Here = { id: string; alpha: number }; // the project the screen is in, and how far its pinned name shows
 
 // How many of a stack's members there is room for at this zoom: a handful, then dozens.
@@ -32,9 +32,9 @@ export function partsOf(slot: HTMLElement): Parts {
   return parts;
 }
 const pictured = new WeakSet<Ease>(); // those that have had a first picture: after it, what is new comes up
-type Trails = { wires: Trail<Wire>; halos: Trail<Halo>; lights: Trail<Light>; tags: Trail<Tag> };
+type Trails = { wires: Trail<Wire>; halos: Trail<Halo>; lights: Trail<Light> };
 const trailsOf = new WeakMap<Ease, Trails>();
-const SORTS = ["wire", "halo", "light", "tag"];
+const SORTS = ["wire", "halo", "light", "sel"];
 // The parts of an object the view needs (map-built.ts): built a little before they show (`early` times the zoom,
 // `rim` of a screen round it), kept a while after.
 function needOf(i: PaintItem, ke: number, sooner: number, f: number, off: number): Need {
@@ -266,10 +266,11 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const curve = l.back ? { a: q.b, c: q.c, b: q.a } : q, from = l.back ? l.b : l.a, to = l.back ? l.a : l.b;
     const cut = l.cross && !l.focused ? stub : 0; // zoomed into a project, a wire to another draws back to its ends
     const dim = 1 - 0.5 * cut;
-    tied.set(key, { from, to, curve, tint: l.tint, alphaA: alpha * dim, alphaB: alpha * dim, width: l.width, stub: cut });
+    const shade = eased("sel\n" + key, l.alpha) / (l.alpha || 1), wide = eased("sel\nw" + key, l.width);
+    tied.set(key, { from, to, curve, tint: l.tint, alphaA: alpha * dim * shade, alphaB: alpha * dim * shade, width: wide, stub: cut });
   }
   let trails = trailsOf.get(ease);
-  if (!trails) trailsOf.set(ease, (trails = { wires: createTrail<Wire>(ease, "wire"), halos: createTrail<Halo>(ease, "halo"), lights: createTrail<Light>(ease, "light"), tags: createTrail<Tag>(ease, "tag") }));
+  if (!trails) trailsOf.set(ease, (trails = { wires: createTrail<Wire>(ease, "wire"), halos: createTrail<Halo>(ease, "halo"), lights: createTrail<Light>(ease, "light") }));
   for (const { value, share } of trails.wires(now, tied, linked)) wires.push(share >= 1 ? value : { ...value, alphaA: value.alphaA * share, alphaB: value.alphaB * share });
   // light comes and goes with what casts it
   const there = new Set<string>([...items.map((i) => i.id), ...discs.keys()]);
@@ -285,14 +286,9 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const curve = together ? { a: o, b: o, c: o } : curveBetween(a, b, a.r, b.r, 0.14);
     sparks.push({ key: s.key, group: s.group, from: together ? one : s.from, to: together ? one : s.to, curve, born: s.born, tint: s.tint }); // a spark lights its whole wire
   }
-  // the names where wires leave the screen, and both names of the wire pointed at, which also lights
-  const nameOf = (id: string) => input.names?.get(id);
+  // names along the wires of what is selected, and along the one pointed at, which also lights
   const hot = input.hot ? wires.find((w) => wireKey(w) === input.hot) : undefined;
-  const offered = new Map<string, Tag>();
-  for (const t of edgeTags(wires, covers, v, size, narrow, nameOf, [...hubs, ...pills, ...taken, ...named].filter((b) => b.alpha > 0.05), here && here.alpha > 0.5 ? here.id : undefined)) offered.set(t.key, t);
-  // a name already written stays where it is: it may be what the pointer is on
-  for (const t of hot ? endTags(hot, v, size, nameOf) : []) if (!offered.has(t.end)) offered.set(t.key, t);
-  const tags = trails.tags(now, offered, new Set()).map(({ value, share }) => (share >= 1 ? value : { ...value, alpha: value.alpha * share }));
+  const tags = alongNames(wires, covers, v, size, (id) => !!input.selected?.has(id), (id) => input.names?.get(id), input.hot, input.straight);
   if (hot) wires[wires.indexOf(hot)] = { ...hot, alphaA: 0.9, alphaB: 0.9, width: hot.width * 2, stub: 0 };
   ease.keep((key) => { const cut = key.indexOf("\n"), id = key.slice(0, cut); return SORTS.includes(id) ? true : need.has(id) || discs.has(id); });
   return { inside, scene: { regions, lights: shownLights, wires, halos: shownHalos, sparks, covers, spots }, tails, here, tags, need, spread: new Map([...discs].map(([id, d]) => [id, d.spread])) };

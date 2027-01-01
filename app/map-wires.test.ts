@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { edgeTags, endTags, flyEnd, hitWire, tagWidth, wireKey, HIT_MOUSE, HIT_TOUCH, type EndName } from "./map-wires";
+import { alongNames, flipped, flyEnd, hitWire, wireKey, HIT_MOUSE, HIT_TOUCH, type EndName } from "./map-wires";
 import { along, type Wire } from "./map-fx";
 import { noteRows } from "./map-tap";
 
@@ -39,32 +39,23 @@ test("a tap goes to the end further off; with both on the screen, further from t
   expect(flyEnd(both, v, size, { x: 550, y: 400 })).toBe("l");
 });
 
-test("a wire leaving the screen names its far end, coming in by how far off it is", () => {
-  const tags = (x: number) => edgeTags([wire("near", "coc-bot", [500, 400], [x, 400], [(500 + x) / 2, 400])], [], v, size, false, names, []);
-  expect(tags(900)).toEqual([]); // both on screen
-  const [far] = tags(3000);
-  expect([far.end, far.wire, far.alpha]).toEqual(["coc-bot", "near>coc-bot", 1]);
-  expect(far.x + tagWidth("coc-bot") / 2).toBeLessThanOrEqual(size.w);
-  let last = 0;
-  for (let x = 1000; x <= 1160; x += 10) { const a = tags(x)[0]?.alpha ?? 0; expect(a).toBeGreaterThanOrEqual(last); expect(a - last).toBeLessThan(0.15); last = a; }
-  expect(last).toBe(1);
+test("only the selected object's wires carry names, along the wire and never upside down", () => {
+  const right = wire("sel", "coc-bot", [100, 400], [700, 400]), left = wire("far-left", "sel", [100, 200], [700, 200]), other = wire("x", "y", [100, 600], [700, 600]);
+  const got = alongNames([right, left, other], [], v, size, (id) => id === "sel", names);
+  expect(got.map((t) => [t.end, t.text]).sort()).toEqual([["coc-bot", "coc-bot"], ["far-left", "far-left"]]);
+  for (const t of got) { const xs = [...t.d.matchAll(/[ML]([\d.]+) /g)].map((m) => +m[1]); expect(xs.at(-1)!).toBeGreaterThan(xs[0]); }
+  expect(+got.find((t) => t.end === "coc-bot")!.d.slice(1).split(" ")[0]).toBeLessThan(140); // just off the selected end
+  expect(alongNames([right, left, other], [], v, size, () => false, names)).toEqual([]);
+  expect(alongNames([other], [], v, size, () => false, names, wireKey(other)).map((t) => t.text)).toEqual(["x → y"]);
+  expect([flipped({ x: 0, y: 0 }, { x: -5, y: 3 }), flipped({ x: 0, y: 0 }, { x: 5, y: -3 })]).toEqual([true, false]);
 });
 
-test("a handful of names, the ones that ask first, one per end, off what is on screen already", () => {
-  const ends = ["a", "b", "c", "d", "e", "waits"].map((id, i) => wire("near" + i, id, [500, 400], [3000, -1500 + i * 700], [1700, 400 + (i - 3) * 200]));
-  const desk = edgeTags([...ends, ends[0]], [], v, size, false, names, []);
-  expect(desk.length).toBeLessThanOrEqual(4);
-  expect(desk[0].end).toBe("waits");
-  expect(new Set(desk.map((t) => t.end)).size).toBe(desk.length);
-  expect(edgeTags(ends, [], v, size, true, names, []).length).toBeLessThanOrEqual(3);
-  const t = desk[0], over = { x0: t.x - 100, y0: t.y - 40, x1: t.x + 100, y1: t.y + 40, alpha: 1 };
-  expect(edgeTags(ends, [], v, size, false, names, [over]).some((o) => o.end === "waits" && o.alpha > 0.5)).toBe(false);
-  expect(edgeTags(ends, [], v, size, false, names, [], "waits").some((o) => o.end === "waits")).toBe(false);
-});
-
-test("the wire pointed at names both its ends", () => {
-  const w = wire("a", "b", [500, 400], [3000, 400], [1700, 400]);
-  expect(endTags(w, v, size, names).map((t) => [t.end, t.wire])).toEqual([["a", wireKey(w)], ["b", wireKey(w)]]);
+test("a name is cut to its wire, a short wire has none, and two do not lie on one another", () => {
+  const mine = (id: string) => id === "sel";
+  expect(alongNames([wire("sel", "a-very-long-name-that-cannot-fit", [100, 400], [200, 400])], [], v, size, mine, names)[0].text).toMatch(/…$/);
+  expect(alongNames([wire("sel", "b", [100, 400], [140, 400])], [], v, size, mine, names)).toEqual([]);
+  const twins = alongNames([wire("sel", "first", [100, 400], [700, 400]), wire("sel", "second", [100, 400], [700, 402])], [], v, size, mine, names);
+  expect(new Set(twins.map((t) => +t.d.slice(1).split(" ")[0])).size).toBe(twins.length);
 });
 
 test("a tap on a folded stack shows its list", () => {

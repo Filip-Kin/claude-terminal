@@ -1,12 +1,11 @@
 // Wires as things to read and to tap: which one a point is on, which end a tap goes to, and the names written
-// where a wire leaves the screen. Worked out from the same curves the light layer (map-fx.ts) draws.
+// along the wires of what is selected. Worked out from the same curves the light layer (map-fx.ts) draws.
 import { along, stubOf, stubStops, STUB_PX, type Cover, type Curve, type Wire } from "./map-fx";
-import { clearOf, nameSize, type Box } from "./map-labels";
-import { smooth } from "./map-zoom";
+import type { Box } from "./map-labels";
 import type { Point, Size, View } from "./chatmap-layout";
 
 export const HIT_MOUSE = 12, HIT_TOUCH = 20; // px round the curve
-const STEPS = 32, SEEN = 0.02, EDGE = 12, TOP = 58, FOOT = 56, ASIDE = 14, FAR_PX: [number, number] = [8, 140], MOST = 4, MOST_NARROW = 3;
+const STEPS = 32, SEEN = 0.02, EDGE = 8;
 
 export const wireKey = (w: Pick<Wire, "from" | "to">): string => `${w.from}>${w.to}`;
 const onScreenCurve = (q: Curve, v: View): Curve => {
@@ -52,64 +51,65 @@ export function flyEnd(w: Wire, v: View, size: Size, tap: Point): string {
 }
 
 export type EndName = { label: string; rank: number; group: string }; // rank: how much it asks to be named
-export type Tag = { key: string; wire: string; end: string; x: number; y: number; alpha: number }; // x, y: its centre on screen
-export const tagWidth = (label: string): number => nameSize(label.length, 12).w + 26; // the glyph and padding
+// A name along a wire. `d`: the line it is written on, in screen px, left to right so it is never upside down.
+export type Along = { key: string; wire: string; end: string; text: string; d: string; alpha: number };
 
-// The centre of a name beside the wire, `u` of the way along it, held on the screen.
-function beside(q: Curve, u: number, w: number, size: Size): Point {
-  const p = along(q, u), r = along(q, Math.min(1, u + 0.02)), l = along(q, Math.max(0, u - 0.02));
-  let nx = -(r.y - l.y), ny = r.x - l.x;
-  const len = Math.hypot(nx, ny) || 1;
-  if (ny > 0) { nx = -nx; ny = -ny; } // above the wire
-  const aside = ASIDE + Math.abs(nx / len) * (w / 2 - ASIDE); // a steep wire needs the name's width, not its height
-  return { x: Math.max(w / 2 + 6, Math.min(size.w - w / 2 - 6, p.x + (nx / len) * aside)), y: Math.max(TOP, Math.min(size.h - FOOT, p.y + (ny / len) * aside)) };
-}
-const boxOf = (c: Point, w: number, alpha: number): Box => ({ x0: c.x - w / 2, y0: c.y - 10, x1: c.x + w / 2, y1: c.y + 10, alpha });
-// How far along from `a` a wire stays on the screen, away from its edges, no further than `most`.
-function leaves(q: Curve, most: number, size: Size): number {
-  let last = 0;
-  for (let i = 1; i <= 64; i++) {
-    const u = (most * i) / 64, p = along(q, u);
-    if (p.x < EDGE || p.y < TOP || p.x > size.w - EDGE || p.y > size.h - FOOT) break;
-    last = u;
+export const CHAR_PX = 7.4; // a letter of the 12px face the names are written in
+const LEAD = 12, SHORTEST = 36, LINE_STEPS = 96;
+// Whether text written from `a` towards `b` would stand on its head: then it is written from `b`'s side.
+export const flipped = (a: Point, b: Point): boolean => b.x < a.x - 0.5 || (Math.abs(b.x - a.x) <= 0.5 && b.y > a.y);
+
+// The part of a wire that can be written on, from its start: on the screen, and drawn.
+function run(q: Curve, most: number, size: Size): { p: Point; s: number }[] {
+  const out = [{ p: q.a, s: 0 }];
+  for (let i = 1; i <= LINE_STEPS; i++) {
+    const p = along(q, (most * i) / LINE_STEPS), last = out[out.length - 1];
+    if (p.x < EDGE || p.y < EDGE || p.x > size.w - EDGE || p.y > size.h - EDGE) break;
+    out.push({ p, s: last.s + Math.hypot(p.x - last.p.x, p.y - last.p.y) });
   }
-  return last;
+  return out;
 }
+const pointAt = (line: readonly { p: Point; s: number }[], s: number): Point => {
+  let i = 1;
+  while (i < line.length - 1 && line[i].s < s) i++;
+  const a = line[i - 1], b = line[i], t = Math.max(0, Math.min(1, (s - a.s) / (b.s - a.s || 1)));
+  return { x: a.p.x + (b.p.x - a.p.x) * t, y: a.p.y + (b.p.y - a.p.y) * t };
+};
 const flip = (q: Curve): Curve => ({ a: q.b, c: q.c, b: q.a });
 
-// The names for the wires that leave the screen, a handful at most, the most wanted first; each gives way to
-// what is on the screen already (`taken`) and to the names before it. `skip`: a project named at the top.
-export function edgeTags(wires: readonly Wire[], covers: readonly Cover[], v: View, size: Size, narrow: boolean,
-  names: (id: string) => EndName | undefined, taken: readonly Box[], skip?: string): Tag[] {
+// The names along the wires of what is selected (`mine`: its side of a wire) and along the wire pointed at.
+// Each starts just off the selected end; one that would lie on another moves further along, or is left out.
+// `straight`: on a straight line over the name's own length instead of the curve.
+export function alongNames(wires: readonly Wire[], covers: readonly Cover[], v: View, size: Size, mine: (id: string) => boolean,
+  names: (id: string) => EndName | undefined, hot?: string | null, straight = false): Along[] {
   const cover = new Map(covers.map((c) => [c.id, c]));
-  const found: (Tag & { rank: number; w: number })[] = [];
-  for (const w of wires) {
-    const alpha = Math.max(w.alphaA, w.alphaB);
-    if (alpha < SEEN) continue;
-    const q = onScreenCurve(w.curve, v), a = inView(q.a, size), b = inView(q.b, size);
-    if (a === b) continue;
-    const end = a ? w.to : w.from, named = names(end), nearName = names(a ? w.from : w.to);
-    if (!named || end === skip) continue;
-    const near = a ? q : flip(q), ends = drawnEnds(w, q, v.k, cover), most = ends[a ? 0 : 1] >= 0.5 ? 1 : ends[a ? 0 : 1];
-    const u = leaves(near, most, size), width = tagWidth(named.label), at = beside(near, u * 0.85, width, size);
-    const share = smooth(...FAR_PX, beyond(near.b, size));
-    if (share < 0.02) continue;
-    const rank = named.rank + (nearName && nearName.group !== named.group ? 0.5 : 0) + Math.min(0.4, alpha);
-    found.push({ key: end, wire: wireKey(w), end, ...at, alpha: share, rank, w: width });
-  }
-  // one name per far end, the best wire to it
-  found.sort((a, b) => b.rank - a.rank || a.end.localeCompare(b.end));
-  const one = found.filter((t, i) => found.findIndex((o) => o.end === t.end) === i);
-  const shares = clearOf(one.map((t) => boxOf(t, t.w, t.alpha)), taken);
-  return one.flatMap((t, i): Tag[] => (t.alpha * shares[i] >= 0.02 ? [{ key: t.key, wire: t.wire, end: t.end, x: t.x, y: t.y, alpha: t.alpha * shares[i] }] : [])).slice(0, narrow ? MOST_NARROW : MOST);
-}
-// Both ends of the wire pointed at, named where they are, or where the wire leaves the screen.
-export function endTags(w: Wire, v: View, size: Size, names: (id: string) => EndName | undefined): Tag[] {
-  const q = onScreenCurve(w.curve, v);
-  return ([[w.from, q], [w.to, flip(q)]] as const).flatMap(([end, curve]): Tag[] => {
-    const named = names(end);
+  const found = wires.flatMap((w) => {
+    const a = mine(w.from), b = mine(w.to), pointed = wireKey(w) === hot;
+    if (a === b && !pointed) return [];
+    if (Math.max(w.alphaA, w.alphaB) < SEEN && !pointed) return [];
+    const end = b && !a ? w.from : w.to, named = names(end), other = names(end === w.to ? w.from : w.to);
     if (!named) return [];
-    const u = inView(curve.a, size) ? Math.min(0.12, leaves(curve, 1, size)) : 0.5;
-    return [{ key: "hot " + end, wire: wireKey(w), end, ...beside(curve, u, tagWidth(named.label), size), alpha: 1 }];
-  });
+    const label = a === b && other ? `${other.label} → ${named.label}` : named.label;
+    const q = onScreenCurve(w.curve, v), from = end === w.to ? q : flip(q), ends = drawnEnds(w, q, v.k, cover);
+    return [{ w, end, label, from, most: pointed ? 1 : ends[end === w.to ? 0 : 1] >= 0.5 ? 1 : ends[end === w.to ? 0 : 1], rank: (pointed ? 100 : 0) + named.rank }];
+  }).sort((x, y) => y.rank - x.rank || x.end.localeCompare(y.end));
+  const taken: Box[] = [], out: Along[] = [];
+  for (const f of found) {
+    const line = run(f.from, f.most, size), long = line[line.length - 1].s, room = long - LEAD - 6;
+    if (room < SHORTEST) continue; // the far end's own name is right there
+    const chars = Math.floor((room - 10) / CHAR_PX);
+    const text = f.label.length <= chars ? f.label : f.label.slice(0, Math.max(1, chars - 1)) + "…", wide = text.length * CHAR_PX + 10;
+    for (const start of [LEAD, LEAD + wide * 0.55, LEAD + wide + 12]) {
+      if (start + wide > long) break;
+      const points = Array.from({ length: 13 }, (_, i) => pointAt(line, start + (wide * i) / 12));
+      const boxes = points.map((p): Box => ({ x0: p.x - 6, y0: p.y - 15, x1: p.x + 6, y1: p.y, alpha: 1 }));
+      if (boxes.some((n) => taken.some((t) => n.x0 < t.x1 && t.x0 < n.x1 && n.y0 < t.y1 && t.y0 < n.y1))) continue;
+      taken.push(...boxes);
+      const ordered = flipped(points[0], points[points.length - 1]) ? [...points].reverse() : points;
+      const used = straight ? [ordered[0], ordered[ordered.length - 1]] : ordered;
+      out.push({ key: wireKey(f.w), wire: wireKey(f.w), end: f.end, text, d: "M" + used.map((p) => `${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join("L"), alpha: 1 });
+      break;
+    }
+  }
+  return out;
 }

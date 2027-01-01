@@ -13,7 +13,8 @@ import {
 import { HUB_H, HUB_W, kindOf, linkOf, stackPlace, stackRadius, tintOf, type Look } from "./map-kinds";
 import { Glyph, hasGlyph } from "./map-icons";
 import { createFx, type Scene } from "./map-fx";
-import { flyEnd, hitWire, wireKey, HIT_MOUSE, HIT_TOUCH, type EndName, type Tag } from "./map-wires";
+import { flyEnd, hitWire, wireKey, HIT_MOUSE, HIT_TOUCH, type Along, type EndName } from "./map-wires";
+import { sideOf, tapEmpty, tapObject } from "./map-select";
 import { partsOf, paint, type Elements, type Here, type PaintHub, type PaintInput, type PaintItem, type PaintLink, type PaintSpark } from "./map-paint";
 import { openness, BLOOM, FORM, HUB_DISC, READ, REST_MS, boost, roles } from "./map-zoom";
 import { BODY, FRAME, LABEL, createBuilt, levelOf, type Built } from "./map-built";
@@ -167,13 +168,13 @@ function useParts(id: string, _again?: number) {
 
 // A stack: a ring in its project with its name and how many on it; zoomed into, its members are in it, the
 // newest in the middle and first to show. A server that lists no members has their titles only.
-function Stack({ object, found, onTap }: NodeProps) {
+function Stack({ object, found, picked, onTap }: NodeProps) {
   const { built } = React.useContext(Stage), id = object.id, key = id + "#n";
   const shown = useSyncExternalStore(useCallback((changed: () => void) => built.watch(key, changed), [built, key]), () => built.get(key));
   const slot = useParts(id, shown), R = stackRadius(stackCount(object)), of = kindOf(object.kind).of ?? "note";
   const members: { id?: string; label: string; open?: MapObject["open"] }[] = object.items ?? [...(object.detail?.lines ?? [])].reverse().filter((l) => !/^\+\d+$/.test(l)).map((label) => ({ label }));
   return (
-    <div ref={slot} data-id={id} data-drift={id} className={`cm-slot${found ? " found" : ""}`} style={{ zIndex: 1, ...tint(object.group ?? id) } as React.CSSProperties}>
+    <div ref={slot} data-id={id} data-drift={id} className={`cm-slot${picked ? " picked" : ""}${found ? " found" : ""}`} style={{ zIndex: 1, ...tint(object.group ?? id) } as React.CSSProperties}>
       <div className={"cm-item cm-stack" + (object.dim ? " dim" : "")} data-kind={object.kind}>
         <div className="cm-ring" data-el="region" data-tap={"object:" + id} role="button" tabIndex={0} aria-label={object.label} style={{ width: 2 * R, height: 2 * R, left: -R, top: -R }} onKeyDown={(e) => { if (e.key === "Enter") onTap(id); }} />
         <span className="cm-ring-name" data-el="label" data-tap={"object:" + id}>{object.label} <b>{object.sub}</b></span>
@@ -191,7 +192,7 @@ function Stack({ object, found, onTap }: NodeProps) {
   );
 }
 
-type NodeProps = { object: MapObject; sig: string; status: MapStatus; label: string; pile: boolean; lit: boolean; onTap: (id: string) => void; into?: Point; found: boolean }; // into: the branch it was just merged into, from here
+type NodeProps = { object: MapObject; sig: string; status: MapStatus; label: string; pile: boolean; lit: boolean; onTap: (id: string) => void; into?: Point; found: boolean; picked: boolean }; // into: the branch it was just merged into, from here
 // One object. A node and, where its kind opens into one, a window round it: the painter (map-paint.ts) places
 // both and shows as much of each as the zoom says. Only the parts the view needs are there (map-built.ts).
 const Item = React.memo(ItemShell, (a, b) => a.sig === b.sig && a.object.id === b.object.id);
@@ -201,7 +202,7 @@ function ItemShell(props: NodeProps) {
   if (!level) return null;
   return slotOf(props.object)?.circle ? <Stack {...props} /> : <ItemView {...props} level={level} />;
 }
-function ItemView({ object, status, label, pile, onTap, lit, into, found, level }: NodeProps & { level: number }) {
+function ItemView({ object, status, label, pile, onTap, lit, into, found, picked, level }: NodeProps & { level: number }) {
   const full = slotOf(object)!, slot = useParts(object.id);
   const window_ = full.shape === "window", rows = object.detail?.rows ?? [], drag = object.id;
   const [sent, setSent] = useState<{ text: string; at: number }[]>([]);
@@ -210,7 +211,7 @@ function ItemView({ object, status, label, pile, onTap, lit, into, found, level 
   const disc = (kindOf(object.kind).node?.disc ?? 0) * (object.inner ? INNER : 1) || full.disc || 44;
   const style = { zIndex: 1 + Math.round(object.weight * 10), ...tint(object.group ?? object.id), ...(into ? { "--mx": `${into.x}px`, "--my": `${into.y}px` } : {}) } as React.CSSProperties;
   return (
-    <div ref={slot} data-id={object.id} data-drift={object.id} className={`cm-slot${found ? " found" : ""}${lit ? " lit" : ""}${into ? " merging" : ""}`} style={style}>
+    <div ref={slot} data-id={object.id} data-drift={object.id} className={`cm-slot${picked ? " picked" : ""}${found ? " found" : ""}${lit ? " lit" : ""}${into ? " merging" : ""}`} style={style}>
       <div className={`cm-item ${window_ ? "cm-morph" : "cm-node"} ${status}${object.direct ? " direct" : ""}${object.dim ? " dim" : ""}`}
         data-kind={object.kind} data-tap={"object:" + object.id} role="button" tabIndex={0} aria-label={object.label} title={[object.label, object.sub].filter(Boolean).join(" · ")}
         onKeyDown={(e) => { if (e.key === "Enter") onTap(object.id); }}>
@@ -244,11 +245,11 @@ function ItemView({ object, status, label, pile, onTap, lit, into, found, level 
 }
 
 // A project's own node, at every zoom.
-type HubProps = { object: MapObject; state: MapStatus; found: boolean; onZoom: (id: string) => void };
-const Hub = React.memo(function Hub({ object: h, state, found, onZoom }: HubProps) {
+type HubProps = { object: MapObject; state: MapStatus; found: boolean; picked: boolean; onZoom: (id: string) => void };
+const Hub = React.memo(function Hub({ object: h, state, found, picked, onZoom }: HubProps) {
   const slot = useParts(h.id);
   return (
-    <div ref={slot} data-id={h.id} className={"cm-slot" + (found ? " found" : "")} style={{ zIndex: 15, ...tint(h.id) } as React.CSSProperties}>
+    <div ref={slot} data-id={h.id} className={"cm-slot" + (picked ? " picked" : "") + (found ? " found" : "")} style={{ zIndex: 15, ...tint(h.id) } as React.CSSProperties}>
       <div className={`cm-item cm-hub ${state}`}>
         <span className="cm-hit" data-el="hit" data-tap={"hub:" + h.id} />
         <span className="cm-label" data-el="label" data-tap={"hub:" + h.id} role="button" tabIndex={0} aria-label={h.label} onKeyDown={(e) => { if (e.key === "Enter") onZoom(h.id); }}>
@@ -259,36 +260,38 @@ const Hub = React.memo(function Hub({ object: h, state, found, onZoom }: HubProp
       </div>
     </div>
   );
-}, (a, b) => a.state === b.state && a.found === b.found && a.object.label === b.object.label && a.object.sub === b.object.sub && a.object.icon === b.object.icon && a.object.kind === b.object.kind && a.object.load === b.object.load && a.object.detail === b.object.detail);
+}, (a, b) => a.state === b.state && a.found === b.found && a.picked === b.picked && a.object.label === b.object.label && a.object.sub === b.object.sub && a.object.icon === b.object.icon && a.object.kind === b.object.kind && a.object.load === b.object.load && a.object.detail === b.object.detail);
 // #endregion
 
 // #region wire names
-// The few names painted at the ends of wires, on the screen and not in the scene. Only this renders when
-// they move.
-type Tags = { get: () => Tag[]; set: (tags: Tag[]) => void; watch: (changed: () => void) => () => void };
+// The names written along the selected object's wires, on the screen and not in the scene. Only this renders
+// when they move.
+type Tags = { get: () => Along[]; set: (tags: Along[]) => void; watch: (changed: () => void) => () => void };
 function createTags(): Tags {
-  let now: Tag[] = [], sig = "";
+  let now: Along[] = [], sig = "";
   const watched = new Set<() => void>();
   return {
     get: () => now,
     set(tags) {
-      const next = tags.map((t) => `${t.key} ${t.x.toFixed(1)} ${t.y.toFixed(1)} ${t.alpha.toFixed(3)} ${t.wire}`).join("|");
+      const next = tags.map((t) => `${t.key} ${t.d} ${t.text} ${t.alpha.toFixed(3)}`).join("|");
       if (next === sig) return;
       sig = next; now = tags; watched.forEach((f) => f());
     },
     watch(changed) { watched.add(changed); return () => { watched.delete(changed); }; },
   };
 }
-const WireTags = React.memo(function WireTags({ tags, objects }: { tags: Tags; objects: ReadonlyMap<string, MapObject> }) {
+const WireNames = React.memo(function WireNames({ tags }: { tags: Tags }) {
   const list = useSyncExternalStore(tags.watch, tags.get);
-  return <>{list.map((t) => {
-    const o = objects.get(t.end);
-    return o ? (
-      <div key={t.key} className="cm-tag" data-tap={"wire:" + t.wire} style={{ left: t.x, top: t.y, opacity: t.alpha, ...tint(o.group ?? o.id) } as React.CSSProperties}>
-        <span className="cm-mini"><Icon object={o} /></span><span className="cm-tag-name">{o.label}</span>
-      </div>
-    ) : null;
-  })}</>;
+  return (
+    <svg className="cm-names" aria-hidden={!list.length}>
+      {list.map((t, i) => (
+        <g key={t.key} style={{ opacity: t.alpha }}>
+          <path id={`cm-w${i}`} d={t.d} fill="none" />
+          <text data-tap={"wire:" + t.wire} dy="-4"><textPath href={`#cm-w${i}`} startOffset="50%" textAnchor="middle">{t.text}</textPath></text>
+        </g>
+      ))}
+    </svg>
+  );
 });
 // #endregion
 
@@ -401,6 +404,8 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const title = useRef<HTMLDivElement>(null), titled = useRef<Here | null>(null);
   const tags = useRef<Tags>(null!), painted = useRef<Scene | null>(null), hot = useRef<string | null>(null);
   tags.current ??= createTags();
+  const [selected, setSelected] = useState<string | null>(null);
+  const picked = useRef<string | null>(null), side = useRef<ReadonlySet<string>>(new Set()); // the selection, for the painter and the handlers
   const typing = useRef<string | null>(null); // the window being written in: it is held open and in view
   const flown = useRef<{ wire: string; from: View; to: View } | null>(null); // the last jump along a wire
   // its strength follows the view as everything else does, written straight onto it
@@ -461,7 +466,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     last.current = new Map([...items, ...hubs].map((o) => [o.id, { x: o.x, y: o.y }]));
     if (done >= 1) tween.current = null; else dirty.current = true;
     const { built, els } = stage.current!;
-    const out = paint({ ...base, items, hubs, now: serverNow(), at: now, rest: now - zoomed.current >= REST_MS, hot: hot.current, typing: typing.current }, view.current, els, fresh);
+    const out = paint({ ...base, items, hubs, now: serverNow(), at: now, rest: now - zoomed.current >= REST_MS, hot: hot.current, selected: side.current, straight: localStorage.getItem("ct-map-straight") === "1", typing: typing.current }, view.current, els, fresh);
     painted.current = out.scene;
     tags.current.set(out.tags);
     if (base.ease.turn()) dirty.current = true;
@@ -540,10 +545,15 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
-      if (note) setNote(null); else if (composer) setComposer(null);
+      if (note) setNote(null); else if (composer) setComposer(null); else select(null);
+    };
+    const onEnter = (e: KeyboardEvent) => { // Enter acts on the selection, unless something else has the keys
+      if (e.key !== "Enter" || !picked.current || (e.target as Element).closest("input, textarea, button, [role=button]")) return;
+      if (byId.has(picked.current)) tapRef.current(picked.current);
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onEnter);
+    return () => { window.removeEventListener("keydown", onKey); window.removeEventListener("keydown", onEnter); };
   }, [note, composer]);
   // wheel and trackpad pinch: a native listener, React's cannot stop the page from zooming
   useEffect(() => {
@@ -565,6 +575,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
 
   useLayoutEffect(showTitle, [here]);
 
+  const select = useCallback((id: string | null) => { picked.current = id; setSelected(id); dirty.current = true; }, []);
   // #region what is on the map
   const raw = data?.objects ?? NONE.objects, links = data?.links ?? NONE.links;
   if (typing.current && data) lastAwake.set(typing.current, data.now);
@@ -754,6 +765,9 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     if (last && t - last.t < DOUBLE_MS && Math.hypot(p.x - last.x, p.y - last.y) < DOUBLE_PX) { lastTap.current = null; moved.current = false; fly(fitAll()); return; }
     lastTap.current = { t, x: p.x, y: p.y };
     if (t - downAt.current >= TAP_MS || dismissed.current) return; // the tap that closes a note does nothing else
+    const nothing = tapEmpty(picked.current);
+    select(nothing.selected);
+    if (!nothing.act) { lastTap.current = null; return; } // it only let go
     const v = view.current, at = { x: v.x + p.x / v.k, y: v.y + p.y / v.k };
     empty.current = setTimeout(() => compose(at), DOUBLE_MS); // a second tap in that time means "show all"
   };
@@ -779,13 +793,15 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
       flown.current = null; moved.current = true; setFound(null); fly(back.from); return;
     }
     const wire = painted.current?.wires.find((w) => wireKey(w) === key);
-    const o = wire ? byId.get(flyEnd(wire, v, size, at)) : undefined;
+    const far = wire && side.current.has(wire.from) !== side.current.has(wire.to) ? (side.current.has(wire.from) ? wire.to : wire.from) : wire ? flyEnd(wire, v, size, at) : undefined;
+    const o = far ? byId.get(far) : undefined;
     if (!o) return;
     const to = o.group ? target(o.group, o.id) : target(o.id);
     if (!to) return;
     flown.current = { wire: key, from: v, to: keepIn(to, world(to.k), size) };
     onJump(v, flown.current.to);
     hot.current = null;
+    select(o.id);
     lastAwake.set(o.id, data!.now);
     moved.current = true; fly(to); setFound(o.id);
   };
@@ -820,6 +836,12 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     if (!hit) return;
     const cut = hit.tap.indexOf(":"), what = hit.tap.slice(0, cut), id = hit.tap.slice(cut + 1);
     // a project opens, with what its mark is about picked out; the mark itself goes to that chat
+    // an object is selected first; a tap on the selected one does what it does
+    if (what === "object" || what === "hub") {
+      const next = tapObject(picked.current, id);
+      select(next.selected); setNote(null);
+      if (!next.act) return;
+    }
     if (what === "wire") along(id, hit.at);
     else if (what === "item") openItem(id, hit.at);
     else if (what === "hub") { zoomTo(id); setFound(hubState.get(id)?.cause?.id ?? null); }
@@ -873,8 +895,12 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   // #region light: what the canvas draws under the nodes, and the painter's input. Worked out again only when
   // something in it changed: a render of the page around the map costs the map next to nothing
   const { input: next, itemNodes } = useMemo(() => {
-    const marked = new Set([...hits, ...(found ? [found] : [])]);
-    const lit = focus ? neighbours(focus, [...links.filter((l) => !linkOf(l.kind).faint), ...(data?.events ?? [])]) : null;
+    const marked = new Set([...hits, ...(found ? [found] : []), ...(selected ? [selected] : [])]);
+    const shown = selected ?? focus, mine = sideOf(selected, objects);
+    side.current = mine;
+    const real = [...links.filter((l) => !linkOf(l.kind).faint && !isMembership(byId, l.from, l.to)), ...(data?.events ?? [])];
+    const lit = shown ? neighbours(shown, real) : null;
+    if (lit) for (const id of mine) for (const n of neighbours(id, real)) if (n !== id) { lit.add(n); lit.add(id); }
     // where an object is, drawn or dragged, as a centre
     const centre = (id: string): Point | null => {
       const o = byId.get(id), p = drag?.id === id ? drag : laid.at.get(id), l = o ? slotOf(o) : null;
@@ -902,8 +928,8 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     });
     const groupOf = (id: string) => byId.get(id)?.group ?? id;
     const link = (a: string, b: string, alpha: number, tint: string, tie: boolean, back = false): PaintLink => {
-      const on = a === focus || b === focus;
-      return { a, b, tie, back, tint, alpha: !focus ? alpha : on ? 0.9 : alpha * 0.15, width: on ? 2 : 1.1, cross: groupOf(a) !== groupOf(b), focused: on || marked.has(a) || marked.has(b) };
+      const on = a === focus || b === focus || mine.has(a) !== mine.has(b);
+      return { a, b, tie, back, tint, alpha: !shown ? alpha : on ? 0.9 : alpha * 0.15, width: on ? 2 : 1.1, cross: groupOf(a) !== groupOf(b), focused: on || marked.has(a) || marked.has(b) };
     };
     // each object's line to what holds it, and any stronger tie
     const known = links.filter((l) => byId.has(l.from) && byId.has(l.to) && !isMembership(byId, l.from, l.to)), top = topLinks(known);
@@ -913,21 +939,21 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     for (const m of wires(data?.events ?? [])) {
       if (isMembership(byId, m.a, m.b)) continue;
       const held = serverNow() - m.ts < HELD_MS;
-      if (held || m.a === focus || m.b === focus) paintLinks.push({ ...link(m.a, m.b, 0.14, "--accent", false, m.back), ...(held ? { until: m.ts + HELD_MS } : {}) });
+      if (held || m.a === shown || m.b === shown) paintLinks.push({ ...link(m.a, m.b, 0.14, "--accent", false, m.back), ...(held ? { until: m.ts + HELD_MS } : {}) });
     }
     const tintOfKind: Record<string, string> = { read: "--cm-p4", merge: "--cm-p2", write: "--accent" };
     const paintSparks = pulses.map((p): PaintSpark => ({ key: p.key, group: groupOf(p.event.from), from: p.event.from, to: p.event.to, born: p.born, tint: tintOfKind[p.event.kind] ?? "--accent" }));
     // the objects' own elements: the same ones while nothing of theirs changed, so a render stops at them
     const itemNodes = items.map(({ o }) => {
-      const into = mergedInto.get(o.id), flags = [piles.has(o.id), !!lit?.has(o.id), marked.has(o.id)] as const;
-      return <Item key={o.id} object={o} status={o.status} label={o.sub ?? kindOf(o.kind).title ?? ""} pile={flags[0]} lit={flags[1]} found={flags[2]} into={into} onTap={onTap}
+      const into = mergedInto.get(o.id), flags = [piles.has(o.id), !!lit?.has(o.id), marked.has(o.id), selected === o.id] as const;
+      return <Item key={o.id} object={o} status={o.status} label={o.sub ?? kindOf(o.kind).title ?? ""} pile={flags[0]} lit={flags[1]} found={flags[2]} picked={flags[3]} into={into} onTap={onTap}
         sig={`${o.sig}|${flags.map(Number).join("")}|${into ? `${into.x},${into.y}` : ""}`} />;
     });
     const calls: Record<MapStatus, number> = { waiting: 5, ready: 4, busy: 3, idle: 1, off: 1 };
     const names = new Map(objects.map((o): [string, EndName] => [o.id, { label: o.label, group: o.group ?? o.id, rank: active.has(o.id) ? Math.max(2, calls[o.status]) : calls[o.status] }]));
     const input: PaintInput = { names, items, hubs: paintHubs, links: paintLinks, sparks: paintSparks, marked, active, size, narrow: size.w <= NARROW, now: 0, held: HELD_MS, at: 0, rest: false, ease: ease.current };
     return { input, itemNodes };
-  }, [objects, links, laid, drag, focus, markedSig, pulses, data?.events, size]);
+  }, [objects, links, laid, drag, focus, selected, markedSig, pulses, data?.events, size]);
   useLayoutEffect(() => {
     const first = !input.current;
     input.current = next;
@@ -941,20 +967,20 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   }, []);
   // #endregion
 
-  const hubNodes = useMemo(() => hubs.map((h) => (laid.hubs.has(h.id) ? <Hub key={h.id} object={h} state={hubState.get(h.id)!.urgent} found={next.marked.has(h.id)} onZoom={onZoom} /> : null)), [objects, laid, markedSig]);
+  const hubNodes = useMemo(() => hubs.map((h) => (laid.hubs.has(h.id) ? <Hub key={h.id} object={h} state={hubState.get(h.id)!.urgent} found={next.marked.has(h.id) && selected !== h.id} picked={selected === h.id} onZoom={onZoom} /> : null)), [objects, laid, markedSig, selected]);
   return (
     // the app's own swipe (sidebar in and out) does not reach the map
     <Marks.Provider value={markOf}>
     <Stage.Provider value={stage.current}>
     <SayContext.Provider value={sayHere.current}>
-    <div className={`cm-root${focus ? " focusing" : ""}`} role="region" aria-label="Map" onScroll={(e) => { if (e.target === e.currentTarget) e.currentTarget.scrollTop = e.currentTarget.scrollLeft = 0; }} onTouchStart={(e) => e.stopPropagation()}>
+    <div className={`cm-root${focus || selected ? " focusing" : ""}`} role="region" aria-label="Map" onScroll={(e) => { if (e.target === e.currentTarget) e.currentTarget.scrollTop = e.currentTarget.scrollLeft = 0; }} onTouchStart={(e) => e.stopPropagation()}>
       <div ref={stageRef} className="cm-stage" onScroll={(e) => { if (e.target === e.currentTarget) e.currentTarget.scrollTop = e.currentTarget.scrollLeft = 0; }} onPointerOver={hover} onPointerLeave={hover} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerEnd} onPointerCancel={onPointerEnd} onClick={onClick}>
         <canvas ref={canvasRef} className="cm-fx" aria-hidden />
         <div ref={worldRef} className="cm-world">
           {itemNodes}
           {hubNodes}
         </div>
-        <WireTags tags={tags.current} objects={byId} />
+        <WireNames tags={tags.current} />
       </div>
       {here && byId.get(here) && (
         <div ref={title} data-hub={here} className={`cm-title here ${hubState.get(here)?.urgent ?? "off"}`} style={tint(here) as React.CSSProperties}>
