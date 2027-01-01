@@ -1342,7 +1342,14 @@ export class Conversation {
     }
     this.dropSwitchNext(); // stopped by the person: nothing starts by itself after it
     this.halted = this.midTurn;
-    for (const askId of [...this.approvals]) this.answerAsk(askId, "Deny");
+    // Drop every pending ask (approvals -> Deny, ask_user -> unanswered) and open widget so the
+    // chat does not remain "Waiting" with a dead question or widget after an interrupt.
+    for (const askId of [...this.pendingAsks.keys()]) {
+      this.answerAsk(askId, this.approvals.has(askId) ? "Deny" : "(the user did not answer)");
+    }
+    for (const widgetId of [...this.pendingWidgets.keys()]) {
+      this.answerWidget(widgetId, { cancelled: true });
+    }
     try { await (this.q as any)?.interrupt?.(); } catch {}
   }
 
