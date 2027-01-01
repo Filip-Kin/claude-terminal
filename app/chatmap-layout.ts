@@ -24,7 +24,7 @@ export function boundsOf(rects: Rect[]): Rect {
 }
 const seedOf = (s: string): number => { let h = 2166136261; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619); return (h >>> 0) / 4294967296; };
 
-export type Body = { key: string; w: number; h: number; gap?: number; pin?: Point }; // pin and positions: the centre, from the hub
+export type Body = { key: string; w: number; h: number; gap?: number; pin?: Point; near?: string }; // pin and positions: the centre, from the hub. near: the body it starts beside
 export type Spring = [string, string]; // two bodies, or a body and the hub
 type Dot = { x: number; y: number; w: number; h: number; q: number; gap: number; fixed: boolean };
 
@@ -50,7 +50,8 @@ export function settleCluster(hub: string, bodies: Body[], springs: Spring[] = [
   const ties = springs.flatMap(([a, b]) => { const i = index.get(a), j = index.get(b); return i !== undefined && j !== undefined && i !== j ? [[i, j] as const] : []; });
   const dots: Dot[] = [{ x: 0, y: 0, w: size.w, h: size.h, q: 60, gap: BODY_GAP, fixed: true }, ...bodies.map((b, i) => {
     const turn = i * 2.399963 + seedOf(b.key), out = 170 + 46 * Math.sqrt(i); // golden angle: an even first spread
-    const start = b.pin ?? from.get(b.key) ?? { x: Math.cos(turn) * out * 1.3, y: Math.sin(turn) * out };
+    const by = b.near ? bodies.find((o) => o.key === b.near)?.pin : undefined;
+    const start = b.pin ?? from.get(b.key) ?? (by ? { x: by.x * 1.15, y: by.y * 1.15 + 20 } : undefined) ?? { x: Math.cos(turn) * out * 1.3, y: Math.sin(turn) * out };
     return { x: start.x, y: start.y, w: b.w, h: b.h, q: Math.sqrt(b.w * b.h) / 2, gap: b.gap ?? BODY_GAP, fixed: !!b.pin };
   })];
   const n = dots.length, ticks = from.size ? 80 : 220;
@@ -204,7 +205,8 @@ export function clustersFor(objects: MapObject[], links: MapLink[], pins: Readon
   return sorted.filter((o) => !o.group).map((hub) => {
     const bodies = (members.get(hub.id) ?? []).flatMap((o): Body[] => {
       const look = slotOf(o);
-      return look ? [{ key: o.id, w: look.w, h: look.h, ...(look.gap ? { gap: look.gap } : {}), ...(pins.has(o.id) ? { pin: pins.get(o.id) } : {}) }] : [];
+      const parent = o.inner ? ties.find((l) => l[1] === o.id && l[0] !== hub.id)?.[0] : undefined; // a subagent starts beside its chat
+      return look ? [{ key: o.id, w: look.w, h: look.h, ...(parent ? { near: parent } : {}), ...(look.gap ? { gap: look.gap } : {}), ...(pins.has(o.id) ? { pin: pins.get(o.id) } : {}) }] : [];
     });
     const here = new Set([hub.id, ...bodies.map((b) => b.key)]);
     return { id: hub.id, bodies, springs: ties.filter(([a, b]) => here.has(a) && here.has(b)), hub: hubSize(hub) };

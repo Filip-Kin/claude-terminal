@@ -20,3 +20,11 @@ test("a subagent is a smaller chat beside its parent", () => {
   expect(tapAction(inner)).toEqual({ do: "zoom" });
   expect(tapAction({ ...inner, open: { chat: "p" } }).do).toBe("open");
 });
+
+test("one that appears later is placed beside its parent, and nothing else moves for it", () => {
+  const without = objects.filter((o) => !o.inner), first = layoutGraph(clustersFor(without, links.filter((l) => l.to !== inner.id)), 1.6);
+  const next = layoutGraph(clustersFor(objects, links), 1.6, first);
+  for (const [id, p] of first.at) expect(next.at.get(id)).toEqual(p);
+  const a = next.at.get(inner.id)!, b = next.at.get("p")!;
+  expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeLessThan(450);
+});
