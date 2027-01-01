@@ -889,7 +889,9 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   }, [fit]);
 
   // #region pointers
-  const local = (e: React.PointerEvent): Point => { const r = stageRef.current!.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+  // the stage does not move while a pointer is down: read then, not at every move (a read after a write lays out)
+  const stageBox = useRef<DOMRect | null>(null);
+  const local = (e: React.PointerEvent): Point => { const r = (gesture.current && stageBox.current) || stageRef.current!.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
   const onPointerDown = (e: React.PointerEvent) => {
     if (e.button !== 0) return;
     tapped.current = null;
@@ -899,6 +901,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     halt(); dismissed.current = !!note || !!typing.current; setNote(null); // the tap that leaves a row does nothing else
     clearTimeout(empty.current);
     e.currentTarget.setPointerCapture(e.pointerId);
+    stageBox.current = e.currentTarget.getBoundingClientRect();
     const p = local(e), g = gesture.current;
     if (g) { clearTimeout(hold.current); g.at.set(e.pointerId, p); g.pinched = true; g.node = null; setDrag(null); return; }
     const node = el.closest("[data-drag]")?.getAttribute("data-drag") ?? null;
