@@ -6,7 +6,7 @@
 // Objects, links and events only (map-model.ts); what a kind looks like and does is map-kinds.ts's to say.
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
-  hubSize, stackCount, awake, between, fitScene, boundsOf, neighbours, carryKeys, causeOf, clustersFor, fitRect, keepIn, layoutGraph, lookAt, readPlaces, savePlaces, slotOf, K_MIN, mostUrgent, newEvents,
+  hubSize, stackCount, awake, between, fitScene, boundsOf, neighbours, carryKeys, causeOf, clustersFor, fitRect, keepIn, layoutGraph, lookAt, readPlaces, savePlaces, LAYOUT_ASPECT, slotOf, K_MIN, mostUrgent, newEvents,
   statusOf, topLinks, wires, zoomAt, slide, discRect, farRadius, INNER, PAD,
   type Disc, type GraphLayout, type Point, type Rect, type Settled, type Size, type TailLine, type View,
 } from "./chatmap-layout";
@@ -35,6 +35,7 @@ import { nextOf, queueOf, readsOf, track, type Asking } from "./map-attention";
 import { holdsKind, hubUnder, itemObject, matching, noteRows, tapAction, TAP_MS, HOLD_MS, isTap, tapStep, titleOpens, chatOf, askOf, onlyNoticed } from "./map-tap";
 import { chatFocus } from "./map-focus";
 import { flowing, flowStarts } from "./map-flow";
+import { unsent, withShared, type Shared } from "./map-shared";
 import { inUse, LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
 import { WEIGHTS, type MapData, type MapEvent, type MapItem, type MapObject, type MapStatus } from "./map-model";
 
@@ -57,6 +58,19 @@ let kept: Kept | null = null;
 // The server's clock, set by every answer: an answer that says nothing new renders nothing.
 const clock = { server: 0, at: 0 };
 const serverNow = () => clock.server + (performance.now() - clock.at);
+// the places every device shares (map-shared.ts); null until the server has said, and from one that cannot
+let sharedPlaces: Shared | null = null, sending = false;
+async function sendPlaces(places: Record<string, [number, number]>, then: () => void): Promise<void> {
+  if (sending || !Object.keys(places).length) return;
+  sending = true;
+  try {
+    const r = await fetch("/app/api/chat-map/places", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ places }) });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const j = (await r.json()) as Shared;
+    if (j.places) { sharedPlaces = j; then(); }
+  } catch (e) { console.error("[chatmap] places not sent:", e); } // the next layout sends them
+  finally { sending = false; }
+}
 
 function useMapData(tails: boolean, asked: string | null): { data: MapData | null; error: string | null; pull: () => void } {
   const [data, setData] = useState<MapData | null>(kept?.data ?? null);
@@ -68,17 +82,19 @@ function useMapData(tails: boolean, asked: string | null): { data: MapData | nul
       if (busy) { again = true; return; }
       busy = true;
       try {
-        const q = new URLSearchParams({ ...(tails ? { tails: "1" } : {}), ...(asked ? { focus: asked } : {}) }).toString();
-        const r = await fetch("/app/api/chat-map" + (q ? "?" + q : ""));
+        const q = new URLSearchParams({ ...(tails ? { tails: "1" } : {}), ...(asked ? { focus: asked } : {}), pv: String(sharedPlaces?.v ?? -1) }).toString();
+        const r = await fetch("/app/api/chat-map?" + q);
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        const j = (await r.json()) as MapData;
+        const { shared: told, ...j } = (await r.json()) as MapData & { shared?: Shared };
         if (dead) return;
+        const moved_ = !!told && told.v !== sharedPlaces?.v;
+        if (told) sharedPlaces = told;
         failed = 0;
         setError(null);
         clock.server = j.now; clock.at = performance.now();
         // what ages by the clock alone (a window of a quiet chat) is looked at again now and then
         const next = shared(had, j), out = next === had && j.now - had.now > AGE_MS ? { ...next, now: j.now } : next;
-        if (out !== had) { had = out; setData(out); }
+        if (out !== had || moved_) { had = out === had ? { ...out } : out; setData(had); }
       } catch (e) {
         console.error("[chatmap] not loaded:", e);
         if (!dead && ++failed >= FAILS) setError((e as Error).message);
@@ -513,7 +529,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   const input = useRef<PaintInput | null>(null), dirty = useRef(true), ease = useRef(createEase());
   const zoomed = useRef(-Infinity), resting = useRef<ReturnType<typeof setTimeout> | undefined>(undefined); // when the zoom last changed
   const keep = useRef(createKeep()); // what this zoom was drawn with: new data moves nothing by it
-  const [tidied, setTidied] = useState(0); // counts Fit presses: the only time places are given anew
+  const [tidied, setTidied] = useState(0); // counts Fit presses
   const tween = useRef<{ from: Map<string, Point>; began: number } | null>(null), last = useRef(new Map<string, Point>()); // where each was last drawn settled
   const [composer, setComposer] = useState<string | null>(null); // the hub a new chat is being written for
   const [note, setNote] = useState<({ rows: { label: string; value: string }[] } & Point) | null>(null);
@@ -775,17 +791,23 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   const all = live?.objects ?? NONE.objects, allLinks = live?.links ?? NONE.links;
   const shape = useMemo(() => (!all.length ? "" : [...all.map((o) => `${o.id}<${o.group ?? ""}:${o.kind}:${hubSize(o).w}`).sort(), ...allLinks.map((l) => `${l.from}>${l.to}`).sort()].join(" ")), [all, allLinks]);
   const shown = useRef<GraphLayout | undefined>(kept?.laid);
+  const [sent, setSent_] = useState(0), placesV = sharedPlaces?.v ?? -1, laidV = useRef(placesV);
   const laid = useMemo(() => {
     if (!shape) return { hubs: new Map(), at: new Map() } as GraphLayout;
     if (restore.current && shown.current) return shown.current; // back on the map: exactly as it was left
     let stored: GraphLayout | undefined;
-    // a fresh page keeps where the projects stand and packs what is in them anew, without the gaps
-    try { const read = readPlaces(localStorage.getItem(PLACES)); stored = read && { hubs: read.hubs, at: new Map() }; } catch (e) { console.error("[chatmap] places not read:", e); }
-    const out = layoutGraph(clustersFor(all, allLinks, pins), size.w / Math.max(1, size.h), shown.current ?? stored, settled.current);
+    // what this browser kept stands in where the server says nothing, and is what it is first told
+    try { const read = readPlaces(localStorage.getItem(PLACES)); stored = read && { hubs: read.hubs, at: new Map(), mem: read.mem }; } catch (e) { console.error("[chatmap] places not read:", e); }
+    if (laidV.current !== placesV) { laidV.current = placesV; settled.current.clear(); }
+    let mine = shown.current ?? stored;
+    if (!shown.current && stored?.mem) for (const o of all) if (o.group && stored.mem.has(o.id)) stored.at.set(o.id, { x: 0, y: 0 });
+    mine = withShared(mine, sharedPlaces, all);
+    const out = layoutGraph(clustersFor(all, allLinks, pins), LAYOUT_ASPECT, mine, settled.current);
     try { localStorage.setItem(PLACES, savePlaces(out, stored)); } catch (e) { console.error("[chatmap] places not kept:", e); }
+    if (sharedPlaces) void sendPlaces(unsent(out, sharedPlaces, all, new Set(pins.keys())), () => setSent_((n) => n + 1));
     if (shown.current) tween.current = { from: last.current, began: performance.now() };
     return (shown.current = out);
-  }, [shape, tall, pinned, tidied]);
+  }, [shape, pinned, placesV, sent]);
   const fitted = useRef<boolean | null>(kept?.fitted ?? null); // the screen's shape the view was last fitted to
   const sizeFitted = useRef("");
   // where the hubs and their circles are at `k`; 0: as the far marks they are, each with its room round it
@@ -897,10 +919,9 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   }, [at]);
   // Fit: what has gone leaves no gap any more, and the view has all of it
   const tidy = () => {
-    moved.current = false; restore.current = null;
+    moved.current = false; restore.current = null; setTidied((n) => n + 1); // the view only: nothing is placed again
     if (shown.current) shown.current = { hubs: shown.current.hubs, at: new Map() };
     settled.current.clear(); keep.current.k = 0;
-    setTidied((n) => n + 1);
   };
   const fitted_ = useRef(fit);
   useEffect(() => {
