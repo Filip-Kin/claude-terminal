@@ -22,7 +22,7 @@ import { BODY, FRAME, LABEL, createBuilt, levelOf, type Built } from "./map-buil
 import { shared } from "./map-share";
 import { EASE_MS, createEase } from "./map-ease";
 import { Say, SayContext, canSay, type SayApi, type SayHere } from "./map-say";
-import { holdsKind, hubUnder, itemObject, matching, noteRows, tapAction, TAP_MS } from "./map-tap";
+import { holdsKind, hubUnder, itemObject, matching, noteRows, tapAction, TAP_MS, titleOpens } from "./map-tap";
 import { inUse, LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
 import { WEIGHTS, type MapData, type MapEvent, type MapItem, type MapObject, type MapStatus } from "./map-model";
 
@@ -238,7 +238,7 @@ function ItemView({ object, status, label, pile, onTap, lit, into, found, picked
         onKeyDown={(e) => { if (e.key === "Enter") onTap(object.id); }}>
         {window_ && !!(level & FRAME) && (
           <div className="cm-frame" data-el="frame" style={{ width: full.w, height: full.h, left: -full.w / 2, top: -full.h / 2 }}>
-            <div className="cm-head" data-drag={drag}>
+            <div className="cm-head" data-drag={drag} {...(titleOpens(object) ? { "data-tap": "title:" + object.id } : {})}>
               <span className="cm-mini"><Icon object={object} /></span>
               <span className="cm-name">{object.label}</span>
               {object.sub && <span className="cm-model">{object.sub}</span>}
@@ -737,7 +737,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
     downAt.current = e.timeStamp;
     clearTimeout(hold.current);
     setFocus(null);
-    const held = tap?.startsWith("object:") ? tap.slice("object:".length) : null;
+    const held = tap && /^(object|title):/.test(tap) ? tap.slice(tap.indexOf(":") + 1) : null;
     if (held && e.pointerType !== "mouse") hold.current = setTimeout(() => { setFocus(held); tapped.current = null; if (gesture.current) gesture.current.moved = true; }, HOLD_MS);
   };
   const onPointerMove = (e: React.PointerEvent) => {
@@ -869,7 +869,8 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
       select(goes ? null : next.selected); setNote(null);
       if (!next.act) return;
     }
-    if (what === "wire") along(id, hit.at);
+    if (what === "title") { select(id); setNote(null); openObject(id, hit.at); }
+    else if (what === "wire") along(id, hit.at);
     else if (what === "item") openItem(id, hit.at);
     else if (what === "hub") { zoomTo(id); setFound(hubState.get(id)?.cause?.id ?? null); }
     else if (what === "badge") { const cause = hubState.get(id)?.cause?.id; zoomTo(id, cause === id ? undefined : cause); setFound(cause ?? null); }
@@ -885,7 +886,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
     if (e.pointerType !== "mouse" || gesture.current) return;
     if (e.type === "pointerleave") { setFocus(null); if (hot.current) { hot.current = null; dirty.current = true; } return; } // off the map: everything readable again
     const tap = (e.target as Element).closest("[data-tap]")?.getAttribute("data-tap");
-    setFocus(tap?.startsWith("object:") ? tap.slice("object:".length) : null);
+    setFocus(tap && /^(object|title):/.test(tap) ? tap.slice(tap.indexOf(":") + 1) : null);
   };
   // #region going to an object named from outside
   const hits = useMemo(() => matching(objects, query), [objects, query]);

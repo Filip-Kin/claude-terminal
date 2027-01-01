@@ -37,6 +37,8 @@ export function tapAction(o: Pick<MapObject, "kind" | "label" | "sub" | "detail"
   if (what === "view" && o.open?.artifact) return { do: "view", chat: o.open.chat, artifact: o.open.artifact, label: o.label };
   return what === "info" ? { do: "info", rows: noteRows(o) } : { do: "zoom" };
 }
+// A window's title is an open control of its own: where it names something to open, one tap does it.
+export const titleOpens = (o: Parameters<typeof tapAction>[0]): boolean => { const a = tapAction(o).do; return a === "open" || a === "spawned"; };
 // The kind of what a stack holds. The notes' stack is sent as a branch stack, so that older pages draw it.
 export const holdsKind = (stack: Pick<MapObject, "kind"> & { id?: string }): string | undefined => (stack.id?.startsWith("notes:") ? "note" : kindOf(stack.kind).of);
 // A stack's row as the object it would be on the map.
