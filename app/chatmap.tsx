@@ -13,7 +13,7 @@ import {
 import { HUB_H, HUB_W, kindOf, linkOf, tintOf, type Look } from "./map-kinds";
 import { Glyph, hasGlyph } from "./map-icons";
 import { createFx } from "./map-fx";
-import { partsOf, paint, type Elements, type PaintHub, type PaintInput, type PaintItem, type PaintLink, type PaintSpark } from "./map-paint";
+import { partsOf, paint, type Elements, type Here, type PaintHub, type PaintInput, type PaintItem, type PaintLink, type PaintSpark } from "./map-paint";
 import { BLOOM, FORM, HUB_DISC, boost, roles } from "./map-zoom";
 import { BODY, FRAME, LABEL, createBuilt, levelOf, type Built } from "./map-built";
 import { shared } from "./map-share";
@@ -285,6 +285,15 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const [found, setFound] = useState<string | null>(null); // the object just flown to
   const canvasRef = useRef<HTMLCanvasElement>(null), fx = useRef<ReturnType<typeof createFx> | null>(null);
   const [here, setHere] = useState<string | null>(null); // the hub the screen is in, while its label is off it
+  const title = useRef<HTMLDivElement>(null), titled = useRef<Here | null>(null);
+  // its strength follows the view as everything else does, written straight onto it
+  const showTitle = useCallback(() => {
+    const el = title.current, at = titled.current;
+    if (!el) return;
+    const alpha = at && at.id === el.dataset.hub ? at.alpha : 0;
+    el.style.opacity = alpha.toFixed(3);
+    el.style.visibility = alpha < 0.02 ? "hidden" : "";
+  }, []);
   const places = useRef<{ laid: GraphLayout; size: Size } | null>(null);
   const moved = useRef(kept?.moved ?? false); // a person moved the view: until then it follows the whole map
   const restore = useRef(kept);
@@ -320,7 +329,9 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     for (const [id, need] of out.need) built.set(id, levelOf(built.get(id), need)); // what renders for it paints again
     fx.current.scene(out.scene);
     setTails(out.tails);
-    setHere(out.here);
+    titled.current = out.here;
+    showTitle();
+    setHere(out.here?.id ?? null);
   }, []);
   // parts that just rendered are placed before the browser shows them
   const stage = useRef<Stage | null>(null), due = useRef(false);
@@ -390,6 +401,8 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => { watch.disconnect(); el.removeEventListener("wheel", onWheel); };
   }, [halt, show]);
+
+  useLayoutEffect(showTitle, [here]);
 
   // #region what is on the map
   const raw = data?.objects ?? NONE.objects, links = data?.links ?? NONE.links;
@@ -718,7 +731,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
         </div>
       </div>
       {here && byId.get(here) && (
-        <div className={`cm-title here ${hubState.get(here)?.urgent ?? "off"}`} style={tint(here) as React.CSSProperties}>
+        <div ref={title} data-hub={here} className={`cm-title here ${hubState.get(here)?.urgent ?? "off"}`} style={tint(here) as React.CSSProperties}>
           <span>{byId.get(here)!.label}</span>
         </div>
       )}

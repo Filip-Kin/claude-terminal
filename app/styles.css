@@ -1117,7 +1117,7 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-item.waiting .cm-frame::before { inset: -7px; border-radius: 17px; }
 @keyframes cm-need { 50% { opacity: .2; scale: 1.08; } }
 .cm-title { position: absolute; z-index: 20; display: flex; align-items: center; gap: 6px; padding: 9px 14px; white-space: nowrap; background: var(--bg-2); border: 1px solid var(--tint); border-radius: 999px; font-size: 13px; font-weight: 600; }
-.cm-title.here { left: 50%; top: calc(10px + env(safe-area-inset-top)); transform: translateX(-50%); max-width: calc(100% - 120px); }
+.cm-title.here { opacity: 0; pointer-events: none; left: 50%; top: calc(10px + env(safe-area-inset-top)); transform: translateX(-50%); max-width: calc(100% - 120px); }
 .cm-title.here span { overflow: hidden; text-overflow: ellipsis; }
 /* quiet by default: a wire is at full strength when something runs on it, or its object is pointed at */
 .cm-root.focusing .cm-slot:not(.lit) .cm-item:not(.cm-hub) { opacity: .34; }

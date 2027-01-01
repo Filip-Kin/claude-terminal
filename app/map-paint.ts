@@ -14,7 +14,8 @@ export type PaintHub = Disc & { id: string; top: number; count: number; weight: 
 export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean; until?: number }; // until: a message's wire, faded out by then
 export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string };
 export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number }; // now: the server's clock
-export type Painted = { scene: Scene; tails: boolean; here: string | null; need: Map<string, Need> };
+export type Painted = { scene: Scene; tails: boolean; here: Here | null; need: Map<string, Need> };
+export type Here = { id: string; alpha: number }; // the project the screen is in, and how far its pinned name shows
 
 // #region elements
 type Parts = { slot: HTMLElement; face?: HTMLElement; disc?: HTMLElement; label?: HTMLElement; kind?: HTMLElement; frame?: HTMLElement; badge?: HTMLElement; hit?: HTMLElement; stk?: HTMLElement; rows?: HTMLElement; lines: HTMLElement[] };
@@ -68,7 +69,8 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   const held = new Map<string, number>(); // what is still inside the one it comes out of
   for (const i of input.items) if (i.from && (i.role === "worker" || i.role === "deep")) held.set(i.from, Math.max(held.get(i.from) ?? 0, 1 - (drawn.get(i.id)?.bloom ?? 1)));
   const ringOf = (id: string, status: MapStatus) => (input.marked.has(id) ? "found" as const : status === "waiting" || status === "ready" ? status : undefined);
-  let tails = false, here: string | null = null;
+  let tails = false;
+  const pinned: Here[] = [];
 
   for (const h of input.hubs) {
     const ke = k * boost(h.r), s = smooth(...HUB, ke), { y, rim } = discs.get(h.id)!, d = rim * 2;
@@ -77,6 +79,12 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const tint = h.status === "waiting" ? "#a78bfa" : tintVar(h.id), ring = ringOf(h.id, h.status);
     lights.push({ x: h.x, y: h.y, r: h.r, tint: tintVar(h.id), power: h.status === "off" ? 0.07 : h.lively ? 0.24 : 0.14 });
     halos.push({ id: h.id, x: h.x, y, rx: d * 1.05, ry: d * 1.05, tint, power: h.status === "off" ? 0.12 : h.lively ? 0.6 : 0.36, ...(ring ? { ring } : {}) });
+    // the project's name stays at the top of the screen while its own is off it: it comes with the hub's
+    // opening, with the middle of the screen going into the hub, and with its own name leaving the screen
+    const sx = (h.x - v.x) * k, sy = (y - v.y) * k, gone = Math.max(-sx, sx - size.w, 30 - sy, sy - size.h);
+    const inside = 1 - smooth(0.8, 1.1, Math.hypot(h.x - v.x - size.w / 2 / k, h.y - v.y - size.h / 2 / k) / h.r);
+    const alpha = s * inside * smooth(-30, 30, gone);
+    if (alpha > 0) pinned.push({ id: h.id, alpha });
     const p = els.get(h.id), shown = seen(h.x, h.y, h.r);
     put(p?.slot, "display", shown ? "" : "none");
     if (!p || !shown) continue;
@@ -88,10 +96,10 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const meters = smooth(...METERS, ke);
     fade(p.rows, meters);
     if (p.hit) { put(p.hit, "display", narrow && d * k < 40 ? "" : "none"); put(p.hit, "transform", at(0, 0, u)); }
-    // the project's name stays at the top of the screen while its own is off it
-    const cx = v.x + size.w / 2 / k, cy = v.y + size.h / 2 / k;
-    if (s > 0.5 && Math.hypot(h.x - cx, h.y - cy) < h.r && ((h.x - v.x) * k < 0 || (h.x - v.x) * k > size.w || (y - v.y) * k < 30 || (y - v.y) * k > size.h)) here = h.id;
   }
+  // two projects at once: the one further in, fading through nothing where they are even
+  pinned.sort((a, b) => b.alpha - a.alpha);
+  const here = pinned.length ? { id: pinned[0].id, alpha: pinned[0].alpha - (pinned[1]?.alpha ?? 0) } : null;
 
   for (const i of input.items) {
     const d = drawn.get(i.id)!, born = fresh.get(i.id) ?? 1, hub = discs.get(i.hub);
