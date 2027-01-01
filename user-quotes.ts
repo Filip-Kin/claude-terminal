@@ -15,7 +15,7 @@ export type Quotable = { words: string; asked?: string; context?: string; typedA
 export type Quote = Quotable & { id: string; to: string[]; block: string }; // to: the chat, and the ids an edit gave it
 // A card answer a person sent from the app (/app/api/ask-answer). Nothing else makes one.
 export type Tap = { chats: string[]; question: string; answer: string; at: number };
-export type ShownQuote = { user: string; words: string; context?: string; asked?: boolean; at: number; chat: string; via?: string[] };
+export type ShownQuote = { user: string; words: string; context?: string; asked?: boolean; at: number; chat: string; chatId?: string; via?: string[] };
 
 export const WORDS_MAX = 8000, CONTEXT_MAX = 600;
 const TAP_MS = 60_000; // from the tap to the answer's row in the transcript
@@ -96,7 +96,7 @@ export function guardQuotes(text: string, chat: string): string {
 // The quotes the app adds behind a message the person typed, for the references in it. Hidden from their own
 // bubble and from every reader of what they typed (HIDDEN_STRIP).
 export const refBlock = (blocks: string): string => (blocks ? `\n\n<ref-quotes>\n${blocks.trimEnd()}\n</ref-quotes>` : "");
-export const shown = (q: Quote): ShownQuote => ({ user: q.user, words: q.words, ...(q.asked ? { context: q.asked, asked: true } : q.context ? { context: q.context } : {}), at: q.typedAt, chat: q.source.title, ...(q.via.length ? { via: q.via.map((v) => v.name) } : {}) });
+export const shown = (q: Quote): ShownQuote => ({ user: q.user, words: q.words, ...(q.asked ? { context: q.asked, asked: true } : q.context ? { context: q.context } : {}), at: q.typedAt, chat: q.source.title, chatId: q.source.id, ...(q.via.length ? { via: q.via.map((v) => v.name) } : {}) });
 // #endregion
 
 // #region picking

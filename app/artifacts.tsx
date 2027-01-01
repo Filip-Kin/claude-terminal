@@ -16,6 +16,8 @@ import { fileDestination } from "./file-destination";
 import { pluginViewerFor, openViewer } from "./pluginhost";
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { marked } from "marked";
+import { chatMatcher, linkChats, watchChats } from "./chat-links";
+import { useChatChips } from "./chat-chip";
 import { extractMath } from "./mathrender";
 import hljs from "highlight.js/lib/common";
 import { parseAssistant, type Artifact, type ArtifactKind, type Segment } from "./artifact-parse";
@@ -61,7 +63,7 @@ function rewriteLocalRefs(html: string, convId: string | null, v?: string | numb
     .replace(/<img([^>]*?)\ssrc="([^"]+)"([^>]*)>/g, (m, pre, src, post) =>
       /^(https?:|data:|blob:|\/app\/api\/)/i.test(src) ? `<img${pre} src="${src}"${post} loading="lazy">` : `<img${pre} src="${dl(src)}"${post} loading="lazy">`)
     .replace(/<a([^>]*?)\shref="([^"]+)"([^>]*)>/g, (m, pre, href, post) => {
-      if (/^(https?:|mailto:|#|\/app\/api\/)/i.test(href)) return m;
+      if (/^(https?:|mailto:|#|\/app\/api\/)/i.test(href) || pre.includes("data-chat-link")) return m; // a chat chip is not a file
       // A .md link opens in the in-app viewer (see Markdown's click handler). It keeps a real href
       // so a long-press still offers "download", but no `download`/`target` attribute: on iOS both
       // of those throw you out of the installed PWA into Files or Safari.
@@ -433,7 +435,12 @@ export function ArtifactViewer({ artifact, mode, onClose, onOpen, onPopOut, onBa
 
 // #region AssistantContent (drop-in replacement for main.tsx's <Assistant>)
 function Markdown({ text, convId, v, baseDir, onOpenArtifact }: { text: string; convId: string | null; v?: string | number; baseDir?: string | null; onOpenArtifact?: (a: Artifact) => void }) {
-  const html = useMemo(() => { const { text: pre, restore } = extractMath(text || ""); return rewriteLocalRefs(restore(marked.parse(pre) as string), convId, v, baseDir); }, [text, convId, v, baseDir]);
+  const matcher = useSyncExternalStore(watchChats, chatMatcher);
+  const html = useMemo(() => { const { text: pre, restore } = extractMath(text || ""); return rewriteLocalRefs(restore(linkChats(marked.parse(pre) as string, matcher, convId)), convId, v, baseDir); }, [text, convId, v, baseDir, matcher]);
+  // one object per HTML: React writes innerHTML again for a new one, over what the chips were filled with
+  const inner = useMemo(() => ({ __html: html }), [html]);
+  const root = useRef<HTMLDivElement>(null);
+  useChatChips(root, inner);
   // Tapping a .md link fetches the file and opens it in the artifact viewer (split panel on a wide
   // screen, full-screen sheet on a phone). Without this the link is a download, which on iOS leaves
   // the PWA. fetch() ignores the route's Content-Disposition, so no server change is needed to read.
@@ -466,7 +473,7 @@ function Markdown({ text, convId, v, baseDir, onOpenArtifact }: { text: string; 
       }))
       .catch(() => { window.open(href, "_blank", "noopener"); }); // unreadable path — fall back to the download
   }, [onOpenArtifact, convId]);
-  return <div className="md" onClick={onClick} dangerouslySetInnerHTML={{ __html: html }} />;
+  return <div className="md" ref={root} onClick={onClick} dangerouslySetInnerHTML={inner} />;
 }
 
 // Renders a whole assistant message: markdown runs, code cards, artifact cards, and an image

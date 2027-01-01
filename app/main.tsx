@@ -49,6 +49,8 @@ import { MapComposer, useMapDrop, type PanelAt } from "./map-composer";
 import { sendOutcome, type SayApi } from "./map-say";
 import { opensChat } from "./landing";
 import { createNav } from "./nav";
+import { listenForChatLinks, loadChats, setChatLook } from "./chat-links";
+import { ChatChip, ChatName } from "./chat-chip";
 import { SpawnSheet, useSpawnedList, type SpawnedEntry } from "./spawnview";
 import type { View } from "./chatmap-layout";
 
@@ -1817,13 +1819,16 @@ function thinkingRun(items: Item[], i: number, liveIdx: number): { merged: Think
 }
 
 // #region user quote: the person's own words that came with another chat's message (user-quotes.ts)
-type UserQuote = { user: string; words: string; context?: string; asked?: boolean; at: number; chat: string; via?: string[] };
-function QuoteBlock({ q }: { q: UserQuote }) {
+type UserQuote = { user: string; words: string; context?: string; asked?: boolean; at: number; chat: string; chatId?: string; via?: string[] };
+function QuoteBlock({ q, own }: { q: UserQuote; own: string | null }) {
   const at = new Date(q.at), today = at.toDateString() === new Date().toDateString();
   const time = at.toLocaleString("en-GB", { ...(today ? {} : { day: "numeric", month: "short" }), hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   return (
     <figure className="user-quote">
-      <figcaption>{[`${q.user} quote`, time, q.chat, ...(q.via ? [`Via ${q.via.join(", ")}`] : [])].join(" · ")}</figcaption>
+      <figcaption>
+        {`${q.user} quote · ${time} · `}<ChatName name={q.chat} id={q.chatId} own={own} />
+        {q.via && <> · Via {q.via.map((v, n) => <React.Fragment key={n}>{n > 0 && ", "}<ChatName name={v} own={own} /></React.Fragment>)}</>}
+      </figcaption>
       {q.context && <div className="user-quote-context"><span>{q.asked ? "Question" : "Chat before"}</span>{q.context}</div>}
       <blockquote>{q.words}</blockquote>
     </figure>
@@ -1832,11 +1837,18 @@ function QuoteBlock({ q }: { q: UserQuote }) {
 // #endregion
 
 // #region notice row (automated and system text): two lines, opens to the whole text
-function NoticeRow({ it }: { it: Extract<Item, { kind: "notice" }> }) {
+// Another chat's message starts `From chat "name":`; its last line has that chat's id.
+function fromChatLine(text: string, full: string, own: string | null): React.ReactNode {
+  const m = /^From chat "([^"]+)": /.exec(text);
+  if (!m) return text;
+  const id = /\[Sent by another chat\.[^\n]*?message_chat, chat "([A-Za-z0-9-]{6,80})"/.exec(full)?.[1];
+  return <>From chat <ChatName name={m[1]!} id={id} own={own} />: {text.slice(m[0].length)}</>;
+}
+function NoticeRow({ it, own }: { it: Extract<Item, { kind: "notice" }>; own: string | null }) {
   const [open, setOpen] = useState(false);
   const [clipped, setClipped] = useState(false);
   const textRef = useRef<HTMLSpanElement>(null);
-  const prefix = it.noticeKind === "peer" ? (it.from ? `${it.from}: ` : "Agent: ") : "";
+  const prefix = it.noticeKind === "peer" ? (it.from ? <><ChatName name={it.from} own={own} />: </> : "Agent: ") : "";
   const suffix = it.status ? ` · ${it.status}` : "";
   const short = it.noticeKind === "task" ? taskLabel(it.text) : it.text;
   const full = it.full ?? it.text;
@@ -1862,7 +1874,7 @@ function NoticeRow({ it }: { it: Extract<Item, { kind: "notice" }> }) {
           <span className="notice-ic">{icon}</span>
         </button>
       ) : <span className="notice-ic">{icon}</span>}
-      <span ref={textRef} className="notice-text">{prefix}{open ? full : short}{suffix}</span>
+      <span ref={textRef} className="notice-text">{prefix}{fromChatLine(open ? full : short, full, own)}{suffix}</span>
     </div>
   );
 }
@@ -2046,7 +2058,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
           <div className="agent-msg" {...menuBind(agent.body, "user")}>
             <div className="agent-msg-head">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M17 8l4 4-4 4" /><path d="M7 8l-4 4 4 4" /><path d="M14 4l-4 16" /></svg>
-              <span>{agent.from}</span>
+              <span><ChatName name={agent.from} own={convId} /></span>
             </div>
             <AssistantContent text={agent.body} convId={convId} onOpenArtifact={onOpenArtifact} v={i} streaming={false} />
           </div>
@@ -2105,7 +2117,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
         </div>
       );
     }
-    return it.quotes ? <>{it.quotes.map((q, n) => <QuoteBlock key={n} q={q} />)}<NoticeRow it={it} /></> : <NoticeRow it={it} />;
+    return it.quotes ? <>{it.quotes.map((q, n) => <QuoteBlock key={n} q={q} own={convId} />)}<NoticeRow it={it} own={convId} /></> : <NoticeRow it={it} own={convId} />;
   }
   // assistant — show a role label only when it opens an assistant run
   const prev = items[i - 1];
@@ -4286,6 +4298,37 @@ function App() {
     setChatShown(true);
     void loadConv(id, find);
   };
+  // #region chat links (chat-links.ts)
+  const openChatRef = useRef<(id: string) => void>(() => {});
+  openChatRef.current = (id) => {
+    // THE one place a chat link opens its chat: the merge with map-v3 routes this to its focus owner.
+    // Over the map: an entry for Back, an open panel switches to the chat, and pickChat flies to it.
+    if (mapOpen) {
+      if (mapView.current) nav.jump(mapView.current, mapView.current);
+      if (mapPanelRef.current) composeRef.current({ chat: id });
+      mapPicked.current = null;
+    }
+    pickChat(id);
+  };
+  const [linkMiss, setLinkMiss] = useState("");
+  useEffect(() => listenForChatLinks({ open: (id) => openChatRef.current(id), missing: setLinkMiss }), []);
+  useEffect(() => { if (!linkMiss) return; const t = setTimeout(() => setLinkMiss(""), 3000); return () => clearTimeout(t); }, [linkMiss]);
+  useEffect(() => {
+    const read = () => { if (document.visibilityState === "visible") void loadChats(); };
+    void loadChats();
+    const t = setInterval(read, 60_000);
+    document.addEventListener("visibilitychange", read);
+    return () => { clearInterval(t); document.removeEventListener("visibilitychange", read); };
+  }, []);
+  const titled = useMemo(() => convs.map((c) => c.sessionId + c.title).sort().join(), [convs]); // not their times, which move all day
+  useEffect(() => { const t = setTimeout(() => void loadChats(), 1000); return () => clearTimeout(t); }, [titled]); // a new or renamed chat
+  useEffect(() => {
+    setChatLook({
+      status: (c) => { const s = statuses[c.id]; return s?.waiting ? "waiting" : s?.busy ? "thinking" : isUnread(c.id, c.mtime, lastReadRef.current, activeId) ? "unread" : null; },
+      icon: (provider) => (provider === "claude" ? CLAUDE_ICON : [...models, ...moreModels].find((m) => m.provider === provider)?.icon),
+    });
+  }, [statuses, readTick, activeId, models, moreModels]);
+  // #endregion
   const openNotice = (id: string) => { mapPicked.current = id; setMapSpawned(null); pickChat(id); setDrawer(false); }; // the chat itself, also from the map
   const renderConv = (c: Conv, depth = 0, pill: React.ReactNode = null) => {
     const nest = depth ? " nested" : "";
@@ -4613,6 +4656,7 @@ function App() {
   );
   const ui = (
     <div className={"app" + (drawer ? " drawer-open" : "")} onTouchStart={onAppTouchStart} onTouchMove={onAppTouchMove} onTouchEnd={onAppTouchEnd}>
+      {linkMiss && <div className="chat-miss" role="status">{linkMiss}</div>}
       <NoticeToasts open={mapOpen ? (panelOn && mapPanel && "chat" in mapPanel ? mapPanel.chat : null) : activeId} onOpen={openNotice} />
       {updateAvail && (
         <div className="update-toast" role="status">

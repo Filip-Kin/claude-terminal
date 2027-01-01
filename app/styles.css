@@ -1356,3 +1356,12 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-composer-head span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 640px) { .cm-root .cm-composer-head .cm-expand { width: 40px; height: 40px; } }
 /* #endregion */
+
+/* #region chat links (chat-links.ts): one chip, wrapping as text does */
+a.chat-chip, .md a.chat-chip { text-decoration: none; color: inherit; background: var(--bg-3); border: 1px solid var(--line); border-radius: 8px; padding: 0 6px; cursor: pointer; -webkit-box-decoration-break: clone; box-decoration-break: clone; overflow-wrap: anywhere; }
+.chat-chip .model-icon { display: inline-block; width: .95em; height: .95em; margin-right: 5px; vertical-align: -.1em; color: var(--accent); }
+.chat-chip .model-icon.none { display: none; }
+.chat-chip .conv-status { display: inline-flex; width: 8px; height: 8px; flex: none; margin-left: 6px; vertical-align: .06em; }
+.chat-chip .conv-status:not(.thinking, .waiting, .unread) { display: none; }
+.chat-miss { position: fixed; left: 50%; bottom: 96px; transform: translateX(-50%); z-index: 1000; padding: 8px 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg, #222); color: var(--text, inherit); font-size: 13px; white-space: nowrap; }
+/* #endregion */

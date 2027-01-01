@@ -388,6 +388,58 @@ export async function chatRows(ctx: AppCtx): Promise<ChatRow[]> {
     return { id: c.id, title: await chatTitle(ctx, c), provider: c.providerId(), model: c.model ?? "", busy: s.busy, waiting: s.waiting, cwd: c.cwd, name: chatName(c) };
   }));
 }
+// #region chat index (app/chat-links.ts): what a link to a chat shows, and the titles a chat's name is found by
+export type ChatIndexRow = { id: string; title: string; name: string; provider: string; mtime: number };
+const INDEX_TTL = 20_000;
+const indexCache = new WeakMap<AppCtx, { at: number; rows: Promise<ChatIndexRow[]> }>();
+// One of this server's chats as the chat list would show it; null: no such chat, or one the list leaves out.
+async function indexRow(ctx: AppCtx, id: string, ends: typeof endsRead): Promise<ChatIndexRow | null> {
+  const found = transcriptOf(ctx, id);
+  if (!found) return null;
+  const meta = await endsMeta(found.path, ends), titles = await loadTitles(ctx.titlesFile);
+  if (ctx.historyHide.some((h) => (meta.cwd || "").startsWith(h)) || ctx.hideProjectDirs.some((d) => found.path.startsWith(d + "/"))) return null;
+  if (!isChat(id, meta.entry, ctx) && !titles[id]) return null;
+  const provider = providerList().find((p) => found.path.startsWith(p.transcriptDir + "/"))?.spec.id ?? "claude";
+  const title = pickTitle(id, meta, titles, await loadAutoTitles(ctx.autoTitlesFile), provider);
+  if (!title) return null;
+  let mtime = 0;
+  try { mtime = statSync(found.path).mtimeMs; } catch (e) { console.error(`[chat-index] ${found.path}:`, (e as Error).message); }
+  const name = loadSpawned(ctx)[id] ?? chosenNames(ctx)[id] ?? `${provider}-${id.slice(0, 8)}`;
+  return { id, title: cleanTitle(title), name, provider, mtime };
+}
+const indexEnds = new WeakMap<AppCtx, typeof endsRead>();
+const endsOf = (ctx: AppCtx): typeof endsRead => { let m = indexEnds.get(ctx); if (!m) indexEnds.set(ctx, (m = new Map())); return m; };
+async function indexAll(ctx: AppCtx): Promise<ChatIndexRow[]> {
+  const ids = new Set([...loadAppSessions(ctx), ...Object.keys(await loadTitles(ctx.titlesFile))]);
+  const out: ChatIndexRow[] = [];
+  let n = 0;
+  for (const id of ids) {
+    if (++n % 50 === 0) await new Promise((go) => setImmediate(go)); // requests run between
+    const row = await indexRow(ctx, id, endsOf(ctx));
+    if (row) out.push(row);
+  }
+  return out;
+}
+// Every chat, with `asked` ones looked up even where the list of app chats does not hold them (a terminal's).
+export async function chatIndex(ctx: AppCtx, asked: string[] = [], open?: ChatRow[]): Promise<ChatIndexRow[]> {
+  let k = indexCache.get(ctx);
+  if (!k || Date.now() - k.at > INDEX_TTL) {
+    const rows = indexAll(ctx);
+    indexCache.set(ctx, (k = { at: Date.now(), rows }));
+    rows.catch(() => indexCache.delete(ctx));
+  }
+  const byId = new Map((await k.rows).map((r) => [r.id, r]));
+  for (const id of asked) {
+    if (byId.has(id)) continue;
+    const row = await indexRow(ctx, id, endsOf(ctx));
+    if (row) byId.set(id, row);
+  }
+  // the running ones as they are now: one started since the last read is there too
+  for (const r of open ?? await chatRows(ctx)) byId.set(r.id, { id: r.id, title: r.title, name: r.name, provider: r.provider, mtime: byId.get(r.id)?.mtime ?? Date.now() });
+  return [...byId.values()];
+}
+// #endregion
+
 // #region chat map (app/chatmap.tsx): projects, their chats and notes, and the last hour of messages between them
 const MAP_WINDOW_MS = 60 * 60_000;
 const TAIL_LINES = 12;
@@ -1868,6 +1920,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const title = String(b.title ?? "").trim().slice(0, 200);
     if (title) t[id] = title; else delete t[id]; // empty title clears the override
     await saveTitles(ctx.titlesFile);
+    indexCache.delete(ctx); // the chips show the new name at their next read
     return jsonRes({ ok: true, title: t[id] || null }, ctx, req);
   }
 
@@ -1892,6 +1945,10 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   // Live per-conversation status (thinking / waiting-for-input) for the sidebar indicators.
   // The chat registry: the chats open on this server, on every provider (claude-agents reads it).
   if (req.method === "GET" && path === "/app/api/chats") return jsonRes({ chats: await chatRows(ctx) }, ctx, req);
+  if (req.method === "GET" && path === "/app/api/chat-index") {
+    const asked = new URL(req.url).searchParams.getAll("id").filter((id) => /^[A-Za-z0-9-]{6,80}$/.test(id)).slice(0, 50);
+    return jsonRes({ chats: await chatIndex(ctx, asked) }, ctx, req);
+  }
   if (req.method === "GET" && path === "/app/api/chat-map/artifact") {
     const q = new URL(req.url).searchParams, found = chatArtifact(q.get("chat") ?? "", q.get("id") ?? "");
     return jsonRes(found ?? { error: "Not found" }, ctx, req, found ? 200 : 404);
