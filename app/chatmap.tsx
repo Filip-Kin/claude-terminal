@@ -34,9 +34,11 @@ import { pressed, joined, moved as moved_, lifted, wheelZooms, type Gesture } fr
 import { nextOf, queueOf, readsOf, track, type Asking } from "./map-attention";
 import { holdsKind, hubUnder, itemObject, matching, noteRows, tapAction, TAP_MS, HOLD_MS, isTap, tapStep, titleOpens, chatOf, askOf, onlyNoticed } from "./map-tap";
 import { chatFocus } from "./map-focus";
+import { flowing, flowStarts } from "./map-flow";
 import { inUse, LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
 import { WEIGHTS, type MapData, type MapEvent, type MapItem, type MapObject, type MapStatus } from "./map-model";
 
+const TOP_BAR = 52, PILL_ROOM = 40; // the controls along the top; a pill over its window
 const SENT_MS = 120_000, NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, DOUBLE_MS = 350, DOUBLE_PX = 30, FLY_MS = 450, FLY_LEAST = 0.3, FLY_MOST = 2.4, SETTLE_MS = 450, ROW_K = 0.5, DEVICE_DOT = 22, FAR_K = 0.09, NARROW_FAR_K = 0.07, FAILS = 3, PLACES = "ct-map-places-3", PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000, AGE_MS = 60_000, FADE_MS = 2000;
 
 // the map as it is at a zoom, worked out once for each that is asked for
@@ -94,22 +96,24 @@ function useMapData(tails: boolean, asked: string | null): { data: MapData | nul
 // #region pulses
 type Pulse = { key: string; event: MapEvent; born: number }; // born: performance.now() at which it leaves
 // What is in flight on the wires: each new event for FLASH_MS.
-function usePulses(data: MapData | null): Pulse[] {
+function usePulses(data: MapData | null): { pulses: Pulse[]; last: ReadonlyMap<string, number> } {
   const [pulses, setPulses] = useState<Pulse[]>([]);
   const seen = useRef<number | null>(null), timers = useRef(new Set<ReturnType<typeof setTimeout>>()), serial = useRef(0);
+  const last = useRef(new Map<string, number>());
   useEffect(() => {
     if (!data) return;
     const before = seen.current, next = newEvents(data.events, before, data.now);
     seen.current = next.seen;
-    if (!next.fresh.length) return;
+    const starts = flowStarts(next.fresh, last.current);
+    if (!starts.length) return;
     // one answer holds some seconds of events: they leave in the order and at the pace they happened
-    const now = performance.now(), born = next.fresh.map((event) => ({ key: String(++serial.current), event, born: now + Math.min(POLL_MS, Math.max(0, event.ts - (before ?? event.ts))) }));
+    const now = performance.now(), born = starts.map((event) => ({ key: String(++serial.current), event, born: now + Math.min(POLL_MS, Math.max(0, event.ts - (before ?? event.ts))) }));
     setPulses((p) => [...p, ...born]);
     const t = setTimeout(() => { timers.current.delete(t); setPulses((p) => p.filter((x) => !born.includes(x))); }, POLL_MS + FLASH_MS);
     timers.current.add(t);
   }, [data?.events]);
   useEffect(() => () => timers.current.forEach(clearTimeout), []);
-  return pulses;
+  return { pulses, last: last.current };
 }
 // #endregion
 
@@ -185,7 +189,7 @@ function leaveGhost(el: HTMLElement): void {
   if (el.style.display === "none" || !el.parentElement?.isConnected) return;
   const ghost = el.cloneNode(true) as HTMLElement;
   for (const node of [ghost, ...ghost.querySelectorAll<HTMLElement>("*")]) {
-    for (const name of ["data-id", "data-drift", "data-tap", "data-drag", "data-el", "role", "tabindex", "aria-label", "title"]) node.removeAttribute(name);
+    for (const name of ["data-id", "data-tap", "data-drag", "data-el", "role", "tabindex", "aria-label", "title"]) node.removeAttribute(name);
     node.style.pointerEvents = "none";
   }
   ghost.classList.add("cm-ghost");
@@ -218,7 +222,7 @@ function Stack({ object, status, found, picked, onTap, member }: NodeProps) {
   useEffect(() => { if (!open) return; const stop = watchStack(id, (items) => { setAll(items); lists.set(id, items); }); return () => { stop(); lists.delete(id); setAll(null); }; }, [id, open]);
   const members: { id?: string; label: string; open?: MapObject["open"] }[] = all ?? object.items ?? [...(object.detail?.lines ?? [])].reverse().filter((l) => !/^\+\d+$/.test(l)).map((label) => ({ label }));
   return (
-    <div ref={slot} data-id={id} data-drift={id} className={`cm-slot${picked ? " picked" : ""}${found ? " found" : ""}`} style={{ zIndex: 1, ...tint(object.group ?? id) } as React.CSSProperties}>
+    <div ref={slot} data-id={id} className={`cm-slot${picked ? " picked" : ""}${found ? " found" : ""}`} style={{ zIndex: 1, ...tint(object.group ?? id) } as React.CSSProperties}>
       <div className={"cm-item cm-stack" + (shown && members.length ? " out" : "") + (object.dim ? " dim" : "") + (status === "waiting" ? " waiting" : "") + (object.noticed ? " noticed" : "")} data-kind={object.kind}>
         <div className="cm-ring" data-el="region" data-tap={"object:" + id} role="button" tabIndex={0} aria-label={object.label} style={{ width: 2 * R, height: 2 * R, left: -R, top: -R }} onKeyDown={(e) => { if (e.key === "Enter") onTap(id); }} />
         <span className="cm-ring-name" data-el="label" data-tap={"object:" + id}>{object.label} <b>{object.sub}</b>{status === "waiting" && <Pill status={status} noticed={object.noticed} />}</span>
@@ -258,7 +262,7 @@ function ItemView({ object, status, label, pile, onTap, lit, into, found, picked
   const disc = (kindOf(object.kind).node?.disc ?? 0) * (object.inner ? INNER : 1) || full.disc || 44;
   const style = { zIndex: 1 + Math.round(object.weight * 10), ...tint(object.group ?? object.id), ...(into ? { "--mx": `${into.x}px`, "--my": `${into.y}px` } : {}) } as React.CSSProperties;
   return (
-    <div ref={slot} data-id={object.id} data-drift={object.id} className={`cm-slot${picked ? " picked" : ""}${found ? " found" : ""}${lit ? " lit" : ""}${into ? " merging" : ""}`} style={style}>
+    <div ref={slot} data-id={object.id} className={`cm-slot${picked ? " picked" : ""}${found ? " found" : ""}${lit ? " lit" : ""}${into ? " merging" : ""}`} style={style}>
       <div className={`cm-item ${window_ ? "cm-morph" : "cm-node"} ${status}${object.direct ? " direct" : ""}${object.dim ? " dim" : ""}${noticed ? " noticed" : ""}`}
         data-kind={object.kind} data-tap={"object:" + object.id} role="button" tabIndex={0} aria-label={object.label} title={[object.label, object.sub].filter(Boolean).join(" · ")}
         onKeyDown={(e) => { if (e.key === "Enter") onTap(object.id); }}>
@@ -498,7 +502,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   const { data: live, error, pull } = useMapData(tails, asked);
   const [hidden, setHidden] = useState(readHidden);
   const data = useMemo(() => (live ? withoutLayers(live, hidden) : null), [live, hidden]);
-  const pulses = usePulses(data);
+  const { pulses, last: flows } = usePulses(data);
   const toggle = (layer: string) => setHidden((h) => { const next = new Set(h); if (!next.delete(layer)) next.add(layer); saveHidden(next); return next; });
   const stageRef = useRef<HTMLDivElement>(null), worldRef = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState<Size>(() => kept?.size ?? { w: window.innerWidth, h: window.innerHeight });
@@ -792,7 +796,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   // A fitted view keeps clear of the fixed controls on a narrow screen: menu and layers above, counts below.
   // on a phone, what the panel's sheet leaves of the stage, if it leaves any
   const inset = () => {
-    if (size.w > NARROW) return { top: 0, h: size.h };
+    if (size.w > NARROW) return { top: TOP_BAR, h: size.h - TOP_BAR };
     const sheet = document.querySelector(".mc-panel"), foot = sheet && stageRef.current ? sheet.getBoundingClientRect().top - stageRef.current.getBoundingClientRect().top : size.h;
     return { top: 56, h: foot > 200 && foot < size.h ? foot - 64 : size.h - 100 };
   };
@@ -833,7 +837,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     if (o && p && l) {
       // the spread goes with the zoom: the view is worked out again at the zoom it lands on
       const least = l.circle ? 0.5 : (l.shape === "window" ? FORM[1] : Math.max(READ, BLOOM[roleOf.get(o.id)?.role ?? "member"][1])) / boost(h.r);
-      const over = l.circle ? 70 : 0, at = (k: number) => { const d = shift(hub, k); return { x: p.x + d.x, y: p.y + d.y - over, w: l.w, h: l.h + over }; };
+      const over = l.circle ? 70 : PILL_ROOM, at = (k: number) => { const d = shift(hub, k); return { x: p.x + d.x, y: p.y + d.y - over, w: l.w, h: l.h + over }; };
       const first = fitClear(at(1), least, Math.max(least, l.circle ? 1.6 : 1.1));
       return fitClear(at(first.k), least, Math.max(least, l.circle ? 1.6 : 1.1));
     }
@@ -1159,6 +1163,8 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     }));
     const active = new Set(objects.filter((o) => o.status === "busy" || o.status === "waiting").map((o) => o.id)); // their wires are brighter
     for (const p of pulses) { active.add(p.event.from); active.add(p.event.to); }
+    const lit_ = flowing(flows, serverNow()).filter(([a, b]) => byId.has(a) && byId.has(b));
+    for (const [a, b] of lit_) { active.add(a); active.add(b); }
     const paintHubs = hubs.flatMap((h): PaintHub[] => {
       const at = laid.hubs.get(h.id);
       return at ? [{ id: h.id, chars: h.label.length, x: at.x, y: at.y, r: at.r, top: at.y, count: (members.get(h.id) ?? []).filter((o) => !o.dim).length, weight: h.weight,
@@ -1173,6 +1179,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     const known = links.filter((l) => byId.has(l.from) && byId.has(l.to) && !isMembership(byId, l.from, l.to) && drawnLink(l, selected)), top = topLinks(known);
     const ties = [...new Set([...known.filter((l) => !byId.get(l.from)!.group && !byId.get(l.to)!.group), ...top.values(), ...known.filter((l) => !linkOf(l.kind).faint)])];
     const paintLinks: PaintLink[] = ties.map((l) => link(l.from, l.to, (l.kind === "holds" ? 0.34 : l.kind === "waits" ? 0.12 : linkOf(l.kind).faint ? 0.1 : 0.18) * (active.has(l.from) || active.has(l.to) ? 2 : 1), `--cm-p${tintOf(groupOf(l.to))}`, true));
+    for (const [a, b] of lit_) if (!isMembership(byId, a, b)) paintLinks.push(link(a, b, 0.32, "--accent", false)); // traffic going on: steady
     // a message's wire stays a minute, then only shows while one of its ends is pointed at
     for (const m of wires(data?.events ?? [])) {
       if (isMembership(byId, m.a, m.b)) continue;
@@ -1228,7 +1235,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     // what shows of an object: its window, else its node and the name under it
     const shownOf = (id: string): Element[] => {
       const of = (q: string) => [...root.querySelectorAll(`.cm-slot[data-id="${CSS.escape(id)}"] ${q}`)].filter((e) => e.getBoundingClientRect().width), frame = of(".cm-frame");
-      return frame.length ? frame : of(":is(.cm-face > *, .cm-label > .cm-name)");
+      return [...(frame.length ? frame : of(":is(.cm-face > *, .cm-label > .cm-name)")), ...of(".cm-pill:not(.gone)")];
     };
     let el: Element[] = [];
     if ("chat" in panel) {
@@ -1255,8 +1262,8 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
       const r = around() ?? before, sheet = document.querySelector<HTMLElement>(".mc-panel");
       if (!r) return;
       const box = root.getBoundingClientRect(), foot = sheet && getComputedStyle(sheet).position === "fixed" ? sheet.getBoundingClientRect().top : box.bottom;
-      if (r.right <= box.right - 8 && r.bottom <= foot - 8) return; // already clear of it
-      const d = panToSee(r, { left: box.left + 8, right: box.right - 8, top: box.top + 56, bottom: foot - 8 }), v = view.current;
+      if (r.left >= box.left && r.top >= box.top + TOP_BAR && r.right <= box.right - 8 && r.bottom <= foot - 8) return; // already clear of it and of the controls
+      const d = panToSee(r, { left: box.left + 8, right: box.right - 8, top: box.top + TOP_BAR + 4, bottom: foot - 8 }), v = view.current;
       if (d.x || d.y) fly({ ...v, x: v.x + d.x / v.k, y: v.y + d.y / v.k });
     }, 80);
     return () => clearTimeout(t);
