@@ -19,11 +19,11 @@ import { openness, BLOOM, FORM, HUB_DISC, READ, REST_MS, boost, roles } from "./
 import { BODY, FRAME, LABEL, createBuilt, levelOf, type Built } from "./map-built";
 import { shared } from "./map-share";
 import { EASE_MS, createEase } from "./map-ease";
-import { hubUnder, matching, TAP_MS } from "./map-tap";
+import { ageOf, hubUnder, itemObject, matching, noteRows, tapAction, TAP_MS } from "./map-tap";
 import { LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
-import { WEIGHTS, type MapData, type MapEvent, type MapObject, type MapStatus } from "./map-model";
+import { WEIGHTS, type MapData, type MapEvent, type MapItem, type MapObject, type MapStatus } from "./map-model";
 
-const NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 450, SETTLE_MS = 450, FAR_K = 0.09, NARROW_FAR_K = 0.07, FAILS = 3, READABLE_K = 0.055, PLACES = "ct-map-places-2", PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000, AGE_MS = 60_000, FADE_MS = 2000;
+const NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 450, SETTLE_MS = 450, ROW_K = 0.7, FAR_K = 0.09, NARROW_FAR_K = 0.07, FAILS = 3, READABLE_K = 0.055, PLACES = "ct-map-places-2", PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000, AGE_MS = 60_000, FADE_MS = 2000;
 
 // What the map was when it was last left (a chat opened from it, the list mode): it comes back as it was.
 type Kept = { data: MapData; view: View; laid: GraphLayout; size: Size; fitted: boolean; moved: boolean };
@@ -108,6 +108,23 @@ function Lines({ lines, ops }: { lines: string[]; ops?: string[] }) {
   return <div ref={box} className="cm-lines">{keyed.map((l, i) => <div key={l.key} className={ops?.[i] ? `cm-line ${ops[i]}` : "cm-line"}>{l.text}</div>)}</div>;
 }
 
+// A stack's window: what it holds, a row each, scrolled inside the window. Rows further down are built as the
+// list gets near them.
+const ROWS = 50;
+export function Items({ stack, items }: { stack: string; items: MapItem[] }) {
+  const [shown, setShown] = useState(ROWS);
+  return (
+    <div className="cm-items" onScroll={(e) => { const el = e.currentTarget; if (shown < items.length && el.scrollTop + el.clientHeight > el.scrollHeight - 100) setShown(shown + ROWS); }}>
+      {items.slice(0, shown).map((i) => (
+        <div key={i.id} className="cm-row" role="button" tabIndex={0} data-tap={`item:${stack}\t${i.id}`} title={i.label}>
+          <span className="cm-row-name">{i.label}</span>
+          <span className="cm-row-sub">{[i.sub, ageOf(i.at, serverNow())].filter(Boolean).join(" · ")}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 const tint = (hub: string) => ({ "--tint": `var(--cm-p${tintOf(hub)})` });
 // One that is over stays as it was, faded out.
 function Pill({ status }: { status: MapStatus }) {
@@ -190,7 +207,7 @@ function ItemView({ object, status, label, pile, onTap, lit, into, found, level 
               <span className="cm-name">{object.label}</span>
               {object.sub && <span className="cm-model">{object.sub}</span>}
             </div>
-            <Lines lines={object.detail?.lines ?? []} ops={object.detail?.ops} />
+            {object.items?.length ? <Items stack={object.id} items={object.items} /> : <Lines lines={object.detail?.lines ?? []} ops={object.detail?.ops} />}
             <div className={"cm-phase" + (status === "waiting" ? " waiting" : "")}>{status === "waiting" ? "Waiting" : rows.map((r) => [r.label, r.value].filter(Boolean).join(" · ")).join("  ")}</div>
           </div>
         )}
@@ -300,11 +317,10 @@ function Composer({ circle, name, now, start, onStarted, onClose }: { circle: st
 }
 // #endregion
 
-// What a tap on an object with nothing to open shows: its rows, or its list, under its name where that is more than one line.
-export function noteRows(o: Pick<MapObject, "label" | "sub" | "detail">): { label: string; value: string }[] {
-  const rows = o.detail?.rows ?? o.detail?.lines?.map((line) => ({ label: line, value: "" }));
-  if (!rows?.length) return [{ label: o.label, value: o.sub ?? "" }];
-  return rows.length > 1 ? [{ label: o.label, value: "" }, ...rows] : rows;
+// A wheel over a list that has more to show scrolls it, not the map. A pinch (ctrl) is the map's.
+export function keepsWheel(e: Pick<WheelEvent, "ctrlKey" | "target">): boolean {
+  const list = (e.target as Element | null)?.closest?.(".cm-items");
+  return !e.ctrlKey && !!list && list.scrollHeight > list.clientHeight;
 }
 
 // What the pointers are doing: one drags the scene or an object, two pinch.
@@ -484,6 +500,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     const watch = new ResizeObserver(() => { box = null; });
     watch.observe(el);
     const onWheel = (e: WheelEvent) => {
+      if (keepsWheel(e)) return;
       e.preventDefault();
       halt(); setNote(null); setFocus(null); moved.current = true; // a zoom points at nothing: no dimming under it
       const r = (box ??= el.getBoundingClientRect()), step = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY, p = { x: e.clientX - r.left, y: e.clientY - r.top };
@@ -608,6 +625,12 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     tapped.current = null;
     const el = e.target as Element;
     if (el.closest("button")) return; // the "+" takes its own click
+    const list = el.closest(".cm-items");
+    if (!gesture.current && list && list.scrollHeight > list.clientHeight) { // its own scroll: the map holds still
+      const tap = el.closest("[data-tap]")?.getAttribute("data-tap");
+      tapped.current = tap ? { tap, at: local(e) } : null;
+      return;
+    }
     halt(); dismissed.current = !!note; setNote(null);
     clearTimeout(empty.current);
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -707,12 +730,22 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const openObject = (id: string, at: Point) => {
     const o = byId.get(id);
     if (!o) return;
-    const what = kindOf(o.kind).tap;
-    if (what === "open" && o.open) onOpen(o.open.chat, o.at);
-    else if (what === "view" && o.open?.artifact) void onView(o.open.chat, o.open.artifact).then((why) => { if (why) setNote({ rows: [{ label: o.label, value: why }], ...at }); });
-    else if (what === "info") setNote({ rows: noteRows(o), ...at });
-    else if (o.group) zoomTo(o.group, id);
+    if (act(tapAction(o), at)) return;
+    if (o.group) zoomTo(o.group, id);
     else zoomTo(o.id);
+  };
+  // false: nothing to open or show, only to go to
+  const act = (a: ReturnType<typeof tapAction>, at: Point): boolean => {
+    if (a.do === "open") onOpen(a.chat, a.at);
+    else if (a.do === "view") void onView(a.chat, a.artifact).then((why) => { if (why) setNote({ rows: [{ label: a.label, value: why }], ...at }); });
+    else if (a.do === "info") setNote({ rows: a.rows, ...at });
+    return a.do !== "zoom";
+  };
+  // a row of a stack's window; from too far to read it, the tap goes to the window instead
+  const openItem = (key: string, at: Point) => {
+    const [stack, item] = key.split("\t"), o = byId.get(stack), row = o?.items?.find((i) => i.id === item);
+    if (!o || !row) return;
+    if (view.current.k < ROW_K) openObject(stack, at); else act(tapAction(itemObject(o, row)), at);
   };
   const tapRef = useRef<(id: string) => void>(() => {}), zoomRef = useRef<(id: string) => void>(() => {});
   tapRef.current = (id) => openObject(id, { x: 0, y: 0 });
@@ -726,6 +759,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     const cut = hit.tap.indexOf(":"), what = hit.tap.slice(0, cut), id = hit.tap.slice(cut + 1);
     // a project opens, with what its mark is about picked out; the mark itself goes to that chat
     if (what === "wire") along(id, hit.at);
+    else if (what === "item") openItem(id, hit.at);
     else if (what === "hub") { zoomTo(id); setFound(hubState.get(id)?.cause?.id ?? null); }
     else if (what === "badge") { const cause = hubState.get(id)?.cause?.id; zoomTo(id, cause === id ? undefined : cause); setFound(cause ?? null); }
     else if (what === "area") { if (byId.get(id) && kindOf(byId.get(id)!.kind).compose) setComposer(id); }

@@ -15,6 +15,7 @@ export type Kind = {
   bySub?: Record<string, string>;      // the glyph by the object's `sub`, where that names its type
   layer?: Layer;                       // map-layers.ts: the toggle that hides it; none: always drawn
   rows?: boolean;                      // a hub: its detail.rows under its name
+  of?: string;                         // a stack: the kind of what it holds
   title?: string;                      // the small label under the name where `sub` is none
   compose?: (id: string) => string;    // a new chat can be started in it: the circle it goes to
 };
@@ -34,14 +35,15 @@ export const KINDS: Record<string, Kind> = {
     bySub: { Page: "artifact-html", Component: "artifact-html", Script: "artifact-html", Image: "artifact-image", Diagram: "artifact-chart", Document: "artifact-file" }, title: "Artifact" },
   branch: { satellite: true, layer: "files", node: { ...leaf, disc: 40 }, full: { ...leaf, disc: 40 }, tap: "info", icon: "branch", bySub: { Worktree: "worktree" } },
   // the branches not shown on their own: a count, and their names once there is room
-  "branch-stack": { satellite: true, layer: "files", node: { ...leaf, disc: 40 }, full: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "stack" },
-  "past-stack": { satellite: true, layer: "agents", full: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "stack" },
+  "branch-stack": { of: "branch", satellite: true, layer: "files", node: { ...leaf, disc: 40 }, full: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "stack" },
+  "past-stack": { of: "past-chat", satellite: true, layer: "agents", full: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "stack" },
   machine: { layer: "machines", node: hub, full: hub, tap: "zoom", icon: "generic", rows: true },
   network: { layer: "machines", node: hub, full: hub, tap: "zoom", icon: "network" },
   container: { satellite: true, layer: "machines", full: { ...leaf, disc: 36 }, tap: "info", icon: "container", title: "Container" },
-  "container-stack": { satellite: true, layer: "machines", full: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "stack" },
+  "container-stack": { of: "container", satellite: true, layer: "machines", full: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "stack" },
   process: { satellite: true, layer: "machines", full: { ...leaf, disc: 32 }, tap: "info", icon: "process", title: "Process" },
   "process-stack": { satellite: true, layer: "machines", full: { ...leaf, disc: 32 }, tap: "info", icon: "stack", title: "Processes" },
+  "note-stack": { of: "note", satellite: true, layer: "files", full: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "stack" },
   device: { layer: "machines", node: { ...leaf, disc: 40 }, full: { ...leaf, disc: 40 }, tap: "info", icon: "device", title: "Device" },
   note: { satellite: true, layer: "files", full: leaf, tap: "info", icon: "note", title: "Note" },
 };

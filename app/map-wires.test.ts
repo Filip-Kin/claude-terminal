@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
 import { edgeTags, endTags, flyEnd, hitWire, tagWidth, wireKey, HIT_MOUSE, HIT_TOUCH, type EndName } from "./map-wires";
 import { along, type Wire } from "./map-fx";
-import { noteRows } from "./chatmap";
+import { noteRows } from "./map-tap";
 
 const wire = (from: string, to: string, a: [number, number], b: [number, number], c?: [number, number], over: Partial<Wire> = {}): Wire =>
   ({ from, to, tint: "--accent", alphaA: 0.2, alphaB: 0.2, width: 1.1, curve: { a: { x: a[0], y: a[1] }, b: { x: b[0], y: b[1] }, c: { x: (c ?? a)[0], y: (c ?? a)[1] } }, ...over });

@@ -1108,6 +1108,12 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-line:last-child { color: var(--text); }
 /* a stack lists one name a line */
 .cm-item[data-kind$="-stack"] .cm-line { flex: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* what a stack holds: a row each, scrolled inside its window */
+.cm-items { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y; scrollbar-width: thin; }
+.cm-row { display: flex; align-items: center; gap: 6px; height: 22px; padding: 0 8px; font-size: 11px; cursor: pointer; }
+.cm-row:hover, .cm-row:focus-visible { background: color-mix(in srgb, var(--tint) 18%, transparent); }
+.cm-row-name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cm-row-sub { flex: none; max-width: 40%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 10px; color: var(--text-3); }
 /* what a search or the sidebar points at */
 .cm-slot.found .cm-name { color: var(--accent); }
 .cm-slot.found .cm-frame { border-color: var(--accent); }
