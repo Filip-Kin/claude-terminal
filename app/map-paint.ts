@@ -1,8 +1,9 @@
 // One frame of the map: where everything is drawn at this zoom (map-zoom.ts), written straight onto the
 // elements (transforms, opacity and clipping only, so a zoom lays nothing out and renders nothing), and the
 // same places handed to the canvas for wires and light.
-import { DOT_PX, FORM, HUB, HUB_DISC, KIND, METERS, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, smooth, unfold, type Disc, type Item, type Role } from "./map-zoom";
+import { BLOOM, DOT_PX, FORM, HUB, HUB_DISC, KIND, METERS, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, smooth, unfold, type Disc, type Item, type Role } from "./map-zoom";
 import { tintOf } from "./map-kinds";
+import { BODY, FRAME, LABEL, type Need } from "./map-built";
 import type { Cover, Halo, Light, Scene, Spark, Wire } from "./map-fx";
 import type { Point, Size, View } from "./chatmap-layout";
 import type { MapStatus } from "./map-model";
@@ -10,20 +11,27 @@ import type { MapStatus } from "./map-model";
 // What there is to draw: fixed between two renders.
 export type PaintItem = Item & { w: number; h: number; window: boolean; disc: number; ring: boolean; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role };
 export type PaintHub = Disc & { id: string; top: number; count: number; weight: number; status: MapStatus; lively: boolean; ring: boolean; meters: boolean };
-export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean };
+export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean; until?: number }; // until: a message's wire, faded out by then
 export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string };
-export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean };
-export type Painted = { scene: Scene; tails: boolean; here: string | null };
+export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number }; // now: the server's clock
+export type Painted = { scene: Scene; tails: boolean; here: string | null; need: Map<string, Need> };
 
 // #region elements
 type Parts = { slot: HTMLElement; face?: HTMLElement; disc?: HTMLElement; label?: HTMLElement; kind?: HTMLElement; frame?: HTMLElement; badge?: HTMLElement; hit?: HTMLElement; stk?: HTMLElement; rows?: HTMLElement; lines: HTMLElement[] };
 export type Elements = Map<string, Parts>;
-export function elements(world: HTMLElement): Elements {
-  return new Map([...world.querySelectorAll<HTMLElement>("[data-id]")].map((slot) => {
-    const parts: Parts = { slot, lines: [...slot.querySelectorAll<HTMLElement>(".cm-line")] };
-    for (const el of slot.querySelectorAll<HTMLElement>("[data-el]")) parts[el.dataset.el as Exclude<keyof Parts, "slot" | "lines">] = el;
-    return [slot.dataset.id!, parts];
-  }));
+export function partsOf(slot: HTMLElement): Parts {
+  const parts: Parts = { slot, lines: [...slot.querySelectorAll<HTMLElement>(".cm-line")] };
+  for (const el of slot.querySelectorAll<HTMLElement>("[data-el]")) parts[el.dataset.el as Exclude<keyof Parts, "slot" | "lines">] = el;
+  return parts;
+}
+// The parts of an object the view needs (map-built.ts): built a little before they show (`early` times the zoom,
+// `rim` of a screen round it), kept a while after.
+function needOf(i: PaintItem, ke: number, f: number, off: number): Need {
+  const at = (early: number, rim: number): number => {
+    if (off > rim || (!i.live && ke * early <= BLOOM[i.role][0])) return 0;
+    return BODY | (ke * early > NAME[0] && f < 0.5 ? LABEL : 0) | (i.window && ke * early > FORM[0] ? FRAME : 0);
+  };
+  return { build: at(1.2, 0.35), keep: at(1.5, 0.9) };
 }
 // A style is written only when it changes.
 const written = new WeakMap<HTMLElement, Record<string, string>>();
@@ -54,6 +62,11 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   const spots = new Map<string, Point>(), lights: Light[] = [], halos: Halo[] = [], wires: Wire[] = [], sparks: Spark[] = [], covers: Cover[] = [];
   const round = new Map<string, { x: number; y: number; r: number; alpha: number }>(); // where a wire ends on each
   const seen = (x: number, y: number, reach: number) => (x + reach - v.x) * k > -80 && (x - reach - v.x) * k < size.w + 80 && (y + reach - v.y) * k > -80 && (y - reach - v.y) * k < size.h + 80;
+  // how far off the screen, in screens
+  const off = (x: number, y: number, reach: number) => Math.max(0, (v.x - x - reach) * k / size.w, (x - reach - v.x) * k / size.w - 1, (v.y - y - reach) * k / size.h, (y - reach - v.y) * k / size.h - 1);
+  const need = new Map<string, Need>();
+  const held = new Map<string, number>(); // what is still inside the one it comes out of
+  for (const i of input.items) if (i.from && (i.role === "worker" || i.role === "deep")) held.set(i.from, Math.max(held.get(i.from) ?? 0, 1 - (drawn.get(i.id)?.bloom ?? 1)));
   const ringOf = (id: string, status: MapStatus) => (input.marked.has(id) ? "found" as const : status === "waiting" || status === "ready" ? status : undefined);
   let tails = false, here: string | null = null;
 
@@ -87,6 +100,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const full = g * counter(i.disc * g, k, 18, 96), discScale = i.live ? lerp(DOT_PX / (i.disc * k), full, d.bloom) : full * d.scale, R0 = (i.disc * discScale) / 2;
     const own = lerp(R0, Math.min(W, H) / 2, f), rim = round.get(i.hub)!.r;
     round.set(i.id, { x: d.x, y: d.y, r: lerp(rim, own, d.alpha), alpha });
+    need.set(i.id, needOf(i, k * boost(hub.r), f, off(d.x, d.y, Math.max(W, H) / 2)));
     const p = els.get(i.id), shown = alpha >= 0.02 && seen(d.x, d.y, Math.max(W, H) / 2);
     if (shown) spots.set(i.id, { x: d.x, y: d.y }); // the canvas drifts only what is drawn
     put(p?.slot, "display", shown ? "" : "none");
@@ -113,9 +127,10 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     put(p.badge, "transform", at(0, -lerp(R0, H / 2, f) - 3 * badge, badge));
     fade(p.badge, smooth(0.45, 0.8, d.bloom)); // a dot says it with its ring
     put(p.face, "pointerEvents", d.bloom < 0.3 ? "none" : ""); // a tap on a dot is a tap on its project
-    put(p.stk, "opacity", num(stackOf(i.id, input.items, drawn)));
+    put(p.stk, "opacity", num(held.get(i.id) ?? 0));
     if (p.hit) { put(p.hit, "display", narrow && R0 * 2 * k < 40 && f < 0.5 ? "" : "none"); put(p.hit, "transform", at(0, 0, u)); }
     if (p.frame) {
+      put(p.frame, "transform", `scale(${g})`);
       fade(p.frame, smooth(0, 0.2, f));
       const inX = lerp(W / 2 - R0, 0, f) / g, inY = lerp(H / 2 - R0, 0, f) / g;
       put(p.frame, "clipPath", f >= 1 ? "" : `inset(${inY.toFixed(1)}px ${inX.toFixed(1)}px round ${lerp(R0 / g, 12, f).toFixed(1)}px)`);
@@ -132,7 +147,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const a = round.get(l.a), b = round.get(l.b);
     if (!a || !b || Math.hypot(a.x - b.x, a.y - b.y) < 1) continue;
     // a tie shows as far as what it holds is out; a message goes to wherever its end is drawn
-    const alpha = l.alpha * (l.tie ? Math.min(a.alpha, b.alpha) : 1);
+    const alpha = l.alpha * (l.tie ? Math.min(a.alpha, b.alpha) : 1) * (l.until && !l.focused ? Math.max(0, Math.min(1, (l.until - input.now) / input.held)) : 1);
     if (alpha <= 0.005) continue;
     const q = curveBetween(a, b, a.r, b.r, l.tie ? 0.06 : 0.14);
     const curve = l.back ? { a: q.b, c: q.c, b: q.a } : q, from = l.back ? l.b : l.a, to = l.back ? l.a : l.b;
@@ -148,12 +163,5 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const curve = together ? { a, b: a, c: a } : curveBetween(a, b, a.r, b.r, 0.14);
     sparks.push({ key: s.key, group: s.group, from: s.from, to: together ? s.from : s.to, curve, born: s.born, tint: s.tint }); // a spark lights its whole wire
   }
-  return { scene: { lights, wires, halos, sparks, covers, spots }, tails, here };
-}
-
-// The outline of a pile behind a node, while what came out of it is still inside.
-function stackOf(id: string, items: readonly PaintItem[], drawn: ReturnType<typeof unfold>): number {
-  let held = 0;
-  for (const i of items) if (i.from === id && (i.role === "worker" || i.role === "deep")) held = Math.max(held, 1 - (drawn.get(i.id)?.bloom ?? 1));
-  return held;
+  return { scene: { lights, wires, halos, sparks, covers, spots }, tails, here, need };
 }
