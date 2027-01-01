@@ -26,6 +26,7 @@ import { createUsageBoard } from "./usage-board.ts";
 import { appRoutes, findTranscript, tellChat, runnableModel, spawnRefusal, startSpawned, startSearch, warmApp, type AppCtx } from "./app-server.ts";
 import { MAX_UPLOAD_BYTES, MAX_UPLOAD_LABEL } from "./app/limits.ts";
 import { bodyGuard } from "./upload-stream.ts";
+import { packed } from "./compress.ts";
 import { initSubscriptionResume } from "./subscription-resume.ts";
 import { installRestartWake } from "./restart-wake.ts";
 import { noteStarted, startSelfUsage } from "./self-usage.ts";
@@ -553,7 +554,8 @@ const server = Bun.serve({
   // streams to disk; bodyGuard keeps every other route at Bun's old 128 MiB default.
   maxRequestBodySize: MAX_UPLOAD_BYTES + 1024 * 1024,
   websocket: sockets,
-  async fetch(req, server): Promise<Response | undefined> {
+  // JSON, JS and CSS leave compressed (compress.ts); streams and upgrades pass as they are.
+  fetch: packed(async (req: Request, server: Bun.Server<unknown>): Promise<Response | undefined> => {
     const url = new URL(req.url);
     const path = url.pathname;
     const tooBig = bodyGuard(path, req.headers);
@@ -974,7 +976,7 @@ const server = Bun.serve({
     // #endregion
 
     return new Response("Not Found", { status: 404 });
-  },
+  }),
   error(err) { console.error("server error", err); return new Response("Internal error", { status: 500 }); },
 });
 
