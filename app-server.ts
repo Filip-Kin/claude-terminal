@@ -634,7 +634,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     circles.add(circle);
     for (const c of list.slice(0, PAST_SHOWN)) objects.push(weigh({ id: c.id, kind: "past-chat", label: c.title, icon: chatProvider(c.id), group: hubId(circle), status: "off", dim: true, open: { chat: c.id }, ...(store.has(c.id) ? { direct: true } : {}), at: c.mtime }));
     const rest = list.slice(PAST_SHOWN);
-    if (rest.length) objects.push(weigh({ id: `past:${circle}`, kind: "past-stack", label: "Past chats", group: hubId(circle), dim: true, ...stackOf(rest.map((c) => ({ id: c.id, label: c.title, at: c.mtime, open: { chat: c.id } })), total.get(circle)! - PAST_SHOWN) }));
+    if (rest.length) objects.push(weigh({ id: `past:${circle}`, kind: "past-stack", label: "Past chats", group: hubId(circle), dim: true, ...stackOf(rest.map((c) => ({ id: c.id, label: c.title, at: Math.round(c.mtime), open: { chat: c.id } })), total.get(circle)! - PAST_SHOWN) }));
   }
   // one hub per repository: the first circle whose root is in it, listed projects before folders
   const wanted = [...circles].filter((c) => c !== HOME_ID).sort((a, b) => Number(a.startsWith("dir:")) - Number(b.startsWith("dir:")))
