@@ -1293,6 +1293,7 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .mc-panel .empty { display: none; }
 .mc-panel .composer-wrap { flex: none; padding: 8px 10px calc(10px + env(safe-area-inset-bottom)); }
 .mc-panel .composer-foot { flex-wrap: wrap; row-gap: 6px; }
+.mc-panel .model-menu { width: max-content; max-width: min(300px, calc(100vw - 24px)); }
 /* the list of running work keeps to a few lines: the messages are what is answered */
 .mc-panel .as-rows { max-height: 96px; overflow-y: auto; }
 @media (max-width: 820px) {
