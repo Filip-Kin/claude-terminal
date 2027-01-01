@@ -29,7 +29,7 @@ export const HUB_DISC = 84;
 export type Item = { id: string; hub: string; from: string | null; role: Role; x: number; y: number; live?: boolean };
 export type Drawn = { x: number; y: number; bloom: number; alpha: number; scale: number; form: number };
 export type Disc = { x: number; y: number; r: number; rim?: number }; // rim: the radius its disc is drawn at now
-export const SPOKE_PX = 11, DOT_PX = 10; // how far off its project a dot stands, and how big it is, on screen
+export const SPOKE_PX = 14, DOT_PX = 10; // how far off its project a dot stands, and how big it is, on screen
 
 // When each object comes out and from what: its depth in the tree of folding links within its project (the
 // chats, then their workers), or with the surroundings if its kind says so and nothing about it asks to be seen.
@@ -59,9 +59,9 @@ export function unfold(items: readonly Item[], hubs: ReadonlyMap<string, Disc>, 
     const source = up && !seen.has(up.id) ? place(up, seen) : null;
     const at = source ?? hub, ke = k * boost(hub.r), bloom = smooth(...BLOOM[i.role], ke);
     let start: { x: number; y: number } = at;
-    if (i.live) { // towards where it will be, just outside the disc
-      const dx = i.x - hub.x, dy = i.y - hub.y, len = Math.hypot(dx, dy) || 1, out = (hub.rim ?? 0) + SPOKE_PX / k;
-      start = { x: hub.x + (dx / len) * out, y: hub.y + (dy / len) * out };
+    if (i.live) { // just outside the disc, on the side it will be: above and below are the badge and the name
+      const dx = i.x - hub.x, turn = Math.atan2(i.y - hub.y, Math.abs(dx)) * 0.3, out = (hub.rim ?? 0) + SPOKE_PX / k;
+      start = { x: hub.x + (dx < 0 ? -1 : 1) * Math.cos(turn) * out, y: hub.y + Math.sin(turn) * out };
     }
     const d: Drawn = {
       x: lerp(start.x, i.x, bloom), y: lerp(start.y, i.y, bloom), bloom,

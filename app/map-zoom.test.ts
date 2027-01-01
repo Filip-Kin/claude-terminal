@@ -55,6 +55,6 @@ test("a hub's disc and a label's size on screen change without a step", () => {
 test("zoomed out an open chat is a dot just off its project; it travels from there without a jump", () => {
   const live = [{ ...item("s", "member", 400, 0), live: true }], at = new Map([["p", { x: 0, y: 0, r: 1200, rim: 90 }]]);
   const far = unfold(live, at, 0.1).get("s")!;
-  expect([far.x, far.y, far.alpha]).toEqual([90 + 110, 0, 1]);
+  expect([far.x, far.y, far.alpha]).toEqual([90 + 140, 0, 1]);
   expect(unfold(live, at, 1.5).get("s")!.x).toBe(400);
 });
