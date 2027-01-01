@@ -2,8 +2,9 @@
 // and its ends stay together. Behind: dust, project light, halos and wires, drawn again only when they change
 // (the drift a few times a second) and moved by CSS during a pan. In front: sparks and rings, at 60 fps while
 // something travels or the view moves. When nothing moves the loop stops and the last frame stays. A machine
-// that cannot keep up (or has no GPU) gets fewer pixels, no dust and at last no drift and no ripples. Nothing
-// while the tab is hidden; still with prefers-reduced-motion.
+// that cannot keep up (or has no GPU) gets fewer pixels, no dust and at last no drift and no ripples. One whose
+// idle steps run slow keeps its last frame until sparks or a zoom run fast again, and for good the second time.
+// Nothing while the tab is hidden; still with prefers-reduced-motion.
 import type { Point } from "./chatmap-layout";
 
 export type Curve = { a: Point; c: Point; b: Point };
@@ -16,6 +17,7 @@ export type Scene = { lights: Light[]; wires: Wire[]; halos: Halo[]; sparks: Spa
 export type ViewNow = { x: number; y: number; k: number };
 
 const TRAVEL_S = 0.6, LINGER_S = 1.2, COMET = 0.34, BLOOM_S = 0.55, DRIFT_PX = 2.6, WINDOW_DRIFT = 0.35, SLOW_STEP_MS = 66, MARGIN_PX = 96, STUB_PX = 120, UNDER = 0.9, DUST = 150;
+const STEPS = 5, SLOW_STEPS = 3, FREEZES = 2, THAW_FRAMES = 20; // idle steps looked at, how many slow ones freeze
 const GROUND = 0.25; // the light is soft: it is drawn at this share of the pixels
 const SLOW_MS = 24, WARMUP_MS = 3000, GOOD_SPELLS = 10, CLIMBS = 2;
 // what each level of quality draws: 0 all, 2 the least. layer: how often the back canvas follows the drift
@@ -106,9 +108,10 @@ export function groupOf(p: Point, lights: readonly { x: number; y: number; r: nu
 // spell of fast ones brings a level back, `climbs` times at most, so that it does not swing for ever. A machine
 // without a GPU stays where it is put.
 export type Pace = { level: number; good: number; climbs: number };
+const middleOf = (values: readonly number[]) => [...values].sort((a, b) => a - b)[values.length >> 1];
 export function paceAfter(p: Pace, frames: readonly number[]): Pace {
   if (!frames.length) return p;
-  const sorted = [...frames].sort((a, b) => a - b), middle = sorted[sorted.length >> 1];
+  const middle = middleOf(frames);
   if (middle > SLOW_MS) return { ...p, level: Math.min(LEVELS.length - 1, p.level + 1), good: 0 };
   const good = middle < 18 ? p.good + 1 : 0;
   return good >= GOOD_SPELLS && p.level > 0 && p.climbs > 0 ? { level: p.level - 1, good: 0, climbs: p.climbs - 1 } : { ...p, good };
@@ -166,6 +169,9 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
   const bare = noGpu();
   let level = bare ? 2 : 0, speed = { level, good: 0, climbs: bare ? 0 : CLIMBS }, built = 0, stale = false, places = "", looks = ""; // stale: `under` shows an older look
   let pace: number[] = [], paced = 0, prev = 0;
+  // the drift's clock: it stands at `frozen` while idle steps are too dear, and goes on from there (`lag` behind)
+  let frozen: number | null = null, lag = 0, freezes = 0, timed = false, probe = 0, thaw: number[] = [];
+  let steps: { from: number; to: number; slow: boolean }[] = [];
   const began = performance.now();
   const colors = new Map<string, string>(), sprites = new Map<string, HTMLCanvasElement>();
 
@@ -361,13 +367,13 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     shifted = false;
     const gone = !layer || Math.abs(v.k / layer.k - 1) > (level ? 0.3 : 0.12) || Math.abs(v.x - layer.x) * v.k > MARGIN_PX || Math.abs(v.y - layer.y) * v.k > MARGIN_PX;
     const settled = !!layer && level > 0 && !shifting && (layer.x !== v.x || layer.y !== v.y || layer.k !== v.k); // redrawn sharp once a pan ends
-    if (gone || settled || shoved || (stale && now - built >= q_.dirty) || (!fixed && now - layer!.at * 1000 >= q_.layer - 4)) drawUnder(v, now / 1000);
+    if (gone || settled || shoved || (stale && now - built >= q_.dirty) || (!fixed && frozen === null && now - built >= q_.layer - 4)) drawUnder(v, (frozen ?? now - lag) / 1000);
     // the back canvas was drawn for the view of a moment ago: it is moved to this one
     const l = layer!, zoom = v.k / l.k;
     const shift = `translate(${((l.x - v.x) * v.k - MARGIN_PX * zoom).toFixed(2)}px, ${((l.y - v.y) * v.k - MARGIN_PX * zoom).toFixed(2)}px) scale(${zoom})`;
     if (shift !== under.style.transform) under.style.transform = shift;
     // in front, everything stands where the layer has it
-    const g = main, t = now / 1000, { px, still, off, seen, moved, onScreen } = sight(v, l.at), quiet = still || level > 1;
+    const g = main, t = now / 1000, { px, still, off, seen, moved, onScreen } = sight(v, l.at), quiet = still || level > 1 || frozen !== null;
     const ringed = scene.halos.some((h) => h.ring && seen(h.x, h.y, h.rx * 2, h.ry * 2));
     const content = ringed || scene.sparks.some((s) => sparkAt((now - s.born) / 1000));
     if (!content && !painted) return false; // nothing in front, and nothing to take away
@@ -480,11 +486,41 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
   };
   let shifting = false, spent: number[] = [];
 
+  // #region idle steps: what one costs is the time to the frame after it, or a long task over it
+  const judge = () => {
+    if (frozen !== null || steps.filter((s) => s.slow).length < SLOW_STEPS) return;
+    frozen = performance.now() - lag; freezes++; steps = []; thaw = [];
+    canvas.dataset.drift = "frozen";
+  };
+  const measure = (from: number) => {
+    const step = { from, to: Infinity, slow: false };
+    steps = [...steps.slice(1 - STEPS), step];
+    cancelAnimationFrame(probe);
+    probe = requestAnimationFrame((next) => { step.to = next; step.slow ||= next - from > SLOW_MS; judge(); });
+  };
+  const longTasks = typeof PerformanceObserver !== "undefined" && PerformanceObserver.supportedEntryTypes?.includes("longtask")
+    ? new PerformanceObserver((list) => {
+      for (const e of list.getEntries()) for (const s of steps) if (e.startTime < s.to && e.startTime + e.duration > s.from) s.slow = true;
+      judge();
+    }) : null;
+  longTasks?.observe({ type: "longtask" });
+  // sparks or a zoom that run fast bring a frozen drift back, once
+  const warmer = (gap: number, now: number) => {
+    if (frozen === null || freezes >= FREEZES || thaw.push(gap) < THAW_FRAMES) return;
+    if (middleOf(thaw) <= SLOW_MS) { lag = now - frozen; frozen = null; delete canvas.dataset.drift; }
+    thaw = [];
+  };
+  // #endregion
+
   const tick = (now: number) => {
     frame = 0;
     // only frames that follow one another say how fast the machine is: a loop that slept says nothing
-    const gap = now - prev;
-    if (prev && gap < 1000 && now - began > WARMUP_MS) { pace.push(gap); paced += gap; }
+    const gap = now - prev, idled = timed;
+    timed = false;
+    if (prev && gap < 1000) {
+      warmer(gap, now);
+      if (now - began > WARMUP_MS) { pace.push(gap); paced += gap; }
+    }
     if (paced >= 1000) {
       speed = paceAfter(speed, pace);
       pace = []; paced = 0;
@@ -501,14 +537,17 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     const ripples = draw(now, fresh);
     spent.push(performance.now() - t0);
     if (spent.length > 240) spent.shift();
+    const ages = scene.sparks.map((s) => (now - s.born) / 1000);
+    // woken by its own timer with nothing new: an idle step, and its cost is what the drift costs
+    if (idled && !fresh && !shifting && now - began > WARMUP_MS && frozen === null && !ages.some((a) => a <= TRAVEL_S + LINGER_S)) measure(now);
     const next = nextWake({
-      shifting, ripples, ages: scene.sparks.map((s) => (now - s.born) / 1000),
-      drift: calm.matches || level > 1 ? Infinity : LEVELS[level].layer, wait: stale ? Math.max(0, built + LEVELS[level].dirty - now) : Infinity,
+      shifting, ripples, ages,
+      drift: calm.matches || level > 1 || frozen !== null ? Infinity : LEVELS[level].layer, wait: stale ? Math.max(0, built + LEVELS[level].dirty - now) : Infinity,
     });
     cancelAnimationFrame(frame); clearTimeout(timer); // fit() above may have asked for a frame already
     frame = 0; timer = undefined; prev = 0;
     if (next === 0) { prev = now; frame = requestAnimationFrame(tick); }
-    else if (next !== null) timer = setTimeout(wake, next);
+    else if (next !== null) timer = setTimeout(() => { timed = true; wake(); }, next);
     canvas.dataset.loop = next === null ? "asleep" : next === 0 ? "running" : "waiting";
   };
   function wake() {
@@ -516,7 +555,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     clearTimeout(timer); timer = undefined;
     frame = requestAnimationFrame(tick);
   }
-  const halt = () => { cancelAnimationFrame(frame); clearTimeout(timer); frame = 0; timer = undefined; prev = 0; };
+  const halt = () => { cancelAnimationFrame(frame); cancelAnimationFrame(probe); clearTimeout(timer); frame = 0; timer = undefined; prev = 0; timed = false; steps = []; };
   const run = () => { halt(); wake(); };
   // what can change the look while the loop sleeps and no new scene comes
   const restyle = () => { themeAt = -1e9; dirty = true; wake(); };
@@ -551,7 +590,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
       fit();
     },
     stop() {
-      halt(); themed.disconnect();
+      halt(); themed.disconnect(); longTasks?.disconnect();
       paper.removeEventListener("change", restyle); calm.removeEventListener("change", restyle);
       document.removeEventListener("visibilitychange", run); under.remove();
     },

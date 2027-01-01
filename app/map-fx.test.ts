@@ -87,8 +87,8 @@ test("a wire becomes two stubs without a step, by zoom and by length", () => {
 
 // #region the loop, on a stand-in page: a clock, frames, timers and canvases that count what is drawn
 const real = { window: globalThis.window, document: globalThis.document, raf: globalThis.requestAnimationFrame, caf: globalThis.cancelAnimationFrame,
-  st: globalThis.setTimeout, ct: globalThis.clearTimeout, now: performance.now.bind(performance), style: globalThis.getComputedStyle, css: globalThis.CSS, mo: globalThis.MutationObserver };
-function page(gpu: boolean) {
+  st: globalThis.setTimeout, ct: globalThis.clearTimeout, now: performance.now.bind(performance), style: globalThis.getComputedStyle, css: globalThis.CSS, mo: globalThis.MutationObserver, po: globalThis.PerformanceObserver };
+function page(gpu: boolean, calm = false) {
   let clock = 10_000, ids = 0, draws = 0, frameMs = 16;
   const due = new Map<number, { at: number; run: (now: number) => void }>();
   const later = (run: (now: number) => void, ms: number) => { due.set(++ids, { at: clock + ms, run }); return ids; };
@@ -100,8 +100,11 @@ function page(gpu: boolean) {
       getContext: (kind: string) => kind !== "webgl" ? g : gpu ? { getExtension: () => null, getParameter: () => "a card", RENDERER: 1 } : null };
   };
   const quiet = { matches: false, addEventListener() {}, removeEventListener() {} };
+  type Task = { startTime: number; duration: number };
+  let tasks: (list: { getEntries: () => Task[] }) => void = () => {};
   Object.assign(globalThis, {
-    window: { matchMedia: () => quiet, devicePixelRatio: 1 },
+    window: { matchMedia: (q: string) => q.includes("motion") ? { ...quiet, matches: calm } : quiet, devicePixelRatio: 1 },
+    PerformanceObserver: class { static supportedEntryTypes: string[] = ["longtask"]; constructor(f: typeof tasks) { tasks = f; } observe() {} disconnect() {} },
     document: { createElement: element, hidden: false, documentElement: {}, addEventListener() {}, removeEventListener() {} },
     requestAnimationFrame: (f: (now: number) => void) => later(f, frameMs), cancelAnimationFrame: (id: number) => due.delete(id),
     setTimeout: (f: () => void, ms: number) => later(f, ms), clearTimeout: (id: number) => due.delete(id),
@@ -120,11 +123,12 @@ function page(gpu: boolean) {
     }
     clock = end;
   };
-  return { fx, canvas, view, run, pending: () => due.size, draws: () => draws, now: () => clock, slow: (ms: number) => { frameMs = ms; } };
+  return { fx, canvas, view, run, pending: () => due.size, draws: () => draws, now: () => clock, slow: (ms: number) => { frameMs = ms; },
+    task: (ms: number) => tasks({ getEntries: () => [{ startTime: clock - ms, duration: ms }] }) };
 }
 afterEach(() => {
   Object.assign(globalThis, { window: real.window, document: real.document, requestAnimationFrame: real.raf, cancelAnimationFrame: real.caf,
-    setTimeout: real.st, clearTimeout: real.ct, getComputedStyle: real.style, CSS: real.css, MutationObserver: real.mo });
+    setTimeout: real.st, clearTimeout: real.ct, getComputedStyle: real.style, CSS: real.css, MutationObserver: real.mo, PerformanceObserver: real.po });
   performance.now = real.now;
 });
 const curve = { a: { x: 10, y: 10 }, c: { x: 200, y: 60 }, b: { x: 400, y: 100 } };
@@ -180,6 +184,60 @@ test("slow frames while sparks fly still step the quality down", () => {
   }
   expect(p.canvas.dataset.fx).toStartWith("level ");
   expect(p.canvas.dataset.fx).not.toStartWith("level 0");
+  p.fx.stop();
+});
+
+// an idle page past its first seconds, then sparks for a second and a half on fast frames
+const burst = (p: ReturnType<typeof page>) => {
+  p.slow(16);
+  p.fx.scene({ ...still, sparks: [{ key: `b${p.now()}`, from: "a", to: "b", curve, born: p.now(), tint: "#a00" }] });
+  p.run(2500);
+};
+
+test("slow drift steps freeze the drift; fast sparks bring it back, once", () => {
+  const p = page(true);
+  p.fx.scene(still);
+  p.run(5000);
+  expect(p.canvas.dataset.loop).toBe("waiting");
+  p.slow(40);
+  p.run(2000);
+  expect(p.canvas.dataset.drift).toBe("frozen");
+  expect(p.pending()).toBe(0);
+  const drawn = p.draws();
+  p.run(10_000);
+  expect(p.draws()).toBe(drawn);
+  expect(p.canvas.dataset.fx).toBeUndefined(); // the quality level is left alone
+  burst(p);
+  expect(p.canvas.dataset.drift).toBeUndefined();
+  expect(p.canvas.dataset.loop).toBe("waiting");
+  p.slow(40);
+  p.run(2000);
+  expect(p.canvas.dataset.drift).toBe("frozen");
+  burst(p);
+  expect(p.canvas.dataset.drift).toBe("frozen"); // twice: for good
+  expect(p.pending()).toBe(0);
+  p.fx.stop();
+});
+
+test("long tasks over drift steps freeze it too; one slow step in a while does not", () => {
+  const p = page(true);
+  p.fx.scene(still);
+  p.run(5000);
+  for (let i = 0; i < 6; i++) { p.task(150); p.run(1000); } // over one step, seldom
+  expect(p.canvas.dataset.drift).toBeUndefined();
+  p.task(600); // over four of the last five
+  expect(p.canvas.dataset.drift).toBe("frozen");
+  p.run(1000);
+  expect(p.pending()).toBe(0);
+  p.fx.stop();
+});
+
+test("reduced motion: no drift, no ripples", () => {
+  const p = page(true, true);
+  p.fx.scene({ ...still, halos: [{ ...still.halos[0], ring: "waiting" as const }] });
+  p.run(2000);
+  expect(p.pending()).toBe(0);
+  expect(p.canvas.dataset.loop).toBe("asleep");
   p.fx.stop();
 });
 
