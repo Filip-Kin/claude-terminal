@@ -1,5 +1,6 @@
 import { test, expect } from "bun:test";
-import { hubUnder, matching, titleOpens } from "./map-tap";
+import { hubUnder, matching, titleOpens, chatOf } from "./map-tap";
+import { noticedIn } from "./notices.ts";
 
 test("empty space belongs to the closest light it is in, else to Home", () => {
   const hubs: [string, { x: number; y: number; r: number }][] = [["a", { x: 0, y: 0, r: 100 }], ["b", { x: 150, y: 0, r: 100 }]];
@@ -16,4 +17,14 @@ test("a title opens in one tap only where there is something to open", () => {
   expect(titleOpens({ kind: "chat", label: "a", open: { chat: "c" } })).toBe(true);
   expect(titleOpens({ kind: "chat", label: "sub", open: { chat: "c", spawned: "k" } })).toBe(true);
   expect(titleOpens({ kind: "chat", label: "closed" })).toBe(false);
+});
+
+test("a chat object takes the bell and its unseen notices; a subagent, an artifact and a branch do not", () => {
+  expect(chatOf({ kind: "chat", open: { chat: "a" } })).toBe("a");
+  expect(chatOf({ kind: "past-chat", open: { chat: "b" } })).toBe("b");
+  expect(chatOf({ kind: "chat", inner: true, open: { chat: "a" } })).toBeNull();
+  expect(chatOf({ kind: "chat", open: { chat: "a", spawned: "sub:1" } })).toBeNull();
+  expect(chatOf({ kind: "artifact", open: { chat: "a", artifact: "k" } })).toBeNull();
+  const held = (chat: string, seen?: boolean) => ({ id: chat + seen, seq: 1, chat, chatTitle: "", kind: "notice" as const, head: "", text: "", user: "", at: 0, ...(seen ? { seen } : {}) });
+  expect(noticedIn({ since: 0, list: [held("b"), held("a"), held("b"), held("c", true)] })).toBe("a b");
 });

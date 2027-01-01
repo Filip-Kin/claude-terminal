@@ -22,7 +22,9 @@ import { BODY, FRAME, LABEL, createBuilt, levelOf, type Built } from "./map-buil
 import { shared } from "./map-share";
 import { EASE_MS, createEase } from "./map-ease";
 import { Say, SayContext, canSay, type SayApi, type SayHere } from "./map-say";
-import { holdsKind, hubUnder, itemObject, matching, noteRows, tapAction, TAP_MS, titleOpens } from "./map-tap";
+import { WatchBell } from "./notices.tsx";
+import { useNoticed } from "./notices.ts";
+import { holdsKind, hubUnder, itemObject, matching, noteRows, tapAction, TAP_MS, titleOpens, chatOf } from "./map-tap";
 import { inUse, LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
 import { WEIGHTS, type MapData, type MapEvent, type MapItem, type MapObject, type MapStatus } from "./map-model";
 
@@ -114,10 +116,10 @@ function Lines({ lines, ops }: { lines: string[]; ops?: string[] }) {
 
 const tint = (hub: string) => ({ "--tint": `var(--cm-p${tintOf(hub)})` });
 // One that is over stays as it was, faded out.
-function Pill({ status }: { status: MapStatus }) {
+function Pill({ status, noticed }: { status: MapStatus; noticed?: boolean }) { // noticed: waiting only because of a notice
   const last = useRef<"waiting" | "ready" | null>(null), on = status === "waiting" || status === "ready";
   if (status === "waiting" || status === "ready") last.current = status;
-  return last.current ? <span className={`cm-pill${last.current === "waiting" ? " waiting" : ""}${on ? "" : " gone"}`}>{last.current === "waiting" ? "Waiting" : "✓ Ready"}</span> : null;
+  return last.current ? <span className={`cm-pill${last.current === "waiting" ? " waiting" : ""}${on ? "" : " gone"}`}>{last.current === "waiting" ? (noticed ? "Notice" : "Waiting") : "✓ Ready"}</span> : null;
 }
 // A provider's own mark (the one the model picker shows); null: no such provider.
 export type MarkOf = (provider: string) => React.ReactNode;
@@ -213,7 +215,12 @@ function Stack({ object, found, picked, onTap }: NodeProps) {
   );
 }
 
-type NodeProps = { object: MapObject; sig: string; status: MapStatus; label: string; pile: boolean; lit: boolean; onTap: (id: string) => void; into?: Point; found: boolean; picked: boolean }; // into: the branch it was just merged into, from here
+// `under`: the chat's own state, where a notice nobody has seen shows it as waiting
+type Shown = MapObject & { under?: MapStatus };
+// The finish bell of a chat on the map: a button of its own, neither the window's tap nor its Enter.
+const Bell = ({ chat }: { chat: string }) => <span className="cm-bell" onKeyDown={(e) => e.stopPropagation()}><WatchBell id={chat} /></span>;
+
+type NodeProps = { object: Shown; sig: string; status: MapStatus; label: string; pile: boolean; lit: boolean; onTap: (id: string) => void; into?: Point; found: boolean; picked: boolean }; // into: the branch it was just merged into, from here
 // One object. A node and, where its kind opens into one, a window round it: the painter (map-paint.ts) places
 // both and shows as much of each as the zoom says. Only the parts the view needs are there (map-built.ts).
 const Item = React.memo(ItemShell, (a, b) => a.sig === b.sig && a.object.id === b.object.id);
@@ -225,6 +232,7 @@ function ItemShell(props: NodeProps) {
 }
 function ItemView({ object, status, label, pile, onTap, lit, into, found, picked, level }: NodeProps & { level: number }) {
   const full = slotOf(object)!, slot = useParts(object.id);
+  const chat = chatOf(object), noticed = object.under !== undefined, own = object.under ?? status; // own: what the chat itself is at
   const window_ = full.shape === "window", rows = object.detail?.rows ?? [], drag = object.id;
   const [sent, setSent] = useState<{ text: string; at: number }[]>([]);
   const server = object.detail?.lines ?? [];
@@ -242,16 +250,18 @@ function ItemView({ object, status, label, pile, onTap, lit, into, found, picked
               <span className="cm-mini"><Icon object={object} /></span>
               <span className="cm-name">{object.label}</span>
               {object.sub && <span className="cm-model">{object.sub}</span>}
+              {chat && <Bell chat={chat} />}
             </div>
             {<Lines lines={unseen.length ? [...server, ...unseen.map((m) => m.text)] : server} ops={unseen.length ? [...server.map((_, i) => object.detail?.ops?.[i] ?? ""), ...unseen.map(() => "you")] : object.detail?.ops} />}
-            <div className={"cm-phase" + (status === "waiting" ? " waiting" : "")}>{status === "waiting" ? "Waiting" : rows.map((r) => [r.label, r.value].filter(Boolean).join(" · ")).join("  ")}</div>
-            {canSay(object) && <Say chat={object.open!.chat} id={object.id} status={status} onSent={(text, ok) => setSent((s) => (ok ? [...s.slice(-4), { text, at: Date.now() }] : s.filter((m) => m.text !== text)))} />}
+            <div className={"cm-phase" + (status === "waiting" ? " waiting" : "")}>{own === "waiting" ? "Waiting" : noticed ? "Notice" : rows.map((r) => [r.label, r.value].filter(Boolean).join(" · ")).join("  ")}</div>
+            {canSay(object) && <Say chat={object.open!.chat} id={object.id} status={own} onSent={(text, ok) => setSent((s) => (ok ? [...s.slice(-4), { text, at: Date.now() }] : s.filter((m) => m.text !== text)))} />}
           </div>
         )}
         <span className="cm-face" data-el="face" data-drag={drag}>
           {pile && <span className="cm-stk" data-el="stk" style={{ width: disc, height: disc }} />}
           <Disc_ object={object} size={disc} load={object.load} />
           <span className="cm-hit" data-el="hit" />
+          {picked && chat && <span className="cm-dot-bell" style={{ left: disc / 2, top: -disc / 2 }}><Bell chat={chat} /></span>}
         </span>
         {!!(level & LABEL) && (
           <span className="cm-label" data-el="label" data-drag={drag}>
@@ -259,7 +269,7 @@ function ItemView({ object, status, label, pile, onTap, lit, into, found, picked
             {label && <span className="cm-kind" data-el="kind">{label}</span>}
           </span>
         )}
-        <span className="cm-badge" data-el="badge"><Pill status={status} /></span>
+        <span className="cm-badge" data-el="badge"><Pill status={status} noticed={noticed && own !== "waiting"} /></span>
       </div>
     </div>
   );
@@ -604,12 +614,19 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
   const raw = data?.objects ?? NONE.objects, links = data?.links ?? NONE.links;
   if (typing.current && data) lastAwake.set(typing.current, data.now);
   // asked each render: a read marker changes without new data, and a window closes by the clock
-  const states = raw.map((o) => { const status = statusOf(o, unread); return { status, awake: awake({ ...o, status }, lastAwake, data?.now ?? 0) }; });
-  const stateSig = states.map((s) => s.status + (s.awake ? "!" : "")).join();
+  const noticedSig = useNoticed();
+  const noticedChats = useMemo(() => new Set(noticedSig.split(" ")), [noticedSig]);
+  const states = raw.map((o) => {
+    // a notice nobody has seen asks for the person as a question does
+    const own = statusOf(o, unread), chat = chatOf(o), under = chat && noticedChats.has(chat) && own !== "waiting" ? own : undefined;
+    const status: MapStatus = under ? "waiting" : own;
+    return { status, under, awake: awake({ ...o, status }, lastAwake, data?.now ?? 0) };
+  });
+  const stateSig = states.map((s) => s.status + (s.under ?? "") + (s.awake ? "!" : "")).join();
   const { objects, byId, hubs, members, hubState } = useMemo(() => {
     const objects = raw.map((o, i) => {
-      const { status, awake } = states[i], weight = status === "ready" ? Math.max(o.weight, WEIGHTS.ready) : o.weight;
-      return { ...o, status, weight, awake, sig: `${idOf(o)}|${status}|${awake}` };
+      const { status, under, awake } = states[i], weight = under ? WEIGHTS.waiting : status === "ready" ? Math.max(o.weight, WEIGHTS.ready) : o.weight;
+      return { ...o, status, under, weight, awake, sig: `${idOf(o)}|${status}|${under ?? ""}|${awake}` };
     });
     const byId = new Map(objects.map((o) => [o.id, o]));
     const hubs = objects.filter((o) => !o.group);

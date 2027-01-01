@@ -51,3 +51,6 @@ export function ageOf(at: number | undefined, now: number): string {
   const m = Math.max(0, Math.floor((now - at) / 60_000));
   return m < 60 ? `${m}m` : m < 48 * 60 ? `${Math.floor(m / 60)}h` : `${Math.floor(m / 1440)}d`;
 }
+// The chat an object is, where it is one a person has: it takes the finish bell and shows its notices.
+export const chatOf = (o: Pick<MapObject, "kind" | "open" | "inner">): string | null =>
+  ((o.kind === "chat" || o.kind === "past-chat") && !o.inner && o.open && !o.open.artifact && !o.open.spawned ? o.open.chat : null);

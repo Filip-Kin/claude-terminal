@@ -29,6 +29,8 @@ export function intake(tray: Tray, a: Pick<Answer, "seq" | "notices" | "seen">, 
 }
 export const toasts = (t: Tray): Held[] => t.list.filter((n) => !n.seen && !n.gone);
 export const unseen = (t: Tray): number => t.list.filter((n) => !n.seen).length;
+// The chats with a notice nobody has seen, as one string: the same while they are the same.
+export const noticedIn = (t: Tray): string => [...new Set(t.list.filter((n) => !n.seen).map((n) => n.chat))].sort().join(" ");
 export const mark = (t: Tray, ids: string[], patch: { seen?: true; gone?: true }): Tray => ({ ...t, list: t.list.map((n) => (ids.includes(n.id) ? { ...n, ...patch } : n)) });
 
 // #region store
@@ -105,6 +107,7 @@ export function setPush(patch: Partial<PushPrefs>): void {
 }
 export const useNoticeStore = (): Store => useSyncExternalStore(subscribe, () => store);
 export const useWatched = (): ReadonlySet<string> => useSyncExternalStore(subscribe, () => store.watched);
+export const useNoticed = (): string => useSyncExternalStore(subscribe, () => noticedIn(store.tray));
 // Notices nobody has seen while this page is hidden: added to the app icon's badge.
 export function useHiddenUnseen(): number {
   return useSyncExternalStore(

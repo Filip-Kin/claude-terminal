@@ -1141,6 +1141,10 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-line.tool, .cm-line.tool:last-child { color: var(--text-3); font-size: 9px; line-height: 11px; }
 .cm-line.write { color: var(--accent); }
 .cm-line.read { color: var(--cm-p4); }
+.cm-bell { display: inline-flex; pointer-events: auto; }
+.cm-bell .nt-bell { display: inline-flex; cursor: pointer; }
+.cm-head .cm-bell { grid-row: 1; grid-column: 4; }
+.cm-dot-bell { position: absolute; translate: -30% -60%; display: inline-flex; border-radius: 999px; background: var(--bg-2); border: 1px solid var(--line); }
 .cm-line.quote, .cm-line.quote:last-child { color: var(--accent); border-left: 2px solid var(--accent); padding-left: 5px; margin-top: 2px; }
 .cm-phase { flex: none; height: 17px; padding: 0 8px; font: 11px/16px var(--mono); color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cm-phase.waiting { color: #a78bfa; }
