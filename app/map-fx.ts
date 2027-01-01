@@ -6,6 +6,7 @@
 // idle steps run slow keeps its last frame until sparks or a zoom run fast again, and for good the second time.
 // Nothing while the tab is hidden; still with prefers-reduced-motion.
 import type { Point } from "./chatmap-layout";
+import { BEAT_MS, createRest, toBeat } from "./map-sleep";
 
 export type Curve = { a: Point; c: Point; b: Point };
 export type Wire = { from: string; to: string; curve: Curve; tint: string; alphaA: number; alphaB: number; width: number; stub?: number }; // stub: 0 the whole wire, 1 only its two ends when long
@@ -18,7 +19,7 @@ export type Region = { id: string; x: number; y: number; r: number; tint: string
 export type Scene = { regions?: Region[]; lights: Light[]; wires: Wire[]; halos: Halo[]; sparks: Spark[]; covers: Cover[]; spots: ReadonlyMap<string, Point> };
 export type ViewNow = { x: number; y: number; k: number };
 
-const TRAVEL_S = 0.6, LINGER_S = 1.2, COMET = 0.34, BLOOM_S = 0.55, DRIFT_PX = 2.6, WINDOW_DRIFT = 0.35, SLOW_STEP_MS = 66, MARGIN_PX = 96, UNDER = 0.9, DUST = 150;
+const TRAVEL_S = 0.6, LINGER_S = 1.2, COMET = 0.34, BLOOM_S = 0.55, DRIFT_PX = 2.6, WINDOW_DRIFT = 0.35, SLOW_STEP_MS = BEAT_MS, MARGIN_PX = 96, UNDER = 0.9, DUST = 150;
 export const STUB_PX = 120; // how long an end of a stubbed wire is on screen
 const STEPS = 5, SLOW_STEPS = 3, FREEZES = 2, THAW_FRAMES = 20; // idle steps looked at, how many slow ones freeze
 const GROUND = 0.25; // the light is soft: it is drawn at this share of the pixels
@@ -157,7 +158,8 @@ function noGpu(): boolean {
   return /swiftshader|llvmpipe|software/i.test(name);
 }
 
-export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: () => ViewNow) {
+// `before`: what places the nodes, run ahead of each frame drawn here, so that both show the same view.
+export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: () => ViewNow, before: (now: number) => void = () => {}) {
   const main = canvas.getContext("2d")!, under = document.createElement("canvas"), back = under.getContext("2d")!;
   const ground = document.createElement("canvas"), floor = ground.getContext("2d")!;
   under.className = canvas.className; under.setAttribute("aria-hidden", "true");
@@ -175,6 +177,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
   // the drift's clock: it stands at `frozen` while idle steps are too dear, and goes on from there (`lag` behind)
   let frozen: number | null = null, lag = 0, freezes = 0, timed = false, probe = 0, thaw: number[] = [];
   let steps: { from: number; to: number; slow: boolean }[] = [];
+  const rest = createRest(performance.now()); // the float stands while nobody touches anything
   const began = performance.now();
   const colors = new Map<string, string>(), sprites = new Map<string, HTMLCanvasElement>();
 
@@ -381,7 +384,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     shifted = false;
     const gone = !layer || Math.abs(v.k / layer.k - 1) > (level ? 0.3 : 0.12) || Math.abs(v.x - layer.x) * v.k > MARGIN_PX || Math.abs(v.y - layer.y) * v.k > MARGIN_PX;
     const settled = !!layer && level > 0 && !shifting && (layer.x !== v.x || layer.y !== v.y || layer.k !== v.k); // redrawn sharp once a pan ends
-    if (gone || settled || shoved || (stale && now - built >= q_.dirty) || (!fixed && frozen === null && now - built >= q_.layer - 4)) drawUnder(v, (frozen ?? now - lag) / 1000);
+    if (gone || settled || shoved || (stale && now - built >= q_.dirty) || (!fixed && frozen === null && !rest.resting() && now - built >= q_.layer - 4)) drawUnder(v, (frozen ?? rest.time(now) - lag) / 1000);
     // the back canvas was drawn for the view of a moment ago: it is moved to this one
     const l = layer!, zoom = v.k / l.k;
     const shift = `translate(${((l.x - v.x) * v.k - MARGIN_PX * zoom).toFixed(2)}px, ${((l.y - v.y) * v.k - MARGIN_PX * zoom).toFixed(2)}px) scale(${zoom})`;
@@ -503,7 +506,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
   // #region idle steps: what one costs is the time to the frame after it, or a long task over it
   const judge = () => {
     if (frozen !== null || steps.filter((s) => s.slow).length < SLOW_STEPS) return;
-    frozen = performance.now() - lag; freezes++; steps = []; thaw = [];
+    frozen = rest.time(performance.now()) - lag; freezes++; steps = []; thaw = [];
     canvas.dataset.drift = "frozen";
   };
   const measure = (from: number) => {
@@ -521,13 +524,15 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
   // sparks or a zoom that run fast bring a frozen drift back, once
   const warmer = (gap: number, now: number) => {
     if (frozen === null || freezes >= FREEZES || thaw.push(gap) < THAW_FRAMES) return;
-    if (middleOf(thaw) <= SLOW_MS) { lag = now - frozen; frozen = null; delete canvas.dataset.drift; }
+    if (middleOf(thaw) <= SLOW_MS) { lag = rest.time(now) - frozen; frozen = null; delete canvas.dataset.drift; }
     thaw = [];
   };
   // #endregion
 
   const tick = (now: number) => {
     frame = 0;
+    rest.check(now);
+    before(now);
     // only frames that follow one another say how fast the machine is: a loop that slept says nothing
     const gap = now - prev, idled = timed;
     timed = false;
@@ -553,16 +558,17 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     if (spent.length > 240) spent.shift();
     const ages = scene.sparks.map((s) => (now - s.born) / 1000);
     // woken by its own timer with nothing new: an idle step, and its cost is what the drift costs
-    if (idled && !fresh && !shifting && now - began > WARMUP_MS && frozen === null && !ages.some((a) => a <= TRAVEL_S + LINGER_S)) measure(now);
+    if (idled && !fresh && !shifting && now - began > WARMUP_MS && frozen === null && !rest.resting() && !ages.some((a) => a <= TRAVEL_S + LINGER_S)) measure(now);
     const next = nextWake({
       shifting, ripples, ages,
-      drift: calm.matches || level > 1 || frozen !== null ? Infinity : LEVELS[level].layer, wait: stale ? Math.max(0, built + LEVELS[level].dirty - now) : Infinity,
+      drift: calm.matches || level > 1 || frozen !== null || rest.resting() ? Infinity : LEVELS[level].layer, wait: stale ? Math.max(0, built + LEVELS[level].dirty - now) : Infinity,
     });
     cancelAnimationFrame(frame); clearTimeout(timer); // fit() above may have asked for a frame already
     frame = 0; timer = undefined; prev = 0;
     if (next === 0) { prev = now; frame = requestAnimationFrame(tick); }
-    else if (next !== null) timer = setTimeout(() => { timed = true; wake(); }, next);
-    canvas.dataset.loop = next === null ? "asleep" : next === 0 ? "running" : "waiting";
+    else if (next !== null) timer = setTimeout(() => { timed = true; wake(); }, toBeat(now, next / 2, 0));
+    const state = next === null ? "asleep" : next === 0 ? "running" : "waiting";
+    if (state !== canvas.dataset.loop) canvas.dataset.loop = state;
   };
   function wake() {
     if (frame || document.hidden) return;
@@ -570,7 +576,11 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     frame = requestAnimationFrame(tick);
   }
   const halt = () => { cancelAnimationFrame(frame); cancelAnimationFrame(probe); clearTimeout(timer); frame = 0; timer = undefined; prev = 0; timed = false; steps = []; };
-  const run = () => { halt(); wake(); };
+  const run = () => { halt(); rest.input(performance.now()); wake(); };
+  // any touch of the page brings the float back
+  const TOUCHES = ["pointermove", "pointerdown", "wheel", "keydown"] as const, heard = { capture: true, passive: true } as const;
+  const touched = () => { if (rest.input(performance.now())) wake(); };
+  for (const type of TOUCHES) window.addEventListener(type, touched, heard);
   // what can change the look while the loop sleeps and no new scene comes
   const restyle = () => { themeAt = -1e9; dirty = true; wake(); };
   const paper = window.matchMedia("(prefers-color-scheme: light)"), themed = new MutationObserver(restyle);
@@ -607,6 +617,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
       halt(); themed.disconnect(); longTasks?.disconnect();
       paper.removeEventListener("change", restyle); calm.removeEventListener("change", restyle);
       document.removeEventListener("visibilitychange", run); under.remove();
+      for (const type of TOUCHES) window.removeEventListener(type, touched, heard);
     },
   };
 }

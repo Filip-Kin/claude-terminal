@@ -13,6 +13,7 @@ import {
 import { DIAL_R, kindOf, linkOf, stackPlace, stackRadius, tintOf, type Look } from "./map-kinds";
 import { Glyph, hasGlyph } from "./map-icons";
 import { createFx, type Scene } from "./map-fx";
+import { createGate, keepBeat, type Gate } from "./map-sleep";
 import { Dial } from "./map-dial";
 import { IO_R, IO_X, IO_Y, dialsOf, levelOf as loadLevel, percent, useOf } from "./map-gauge";
 import { flyEnd, hitWire, wireKey, HIT_MOUSE, HIT_TOUCH, type Along, type EndName } from "./map-wires";
@@ -489,7 +490,11 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
   const flight = useRef(0);
   const bounds = useRef<{ scene: (k: number) => Rect; min: number } | null>(null);
   const settled = useRef<Settled>(new Map());
-  const input = useRef<PaintInput | null>(null), dirty = useRef(true), ease = useRef(createEase());
+  const input = useRef<PaintInput | null>(null), ease = useRef(createEase());
+  // the frame that places the nodes: asked for by setting `dirty`, none while nothing does (map-sleep.ts)
+  const gate = useRef<Gate>(null!);
+  gate.current ??= createGate({ request: (run) => requestAnimationFrame(run), cancel: (id) => cancelAnimationFrame(id), hidden: () => document.hidden });
+  const dirty = gate.current.dirty;
   const zoomed = useRef(-Infinity), resting = useRef<ReturnType<typeof setTimeout> | undefined>(undefined); // when the zoom last changed
   const tween = useRef<{ from: Map<string, Point>; began: number } | null>(null), last = useRef(new Map<string, Point>()); // where each was last drawn settled
   const [composer, setComposer] = useState<string | null>(null); // the hub a new chat is being written for
@@ -602,10 +607,10 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
   } };
   // declared before the canvas's own loop, so that in each frame the places are set before it draws them
   useEffect(() => {
-    let id = 0;
-    const loop = (now: number) => { id = requestAnimationFrame(loop); if (dirty.current) frame(now); };
-    id = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(id);
+    const { start, wake, stop } = gate.current, beat = keepBeat();
+    start(frame);
+    document.addEventListener("visibilitychange", wake);
+    return () => { document.removeEventListener("visibilitychange", wake); beat(); stop(); };
   }, [frame]);
   const halt = useCallback(() => cancelAnimationFrame(flight.current), []);
   const fly = useCallback((to: View) => {
@@ -651,7 +656,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
   useEffect(() => {
     const canvas = canvasRef.current, world = worldRef.current;
     if (!canvas || !world) return;
-    fx.current = createFx(canvas, world, () => view.current);
+    fx.current = createFx(canvas, world, () => view.current, gate.current.flush);
     return () => { fx.current?.stop(); fx.current = null; };
   }, []);
   useEffect(() => { fx.current?.resize(size.w, size.h); }, [size.w, size.h]);
