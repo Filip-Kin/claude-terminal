@@ -92,6 +92,16 @@ if (!process.env.CT_CHATS_CHILD) {
     const listed = JSON.parse(textOf(await chats.listChats(asker.c))) as { chats: { id: string; you?: boolean }[]; models: { id: string }[] };
     expect(listed.chats.filter((r) => r.you).map((r) => r.id)).toEqual([asker.c.id]);
     expect(listed.models.map((m) => m.id)).toEqual(expect.arrayContaining(["opus", "gemini-fake-pro"]));
+    // the link a model copies when it names a chat, and the instruction to use it
+    expect((listed.chats as { id: string; link?: string }[]).find((r) => r.id === asker.c.id)!.link).toBe(`[Alpha work](/app?c=${asker.c.id})`);
+    expect(chats.chatLink("A [b] c", "x")).toBe("[A \\[b\\] c](/app?c=x)");
+    expect(chats.CHATS_PROMPT).toContain("When you name another chat to the user, write it as a link, [Title](/app?c=<id>)");
+    // what a chip shows (app/chat-links.ts): the app's chats; one that does not exist is not there
+    const index = ((await (await get("/app/api/chat-index"))!.json()) as { chats: import("./app-server").ChatIndexRow[] }).chats;
+    expect(index.find((r) => r.id === asker.c.id)).toMatchObject({ title: "Alpha work", provider: "claude" });
+    const none = "99999999-9999-4999-8999-999999999999";
+    expect((await app.chatIndex(ctx, [none])).map((r) => r.id)).not.toContain(none);
+    expect((await get("/app/api/chat-index", "someone"))!.status).toBe(403);
     expect(claude.servers).toContain("chats"); // a Claude chat is given the tools
   }, 30_000);
 
@@ -110,7 +120,7 @@ if (!process.env.CT_CHATS_CHILD) {
     const find = () => readdirSync(dir).map((d) => join(dir, d, `${helper.id}.jsonl`)).find(existsSync);
     await until(() => !!find() && !helper.midTurn);
     const file = find()!;
-    expect(readFileSync(file, "utf8")).toContain(`with message_chat, chat \\"${asker.c.id}\\".]`);
+    expect(readFileSync(file, "utf8")).toContain(`with message_chat, chat \\"${asker.c.id}\\". To name that chat to the user, write [Alpha work](/app?c=${asker.c.id})]`);
     expect(notices(await runner.replayTranscript(file))).toContain('From chat "alpha": newest version please');
     expect(textOf(await chats.spawnChatTool(asker.c, { model: "gemini-fake-pro", prompt: "x", name: "helper" }))).toBe("Name in use: helper");
     expect(textOf(await chats.spawnChatTool(asker.c, { model: "gemini-fake-pro", prompt: "x", name: "alpha" }))).toBe("Name in use: alpha");
@@ -142,7 +152,7 @@ if (!process.env.CT_CHATS_CHILD) {
     expect(Date.now() - t0).toBeLessThan(300);
     expect([r.isError, textOf(r)]).toEqual([undefined, `Delivered to "beta". It is busy and reads it after its turn. ${LATER}`]);
     await until(() => saidBy(gemini.seen, seen).includes("three ideas") && !gemini.c.midTurn);
-    expect(saidBy(gemini.seen, seen)).toContain(`with message_chat, chat "${asker.c.id}".]`);
+    expect(saidBy(gemini.seen, seen)).toContain(`with message_chat, chat "${asker.c.id}". To name that chat to the user, write [Alpha work](/app?c=${asker.c.id})]`);
     const dir = (await import("./plugins")).providerById("gemini")!.transcriptDir;
     const file = readdirSync(dir).map((d) => join(dir, d, `${gemini.c.id}.jsonl`)).find(existsSync)!;
     const replay = await runner.replayTranscript(file);

@@ -9,7 +9,9 @@ export type MapOpen = { chat: string; artifact?: string; spawned?: string };
 export type StackItem = { id: string; label: string; sub?: string; at?: number; open?: MapOpen };
 // inner: a subagent, which runs inside its parent chat and is no chat of the sidebar.
 // held, free: a device's; until (ms) and waiting (chats in its queue) too. weight: set where it is not worked out.
-export type Stacked = Omit<MapObject, "weight" | "open" | "status"> & { status?: MapObject["status"] | "held" | "free"; weight?: number; open?: MapOpen; items?: StackItem[]; inner?: boolean; until?: number; waiting?: number };
+export type Stacked = Omit<MapObject, "weight" | "open" | "status"> & { status?: MapObject["status"] | "held" | "free"; weight?: number; open?: MapOpen; items?: StackItem[]; inner?: boolean; until?: number; waiting?: number;
+  // numbers of what `detail.rows` and `sub` say. use: a machine's (shares of 1; disk, net bytes/s). cpu: a container's or process's, in cores.
+  use?: { cpu?: number; mem?: number; disk?: number; net?: number }; cpu?: number };
 export const ITEMS_MAX = 200;
 // `total`: how many there are, where the list given is already cut.
 export function stackOf(items: readonly StackItem[], total = items.length): { sub: string; items: StackItem[]; detail: { lines: string[] } } {

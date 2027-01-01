@@ -9,3 +9,9 @@ export const askScroll = (scrollTop: number, card: { top: number; height: number
 // What the list may do now. A box that has the focus and holds text is being written in: nothing scrolls the
 // list, a question that came then is a bar over the box, and it is gone to once the text is sent or cleared.
 export const writing = (focused: boolean, text: string): boolean => focused && text.trim() !== "";
+
+// Does what is sent answer the open question? Only a draft begun after the question was there. One that
+// came while the box was written in (`held`) is answered only after a tap on its bar or card (`tapped`, ms).
+export function answersAsk(draftStarted: number, seen: number, held: boolean, tapped: number | null): boolean {
+  return held ? tapped !== null && draftStarted >= tapped : draftStarted >= seen;
+}

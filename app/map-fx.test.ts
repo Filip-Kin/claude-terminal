@@ -1,7 +1,7 @@
 import { test, expect, afterEach } from "bun:test";
-import { along, breathOf, driftOf, dustAt, groupOf, inkOf, paceAfter, litOf, parseCurve, segment, sparkAt, stubOf, stubStops, createFx, nextWake, type Scene } from "./map-fx";
+import { along, dustAt, groupOf, inkOf, paceAfter, litOf, parseCurve, segment, sparkAt, stubOf, stubStops, createFx, nextWake, type Scene } from "./map-fx";
 
-test("a wire's path, a point on it, a spark's life and a slow small drift", () => {
+test("a wire's path, a point on it, a spark's life", () => {
   const q = parseCurve("M0 0Q50 100 100 0")!;
   expect(along(q, 0)).toEqual({ x: 0, y: 0 });
   expect(along(q, 0.5)).toEqual({ x: 50, y: 50 });
@@ -15,10 +15,6 @@ test("a wire's path, a point on it, a spark's life and a slow small drift", () =
   expect(segment(q, 0, 1)).toEqual(q);
   expect(segment(q, 0, 0.5).b).toEqual(along(q, 0.5));
   expect([stubOf(q, 1000), stubOf(q, 10) < 0.1]).toEqual([0.5, true]);
-  const d = driftOf("a", 3);
-  expect(Math.abs(d.x) <= 2.6 && Math.abs(d.y) <= 2.6).toBe(true);
-  expect(driftOf("a", 4)).not.toEqual(d);
-  expect(Math.abs(driftOf("a", 3, 1).x)).toBeLessThanOrEqual(1);
 });
 
 test("a busy project keeps few wires lit, and dims them sooner", () => {
@@ -36,11 +32,9 @@ test("a busy project keeps few wires lit, and dims them sooner", () => {
   expect(litOf([...run(30), ...run(1, "h")], 0.9)).toHaveLength(9);
 });
 
-test("light, breath and dust", () => {
+test("light and dust", () => {
   expect(groupOf({ x: 10, y: 0 }, [{ x: 100, y: 0, r: 200 }, { x: 0, y: 0, r: 50 }])).toBe("1");
   expect(groupOf({ x: 900, y: 0 }, [{ x: 0, y: 0, r: 50 }])).toBe("");
-  for (const id of ["a", "bb", "ccc"]) expect(Math.abs(breathOf(id, 7))).toBeLessThanOrEqual(1);
-  expect(breathOf("a", 1)).not.toBe(breathOf("b", 1)); // not in step
   for (let i = 0; i < 40; i++) {
     const d = dustAt(i, 100, 5000, -3000, 800, 600);
     expect(d.x >= 0 && d.x < 800 && d.y >= 0 && d.y < 600 && d.alpha > 0 && d.alpha < 0.4).toBe(true);
@@ -160,19 +154,16 @@ test("with nothing moving the loop stops; a pulse wakes it; it stops again", () 
   p.fx.stop();
 });
 
-test("with a GPU the drift steps a few times a second, and the front is left alone", () => {
+test("at rest nothing redraws: no drift, no breath", () => {
   const p = page(true);
   p.fx.scene(still);
   p.run(1000);
-  expect(p.canvas.dataset.loop).toBe("waiting");
-  const before = p.draws();
+  const drawn = p.draws();
   p.run(10_000);
-  const steps = p.draws() - before; // two clears a step, of the layer and of its light
-  expect(steps).toBeGreaterThan(100);
-  expect(steps).toBeLessThanOrEqual(2 * 80);
-  expect(p.canvas.dataset.fx).toBeUndefined(); // an idle page is never measured, so it never steps down
-  p.fx.stop();
+  expect(p.draws()).toBe(drawn);
+  expect(p.canvas.dataset.loop).toBe("asleep");
   expect(p.pending()).toBe(0);
+  p.fx.stop();
 });
 
 test("slow frames while sparks fly still step the quality down", () => {
@@ -187,52 +178,7 @@ test("slow frames while sparks fly still step the quality down", () => {
   p.fx.stop();
 });
 
-// an idle page past its first seconds, then sparks for a second and a half on fast frames
-const burst = (p: ReturnType<typeof page>) => {
-  p.slow(16);
-  p.fx.scene({ ...still, sparks: [{ key: `b${p.now()}`, from: "a", to: "b", curve, born: p.now(), tint: "#a00" }] });
-  p.run(2500);
-};
-
-test("slow drift steps freeze the drift; fast sparks bring it back, once", () => {
-  const p = page(true);
-  p.fx.scene(still);
-  p.run(5000);
-  expect(p.canvas.dataset.loop).toBe("waiting");
-  p.slow(40);
-  p.run(2000);
-  expect(p.canvas.dataset.drift).toBe("frozen");
-  expect(p.pending()).toBe(0);
-  const drawn = p.draws();
-  p.run(10_000);
-  expect(p.draws()).toBe(drawn);
-  expect(p.canvas.dataset.fx).toBeUndefined(); // the quality level is left alone
-  burst(p);
-  expect(p.canvas.dataset.drift).toBeUndefined();
-  expect(p.canvas.dataset.loop).toBe("waiting");
-  p.slow(40);
-  p.run(2000);
-  expect(p.canvas.dataset.drift).toBe("frozen");
-  burst(p);
-  expect(p.canvas.dataset.drift).toBe("frozen"); // twice: for good
-  expect(p.pending()).toBe(0);
-  p.fx.stop();
-});
-
-test("long tasks over drift steps freeze it too; one slow step in a while does not", () => {
-  const p = page(true);
-  p.fx.scene(still);
-  p.run(5000);
-  for (let i = 0; i < 6; i++) { p.task(150); p.run(1000); } // over one step, seldom
-  expect(p.canvas.dataset.drift).toBeUndefined();
-  p.task(600); // over four of the last five
-  expect(p.canvas.dataset.drift).toBe("frozen");
-  p.run(1000);
-  expect(p.pending()).toBe(0);
-  p.fx.stop();
-});
-
-test("reduced motion: no drift, no ripples", () => {
+test("reduced motion: no ripples", () => {
   const p = page(true, true);
   p.fx.scene({ ...still, halos: [{ ...still.halos[0], ring: "waiting" as const }] });
   p.run(2000);
@@ -241,7 +187,7 @@ test("reduced motion: no drift, no ripples", () => {
   p.fx.stop();
 });
 
-test("ripples stand still on a weak machine, and move slowly on a strong one", () => {
+test("a ripple that has not begun stands still, on a weak machine and a strong one", () => {
   const ringed = { ...still, halos: [{ ...still.halos[0], ring: "waiting" as const }] };
   const weak = page(false);
   weak.fx.scene(ringed);
@@ -251,18 +197,18 @@ test("ripples stand still on a weak machine, and move slowly on a strong one", (
   const strong = page(true);
   strong.fx.scene(ringed);
   strong.run(2000);
-  expect(strong.canvas.dataset.loop).toBe("waiting");
+  expect(strong.canvas.dataset.loop).toBe("asleep");
   strong.fx.stop();
 });
 
 test("when the loop runs next", () => {
-  const b = { shifting: false, ages: [] as number[], ripples: false, drift: Infinity, wait: Infinity };
+  const b = { shifting: false, ages: [] as number[], ripples: false, wait: Infinity };
   expect(nextWake(b)).toBeNull();
   expect(nextWake({ ...b, shifting: true })).toBe(0);
   expect(nextWake({ ...b, ages: [-0.01] })).toBe(0);
   expect(nextWake({ ...b, ages: [0.3] })).toBe(0);
   expect(nextWake({ ...b, ages: [1.5] })).toBe(66); // only the glow fades
   expect(nextWake({ ...b, ages: [5] })).toBeNull();
-  expect(nextWake({ ...b, drift: 125, wait: 40 })).toBe(40);
+  expect(nextWake({ ...b, wait: 40 })).toBe(40);
 });
 // #endregion

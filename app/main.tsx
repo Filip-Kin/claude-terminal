@@ -2,6 +2,7 @@
 // headless Agent SDK via the /app* routes in app-server.ts. The terminal stays one
 // click away (the "Terminal" link -> "/").
 import { CLAUDE_ICON } from "../model-icons.ts";
+import { HIDDEN_STRIP } from "../user-rows.ts";
 import "../bstats-client.js"; // first: patches EventSource/WebSocket/setInterval for battery diagnostics
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
@@ -48,12 +49,15 @@ import { loadDraft, onDraft, pastedImages, saveDraft, setAttached } from "./comp
 import { MapComposer, useMapDrop, type PanelAt } from "./map-composer";
 import { ChatView, type ChatBox, type ChatViewProps } from "./chatview";
 import { rowPick } from "./map-row";
+import { createReadPusher } from "./reads";
 import { choosePlan, needsSignIn, renewedSignin } from "./pick";
 import { intoList, mayScrollList } from "./map-focus";
-import { askScroll, openAskAt, writing } from "./map-ask";
+import { answersAsk, askScroll, openAskAt, writing } from "./map-ask";
 import { sendOutcome, type SayApi } from "./map-say";
 import { opensChat } from "./landing";
-import { createNav , type Entry } from "./nav";
+import { createNav, type Entry } from "./nav";
+import { listenForChatLinks, loadChats, setChatLook } from "./chat-links";
+import { ChatChip, ChatName } from "./chat-chip";
 import { SpawnSheet, useSpawnedList, type SpawnedEntry } from "./spawnview";
 import type { View } from "./chatmap-layout";
 
@@ -466,7 +470,7 @@ type SearchResult = { results?: SearchHit[]; titles?: Conv[]; indexing?: boolean
 // for dedup, regardless of whether the server build already strips them.
 function sanitizeUserText(t: string): string {
   return (t || "")
-    .replace(/\s*<(voice-mode|turn-context)>[\s\S]*?<\/\1>\s*/g, "")
+    .replace(HIDDEN_STRIP, "")
     .replace(/\s*\[Image[^\]]*\]\s*/g, " ")
     .trim();
 }
@@ -1837,13 +1841,16 @@ function thinkingRun(items: Item[], i: number, liveIdx: number): { merged: Think
 }
 
 // #region user quote: the person's own words that came with another chat's message (user-quotes.ts)
-type UserQuote = { user: string; words: string; context?: string; asked?: boolean; at: number; chat: string; via?: string[] };
-function QuoteBlock({ q }: { q: UserQuote }) {
+type UserQuote = { user: string; words: string; context?: string; asked?: boolean; at: number; chat: string; chatId?: string; via?: string[] };
+function QuoteBlock({ q, own }: { q: UserQuote; own: string | null }) {
   const at = new Date(q.at), today = at.toDateString() === new Date().toDateString();
   const time = at.toLocaleString("en-GB", { ...(today ? {} : { day: "numeric", month: "short" }), hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   return (
     <figure className="user-quote">
-      <figcaption>{[`${q.user} quote`, time, q.chat, ...(q.via ? [`Via ${q.via.join(", ")}`] : [])].join(" · ")}</figcaption>
+      <figcaption>
+        {`${q.user} quote · ${time} · `}<ChatName name={q.chat} id={q.chatId} own={own} />
+        {q.via && <> · Via {q.via.map((v, n) => <React.Fragment key={n}>{n > 0 && ", "}<ChatName name={v} own={own} /></React.Fragment>)}</>}
+      </figcaption>
       {q.context && <div className="user-quote-context"><span>{q.asked ? "Question" : "Chat before"}</span>{q.context}</div>}
       <blockquote>{q.words}</blockquote>
     </figure>
@@ -1852,11 +1859,19 @@ function QuoteBlock({ q }: { q: UserQuote }) {
 // #endregion
 
 // #region notice row (automated and system text): two lines, opens to the whole text
-function NoticeRow({ it }: { it: Extract<Item, { kind: "notice" }> }) {
+// Another chat's message starts `From chat "name":`; its last line has that chat's id.
+function fromChatLine(text: string, full: string, own: string | null): React.ReactNode {
+  const m = /^From chat "([^"]+)": /.exec(text);
+  if (!m) return text;
+  const id = /\[Sent by another chat\.[^\n]*?message_chat, chat "([A-Za-z0-9-]{6,80})"/.exec(full)?.[1];
+  // that last line is for the model, and its id and link would show as text: the chip above is the way there
+  return <>From chat <ChatName name={m[1]!} id={id} own={own} />: {text.slice(m[0].length).replace(/\s*\[Sent by another chat\.[^\n]*\]$/, "")}</>;
+}
+function NoticeRow({ it, own }: { it: Extract<Item, { kind: "notice" }>; own: string | null }) {
   const [open, setOpen] = useState(false);
   const [clipped, setClipped] = useState(false);
   const textRef = useRef<HTMLSpanElement>(null);
-  const prefix = it.noticeKind === "peer" ? (it.from ? `${it.from}: ` : "Agent: ") : "";
+  const prefix = it.noticeKind === "peer" ? (it.from ? <><ChatName name={it.from} own={own} />: </> : "Agent: ") : "";
   const suffix = it.status ? ` · ${it.status}` : "";
   const short = it.noticeKind === "task" ? taskLabel(it.text) : it.text;
   const full = it.full ?? it.text;
@@ -1882,7 +1897,7 @@ function NoticeRow({ it }: { it: Extract<Item, { kind: "notice" }> }) {
           <span className="notice-ic">{icon}</span>
         </button>
       ) : <span className="notice-ic">{icon}</span>}
-      <span ref={textRef} className="notice-text">{prefix}{open ? full : short}{suffix}</span>
+      <span ref={textRef} className="notice-text">{prefix}{fromChatLine(open ? full : short, full, own)}{suffix}</span>
     </div>
   );
 }
@@ -2066,7 +2081,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
           <div className="agent-msg" {...menuBind(agent.body, "user")}>
             <div className="agent-msg-head">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M17 8l4 4-4 4" /><path d="M7 8l-4 4 4 4" /><path d="M14 4l-4 16" /></svg>
-              <span>{agent.from}</span>
+              <span><ChatName name={agent.from} own={convId} /></span>
             </div>
             <AssistantContent text={agent.body} convId={convId} onOpenArtifact={onOpenArtifact} v={i} streaming={false} />
           </div>
@@ -2125,7 +2140,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
         </div>
       );
     }
-    return it.quotes ? <>{it.quotes.map((q, n) => <QuoteBlock key={n} q={q} />)}<NoticeRow it={it} /></> : <NoticeRow it={it} />;
+    return it.quotes ? <>{it.quotes.map((q, n) => <QuoteBlock key={n} q={q} own={convId} />)}<NoticeRow it={it} own={convId} /></> : <NoticeRow it={it} own={convId} />;
   }
   // assistant — show a role label only when it opens an assistant run
   const prev = items[i - 1];
@@ -2725,12 +2740,13 @@ function App() {
   // always saw the PREVIOUS list. After a turn finished, refreshConvs brought the new mtime, this
   // marked read against the old one, and the conversation you were sat in looked unread the moment
   // you navigated away, clearing only when you came back.
+  const [readPusher] = useState(() => createReadPusher((reads) => api.pushReads(reads)));
   const markRead = useCallback((id: string | null, list?: Conv[]) => {
     if (!id || id.startsWith("pending-")) return;
     const conv = (list ?? convsRef.current).find((c) => c.sessionId === id);
     const mark = conv ? Math.max(conv.mtime, lastReadRef.current[id] || 0) : (lastReadRef.current[id] || Date.now());
     lastReadRef.current[id] = mark; saveLastRead(lastReadRef.current); setReadTick((t) => t + 1);
-    void api.pushReads({ [id]: mark }).catch(() => { /* offline: local marker holds; a later syncReads reconciles */ });
+    readPusher.push(id, mark);
     // Tell the service worker what is now read so it can dismiss any tray notification whose
     // conversations have all been read. A "conversation finished" notification otherwise sat there
     // until tapped, even though you had already opened and read it.
@@ -3080,6 +3096,7 @@ function App() {
     if (listIn.current !== list) { listIn.current = list; if (list) forceBottom.current = true; landAsk.current = at && "chat" in at ? Date.now() + ASK_LAND_MS : 0; } // the list moved into or out of the panel
     // Written in: the view is left where it is, whatever arrives (a switch of chat still goes to its end).
     const open = items[openAskAt(items)], ask = open?.kind === "ask" ? open.askId : open?.kind === "widget" ? open.widgetId : null;
+    if (typingNow && ask && !(ask in typedOver.current) && draftStartRef.current < (askSeenRef.current[ask] ?? Date.now())) typedOver.current[ask] = null; // it came while the box was written in
     if (typingNow && !forceBottom.current) { if (ask && !heldAsk.current) heldAsk.current = ask; return; }
     if (heldAsk.current) { if (ask) landAsk.current = Date.now() + ASK_LAND_MS; heldAsk.current = null; } // sent or cleared
     // The composer opens on the question its chat waits on. The card may come after the list does (the
@@ -3282,7 +3299,7 @@ function App() {
     const s = manager.ensure(id);
     setActiveStore(s); activeStoreRef.current = s;
     activeIdRef.current = id;
-    if (switching) setInput(loadDraft(id)); // swap the composer to this conversation's saved draft
+    if (switching) restoreDraft(id); // swap the composer to this conversation's saved draft
     if (!resync) {
       setSearch(""); setSearchHits([]); setSearchTitles([]); // opening a result clears the search so the full list is back
       stopReadAloud(); setReading(null); // don't keep reading a message from the conversation you just left
@@ -3612,7 +3629,7 @@ function App() {
     // out as a normal (queued) message and the card stays open for them to answer.
     const askStore = activeStoreRef.current;
     const openAsk = live.length ? undefined : (askStore?.items.find((it) => it.kind === "ask" && it.answered === undefined && !it.approval) as Extract<Item, { kind: "ask" }> | undefined);
-    const typedForAsk = !!openAsk && draftStartRef.current >= (askSeenRef.current[openAsk.askId] ?? 0);
+    const typedForAsk = !!openAsk && answersAsk(draftStartRef.current, askSeenRef.current[openAsk.askId] ?? 0, openAsk.askId in typedOver.current, typedOver.current[openAsk.askId] ?? null);
     if (askStore && openAsk && typedForAsk) {
       askStore.answerAsk(openAsk.askId, raw);
       void deliverAsk(askStore, openAsk.askId, raw);
@@ -3858,6 +3875,10 @@ function App() {
   const askSeenRef = useRef<Record<string, number>>({});
   useEffect(() => { if (pendingAsk && askSeenRef.current[pendingAsk.askId] == null) askSeenRef.current[pendingAsk.askId] = Date.now(); }, [pendingAsk]);
   const draftStartRef = useRef(0);
+  const typedOver = useRef<Record<string, number | null>>({}); // questions that came over typed text, and when each was tapped
+  const tapAsk = () => { for (const id in typedOver.current) typedOver.current[id] = Date.now(); if (draftStartRef.current) draftStartRef.current = Date.now(); };
+  // a draft brought back was begun before whatever question stands now
+  const restoreDraft = (key: string | null) => { const text = loadDraft(key); draftStartRef.current = text.trim() ? 1 : 0; setInput(text); };
   useEffect(() => { if (!input.trim()) draftStartRef.current = 0; else if (!draftStartRef.current) draftStartRef.current = Date.now(); }, [input]);
 
   const closeChatSettings = useCallback(() => setChatSettings(false), []);
@@ -3922,7 +3943,7 @@ function App() {
       s.model = r.model; s.fromStart = true; s.setBusy(true); s.connect(false);
       activeStoreRef.current?.flushCache();
       setActiveStore(s); activeStoreRef.current = s; activeIdRef.current = r.id;
-      setEditing(null); setEditError(null); clearChips(); setInput(loadDraft(r.id)); setDrawer(false);
+      setEditing(null); setEditError(null); clearChips(); restoreDraft(r.id); setDrawer(false);
       if (panelOnRef.current) { nav.panel({ chat: r.id }); setMapPanel({ chat: r.id }); } else nav.swap(r.id);
       trail.resume(); setAtBottom(true);
       refreshConvs();
@@ -4136,7 +4157,7 @@ function App() {
     setSide(null); setMapSpawned(null); setDrawer(false); setMenuOpen(false); setEffortMenuOpen(false); setPlanMenuOpen(false);
     setMapPanel(p);
     if ("chat" in p) {
-      setInput(loadDraft(p.chat));
+      restoreDraft(p.chat);
       void loadConv(p.chat, undefined, { panel: true });
       return;
     }
@@ -4145,14 +4166,14 @@ function App() {
     activeStoreRef.current?.flushCache();
     setActiveStore(null); activeStoreRef.current = null; activeIdRef.current = null;
     setEditing(null); setEditError(null); cwdRef.current = defaultCwd;
-    setInput(loadDraft("circle:" + p.circle));
+    restoreDraft("circle:" + p.circle);
   };
   const dropPanel = () => {
     setMapPanel(null);
     if (!newCircle.current) return;
     swapChips(draftId(), null);
     newCircle.current = null;
-    setInput(loadDraft(activeIdRef.current));
+    restoreDraft(activeIdRef.current);
   };
   // the step that opened it is undone; a panel turned to other chats since is shut where it is
   const closePanel = () => { const at = nav.current(); if (at?.panel && at.opened) history.back(); else { nav.unpanel(); dropPanel(); } };
@@ -4337,7 +4358,31 @@ function App() {
     setChatShown(true);
     void loadConv(id, find);
   };
+  // #region chat links (chat-links.ts)
+  const [linkMiss, setLinkMiss] = useState("");
+  useEffect(() => listenForChatLinks({ open: (id) => openChatRef.current(id), missing: setLinkMiss }), []);
+  useEffect(() => { if (!linkMiss) return; const t = setTimeout(() => setLinkMiss(""), 3000); return () => clearTimeout(t); }, [linkMiss]);
+  useEffect(() => {
+    const read = () => { if (document.visibilityState === "visible") void loadChats(); };
+    void loadChats();
+    const t = setInterval(read, 60_000);
+    document.addEventListener("visibilitychange", read);
+    return () => { clearInterval(t); document.removeEventListener("visibilitychange", read); };
+  }, []);
+  const titled = useMemo(() => convs.map((c) => c.sessionId + c.title).sort().join(), [convs]); // not their times, which move all day
+  useEffect(() => { const t = setTimeout(() => void loadChats(), 1000); return () => clearTimeout(t); }, [titled]); // a new or renamed chat
+  useEffect(() => {
+    setChatLook({
+      status: (c) => { const s = statuses[c.id]; return s?.waiting ? "waiting" : s?.busy ? "thinking" : isUnread(c.id, c.mtime, lastReadRef.current, activeId) ? "unread" : null; },
+      icon: (provider) => (provider === "claude" ? CLAUDE_ICON : [...models, ...moreModels].find((m) => m.provider === provider)?.icon),
+    });
+  }, [statuses, readTick, activeId, models, moreModels]);
+  // #endregion
   const openNotice = (id: string) => { setMapSpawned(null); pickChat(id); setDrawer(false); }; // over the map, as a sidebar row
+  // A chat link goes where a sidebar row goes: pickChat. Over the map its flight selects the chat, and the
+  // focus owner (focusChat) takes it from there: the history step, the open panel, the lit row.
+  const openChatRef = useRef(openNotice);
+  openChatRef.current = openNotice;
   const renderConv = (c: Conv, depth = 0, pill: React.ReactNode = null) => {
     const nest = depth ? " nested" : "";
     const indent = depth ? ({ "--depth": Math.min(depth, 3) } as React.CSSProperties) : undefined;
@@ -4480,7 +4525,7 @@ function App() {
 
   // The message list and the box: in the chat view, or in the composer over the map.
   const thread = (
-    <div className="scroll" ref={scrollRef} onScroll={onThreadScroll} {...trail.handlers}>
+    <div className="scroll" onPointerDownCapture={(e) => { if ((e.target as Element).closest("[data-open-ask]")) tapAsk(); }} ref={scrollRef} onScroll={onThreadScroll} {...trail.handlers}>
       {items.length === 0 && !heldHere ? (
         <div className="empty">
           <h2>What can I help with?</h2>
@@ -4501,7 +4546,7 @@ function App() {
   const composer = (
     <div className="composer-wrap">
       {!atBottom && items.length > 0 && (
-        <button className="jump-latest" onClick={jumpToLatest} title="Jump to latest" aria-label="Jump to latest">
+        <button className={"jump-latest" + (pendingAsk ? " inline" : "")} onClick={jumpToLatest} title="Jump to latest" aria-label="Jump to latest">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 5v14M6 13l6 6 6-6" /></svg>
         </button>
       )}
@@ -4509,7 +4554,7 @@ function App() {
       {todos && <TodoChecklist todos={todos} />}
       {typingNow && pendingAsk && (
         // the bar over the box: a press keeps the focus, the click goes to the card
-        <button type="button" className="ask-bar" onPointerDown={(e) => e.preventDefault()} onClick={() => { heldAsk.current = null; taRef.current?.blur(); setBoxFocused(false); landAsk.current = Date.now() + ASK_LAND_MS; setAskTap((n) => n + 1); }}>Question</button>
+        <button type="button" className="ask-bar" onPointerDown={(e) => e.preventDefault()} onClick={() => { tapAsk(); heldAsk.current = null; taRef.current?.blur(); setBoxFocused(false); landAsk.current = Date.now() + ASK_LAND_MS; setAskTap((n) => n + 1); }}>Question</button>
       )}
       {modelError && (
         <div className="edit-banner error" role="alert">
@@ -4540,7 +4585,7 @@ function App() {
             ))}
           </div>
         )}
-        <textarea ref={taRef} value={input} onChange={onInput} onKeyDown={onKey} onFocus={() => setBoxFocused(true)} onBlur={() => setBoxFocused(false)} onPaste={onPaste} rows={1} placeholder={pendingAsk && !pendingAsk.approval ? "Answer the question above…" : panelOn && mapPanel && "circle" in mapPanel ? "Message" : `Reply to ${roleLabel || "Claude"}...`} />
+        <textarea ref={taRef} value={input} onChange={onInput} onKeyDown={onKey} onFocus={() => setBoxFocused(true)} onBlur={() => setBoxFocused(false)} onPaste={onPaste} rows={1} placeholder={pendingAsk && !pendingAsk.approval && !(pendingAsk.askId in typedOver.current) ? "Answer the question above…" : panelOn && mapPanel && "circle" in mapPanel ? "Message" : `Reply to ${roleLabel || "Claude"}...`} />
         <div className="composer-actions">
           {/* Photo/gallery picker: accept=image/* makes Android/iOS open the photo library (with a
               camera option), not the file browser. The paperclip stays for any-file attachments. */}
@@ -4701,6 +4746,7 @@ function App() {
   };
   const ui = (
     <div className={"app" + (drawer ? " drawer-open" : "")} onTouchStart={onAppTouchStart} onTouchMove={onAppTouchMove} onTouchEnd={onAppTouchEnd}>
+      {linkMiss && <div className="chat-miss" role="status">{linkMiss}</div>}
       <NoticeToasts open={mapOpen ? (panelOn && mapPanel && "chat" in mapPanel ? mapPanel.chat : null) : activeId} onOpen={openNotice} />
       {updateAvail && (
         <div className="update-toast" role="status">

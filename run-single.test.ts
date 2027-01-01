@@ -22,7 +22,7 @@ if (!process.env.CT_SINGLE_CHILD) {
   }, 120_000);
 } else {
   const HOME = process.env.HOME!;
-  type Proc = { sid: string; got: string[]; step: (how: "ok" | "fail" | "crash") => void };
+  type Proc = { sid: string; got: string[]; step: (how: "ok" | "fail" | "crash") => void; die: () => void };
   const procs: Proc[] = [];
   const of = (id: string) => procs.filter((p) => p.sid === id);
   const got = (p: Proc) => p.got.map((t) => t.split("\n")[0]);
@@ -36,11 +36,18 @@ if (!process.env.CT_SINGLE_CHILD) {
       const sid = (options.resume ?? options.sessionId)!;
       const steps: string[] = [];
       let wake: () => void = () => {};
-      const proc: Proc = { sid, got: [], step: (how) => { steps.push(how); wake(); } };
+      let dead = false, came: () => void = () => {};
+      const proc: Proc = { sid, got: [], step: (how) => { steps.push(how); wake(); }, die: () => { dead = true; came(); } };
       procs.push(proc);
       async function* run() {
         yield { type: "system", subtype: "init", session_id: sid, cwd: HOME, mcp_servers: [] };
-        for await (const m of prompt) {
+        // as the SDK: the input is read on its own, so a dead process leaves a read waiting
+        const inbox: { message: { content: string } }[] = [];
+        void (async () => { for await (const m of prompt) { inbox.push(m); came(); } })();
+        for (;;) {
+          while (!inbox.length && !dead) await new Promise<void>((r) => (came = r));
+          if (dead) throw new Error("process died");
+          const m = inbox.shift()!;
           proc.got.push(m.message.content);
           // "hold" keeps the turn open until the test steps it
           let how = "ok";
@@ -109,7 +116,11 @@ if (!process.env.CT_SINGLE_CHILD) {
     c.close();
     await settle();
     expect(of(c.id).length).toBe(1);
+    const seen: string[] = [];
+    c.onEvent((e) => seen.push(e.t));
     send(c, "kept");
+    // a turn of its own: the send says which model and plan it runs on, before the process is up
+    expect(seen).toEqual(expect.arrayContaining(["model", "plan"]));
     await settle();
     expect(of(c.id).length).toBe(2);
     expect(got(of(c.id)[1]!)).toEqual(["kept"]);
@@ -191,6 +202,16 @@ if (!process.env.CT_SINGLE_CHILD) {
     await settle();
     expect(of(c.id).length).toBe(2);
     expect(got(of(c.id)[1]!).sort()).toEqual(wakes);
+  });
+
+  test("a message after the process died while idle is answered at once", async () => {
+    const c = await opened();
+    of(c.id)[0]!.die();
+    await settle();
+    send(c, "still there");
+    await settle(); // not the 60 s of the hung-query watchdog
+    expect(of(c.id).length).toBe(2);
+    expect(got(of(c.id)[1]!)).toEqual(["still there"]);
   });
 
   test("a second live query for an id is refused", async () => {

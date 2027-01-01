@@ -31,7 +31,7 @@ test("text typed in a window's row is the chat's draft, which the panel opens wi
   saveDraft("c1", "look at this ", "map");
   expect(heard).toEqual(["ct-draft:c1|look at this |map"]);
   expect(kept.get(draftKey("c1"))).toBe("look at this "); // the chat view's key
-  expect(main).toContain("setInput(loadDraft(p.chat))");
+  expect(main).toContain("restoreDraft(p.chat)");
   saveDraft("c1", "look at this clip");
   expect(row("c1")).toContain('value="look at this clip"');
   saveDraft("c1", "one\ntwo");

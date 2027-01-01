@@ -97,7 +97,7 @@ test("in the panel, keys pressed on the map or the sidebar stay there unless the
 
 // #region wiring in the app: both containers are handed the same list, box and handlers
 const WIRED: [string, string, string][] = [
-  ["jump to latest", composer, 'className="jump-latest"'],
+  ["jump to latest", composer, 'aria-label="Jump to latest"'],
   ["subagent and tab strip, opening in this container", composer, "onOpenConversation={openHere}"],
   ["task list", composer, "<TodoChecklist"],
   ["model, effort and plan", composer, 'className="composer-foot"'],
