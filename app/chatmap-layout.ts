@@ -84,17 +84,17 @@ export type HubIn = { id: string; r: number; members: Point[] }; // members: cen
 // The projects on the plane: those that have a place first, then by size. Each takes the free
 // place nearest to where it was (`from`), else to the middle, in the screen's shape. No two overlap, and
 // every member stays nearer its own hub than any other.
-export function settleHubs(items: HubIn[], aspect: number, from: ReadonlyMap<string, Point> = new Map()): Map<string, Point> {
+export function settleHubs(items: HubIn[], aspect: number, from: ReadonlyMap<string, Point> = new Map(), fixed: ReadonlySet<string> = new Set()): Map<string, Point> {
   const a = clamp(aspect, 0.4, 2.5), out = new Map<string, Point>(), placed: (HubIn & Point)[] = [];
   const own = (p: HubIn & Point, other: Point) => p.members.every((m) => Math.hypot(m.x, m.y) < Math.hypot(p.x + m.x - other.x, p.y + m.y - other.y));
-  const order = [...items].sort((p, q) => Number(from.has(q.id)) - Number(from.has(p.id)) || q.r - p.r || p.id.localeCompare(q.id));
+  const order = [...items].sort((p, q) => Number(fixed.has(q.id)) - Number(fixed.has(p.id)) || Number(from.has(q.id)) - Number(from.has(p.id)) || q.r - p.r || p.id.localeCompare(q.id));
   for (const c of order) {
     const free = (x: number, y: number) => placed.every((p) => {
       const d = Math.hypot(p.x - x, p.y - y);
       return d >= p.r + c.r + HUB_GAP && (d > 2 * Math.max(p.r, c.r) || (own(p, { x, y }) && own({ ...c, x, y }, p)));
     });
     const want = from.get(c.id) ?? { x: 0, y: 0 }, turn0 = seedOf(c.id) * 2 * Math.PI;
-    let spot: Point | null = free(want.x, want.y) ? want : null;
+    let spot: Point | null = fixed.has(c.id) || free(want.x, want.y) ? want : null;
     for (let d = 50; !spot; d += 50) { // ellipses of the screen's shape, outwards
       const rx = d * Math.sqrt(a), ry = d / Math.sqrt(a), steps = Math.ceil((2 * Math.PI * Math.max(rx, ry)) / 110);
       for (let i = 0; i < steps && !spot; i++) {
@@ -140,7 +140,9 @@ export function slide(hubs: Iterable<Point>, p: Point, s0: number, s1: number): 
 }
 // #endregion
 export type Cluster = { id: string; bodies: Body[]; springs: Spring[]; hub?: Size };
-export type GraphLayout = { hubs: Map<string, Disc>; at: Map<string, Point>; mem?: Map<string, Point> }; // at: top left corners, with the hubs at their far places. mem: every centre ever given, from its hub, also of what has gone
+export const LAYOUT_ASPECT = 1.2; // the shape places are packed in: one for every screen, so every device agrees
+export type GraphLayout = { hubs: Map<string, Disc>; at: Map<string, Point>; mem?: Map<string, Point>; fixed?: ReadonlySet<string> }; // fixed: hubs that stand where they are said to, whatever is near (map-shared.ts)
+// at: top left corners, with the hubs at their far places. mem: every centre ever given, from its hub, also of what has gone
 
 export const attention = (status: MapStatus | undefined): boolean => status === "waiting" || status === "ready";
 // The room the layout keeps for an object: its kind's open size, whatever it is doing now, so that a chat
@@ -241,10 +243,10 @@ export function layoutGraph(clusters: Cluster[], aspect: number, prev?: GraphLay
   });
   // a hub stays where it was for as long as that place is free
   const from = new Map(parts.flatMap((p): [string, Point][] => { const h = prev?.hubs.get(p.id); return h ? [[p.id, { x: h.x / FAR_WIDE, y: h.y }]] : []; }));
-  const spots = settleHubs(parts.map((p) => ({ id: p.id, r: farRadius(p.id), members: [] })), aspect / FAR_WIDE, from);
+  const spots = settleHubs(parts.map((p) => ({ id: p.id, r: farRadius(p.id), members: [] })), aspect / FAR_WIDE, from, prev?.fixed);
   const out: GraphLayout = { hubs: new Map(), at: new Map(), mem: new Map(prev?.mem) };
   for (const p of parts) {
-    const q0 = spots.get(p.id)!, c = { x: q0.x * FAR_WIDE, y: q0.y };
+    const q0 = spots.get(p.id)!, said = prev?.fixed?.has(p.id) ? prev.hubs.get(p.id) : undefined, c = said ? { x: said.x, y: said.y } : { x: q0.x * FAR_WIDE, y: q0.y };
     out.hubs.set(p.id, { ...c, r: p.r });
     for (const b of p.bodies) { const q = p.at.get(b.key)!; out.mem!.set(b.key, q); out.at.set(b.key, { x: c.x + q.x - b.w / 2, y: c.y + q.y - b.h / 2 }); }
   }
