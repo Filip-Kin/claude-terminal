@@ -75,7 +75,9 @@ test("a machine with one device is a circle hardly larger than its dials, the de
 // #endregion
 
 test("the first sight and Fit are one view, with all of a scene that spreads as it is zoomed out", () => {
-  expect(map.match(/show\(fitAll\(\)\)/g)).toHaveLength(1);
+  // on a narrow upright screen the first sight is a part of it (map-first.ts); everywhere else it is Fit's view
+  expect(map.match(/show\(whole\.current \? fitAll\(\) : firstView\(\)\)/g)).toHaveLength(1);
+  expect(map).toContain("if (size.w > NARROW || !tall || !now || drawnFrom.current !== laid) return all;");
   expect(map).toContain("useEffect(() => { if (tidied) fly(fitAll()); }, [tidied]);"); // the Fit press
   expect(map).not.toContain("fitFirst");
   const size = { w: 390, h: 744 }, discs = [{ x: -2000, y: 0, r: 600 }, { x: 2000, y: 3000, r: 600 }];
@@ -123,7 +125,7 @@ test("a new chat's box says what it is", () => {
 });
 
 test("the panel's pan is set up after the first fit, so a reload with the composer open still fits the map", () => {
-  expect(map.indexOf("show(fitAll())")).toBeLessThan(map.indexOf("const panelKey"));
+  expect(map.indexOf("show(whole.current ? fitAll() : firstView())")).toBeLessThan(map.indexOf("const panelKey"));
 });
 
 test("the composer's room is no new screen: the map's shape is the window's, not the narrowed stage's", () => {
@@ -133,5 +135,5 @@ test("the composer's room is no new screen: the map's shape is the window's, not
 
 test("the first fit is not worked out from the input of the layout before (at first: an empty one)", () => {
   expect(map).toContain("const ready = drawnFrom.current === laid");
-  expect(map.indexOf("drawnFrom.current = laid")).toBeLessThan(map.indexOf("show(fitAll())"));
+  expect(map.indexOf("drawnFrom.current = laid")).toBeLessThan(map.indexOf("show(whole.current ? fitAll() : firstView())"));
 });

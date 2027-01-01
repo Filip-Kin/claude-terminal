@@ -15,6 +15,13 @@ export function hubUnder(p: Point, hubs: Iterable<[string, Disc]>, home: string 
   for (const [id, h] of hubs) { const near = Math.hypot(p.x - h.x, p.y - h.y) / h.r; if (near <= 1 && (!best || near < best.near)) best = { id, near }; }
   return best?.id ?? home;
 }
+// A finger is wider than a far disc: a tap takes the nearest one within this many px of it. All in screen px.
+export const HIT_DISC = 22;
+export function nearestDisc(p: Point, discs: Iterable<Disc & { id: string }>): string | null {
+  let best: { id: string; d: number } | null = null;
+  for (const h of discs) { const d = Math.hypot(p.x - h.x, p.y - h.y); if (d <= Math.max(h.r, HIT_DISC) && (!best || d < best.d)) best = { id: h.id, d }; }
+  return best?.id ?? null;
+}
 // What the search text names, hubs first. Under two characters it names nothing.
 export function matching(objects: readonly MapObject[], query: string): string[] {
   const q = query.trim().toLowerCase();
