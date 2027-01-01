@@ -126,7 +126,19 @@ baked-in file.
 
 ## Notifications & the app notification path
 
-Once you install the app and click the bell to enable notifications, two things push to you:
+A notice means a chat needs you to know something. The chat page shows it as a toast and keeps the last
+50 behind the bell in the sidebar header; every subscribed device gets a push, except a device whose chat
+page is focused. Notices come from:
+
+- **`notify_user`.** A tool every chat has: `{title, body, urgent?}`, limited to 3 in a burst and then
+  one a minute per chat.
+- **Questions.** A question card, a permission ask or a widget. A worker chat's only with its bell on.
+- **The finish bell** on a chat (sidebar row, top bar): one notice when its turn ends, then it is off.
+
+Settings has one switch per push kind: Question and Notice are on by default, Finished (terminal tabs)
+and Working (the 15-second status push, which also warms the offline cache) are off.
+
+The push button in the terminal, or the switch in the app's Settings, enables push on a device. Also:
 
 - **Prompt finished / waiting for input.** Claude Code hooks (`Stop` → "done", `Notification` →
   "waiting") post the session to `POST /notify/session {id, kind}`. The server suppresses the push
@@ -148,6 +160,7 @@ Once you install the app and click the bell to enable notifications, two things 
 Endpoints (all under the terminal prefix; owner-gated except where noted): `GET /manifest.webmanifest`,
 `GET /sw.js`, `GET /pwa/<icon>`, `GET /vapidPublicKey`, `POST /subscribe`, `POST /unsubscribe`,
 `POST /active`, `POST /notify` (owner **or** loopback), `POST /notify/session` (owner or loopback).
+The chat page reads `GET /app/api/notices?since=` and writes seen, bells and push kinds with `POST`.
 
 ## Spawning a task into a new chat
 

@@ -395,4 +395,6 @@ export const CHATS_PROMPT = [
   "- mcp__chats__my_usage, mcp__chats__set_trigger, mcp__chats__cancel_trigger: what this conversation has",
   "  used (time, tokens, share of the limits, memory) and triggers that wake you at a use, a time passed or a clock",
   "  time. When the user gives you a budget or a deadline, set a trigger for it at once.",
+  "- mcp__app-ui__notify_user: a notice to the user's phone, watch and open app. Only when they need to know",
+  "  now: a result they wait on, something that needs them, a long job that ended or failed.",
 ].join("\n");

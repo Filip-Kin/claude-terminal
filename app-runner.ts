@@ -35,6 +35,7 @@ import { typedText, type Said } from "./user-asks.ts";
 import { chatPlanEnv, recordSessionPlan, refreshExpiringPlans, isLoginPlan, loginDir, planName, planHome, planToken, planTokenStale, planTokenExpiry, readPlan, readPlans, setPlan, usablePlan, usableProviderPlan, type PlanId } from "./plan.ts";
 import { bridgeMcp, type McpBridge } from "./mcp-bridge.ts";
 import { CHATS_PROMPT, chatsServer } from "./chats.ts";
+import { appNotices } from "./chat-notices.ts";
 import { followLimits } from "./provider-ration.ts";
 import { makeUsageCache } from "./usage-cache.ts";
 import { chatRenamed, type Tokens } from "./self-usage.ts";
@@ -472,7 +473,7 @@ function humanGap(ms: number): string {
 }
 
 // #region live conversation
-// Fired when Claude asks a question and no client is streaming this conversation, so the
+// Fired when Claude asks the person something (card, approval, widget), so the
 // owner can be pushed a PWA notification (see server.ts wiring). Kept as a plain callback so
 // app-runner stays decoupled from the web-push machinery in server.ts.
 export type AskNotifier = (info: { sessionId: string; question: string; multiSelect?: boolean; allowText?: boolean }) => void;
@@ -928,9 +929,20 @@ export class Conversation {
     return out;
   }
 
+  // #region notices (chat-notices.ts)
+  private lastReply = ""; // the newest reply text of the running turn
+  private halted = false; // the person pressed stop: they know it ended, the bell waits for the next turn
+  private resumes = false; // the limit cut this turn off and a resume is armed: not finished yet
+  private noticeEnd(ok: boolean, line: string) {
+    const halted = this.halted, resumes = this.resumes;
+    this.halted = this.resumes = false;
+    if (!halted && !resumes) void appNotices()?.turnEnded(this.id, { ok, line, holds: this.holdsWork() }).catch((e) => console.error("[notices] turn end failed:", this.id, e));
+  }
+  // #endregion
   private emit(e: AppEvent) {
     (e as any)._seq = this.seqCounter++;
-    if (e.t === "user") this.noteSaid(e.text);
+    if (e.t === "user") { this.noteSaid(e.text); this.lastReply = ""; }
+    if (e.t === "result") this.noticeEnd(e.subtype === "success", e.subtype === "success" ? this.lastReply : e.error || this.lastReply);
     if (e.t === "user" || e.t === "text" || e.t === "text_delta" || e.t === "thinking" || e.t === "thinking_delta") e.at ??= Date.now();
     if ((e.t === "text_delta" || e.t === "thinking_delta") && e.bid) {
       const kind = e.t === "text_delta" ? "text" : "thinking";
@@ -1160,6 +1172,7 @@ export class Conversation {
     const now = Date.now();
     if (now - this.lastRecycleAt < 30_000) {
       this.emit({ t: "error", message: "The session stopped responding and couldn't be revived automatically. Reload to retry." });
+      this.noticeEnd(false, "The session stopped responding");
       this.setPhase("idle");
       return;
     }
@@ -1303,6 +1316,7 @@ export class Conversation {
 
   async interrupt() {
     this.dropSwitchNext(); // stopped by the person: nothing starts by itself after it
+    this.halted = this.midTurn;
     for (const askId of [...this.approvals]) this.answerAsk(askId, "Deny");
     try { await (this.q as any)?.interrupt?.(); } catch {}
   }
@@ -1319,7 +1333,7 @@ export class Conversation {
       this.approvals.add(askId);
       timer = setTimeout(() => this.answerAsk(askId, "Deny"), APPROVAL_TIMEOUT_MS);
       this.emit({ t: "ask", ...meta });
-      if (!this.hasSubscribers()) { try { this.notifier?.({ sessionId: this.id, question: `${question}: ${code}`.slice(0, 200) }); } catch (e) { console.error("[approval] notify failed", e); } }
+      { try { this.notifier?.({ sessionId: this.id, question: `${question}: ${code}`.slice(0, 200) }); } catch (e) { console.error("[approval] notify failed", e); } }
     });
     clearTimeout(timer);
     this.approvals.delete(askId);
@@ -1584,6 +1598,7 @@ export class Conversation {
     this.pendingAskMeta.delete(askId);
     this.emit({ t: "ask_done", askId, answer });
     resolve(answer);
+    if (!this.statusInfo().waiting) appNotices()?.answered(this.id);
     return true;
   }
 
@@ -1596,7 +1611,7 @@ export class Conversation {
     return new Promise<WidgetResult>((resolve) => {
       this.pendingWidgets.set(widgetId, { meta, resolve });
       this.emit({ t: "widget", ...meta });
-      if (!this.hasSubscribers()) { try { this.notifier?.({ sessionId: this.id, question: title || `${plugin}: ${widget}` }); } catch (e) { console.error("[widget] notify failed", e); } }
+      { try { this.notifier?.({ sessionId: this.id, question: title || `${plugin}: ${widget}` }); } catch (e) { console.error("[widget] notify failed", e); } }
     });
   }
 
@@ -1605,6 +1620,7 @@ export class Conversation {
     const w = this.pendingWidgets.get(widgetId);
     if (!w) return false;
     this.pendingWidgets.delete(widgetId);
+    if (!this.statusInfo().waiting) appNotices()?.answered(this.id);
     this.emit({ t: "widget_done", widgetId, result });
     w.resolve(result);
     return true;
@@ -1635,10 +1651,24 @@ export class Conversation {
               this.pendingAsks.set(askId, resolve);
               this.pendingAskMeta.set(askId, meta);
               this.emit({ t: "ask", askId, question: args.question, options, multiSelect: args.multiSelect, allowText: args.allowText });
-              // No one is streaming this conversation -> ping the owner so the turn doesn't hang unseen.
-              if (!this.hasSubscribers()) { try { this.notifier?.({ sessionId: this.id, question: args.question, multiSelect: args.multiSelect, allowText: args.allowText }); } catch {} }
+              // Every open question is a notice: the turn hangs until the person sees it.
+              { try { this.notifier?.({ sessionId: this.id, question: args.question, multiSelect: args.multiSelect, allowText: args.allowText }); } catch {} }
             });
             return { content: [{ type: "text" as const, text: answer }] };
+          },
+        ),
+        tool(
+          "notify_user",
+          "Send the person a notice: in the app and as a push to their phone and watch, with a link to this chat. Use it only when they need to know now: they are waiting on this result, something needs them, or a long job they asked for ended or failed. Not for routine progress, not for a subagent's end, not as a sign-off. It returns at once and waits for nothing; use ask_user for a question that needs an answer.",
+          {
+            title: z.string().describe("What happened, a few words"),
+            body: z.string().describe("One or two short sentences with the result or what is needed"),
+            urgent: z.boolean().optional().describe("Wakes a sleeping phone and stays up until dismissed. Only for what cannot wait"),
+          },
+          async (args: { title: string; body: string; urgent?: boolean }) => {
+            const n = appNotices();
+            const r = n ? await n.raise(this.id, args) : { error: "Not sent: notices are off on this server" };
+            return "error" in r ? { content: [{ type: "text" as const, text: r.error }], isError: true } : { content: [{ type: "text" as const, text: "Sent" }] };
           },
         ),
         tool(
@@ -1850,7 +1880,7 @@ export class Conversation {
     try {
       for await (const m of this.q) this.handle(m);
     } catch (e: any) {
-      if (myGen === this.runGen) { tlog("error", { conv: this.id, msg: JSON.stringify(String(e?.message || e).slice(0, 200)) }); this.emit({ t: "error", message: String(e?.message || e) }); }
+      if (myGen === this.runGen) { tlog("error", { conv: this.id, msg: JSON.stringify(String(e?.message || e).slice(0, 200)) }); this.emit({ t: "error", message: String(e?.message || e) }); this.noticeEnd(false, String(e?.message || e)); }
       this.armRateLimitedResume(); // backstop: the query threw while rate-limited -> still auto-resume
     } finally {
       bridge?.close();
@@ -1884,6 +1914,7 @@ export class Conversation {
     if (!rl || !this.currentTurnText || !this.id) return;
     try {
       armResume({ convId: this.id, text: this.currentTurnText, resumeAt: rl.resumeAt, rateLimitType: rl.type, createdAt: Date.now() });
+      this.resumes = true;
       this.emit({ t: "notice", kind: "info", text: limitNoticeText(rl.resumeAt) });
     } catch { /* */ }
   }
@@ -2113,6 +2144,10 @@ export class Conversation {
         // text + thinking are streamed above via stream_event; from the aggregated
         // message we only need tool_use (its input is complete here).
         const blocks = (anyM.message?.content as any[]) || [];
+        if (!anyM.parent_tool_use_id) {
+          const said = blocks.flatMap((b) => (b?.type === "text" && b.text ? [String(b.text)] : [])).join("\n");
+          if (said) this.lastReply = said;
+        }
         for (const b of blocks) {
           if (b?.type !== "tool_use") continue;
           if (b.name === "mcp__app-ui__ask_user" || b.name === "mcp__app-ui__show_widget") { this.askToolUseIds.add(b.id); continue; } // the ask/widget card renders this, not a raw tool card
