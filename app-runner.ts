@@ -1842,7 +1842,8 @@ export class Conversation {
     // in-process ask_user server. A missing/empty file just yields {}.
     let stored: Record<string, McpServerConfig> = {};
     if (this.mcpFile) { try { stored = await mcpServersForQuery(this.mcpFile); } catch {} }
-    if (myGen !== this.runGen || this.closed) return; // replaced or closed while it started
+    // replaced or closed while it started; closed leaves no turn, so the next send starts one
+    if (myGen !== this.runGen || this.closed) { if (this.closed) this.setPhase("idle"); return; }
     if ([...liveRuns].some((c) => c !== this && c.id === this.id && !c.isClosed())) {
       tlog("dup-refused", { conv: this.id, path: first !== undefined ? "first" : this.resume ? "resume" : "new" });
       this.queue = [];
@@ -1875,7 +1876,7 @@ export class Conversation {
       this.memory = setupChatOf(this.id) === this.provider.spec.id ? { ...own.access, readOnly: [...own.access.readOnly, ...(digest ? [digest] : [])], writable: instructionFiles(this.provider.spec.id) } : own.access;
       const sys = APP_UI_SYSTEM_APPEND + memoryPrompt() + browserPrompt() + terminalPrompt() + pluginPrompt() + own.text;
       bridge = await bridgeMcp({ ...BUILTIN_MCP, ...browserTools(this, () => this.id), ...this.pluginServers, ...stored, "app-ui": this.askServer!, chats: this.chatsServer, ...this.terminal });
-      if (myGen !== this.runGen || this.closed) { bridge.close(); return; }
+      if (myGen !== this.runGen || this.closed) { bridge.close(); if (this.closed) this.setPhase("idle"); return; }
       const home = planHome(this.plan), known = !this.resume && !this.inited && UUID_RE.test(this.id);
       const env = { ...process.env, ...spawn.env, ...this.provider.spec.plans?.env?.(home), CT_PROVIDER_PLAN: this.plan, CT_CHAT: this.id, [CHAT_ENV]: this.id };
       this.claudeHooks?.close();
@@ -1949,6 +1950,7 @@ export class Conversation {
       // Superseded by a refork -> stay silent; the new run owns the stream now.
       if (myGen === this.runGen) {
         this.running = false;
+        this.waiter = undefined; // the dead query's input still waits: a message put there would start no run
         this.liveUsage = [];
         this.clearHeldWork(); // it died with the process
         this.setPhase("idle"); // emits busy:false itself if it was busy
