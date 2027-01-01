@@ -766,10 +766,9 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
 
   // #region layout: one, everything at its open size. Zoom never re-runs it, nor does a layer toggle (what is
   // hidden keeps its place); only a change of what there is does, and what has a place keeps it
-  // the room the composer takes is no new screen: what was laid out for the screen stays
-  const upright = useRef(size.h > size.w);
-  if (!beside.current || size.w <= 820) upright.current = size.h > size.w;
-  const tall = upright.current;
+  // The screen's shape, not the stage's: the room the composer takes (also where the map is opened again
+  // beside it) is no new screen, and nothing is laid out or fitted again for it.
+  const tall = window.innerHeight > window.innerWidth;
   const all = live?.objects ?? NONE.objects, allLinks = live?.links ?? NONE.links;
   const shape = useMemo(() => (!all.length ? "" : [...all.map((o) => `${o.id}<${o.group ?? ""}:${o.kind}:${hubSize(o).w}`).sort(), ...allLinks.map((l) => `${l.from}>${l.to}`).sort()].join(" ")), [all, allLinks]);
   const shown = useRef<GraphLayout | undefined>(kept?.laid);

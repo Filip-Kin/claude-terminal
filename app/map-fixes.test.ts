@@ -125,3 +125,8 @@ test("a new chat's box says what it is", () => {
 test("the panel's pan is set up after the first fit, so a reload with the composer open still fits the map", () => {
   expect(map.indexOf("show(fitAll())")).toBeLessThan(map.indexOf("const panelKey"));
 });
+
+test("the composer's room is no new screen: the map's shape is the window's, not the narrowed stage's", () => {
+  expect(map).toContain("const tall = window.innerHeight > window.innerWidth;");
+  expect(map).not.toContain("tall = size.h > size.w");
+});
