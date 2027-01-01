@@ -4,22 +4,45 @@
 // comes and goes as the zoom moves them apart; its node stays either way.
 import { smooth } from "./map-zoom";
 
-export type Box = { x0: number; y0: number; x1: number; y1: number; alpha: number; of?: string }; // on screen, px; of: whose, which it does not give way to
+export type Box = { x0: number; y0: number; x1: number; y1: number; alpha: number; of?: string; round?: boolean; alt?: Box; moved?: boolean }; // on screen, px; of: whose, which it does not give way to. round: the circle in the box
 const CLEAR = 3, COVERED = 4; // a gap this wide is free; this deep into one another, hidden
+// how deep a name reaches into a circle
+const into = (n: Box, b: Box): number => {
+  const x = (b.x0 + b.x1) / 2, y = (b.y0 + b.y1) / 2;
+  return (b.x1 - b.x0) / 2 - Math.hypot(Math.max(n.x0 - x, 0, x - n.x1), Math.max(n.y0 - y, 0, y - n.y1));
+};
 // `fixed` never give way. The answer: for each of `names`, in their order, the share of it to show.
-export function clearOf(names: readonly Box[], fixed: readonly Box[]): number[] {
+export function clearOf(names: Box[], fixed: readonly Box[]): number[] {
   const there = [...fixed];
-  return names.map((n) => {
+  const free = (n: Box): number => {
     let share = 1;
     for (const b of there) {
-      const depth = Math.min(Math.min(n.x1, b.x1) - Math.max(n.x0, b.x0), Math.min(n.y1, b.y1) - Math.max(n.y0, b.y0));
+      const depth = b.round ? into(n, b) : Math.min(Math.min(n.x1, b.x1) - Math.max(n.x0, b.x0), Math.min(n.y1, b.y1) - Math.max(n.y0, b.y0));
       // half shown is shown enough to be in the way: text through text is not read at any strength
       if (depth > -CLEAR && (n.of === undefined || n.of !== b.of)) share *= 1 - smooth(-CLEAR, COVERED, depth) * Math.min(1, 2 * b.alpha);
       if (share < 0.01) return 0;
     }
-    there.push({ ...n, alpha: n.alpha * share });
+    return share;
+  };
+  return names.map((n) => {
+    // a name with a second place (`alt`) goes there where the first is covered and that one is not
+    let share = free(n), at = n;
+    n.moved = false;
+    if (n.alt && share < 0.85) { const other = free(n.alt); if (other > share) { share = other; at = n.alt; n.moved = true; } }
+    if (share) there.push({ ...at, alpha: at.alpha * share });
     return share;
   });
 }
 // The room a name takes: a line of `chars` letters of a `font` px face, `lines` high, in world px.
 export const nameSize = (chars: number, font: number, lines = 1): { w: number; h: number } => ({ w: Math.min(180, chars * font * 0.55 + 8), h: lines * font * 1.35 });
+// A process's line, "folder · CPU 5%", with a long path cut to its tail; its card has all of it.
+const PATH_MOST = 24;
+export function tailSub(sub: string): string {
+  const [path, ...rest] = sub.split(" · ");
+  if (!rest.length || !path.includes("/")) return sub;
+  const parts = path.split("/").filter(Boolean);
+  let tail = parts.slice(-2).join("/");
+  if (tail.length > PATH_MOST) tail = parts[parts.length - 1];
+  if (tail.length > PATH_MOST) tail = `${tail.slice(0, 10)}…${tail.slice(1 - PATH_MOST + 10)}`;
+  return [tail, ...rest].join(" · ");
+}

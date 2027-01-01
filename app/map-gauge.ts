@@ -39,13 +39,9 @@ export function useOf(o: Pick<MapObject, "kind" | "sub" | "detail">): Use {
   }
   return out;
 }
-export const LEAST_PEAK = 1e6; // a quiet link does not read as full
-// A rate has no fixed most: its dial is full at the most this machine has done since the page opened.
-export function peakOf(peaks: Map<string, number>, key: string, now: number): number {
-  const peak = Math.max(LEAST_PEAK, peaks.get(key) ?? 0, now);
-  peaks.set(key, peak);
-  return peak;
-}
+// A rate has no fixed most either: its dial is a fixed log scale, empty at 10 kB/s and full at 1 GB/s.
+export const RATE_EMPTY = 1e4, RATE_FULL = 1e9;
+export const rateShare = (bytes: number): number => share(Math.log(Math.max(bytes, 1) / RATE_EMPTY) / Math.log(RATE_FULL / RATE_EMPTY));
 export function rateParts(bytes: number): { n: string; unit: string } {
   const [by, unit] = bytes >= 1e9 ? [1e9, "GB/s"] : bytes >= 1e6 ? [1e6, "MB/s"] : [1e3, "kB/s"], n = bytes / by;
   return { n: unit === "kB/s" || n >= 100 ? String(Math.round(n)) : n.toFixed(1), unit };
@@ -54,23 +50,24 @@ export const percent = (v: number): string => `${Math.round(v * 100)}%`;
 // #endregion
 
 // What a machine's dials show. One that does not answer (dimmed) has its tracks, all empty. `fill` is the
-// share of the dial; a rate's is of the most this machine has done since the page opened.
+// share of the dial.
 export type Shown = { off: boolean; cpu?: number; mem?: number; io: { name: "Disk" | "Network"; side: -1 | 1; fill?: number; text?: { n: string; unit: string } }[] };
-export function dialsOf(o: Pick<MapObject, "id" | "kind" | "sub" | "detail" | "dim">, peaks: Map<string, number>): Shown {
+export function dialsOf(o: Pick<MapObject, "kind" | "sub" | "detail" | "dim">): Shown {
   const off = !!o.dim, use = off ? {} : useOf(o); // the server dims a machine that does not answer (its status is "off" either way)
   const io = ([["Disk", use.disk, -1], ["Network", use.net, 1]] as const).flatMap(([name, v, side]): Shown["io"] =>
-    (off ? [{ name, side }] : v === undefined ? [] : [{ name, side, fill: v / peakOf(peaks, `${o.id} ${name}`, v), text: rateParts(v) }]));
+    (off ? [{ name, side }] : v === undefined ? [] : [{ name, side, fill: rateShare(v), text: rateParts(v) }]));
   return { off, cpu: use.cpu, mem: use.mem, io };
 }
 // #endregion
 
 // #region a machine's size
 // The two main dials are DIAL_R round in the scene, the two small ones stand just outside them, low down.
-export const IO_X = 143, IO_Y = 128, IO_R = 38, DIALS_R = Math.round(Math.hypot(IO_X, IO_Y) + IO_R);
-export const DIAL_PX = 76, DIAL_PX_NARROW = 46; // across, on screen, at least: readable as dials from far out
-const DIAL_MOST = 540; // and never larger in the scene than this, or two machines would meet
+export const IO_X = 150, IO_Y = 128, IO_R = 42, DIALS_R = Math.round(Math.hypot(IO_X, IO_Y) + IO_R);
+export const DEVICE_Y = 200; // a machine's devices stand under its dials, between the two small ones
+export const DIAL_PX = 112, DIAL_PX_NARROW = 76; // across, on screen, at least: the numbers are read from far out
+const DIAL_MOST = 2800; // in the scene; the map spreads so that no two meet (spreadFactor)
 export const dialScale = (k: number, narrow: boolean): number => Math.max(1, Math.min(DIAL_MOST, (narrow ? DIAL_PX_NARROW : DIAL_PX) / 2 / k) / DIAL_R);
-// What comes out as the dials grow on screen (`d`: the main ones' width in px): numbers, then their names,
-// then disk and network.
-export const SHOW = { numbers: [84, 108], names: [108, 140], io: [140, 184] } as const;
+// What comes out as the dials grow on screen (`d`: the main ones' width in px): the numbers (there at every
+// size above), then their names, then disk and network, which are read as soon as they are there.
+export const SHOW = { numbers: [56, 72], names: [130, 156], io: [132, 148] } as const;
 // #endregion

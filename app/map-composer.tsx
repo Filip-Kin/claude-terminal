@@ -2,8 +2,9 @@
 // holds no message of its own. What is in it is the chat view's message list and box (main.tsx), so it
 // sends, attaches, queues and stops exactly as the chat view does.
 import React, { useEffect, useLayoutEffect, useRef } from "react";
+import { Expand } from "./map-say";
 
-export type PanelAt = { chat: string } | { circle: string; name: string }; // a chat, or a new one in a project
+export type PanelAt = { chat: string; name?: string } | { circle: string; name: string }; // a chat (name: until the list has its title), or a new one in a project
 
 const PHONE = "(max-width: 820px)"; // as in styles.css
 const SHEET = 0.72; // of the screen; with the keyboard up the sheet takes all that is left
@@ -20,8 +21,8 @@ export function panToSee(item: { left: number; top: number; right: number; botto
   return { x: along(item.left, item.right, box.left, box.right), y: along(item.top, item.bottom, box.top, box.bottom) };
 }
 
-type Props = { title: string; model: string; chat: string | null; onClose: () => void; onFiles: (files: File[]) => void; children: React.ReactNode };
-export function MapComposer({ title, model, chat, onClose, onFiles, children }: Props) {
+type Props = { title: string; model: string; chat: string | null; onClose: () => void; onFull?: () => void; /* to the chat view */ onFiles: (files: File[]) => void; children: React.ReactNode };
+export function MapComposer({ title, model, chat, onClose, onFull, onFiles, children }: Props) {
   const root = useRef<HTMLElement>(null);
   // the toasts keep clear of it (styles.css), by where it stands
   useLayoutEffect(() => {
@@ -74,6 +75,7 @@ export function MapComposer({ title, model, chat, onClose, onFiles, children }: 
       <div className="mc-head">
         <span className="mc-title">{title}</span>
         <span className="mc-model">{model}</span>
+        {onFull && <button type="button" className="mc-full" aria-label="Full view" title="Full view" onClick={onFull}><Expand /></button>}
         <button type="button" className="mc-close" aria-label="Close" title="Close" onClick={onClose}>×</button>
       </div>
       {children}

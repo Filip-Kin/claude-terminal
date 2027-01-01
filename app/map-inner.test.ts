@@ -18,7 +18,7 @@ test("a subagent is a smaller chat beside its parent", () => {
   const far = (a: string, b: string) => Math.hypot(centre(a).x - centre(b).x, centre(a).y - centre(b).y);
   expect(far(inner.id, "p")).toBeLessThan(450);
   expect(tapAction(inner)).toEqual({ do: "zoom" });
-  expect(tapAction({ ...inner, open: { chat: "p" } }).do).toBe("open");
+  expect(tapAction({ ...inner, open: { chat: "p" } }).do).toBe("panel");
 });
 
 test("one that appears later is placed beside its parent, and nothing else moves for it", () => {

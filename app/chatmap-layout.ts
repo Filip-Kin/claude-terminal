@@ -1,7 +1,8 @@
 // The chat map's geometry (app/chatmap.tsx): the force-directed cluster and the view (pan and zoom). It
 // works on objects and links (map-model.ts); what a kind looks like is map-kinds.ts's to say, what a zoom
 // does to it map-zoom.ts's.
-import { kindOf, linkOf, stackRadius, HUB_H, HUB_W, MACHINE_BOX, type Look } from "./map-kinds";
+import { kindOf, linkOf, stackRadius, HUB_H, HUB_W, LEAF_W, MACHINE_BOX, type Look } from "./map-kinds";
+import { DEVICE_Y } from "./map-gauge";
 import type { MapEvent, MapLink, MapObject, MapStatus } from "./map-model";
 export type Point = { x: number; y: number };
 export type View = { x: number; y: number; k: number }; // x, y: the scene point at the top left of the screen
@@ -182,11 +183,14 @@ export function clustersFor(objects: MapObject[], links: MapLink[], pins: Readon
   const members = new Map<string, MapObject[]>();
   for (const o of sorted) if (o.group) members.set(o.group, [...(members.get(o.group) ?? []), o]);
   return sorted.filter((o) => !o.group).map((hub) => {
+    // a machine's devices are in a row under its dials: one of them leaves its circle hardly larger than those
+    const devices = hubSize(hub).w ? (members.get(hub.id) ?? []).filter((o) => o.kind === "device") : [];
+    const under = new Map(devices.map((o, i): [string, Point] => [o.id, { x: (i - (devices.length - 1) / 2) * (LEAF_W + BODY_GAP), y: DEVICE_Y }]));
     const bodies = (members.get(hub.id) ?? []).flatMap((o): Body[] => {
       const look = slotOf(o);
       const parent = o.inner ? ties.find((l) => l[1] === o.id && l[0] !== hub.id)?.[0] : undefined; // a subagent starts beside its chat
       const kind = kindOf(o.kind), tier = look?.circle ? 1 : kind.satellite ? 2 : 0;
-      return look ? [{ key: o.id, w: look.w, h: look.h, tier, ...(look.circle ? { round: true } : {}), ...(parent ? { near: parent } : {}), ...(look.gap ? { gap: look.gap } : {}), ...(pins.has(o.id) ? { pin: pins.get(o.id) } : {}) }] : [];
+      return look ? [{ key: o.id, w: look.w, h: look.h, tier, ...(look.circle ? { round: true } : {}), ...(parent ? { near: parent } : {}), ...(look.gap ? { gap: look.gap } : {}), ...(pins.has(o.id) || under.has(o.id) ? { pin: pins.get(o.id) ?? under.get(o.id) } : {}) }] : [];
     });
     const here = new Set([hub.id, ...bodies.map((b) => b.key)]);
     return { id: hub.id, bodies, springs: ties.filter(([a, b]) => here.has(a) && here.has(b) && a !== hub.id && b !== hub.id), hub: hubSize(hub) };
@@ -202,11 +206,13 @@ function held(c: Cluster, prev: GraphLayout): Body[] {
   const hub = prev.hubs.get(c.id);
   if (!hub) return c.bodies;
   const size = c.hub ?? { w: 0, h: 0 }, taken: Rect[] = size.w ? [{ x: -size.w / 2, y: -size.h / 2, ...size }] : [];
+  for (const b of c.bodies) if (b.pin) taken.push({ x: b.pin.x - b.w / 2, y: b.pin.y - b.h / 2, w: b.w, h: b.h }); // what stood there gives way
   return c.bodies.map((b) => {
     const was = prev.at.get(b.key), pin = b.pin ?? (was ? { x: was.x + b.w / 2 - hub.x, y: was.y + b.h / 2 - hub.y } : undefined);
     if (!pin) return b;
     const box = { x: pin.x - b.w / 2, y: pin.y - b.h / 2, w: b.w, h: b.h };
-    if (!b.pin && taken.some((t) => box.x < t.x + t.w - 1 && t.x < box.x + box.w - 1 && box.y < t.y + t.h - 1 && t.y < box.y + box.h - 1)) return b;
+    if (b.pin) return b;
+    if (taken.some((t) => box.x < t.x + t.w - 1 && t.x < box.x + box.w - 1 && box.y < t.y + t.h - 1 && t.y < box.y + box.h - 1)) return b;
     taken.push(box);
     return { ...b, pin };
   });
@@ -302,6 +308,20 @@ export function keepIn(v: View, scene: Rect, size: Size): View {
 export function fitRect(r: Rect, size: Size, min = K_MIN, max = 1): View {
   const tall = size.h - PAD.top - PAD.bottom;
   const k = clamp(Math.min((size.w - 2 * PAD.side) / (r.w || 1), tall / (r.h || 1)), Math.max(min, K_MIN), Math.min(max, K_MAX));
+  return { x: r.x + r.w / 2 - size.w / 2 / k, y: r.y + r.h / 2 - (PAD.top + tall / 2) / k, k };
+}
+// The closest view, no closer than `max`, that has all of a scene which is itself of another size at each
+// zoom (the map spreads as it is zoomed out).
+export function fitScene(at: (k: number) => Rect, size: Size, max: number): View {
+  const wide = size.w - 2 * PAD.side, tall = size.h - PAD.top - PAD.bottom;
+  const fits = (k: number) => { const r = at(k); return r.w * k <= wide + 0.5 && r.h * k <= tall + 0.5; };
+  let k = max;
+  if (!fits(k)) {
+    let lo = K_MIN, hi = max;
+    for (let i = 0; i < 24; i++) { const mid = (lo + hi) / 2; if (fits(mid)) lo = mid; else hi = mid; }
+    k = lo;
+  }
+  const r = at(k);
   return { x: r.x + r.w / 2 - size.w / 2 / k, y: r.y + r.h / 2 - (PAD.top + tall / 2) / k, k };
 }
 // Part of the way from one view to another: the zoom evenly by ratio, the screen's centre evenly by distance.
