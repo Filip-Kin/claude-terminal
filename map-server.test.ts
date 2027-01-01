@@ -7,7 +7,8 @@ import { tmpTracker } from "./tmpdirs";
 import { limiter, runCommand } from "./map-run";
 import { DEADLINE, containerCounters, containerOf, containerUsage, jsonUsage, machineMap, machineStore, procName, type Snapshot } from "./map-machines";
 import { GIT, repoStore } from "./map-git";
-import { chatScan } from "./map-scan";
+import { chatScan, workIn, workStore } from "./map-scan";
+import { circleOf, parseRoots } from "./circles";
 import { tailRows } from "./chat-tail";
 import { hasGlyph } from "./app/map-icons";
 import type { AppEvent } from "./app-runner";
@@ -270,3 +271,22 @@ test("what the search index read is what a fresh server starts from; an appended
   `, { HOME: dir });
   expect(JSON.parse(out.trim().split("\n").at(-1)!)).toEqual({ before: "from the index", cwd: "/p", title: "Later" });
 }, 30_000);
+
+test("a chat that looked into one project once and worked in another is filed under the second", async () => {
+  const dir = tmp.dir("ct-work-"), path = join(dir, "a.jsonl");
+  const defs = parseRoots("/p/homelab\n/p/claude-terminal\n");
+  const call = (name: string, input: unknown) => JSON.stringify({ type: "assistant", cwd: "/home/me", message: { content: [{ type: "tool_use", id: "x", name, input }] } });
+  writeFileSync(path, [call("Read", { file_path: "/p/homelab/x.md" }), call("Read", { file_path: "/p/claude-terminal/a.ts" }), call("Edit", { file_path: "/p/claude-terminal/a.ts" }),
+    call("Bash", { command: "cd /p/claude-terminal && bun test /p/claude-terminal/a.test.ts" }), call("Bash", { command: "ls" })].join("\n") + "\n");
+  const scan = chatScan();
+  await scan.scan("a", path, defs);
+  expect(scan.work("a")).toEqual({ homelab: 1, "claude-terminal": 3 });
+  const store = workStore(join(dir, "work.json"));
+  store.add("a", path, defs);
+  await store.idle();
+  expect(workStore(join(dir, "work.json")).get("a")).toEqual(scan.work("a")); // kept on disk
+  expect(await circleOf("a", { defs, homes: [], record: () => undefined, roots: () => ["/p/homelab", "/p/claude-terminal"], work: scan.work, cwd: async () => null, parent: () => null })).toBe("claude-terminal");
+  const inside: Record<string, number> = {};
+  workIn(JSON.stringify({ type: "assistant", cwd: "/p/homelab", message: { content: [{ type: "tool_use", name: "Bash", input: { command: "git status" } }] } }), defs, inside);
+  expect(inside).toEqual({ homelab: 1 });
+});
