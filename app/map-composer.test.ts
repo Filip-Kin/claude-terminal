@@ -16,14 +16,12 @@ const row = (chat: string) => renderToStaticMarkup(React.createElement(SayContex
 
 test("the panel holds the chat view's own list and box, so a file goes out by the one send path", () => {
   const panel = main.slice(main.indexOf("<MapComposer"), main.indexOf("</MapComposer>"));
-  expect(panel).toContain("{thread}");
-  expect(panel).toContain("{composer}");
+  expect(panel).toContain('{chatView("panel")}');
   expect(main.match(/onClick=\{doSend\}/g)).toHaveLength(1);
-  expect(main).toContain("{!panelOn && composer}"); // one box on the page, never two
+  expect(main).toContain('{!panelOn && chatView("full")}'); // one box on the page, never two
   expect(main).toContain('if (live.length) text = "Attached files:\\n"');
-  const shell = renderToStaticMarkup(React.createElement(MapComposer, { title: "T", model: "Opus", chat: "c", onClose: () => {}, onFiles: () => {}, children: React.createElement("textarea") }));
+  const shell = renderToStaticMarkup(React.createElement(MapComposer, { chat: "c", onClose: () => {}, onFiles: () => {}, children: React.createElement("textarea") }));
   expect(shell).toContain('aria-label="Composer"');
-  expect(shell).toContain('aria-label="Close"');
   expect(shell).toContain("<textarea");
 });
 

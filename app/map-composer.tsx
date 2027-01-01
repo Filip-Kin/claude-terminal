@@ -1,8 +1,6 @@
-// The full composer over the chat map: a panel docked at the right, on a phone a sheet at the bottom. It
-// holds no message of its own. What is in it is the chat view's message list and box (main.tsx), so it
-// sends, attaches, queues and stops exactly as the chat view does.
+// The container of the chat view beside the chat map: a panel docked at the right, on a phone a sheet at the
+// bottom. It holds nothing of the chat itself: what is in it is the chat view (chatview.tsx).
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Expand } from "./map-say";
 import { panelWidth, readWidth, WIDTH_KEY } from "./map-width";
 
 export type PanelAt = { chat: string; name?: string } | { circle: string; name: string }; // a chat (name: until the list has its title), or a new one in a project
@@ -22,8 +20,8 @@ export function panToSee(item: { left: number; top: number; right: number; botto
   return { x: along(item.left, item.right, box.left, box.right), y: along(item.top, item.bottom, box.top, box.bottom) };
 }
 
-type Props = { title: string; model: string; chat: string | null; onClose: () => void; onFull?: () => void; /* to the chat view */ onFiles: (files: File[]) => void; children: React.ReactNode };
-export function MapComposer({ title, model, chat, onClose, onFull, onFiles, children }: Props) {
+type Props = { chat: string | null; beside?: boolean; /* a side panel stands to its right */ onClose: () => void; onFiles: (files: File[]) => void; children: React.ReactNode };
+export function MapComposer({ chat, beside, onClose, onFiles, children }: Props) {
   const root = useRef<HTMLElement>(null);
   const [dragged, setDragged] = useState(() => readWidth(globalThis.localStorage?.getItem(WIDTH_KEY) ?? null));
   const [screen, setScreen] = useState(() => globalThis.window?.innerWidth ?? 1440);
@@ -46,7 +44,7 @@ export function MapComposer({ title, model, chat, onClose, onFull, onFiles, chil
       if (!narrow.matches) {
         el.style.top = el.style.height = "";
         page.setAttribute("data-mc", "side");
-        page.style.setProperty("--mc-w", `${el.offsetWidth}px`);
+        page.style.setProperty("--mc-w", `${window.innerWidth - el.getBoundingClientRect().left}px`); // the panel and what is right of it
         return;
       }
       const at = sheetBox(window.innerHeight, seen ?? { height: window.innerHeight, offsetTop: 0 });
@@ -63,7 +61,7 @@ export function MapComposer({ title, model, chat, onClose, onFull, onFiles, chil
       seen?.removeEventListener("resize", fit); seen?.removeEventListener("scroll", fit); window.removeEventListener("resize", fit);
       page.removeAttribute("data-mc"); page.style.removeProperty("--mc-w"); page.style.removeProperty("--mc-top");
     };
-  }, []);
+  }, [beside]);
   // a desktop types at once; a phone keeps its keyboard down until the box is tapped
   useEffect(() => {
     if (window.matchMedia("(pointer: coarse)").matches) return;
@@ -92,12 +90,6 @@ export function MapComposer({ title, model, chat, onClose, onFull, onFiles, chil
       onDrop={(e) => { if (e.defaultPrevented || !files(e)) return; e.preventDefault(); onFiles(Array.from(e.dataTransfer.files)); }}>
       <div className="mc-grip" role="separator" aria-orientation="vertical" aria-label="Panel width"
         onPointerDown={(e) => { e.preventDefault(); e.currentTarget.setPointerCapture(e.pointerId); }} onPointerMove={grip} />
-      <div className="mc-head">
-        <span className="mc-title">{title}</span>
-        <span className="mc-model">{model}</span>
-        {onFull && <button type="button" className="mc-full" aria-label="Full view" title="Full view" onClick={onFull}><Expand /></button>}
-        <button type="button" className="mc-close" aria-label="Close" title="Close" onClick={onClose}>×</button>
-      </div>
       {children}
       {/* the chat written to stays marked on the map */}
       {chat && <style>{`.cm-slot:has([data-chat="${CSS.escape(chat)}"]) .cm-frame { outline: 2px solid var(--accent); outline-offset: 3px; }`}</style>}

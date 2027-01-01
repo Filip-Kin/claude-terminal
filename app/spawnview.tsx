@@ -647,6 +647,8 @@ export function SpawnSheet({ sessionId, list, loading, err, onReload, openKey, o
   const [stack, setStack] = useState<{ key: string; entry: SpawnedEntry }[]>([]);
   const closing = useRef(false);
   const deepOpened = useRef(false);
+  const body = useRef<HTMLDivElement>(null);
+  useEffect(() => { body.current?.focus({ preventScroll: true }); }, [stack.length]);
 
   // Deep-open: the strip taps a specific item. Matched by key, then by toolUseId, because a strip row
   // known only from the page carries a "local:<toolUseId>" key the server list will not have. Runs
@@ -755,7 +757,8 @@ export function SpawnSheet({ sessionId, list, loading, err, onReload, openKey, o
         </nav>
       )}
 
-      <div className="sv-body">
+      {/* focus starts on the text, so Home, End and the paging keys scroll it at once */}
+      <div className="sv-body" ref={body} tabIndex={-1}>
         {!cur ? (
           <>
             {loading && !list.length && <Spinner label="Loading spawned work..." />}
@@ -856,7 +859,7 @@ function injectSpawnCss(): void {
   .sv-crumb{font:inherit;background:transparent;border:0;color:var(--accent-2,#e08a6d);padding:0;max-width:180px;overflow:hidden;text-overflow:ellipsis}
   .sv-crumb-on{color:var(--text-2,#b8afa5)}
   .sv-crumb-sep{opacity:.6}
-  .sv-body{flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:10px 14px calc(18px + env(safe-area-inset-bottom));max-width:860px;width:100%;margin:0 auto}
+  .sv-body{flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:10px 14px calc(18px + env(safe-area-inset-bottom));max-width:860px;width:100%;margin:0 auto;outline:none}
   .sv-sec{font-size:10.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--text-3,#8a8078);margin:16px 0 7px}
   .sv-sec:first-child{margin-top:4px}
   .sv-item{display:flex;align-items:center;gap:10px;width:100%;text-align:left;font:inherit;padding:10px;margin:0 0 6px;border-radius:11px;border:1px solid var(--line-2,#2c2621);background:var(--bg-2,#211c18);color:var(--text,#ece7e1);min-height:52px}

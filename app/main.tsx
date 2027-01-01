@@ -46,6 +46,7 @@ const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: 
 const ChatMapOverlay = React.lazy(() => import("./chatmap"));
 import { loadDraft, onDraft, pastedImages, saveDraft, setAttached } from "./composer-store";
 import { MapComposer, useMapDrop, type PanelAt } from "./map-composer";
+import { ChatView, type ChatBox, type ChatViewProps } from "./chatview";
 import { rowPick } from "./map-row";
 import { choosePlan, needsSignIn } from "./pick";
 import { intoList, mayScrollList } from "./map-focus";
@@ -2506,7 +2507,6 @@ function App() {
   const artifact = side && "artifact" in side ? side.artifact : null, browserView = side && "browser" in side ? side.browser : null;
   const terminalView = side && "terminal" in side ? side.terminal : null;
   const terminalReady = useTerminalReady();
-  const panelOn = mapOpen && !!mapPanel && !(side && !phone); // on a desktop the side panel takes its place
   const setArtifact = useCallback((a: Artifact | null) => setSide(a && { artifact: a }), []);
   // An artifact picked on the chat map: its code is read only now.
   const viewArtifact = useCallback(async (chat: string, key: string): Promise<string | null> => {
@@ -2520,6 +2520,11 @@ function App() {
   const browserReady = useBrowserReady();
   const [artifactW, setArtifactW] = useState<number>(() => { const v = Number(localStorage.getItem("ct-artifact-w")); return v >= 360 && v <= 1400 ? v : 560; }); // desktop split panel width (px), draggable + persisted
   const sideRef = useRef(side); sideRef.current = side;
+  // A wide window shows the side panel beside the chat panel, as it does beside the page view (260px sidebar,
+  // 420px panel, the side panel, 360px of map). A narrower one gives the side panel the chat panel's place.
+  const besideFits = useMedia(`(min-width: ${260 + 420 + artifactW + 360}px)`);
+  const panelOn = mapOpen && !!mapPanel && !(side && !phone && !besideFits);
+  const panelOnRef = useRef(panelOn); panelOnRef.current = panelOn;
   // Sent back: it takes the panel. Its window was closed: only a free panel.
   const popOutArtifact = usePopout<Artifact>("artifact", (a, asked) => { if (asked || !sideRef.current) setArtifact(a); });
   const popOutBrowser = usePopout<BrowserView>("browser", (b, asked) => { if (asked || !sideRef.current) setSide({ browser: b }); });
@@ -3041,7 +3046,7 @@ function App() {
   };
   const onAppTouchEnd = () => { swipe.current = null; };
 
-  const listIn = useRef<PanelAt | null>(null);
+  const listIn = useRef<string | null>(null); // which container and chat the message list is in
   // Before the effects below, which read the thread's height.
   useLayoutEffect(() => { if (unsized.size) { sizeChunks(unsized); unsized.clear(); } });
 
@@ -3056,8 +3061,8 @@ function App() {
   // visible "scrolls from the top again" jump when opening a cached conversation).
   useLayoutEffect(() => {
     const el = scrollRef.current; if (!el) return;
-    const list = panelOn ? mapPanel : null;
-    if (listIn.current !== list) { listIn.current = list; forceBottom.current = true; landAsk.current = list && "chat" in list ? Date.now() + ASK_LAND_MS : 0; } // the list moved into or out of the panel
+    const at = panelOn ? mapPanel : null, list = at ? ("chat" in at ? "panel:" + at.chat : "circle:" + at.circle) : chatShown ? "page" : null;
+    if (listIn.current !== list) { listIn.current = list; if (list) forceBottom.current = true; landAsk.current = at && "chat" in at ? Date.now() + ASK_LAND_MS : 0; } // the list moved into or out of the panel
     // Written in: the view is left where it is, whatever arrives (a switch of chat still goes to its end).
     const open = items[openAskAt(items)], ask = open?.kind === "ask" ? open.askId : open?.kind === "widget" ? open.widgetId : null;
     if (typingNow && !forceBottom.current) { if (ask && !heldAsk.current) heldAsk.current = ask; return; }
@@ -3082,7 +3087,7 @@ function App() {
     // The first upward input turns the trail off (app/trail.ts) and this stops moving the view.
     trail.pin(el, items.length);
     syncJump(el);
-  }, [items, busy, compacting, visible, heldHere, loadingConv, mapPanel, panelOn, typingNow, askTap]);
+  }, [items, busy, compacting, visible, heldHere, loadingConv, mapPanel, panelOn, chatShown, typingNow, askTap]);
   // whatever the reader does in the list or the box ends the going to the question
   useEffect(() => {
     const stop = (e: Event) => { if ((e.target as Element).closest?.(".scroll, textarea")) landAsk.current = 0; };
@@ -3146,40 +3151,6 @@ function App() {
       return all;
     }));
   }), []);
-
-  // Page Up / Page Down / Home / End move the thread whatever has focus. Home and End stay caret keys in a
-  // composer with text (Ctrl+Home / Ctrl+End jump there) and in every other field; a dialog keeps them all.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const el = scrollRef.current;
-      if (!el || e.defaultPrevented || e.altKey || e.metaKey) return;
-      const paging = e.key === "PageUp" || e.key === "PageDown";
-      const ends = e.key === "Home" || e.key === "End";
-      const stepping = e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === " ";
-      if (!paging && !ends && !stepping) return;
-      if (Array.from(document.querySelectorAll('[role="dialog"], .modal-scrim')).some((n) => n.getClientRects().length)) return;
-      const t = e.target instanceof HTMLElement ? e.target : null;
-      const field = t?.closest("input, textarea, select, [contenteditable]:not([contenteditable=false])");
-      if (stepping) { // the browser does these scrolls itself; only the direction matters here
-        if (field || (t !== document.body && !(t && el.contains(t)))) return;
-        if (e.key === "ArrowUp" || (e.key === " " && e.shiftKey)) trail.up(el); else trail.down(el);
-        return;
-      }
-      if (e.shiftKey || (paging && e.ctrlKey)) return; // selection, and the browser's tab switching
-      if (ends && field && (field !== taRef.current || (!e.ctrlKey && taRef.current?.value))) return;
-      e.preventDefault();
-      if (e.key === "Home") jumpToTop();
-      else if (e.key === "End") jumpToLatest();
-      else {
-        const dir = e.key === "PageUp" ? -1 : 1;
-        if (dir < 0) trail.up(el);
-        el.scrollBy({ top: dir * el.clientHeight * 0.9 });
-        if (dir > 0) trail.down(el);
-      }
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [jumpToTop, jumpToLatest]);
 
   // Keep the reading position fixed across a window grow: the blocks mounted above added height, so
   // shift scrollTop by exactly that much. Runs before paint, so the user never sees the jump.
@@ -3402,7 +3373,15 @@ function App() {
   }, [refreshConvs, loadConv, syncReads]);
 
   loadConvRef.current = loadConv;
-  useEffect(() => { setOpenConversation((id) => { void loadConv(id); }); return () => setOpenConversation(null); }, [loadConv]);
+  // Another chat opened from inside the chat view opens in the same container: the panel stays a panel.
+  const openHere = useCallback((id: string) => {
+    if (!panelOnRef.current) { void loadConv(id); return; }
+    const go = () => composeRef.current({ chat: id });
+    // a sheet just closed drops its history entry first; writing the panel's entry before that would be undone
+    if ((history.state as { svSheet?: number } | null)?.svSheet) window.addEventListener("popstate", () => setTimeout(go, 0), { once: true });
+    else go();
+  }, [loadConv]);
+  useEffect(() => { setOpenConversation(openHere); return () => setOpenConversation(null); }, [openHere]);
   const newChat = () => { swapChips(draftId(), null); newCircle.current = null; setMapPanel(null); setChatShown(true); setActiveStore(null); activeStoreRef.current = null; activeIdRef.current = null; clearChips(); setEditing(null); setEditError(null); setInput(loadDraft(null)); cwdRef.current = defaultCwd; nav.open("", mapView.current); setDrawer(false); taRef.current?.focus(); };
   newChatRef.current = newChat;
   // View a queued (offline) new chat immediately — show its message + a note, without waiting for it
@@ -3900,7 +3879,7 @@ function App() {
       if (!r?.id) throw new Error(r?.error || "New chat failed");
       setHandoff(null);
       refreshConvs();
-      await loadConvRef.current(r.id);
+      if (panelOnRef.current) composeRef.current({ chat: r.id }); else await loadConvRef.current(r.id);
       const s = activeStoreRef.current;
       if (s && s.id === r.id) { s.model = h.model; s.signal(); }
     } catch (e) { console.error("[handoff]", e); setHandoff(null); setModelError((e as Error).message); }
@@ -3929,7 +3908,7 @@ function App() {
       activeStoreRef.current?.flushCache();
       setActiveStore(s); activeStoreRef.current = s; activeIdRef.current = r.id;
       setEditing(null); setEditError(null); clearChips(); setInput(loadDraft(r.id)); setDrawer(false);
-      nav.swap(r.id);
+      if (panelOnRef.current) { nav.panel({ chat: r.id }); setMapPanel({ chat: r.id }); } else nav.swap(r.id);
       trail.resume(); setAtBottom(true);
       refreshConvs();
     } catch (e) { console.error("[setup]", e); setSetup(null); setModelError((e as Error).message); }
@@ -4180,6 +4159,14 @@ function App() {
     nav.panel(p); setMapPanel(p);
   }, [activeStore?.id]);
   useEffect(() => { if (chatShown) setMapPanel(null); }, [chatShown]);
+  const panelStore = useRef<ConvStore | null>(null);
+  useEffect(() => {
+    if (!mapPanel || !("chat" in mapPanel) || !activeStore) { panelStore.current = null; return; }
+    if (activeStore.id === mapPanel.chat) { panelStore.current = activeStore; return; }
+    if (panelStore.current !== activeStore) return; // another chat: the panel has not turned to it
+    const p = { chat: activeStore.id, name: mapPanel.name };
+    nav.panel(p); setMapPanel(p);
+  }, [activeStore, activeStore?.id, mapPanel]);
   // #endregion
   const modelLabel = modelEntry?.label || prettyModel(model);
   // A built-in Claude model keeps the mark even when no list carries its row (a retired version).
@@ -4503,7 +4490,7 @@ function App() {
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 5v14M6 13l6 6 6-6" /></svg>
         </button>
       )}
-      <SpawnedWork items={items} sessionId={activeId} onJump={jumpToAgent} onOpenConversation={loadConv} />
+      <SpawnedWork items={items} sessionId={activeId} onJump={jumpToAgent} onOpenConversation={openHere} />
       {todos && <TodoChecklist todos={todos} />}
       {typingNow && pendingAsk && (
         // the bar over the box: a press keeps the focus, the click goes to the card
@@ -4663,6 +4650,40 @@ function App() {
       </div>
     </div>
   );
+  const titleNow = panelOn && mapPanel && "circle" in mapPanel ? `New chat · ${mapPanel.name}`
+    : activeId ? convs.find((c) => c.sessionId === activeId)?.title || (panelOn && mapPanel?.name) || "Conversation" : "New chat";
+  // The chat view, for the page and for the panel over the map (chatview.tsx).
+  const chatView = (box: ChatBox) => {
+    const props: ChatViewProps = {
+      box, thread, composer,
+      head: {
+        title: titleNow,
+        renaming: editingTitle ? { draft: titleDraft, onDraft: setTitleDraft, onSave: () => void saveTitle(), onCancel: () => setEditingTitle(false) } : null,
+        onRename: activeId ? startRename : undefined,
+        browser: browserReady ? { open: !!browserView, toggle: () => setSide(browserView ? null : { browser: { chat: activeId } }) } : undefined,
+        terminal: terminalReady ? { open: !!terminalView, toggle: () => setSide(terminalView ? null : { terminal: { chat: activeId } }) } : undefined,
+        model: modelBtnLabel,
+        onMenu: () => setDrawer((d) => !d),
+        onFull: mapPanel && "chat" in mapPanel ? () => fullView(mapPanel.chat) : undefined,
+        onClose: closePanel,
+      },
+      bars: noPlan ? null : ownPlanLabel !== null ? <PlanLimitsBar name={ownPlanLabel} u={planUsage} /> : <><UsageNotesBar /><RationBar fableSelected={fableSelected} own={null} /></>,
+      status: (<>
+        {loadingConv && <div className="load-bar" aria-label="Loading conversation" />}
+        {(!online || !reachable || queued > 0) && (
+          <div className={"net-banner" + (!online ? "" : !reachable ? " warn" : " sending")}>
+            {!online
+              ? (queued > 0 ? `Offline — ${queued} message${queued > 1 ? "s" : ""} queued, will send when you reconnect` : "You're offline — cached conversations available")
+              : !reachable
+                ? (queued > 0 ? `Connection unstable — retrying ${queued} queued message${queued > 1 ? "s" : ""}…` : "Connection unstable — retrying…")
+                : `Sending ${queued} queued message${queued > 1 ? "s" : ""}…`}
+          </div>
+        )}
+      </>),
+      keys: { covered: box === "full" && mapOpen, list: scrollRef, box: taRef, trail, toTop: jumpToTop, toLatest: jumpToLatest },
+    };
+    return <ChatView {...props} />;
+  };
   const ui = (
     <div className={"app" + (drawer ? " drawer-open" : "")} onTouchStart={onAppTouchStart} onTouchMove={onAppTouchMove} onTouchEnd={onAppTouchEnd}>
       <NoticeToasts open={mapOpen ? (panelOn && mapPanel && "chat" in mapPanel ? mapPanel.chat : null) : activeId} onOpen={openNotice} />
@@ -4898,47 +4919,11 @@ function App() {
           </React.Suspense>
         )}
         {mapSpawned && <MapSpawned chat={mapSpawned.chat} agent={mapSpawned.agent} onClose={closeSpawned} onOpenConversation={(id) => { if (mapOpen) { closeSpawned(); composeRef.current({ chat: id }); return; } nav.open(id, mapView.current); setChatShown(true); void loadConv(id); }} />}
-        {noPlan ? null : ownPlanLabel !== null ? <PlanLimitsBar name={ownPlanLabel} u={planUsage} /> : <><UsageNotesBar /><RationBar fableSelected={fableSelected} own={null} /></>}
-        <div className="topbar">
-          <button className="icon-btn" onClick={() => setDrawer((d) => !d)} aria-label="Menu">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" strokeWidth="2" strokeLinecap="round" /></svg>
-          </button>
-          {editingTitle ? (
-            <input className="topbar-title-input" autoFocus value={titleDraft}
-              onChange={(e) => setTitleDraft(e.target.value)}
-              onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void saveTitle(); } else if (e.key === "Escape") setEditingTitle(false); }}
-              onBlur={() => void saveTitle()} placeholder="Conversation name" />
-          ) : (
-            <div className="topbar-title">
-              <span className="tt-text">{activeId ? convs.find((c) => c.sessionId === activeId)?.title || "Conversation" : "New chat"}</span>
-              {activeId && (
-                <button className="rename-btn" onClick={startRename} title="Rename conversation" aria-label="Rename">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M12 20h9" /><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z" /></svg>
-                </button>
-              )}
-            </div>
-          )}
-          {browserReady && <button className="icon-btn browser-btn" aria-label="Browser" title="Browser" aria-pressed={!!browserView} onClick={() => setSide(browserView ? null : { browser: { chat: activeId } })}><GlobeIcon size={20} /></button>}
-          {terminalReady && <button className={"icon-btn terminal-btn" + (browserReady ? "" : " first")} aria-label="Terminal" title="Terminal" aria-pressed={!!terminalView} onClick={() => setSide(terminalView ? null : { terminal: { chat: activeId } })}><TerminalIcon size={20} /></button>}
-        </div>
-        {loadingConv && <div className="load-bar" aria-label="Loading conversation" />}
-
-        {(!online || !reachable || queued > 0) && (
-          <div className={"net-banner" + (!online ? "" : !reachable ? " warn" : " sending")}>
-            {!online
-              ? (queued > 0 ? `Offline — ${queued} message${queued > 1 ? "s" : ""} queued, will send when you reconnect` : "You're offline — cached conversations available")
-              : !reachable
-                ? (queued > 0 ? `Connection unstable — retrying ${queued} queued message${queued > 1 ? "s" : ""}…` : "Connection unstable — retrying…")
-                : `Sending ${queued} queued message${queued > 1 ? "s" : ""}…`}
-          </div>
-        )}
-        {!panelOn && thread}
-        {!panelOn && composer}
+        {!panelOn && chatView("full")}
       </main>
       {panelOn && mapPanel && (
-        <MapComposer chat={"chat" in mapPanel ? mapPanel.chat : null} title={"chat" in mapPanel ? convs.find((c) => c.sessionId === mapPanel.chat)?.title || mapPanel.name || "Chat" : `New chat · ${mapPanel.name}`} model={modelBtnLabel} onClose={closePanel} onFull={"chat" in mapPanel ? () => fullView(mapPanel.chat) : undefined} onFiles={(files) => void addFiles(files)}>
-          {thread}
-          {composer}
+        <MapComposer chat={"chat" in mapPanel ? mapPanel.chat : null} beside={!!side} onClose={closePanel} onFiles={(files) => void addFiles(files)}>
+          {chatView("panel")}
         </MapComposer>
       )}
       {side && (() => {
