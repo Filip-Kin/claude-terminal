@@ -15,18 +15,22 @@ export const boost = (r: number): number => clamp(Math.pow(Math.max(1, r) / 900,
 // When what hangs in a project comes out of it: its chats first, then their workers, then theirs, then
 // what surrounds them (past chats, notes, things made).
 export type Role = "member" | "worker" | "deep" | "satellite";
-export const BLOOM: Record<Role, Ramp> = { member: [0.16, 0.42], worker: [0.24, 0.52], deep: [0.32, 0.6], satellite: [0.36, 0.6] };
+export const BLOOM: Record<Role, Ramp> = { member: [0.09, 0.27], worker: [0.13, 0.34], deep: [0.17, 0.4], satellite: [0.19, 0.46] };
 export const HUB: Ramp = [0.14, 0.44];       // the project's glowing node becomes its small one
 export const FORM: Ramp = [0.62, 1.02];     // a node becomes its window
-export const NAME: Ramp = [0.22, 0.4];  // the names under the members
+export const NAME: Ramp = [0.16, 0.32];  // the names under the members
 export const KIND: Ramp = [0.45, 0.66];      // the small label under a name
 export const METERS: Ramp = [0.38, 0.6];
 export const STUB: Ramp = [0.28, 0.55];  // a long wire between projects draws back to its two ends   // a machine's panel
 export const HUB_DISC = 84;
+export const READ = 0.42; // what a tap or a search zooms to at least: names and what they are can be read
+export const REST_MS = 250; // this long without a zoom and a half open window goes on to the nearer end
+// How far a window that is `form` open has to go to get there; 0 while the zoom moves.
+export const restBy = (form: number, rest: boolean): number => (rest ? Math.round(form) - form : 0);
 
 // x, y: its settled centre; from: the item it comes out of, else its hub. live: an open chat, which is never
 // folded away: zoomed out it is a dot on a short spoke round its project.
-export type Item = { id: string; hub: string; from: string | null; role: Role; x: number; y: number; live?: boolean };
+export type Item = { id: string; hub: string; from: string | null; role: Role; x: number; y: number; live?: boolean | number; ramp?: Ramp }; // live, ramp: in between while the painter eases a change of them
 export type Drawn = { x: number; y: number; bloom: number; alpha: number; scale: number; form: number };
 export type Disc = { x: number; y: number; r: number; rim?: number }; // rim: the radius its disc is drawn at now
 export const SPOKE_PX = 14, DOT_PX = 10; // how far off its project a dot stands, and how big it is, on screen
@@ -57,15 +61,15 @@ export function unfold(items: readonly Item[], hubs: ReadonlyMap<string, Disc>, 
     const hub = hubs.get(i.hub) ?? { x: 0, y: 0, r: 0 }, up = i.from ? byId.get(i.from) : undefined;
     seen.add(i.id);
     const source = up && !seen.has(up.id) ? place(up, seen) : null;
-    const at = source ?? hub, ke = k * boost(hub.r), bloom = smooth(...BLOOM[i.role], ke);
+    const at = source ?? hub, ke = k * boost(hub.r), bloom = smooth(...(i.ramp ?? BLOOM[i.role]), ke), live = Number(i.live ?? 0);
     let start: { x: number; y: number } = at;
-    if (i.live) { // just outside the disc, on the side it will be: above and below are the badge and the name
+    if (live) { // just outside the disc, on the side it will be: above and below are the badge and the name
       const dx = i.x - hub.x, turn = Math.atan2(i.y - hub.y, Math.abs(dx)) * 0.3, out = (hub.rim ?? 0) + SPOKE_PX / k;
-      start = { x: hub.x + (dx < 0 ? -1 : 1) * Math.cos(turn) * out, y: hub.y + Math.sin(turn) * out };
+      start = { x: lerp(at.x, hub.x + (dx < 0 ? -1 : 1) * Math.cos(turn) * out, live), y: lerp(at.y, hub.y + Math.sin(turn) * out, live) };
     }
     const d: Drawn = {
       x: lerp(start.x, i.x, bloom), y: lerp(start.y, i.y, bloom), bloom,
-      alpha: i.live ? 1 : smooth(0.04, 0.5, bloom), scale: lerp(0.3, 1, bloom), form: smooth(...FORM, ke),
+      alpha: lerp(smooth(0.04, 0.5, bloom), 1, live), scale: lerp(0.3, 1, bloom), form: smooth(...FORM, ke),
     };
     out.set(i.id, d);
     return d;
