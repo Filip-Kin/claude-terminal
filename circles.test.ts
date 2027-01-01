@@ -68,7 +68,7 @@ test("notes go to the project their file or name holds; parts and the index are 
   expect(files("claude-terminal")).toEqual(["x.md"]); // the longer id beats "claude"
   expect(files("fta-buddy")).toEqual(["project_ftabuddy_deploy.md"]);
   expect(files(HOME_ID)).toEqual(["personal_pets.md"]);
-  expect(notes.get(HOME_ID)![0]).toEqual({ file: "personal_pets.md", name: "pets", description: "about pets", label: "pets" });
+  expect(notes.get(HOME_ID)![0]).toEqual({ file: "personal_pets.md", name: "pets", description: "about pets", label: "pets", at: expect.any(Number) });
   expect(JSON.stringify([...notes])).not.toContain("SECRET");
   expect(noteCircle("a.md", "garage", defs)).toBe(HOME_ID);
 });

@@ -6,7 +6,7 @@ import { homedir } from "os";
 import { basename, join } from "path";
 
 export type CircleConfig = { roots?: string; state?: string; memory?: string };
-export type CircleNote = { file: string; name: string; description: string; label: string };
+export type CircleNote = { file: string; name: string; description: string; label: string; at: number };
 export type CircleDef = { id: string; roots: string[]; rules: string[] };
 export const HOME_ID = "home", HOME_NAME = "Home";
 const DIR = "dir:";
@@ -217,7 +217,7 @@ export function readNotes(dir: string, defs: CircleDef[]): Map<string, CircleNot
     try { const st = statSync(path); if (!st.isFile()) continue; at = st.mtimeMs; } catch { continue; } // removed while listing
     const head = noteHead(path);
     const name = head.name || file.slice(0, -3);
-    found.push({ note: { file, name, description: head.description, label: noteLabel(file, head.name, hooks.get(file)) }, project: head.project, paths: head.paths, at });
+    found.push({ note: { file, name, description: head.description, label: noteLabel(file, head.name, hooks.get(file)), at: Math.round(at) }, project: head.project, paths: head.paths, at });
   }
   const out = new Map<string, CircleNote[]>();
   for (const { note, project, paths } of found.sort((a, b) => b.at - a.at || a.note.file.localeCompare(b.note.file))) {

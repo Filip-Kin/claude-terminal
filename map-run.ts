@@ -1,6 +1,20 @@
 // How the chat map runs a program: no shell unless the caller asks for one, a deadline that also ends what
 // the program started, a cap on the output and on how many run at once, and one log line per failure.
 
+import { stackLines, STACK_LINES, type MapObject } from "./app/map-model.ts";
+
+// #region stacks: every member as a row the page can open, newest first
+export type StackItem = { id: string; label: string; sub?: string; at?: number; open?: MapObject["open"] };
+export type Stacked = Omit<MapObject, "weight"> & { items?: StackItem[] };
+export const ITEMS_MAX = 200;
+// `total`: how many there are, where the list given is already cut.
+export function stackOf(items: readonly StackItem[], total = items.length): { sub: string; items: StackItem[]; detail: { lines: string[] } } {
+  const lines = stackLines(items.map((i) => i.label));
+  if (total > STACK_LINES) lines.splice(0, lines.length - Math.min(items.length, STACK_LINES), `+${total - STACK_LINES}`);
+  return { sub: String(total), items: items.slice(0, ITEMS_MAX), detail: { lines } };
+}
+// #endregion
+
 export type Ran = { code: number; out: string; fail?: string }; // fail: no usable answer (not started, too slow, too much)
 const MAX_BYTES = 4 * 1048576, LOGGED_MAX = 500;
 

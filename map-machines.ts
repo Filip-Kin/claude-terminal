@@ -2,12 +2,12 @@
 // others as config.json `machines` says, devices as `devices` says. Nothing here names a machine or a
 // device. Each source has its own period (EVERY) and is read behind the polls, only while someone asks:
 // a slow or hung one holds back neither a poll nor the other sources.
-import { existsSync, readFileSync } from "fs";
+import { existsSync, readFileSync, readlinkSync } from "fs";
 import { readdir, readFile } from "fs/promises";
 import { hostname, networkInterfaces } from "os";
-import { basename, sep } from "path";
-import { stackLines, type MapLink, type MapObject } from "./app/map-model.ts";
-import { behind, failed, limiter, ok, runCommand, type Ran } from "./map-run.ts";
+import { basename, resolve, sep } from "path";
+import type { MapLink } from "./app/map-model.ts";
+import { behind, failed, limiter, ok, runCommand, stackOf, type Ran, type Stacked } from "./map-run.ts";
 
 // A number in a JSON answer: the path to a share of 1, or [path, path or number] for a part of a whole.
 export type JsonValue = string | [string, string | number];
@@ -85,14 +85,67 @@ export function parseStat(pid: number, stat: string, cmdline: string): Proc {
   return { pid, ppid: Number(f[1]), ticks: Number(f[11]) + Number(f[12]), start: f[19] ?? "", args: cmdline.split("\0").filter(Boolean) };
 }
 const SCRIPT = /\.([cm]?[jt]sx?|py|rb|sh|jar|so|pl)$/;
-// The program and the file it runs, never the whole command line: an argument can be a secret.
-export function procName(args: readonly string[]): string {
-  if (!args.length) return "";
-  const head = basename(args[0].split(" ")[0]);
-  const file = /^(bun|node|python3?|uv|deno|ruby|bash|sh|zsh|linker(64)?)$/.test(head) ? args.slice(1).find((a) => !a.startsWith("-") && !a.includes("=") && !a.includes(" ")) : undefined;
-  // only a script's name or a bun/uv verb: the value of an option (`--token x.y`) looks like the first argument
-  return (file && SCRIPT.test(file) ? `${head} ${basename(file)}` : file && /^(run|test|build)$/.test(file) ? `${head} ${file}` : head).slice(0, 40);
+const INTERPRETER = /^(bun|node|python[\d.]*|uv|deno|ruby|bash|sh|zsh|linker(64)?)$/;
+const headOf = (args: readonly string[]) => basename((args[0] ?? "").split(" ")[0]);
+// The script, module or verb an interpreter was started with, and its place in the command line. Only a
+// script's name or a verb: the value of an option (`--token x.y`) looks like the first argument.
+function scriptOf(args: readonly string[]): { name: string; path?: string } | null {
+  const head = headOf(args);
+  if (!INTERPRETER.test(head)) return null;
+  const python = head.startsWith("python"), runner = /^(bun|node|uv|deno)$/.test(head);
+  let verb = "";
+  for (let i = 1; i < args.length; i++) {
+    const a = args[i];
+    if (python && a === "-m") return /^[\w.]+$/.test(args[i + 1] ?? "") ? { name: args[i + 1] } : null;
+    if (a === "-" || a === "-c" || (runner && (a === "-e" || a === "-p"))) break;
+    if (python && (a === "-W" || a === "-X")) { i++; continue; }
+    if (a.startsWith("-")) continue;
+    if (runner && !verb && /^(run|test|build|x)$/.test(a)) { verb = a; if (a === "test" || a === "build") break; continue; }
+    if (a.includes("=") || a.includes(" ")) break;
+    if (SCRIPT.test(a) || a.startsWith("/") || a.startsWith("./") || head.startsWith("linker")) return { name: basename(a), path: a };
+    if (verb === "run" && /^[a-z][\w:-]{0,20}$/.test(a)) return { name: `${head} run ${a}` };
+    break;
+  }
+  return verb ? { name: `${head} ${verb}` } : null;
 }
+// What a process is called: the script or program that matters. A bare interpreter goes by the module its
+// -c code loads, else by what its parents run.
+export function programOf(args: readonly string[], parents: readonly (readonly string[])[] = []): { name: string; path?: string } {
+  if (!args.length) return { name: "" };
+  const head = headOf(args), c = args.indexOf("-c");
+  const loaded = head.startsWith("python") && c > 0 ? /^\s*(?:from|import)\s+([\w.]+)/.exec(args[c + 1] ?? "")?.[1] : undefined;
+  const own = scriptOf(args) ?? (loaded && !loaded.startsWith("multiprocessing") ? { name: loaded } : null);
+  const above = own || !INTERPRETER.test(head) ? null : parents.map(scriptOf).find(Boolean);
+  const found = own ?? above ?? { name: head };
+  return { name: found.name.slice(0, 40), ...(found.path ? { path: found.path } : {}) };
+}
+
+// #region the command line as it is shown: no secrets
+const SECRET_NAME = /token|pass(?:word|wd)?|secret|api[-_]?key|auth|cookie|credential/i;
+const SECRET_FLAG = /^(?:-p|-H|--key|--?[\w-]*(?:token|pass(?:word|wd)?|secret|api[-_]?key|auth|cookie|header|credential)[\w-]*)$/i;
+const CMD_MAX = 300;
+const mixed = (s: string) => /\d/.test(s) && /[A-Za-z]/.test(s);
+export function scrubbed(args: readonly string[]): string {
+  const out: string[] = [];
+  let hide = false, user = false;
+  for (const word of args.flatMap((a) => a.split(/\s+/)).filter(Boolean)) {
+    const bare = word.replace(/^["']+|["']+$/g, "");
+    if (/^(?:bearer|authorization:?)$/i.test(bare) || /authorization[:=]/i.test(bare)) { out.push("…"); break; } // what follows is the key
+    if ((hide && !bare.startsWith("-")) || (user && bare.includes(":"))) { out.push("…"); hide = user = false; continue; }
+    hide = SECRET_FLAG.test(bare);
+    user = bare === "-u" || bare === "--user";
+    const set = /^([^=/?]+)=(.+)$/.exec(bare);
+    if (set && (SECRET_NAME.test(set[1]) || /^[A-Z_][A-Z0-9_]*$/.test(set[1]))) { out.push(`${set[1]}=…`); continue; }
+    if (/^-p[^-\s]/.test(bare)) { out.push("-p…"); continue; }
+    if (bare.length >= 32 && !/^[-/.~]/.test(bare) && /^[A-Za-z0-9+/=_-]+$/.test(bare) && mixed(bare) && /[a-z]/.test(bare) && /[A-Z]/.test(bare)) { out.push("…"); continue; }
+    out.push(word.replace(/\/\/[^/\s@]+@/g, "//…@").replace(/\?[^\s"']+/, "?…")
+      .replace(/[0-9a-fA-F]{24,}/g, "…").replace(/[A-Za-z0-9+_-]{32,}={0,2}/g, (m) => (mixed(m) ? "…" : m)));
+  }
+  const line = out.join(" ");
+  return line.length > CMD_MAX ? `${line.slice(0, CMD_MAX)}…` : line;
+}
+// #endregion
+
 // Children every session has (MCP servers, the CLI's helpers, the shell around a command): not what it runs.
 const NOISE = /mcp|modelcontextprotocol|claude-agent-sdk|node_modules\/\.bin|shell-snapshots|(^|\/)(rg|sleep|ps)( |$)|claude-agents/i;
 const SHELL = /(^|\/)((ba|z|da)?sh|sudo|timeout|env|nice|flock|setsid)( |$)/; // wraps a command
@@ -210,6 +263,22 @@ async function readProcs(): Promise<Proc[]> {
   }
   return out;
 }
+function bootedAt(): number | null {
+  try { const t = /^btime (\d+)/m.exec(readFileSync("/proc/stat", "utf8"))?.[1]; return t ? Number(t) * 1000 : null; }
+  catch (e) { failed("map-machines", "/proc/stat", (e as Error).message); return null; }
+}
+const cwdOf = (pid: number): string | null => {
+  try { return readlinkSync(`/proc/${pid}/cwd`).replace(/ \(deleted\)$/, ""); }
+  catch (e) { if (!["ENOENT", "ESRCH", "EACCES", "EPERM"].includes((e as NodeJS.ErrnoException).code ?? "")) failed("map-machines", "folder of a process", (e as Error).message); return null; }
+};
+// What a shown process is: its name, its command line without secrets, its folder and start.
+export function described(p: Proc, all: ReadonlyMap<number, Proc>, cwd: string | null, booted: number | null): { name: string; cmd: string; cwd?: string; script?: string; started?: number } {
+  const parents: string[][] = [];
+  for (let at = all.get(p.ppid); at && parents.length < 2; at = all.get(at.ppid)) parents.push(at.args);
+  const { name, path } = programOf(p.args, parents);
+  const script = path && (path.startsWith("/") ? path : cwd ? resolve(cwd, path) : null);
+  return { name, cmd: scrubbed(p.args), ...(cwd ? { cwd } : {}), ...(script ? { script } : {}), ...(booted && p.start ? { started: booted + Number(p.start) * 10 } : {}) };
+}
 // pid -> chat, of the sessions whose process still is the one that wrote the file (as claude-agents does).
 async function readSessions(dir: string, procs: readonly Proc[]): Promise<Map<number, string>> {
   const start = new Map(procs.map((p) => [p.pid, p.start])), out = new Map<number, string>();
@@ -228,7 +297,8 @@ const cgroupOf = (pid: number | "self"): string => {
   catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") failed("map-machines", "cgroup", (e as Error).message); return ""; }
 };
 
-type Running = { pid: number; name: string; cpu: number; chat?: string };
+// cmd is scrubbed; cwd and script: absolute, only where /proc lets this user read them; started: ms.
+type Running = { pid: number; name: string; cpu: number; chat?: string; cmd?: string; cwd?: string; script?: string; started?: number };
 type Machine = { def: MachineDef; up: boolean | null; use: Usage };
 export type Snapshot = {
   machines: Machine[]; // this host first
@@ -289,7 +359,7 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
     const span = (now - ticksAt) / 1000;
     // Linux counts 100 ticks a second
     const cpu = (p: Proc) => (ticksAt && span > 0 && ticks.has(p.pid) ? Math.max(0, p.ticks - ticks.get(p.pid)!) / 100 / span : 0);
-    const all = procs.filter((p) => p.args.length).map((p) => ({ pid: p.pid, name: procName(p.args), cpu: cpu(p), ...(owned.has(p.pid) ? { chat: owned.get(p.pid)! } : {}) }));
+    const all = procs.filter((p) => p.args.length).map((p) => ({ pid: p.pid, cpu: cpu(p), ...(owned.has(p.pid) ? { chat: owned.get(p.pid)! } : {}) }));
     ticks = new Map(procs.map((p) => [p.pid, p.ticks])); ticksAt = now;
     let taken = 0;
     for (const p of all.filter((p) => !p.chat && p.cpu > 0.01).sort((a, b) => b.cpu - a.cpu)) {
@@ -300,7 +370,8 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
     }
     for (const [pid, last] of seenTop) if (now - last > TOP_STAYS_MS || !ticks.has(pid)) seenTop.delete(pid);
     const top = all.filter((p) => !p.chat && seenTop.has(p.pid)).sort((a, b) => b.cpu - a.cpu).slice(0, TOP_MAX);
-    return [...all.filter((p) => p.chat), ...top];
+    const byPid = new Map(procs.map((p) => [p.pid, p])), booted = bootedAt();
+    return [...all.filter((p) => p.chat), ...top].map((p) => ({ ...p, ...described(byPid.get(p.pid)!, byPid, cwdOf(p.pid), booted) }));
   };
 
   const local = behind(EVERY.local, async () => {
@@ -356,8 +427,11 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
 // #endregion
 
 // #region objects
-type Out = { objects: Omit<MapObject, "weight">[]; links: MapLink[] };
-export function machineMap(snap: Snapshot, devices: readonly DeviceDef[], roots: readonly { hub: string; root: string }[], chats: ReadonlySet<string>): Out {
+type Out = { objects: Stacked[]; links: MapLink[] };
+const two = (n: number) => String(n).padStart(2, "0");
+const clockTime = (ms: number) => { const d = new Date(ms); return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`; };
+const hubName = (hub: string) => { const id = hub.slice(hub.indexOf(":") + 1); return id.startsWith("dir:") ? basename(id) : id; };
+export function machineMap(snap: Snapshot, devices: readonly DeviceDef[], roots: readonly { hub: string; root: string }[], chats: ReadonlySet<string>, chatName: (id: string) => string | undefined = () => undefined): Out {
   const out: Out = { objects: [], links: [] };
   const local = `machine:${snap.machines[0].def.id}`;
   for (const { def, up, use } of snap.machines) {
@@ -374,11 +448,18 @@ export function machineMap(snap: Snapshot, devices: readonly DeviceDef[], roots:
   for (const { c, hub } of boxes.slice(0, own)) {
     out.objects.push({ id: `container:${c.name}`, kind: "container", label: c.name, group: hub ?? local, ...(c.cpu === undefined && c.mem === undefined ? {} : { load: Math.round(Math.min(1, Math.max(c.cpu ?? 0, c.mem ?? 0)) * 100) / 100 }), ...(c.cpu === undefined ? {} : { sub: `CPU ${Math.round(c.cpu * 100)}%` }) });
   }
-  const rest = boxes.slice(own).map((b) => b.c.name);
-  if (rest.length) out.objects.push({ id: "containers:rest", kind: "container-stack", label: "Containers", sub: String(rest.length), group: local, detail: { lines: stackLines(rest) } });
+  const rest = boxes.slice(own).map(({ c }) => ({ id: `container:${c.name}`, label: c.name, ...(c.cpu === undefined ? {} : { sub: `CPU ${Math.round(c.cpu * 100)}%` }) }));
+  if (rest.length) out.objects.push({ id: "containers:rest", kind: "container-stack", label: "Containers", group: local, ...stackOf(rest) });
   for (const p of snap.procs) {
     const chat = p.chat && chats.has(p.chat) ? p.chat : undefined;
-    out.objects.push({ id: `process:${p.pid}`, kind: "process", label: p.name, sub: `CPU ${Math.round(p.cpu * 100)}%`, group: local });
+    // the script's project, else the folder's
+    const hub = hubOfDir(p.script ?? "", roots) ?? hubOfDir(p.cwd ?? "", roots);
+    const where = hub ? hubName(hub) : p.cwd?.split("/").filter(Boolean).slice(-2).join("/");
+    const pct = `CPU ${Math.round(p.cpu * 100)}%`, ran = chat ? chatName(chat) : undefined;
+    const rows = ([["Command", p.cmd], ["Folder", p.cwd], ["Project", hub && hubName(hub)], ["PID", String(p.pid)], ["Started", p.started && clockTime(p.started)], ["Chat", ran]] as const)
+      .flatMap(([label, value]) => (value ? [{ label, value }] : []));
+    out.objects.push({ id: `process:${p.pid}`, kind: "process", label: p.name, sub: where ? `${where} · ${pct}` : pct, group: local, detail: { rows } });
+    if (hub) out.links.push({ from: hub, to: `process:${p.pid}`, kind: "on" });
     if (chat) out.links.push({ from: chat, to: `process:${p.pid}`, kind: "runs" });
   }
   for (const d of devices) {

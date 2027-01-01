@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "f
 import { join } from "path";
 import { tmpTracker } from "./tmpdirs";
 import { limiter, runCommand } from "./map-run";
-import { DEADLINE, containerCounters, containerOf, containerUsage, jsonUsage, machineMap, machineStore, procName, type Snapshot } from "./map-machines";
+import { DEADLINE, containerCounters, containerOf, containerUsage, jsonUsage, machineMap, machineStore, programOf, type Snapshot } from "./map-machines";
 import { GIT, repoStore } from "./map-git";
 import { chatScan, workIn, workStore } from "./map-scan";
 import { parseAssistant } from "./app/artifact-parse";
@@ -120,12 +120,12 @@ test("a JSON load: good, rubbish, too slow; a holder command runs once per perio
   server.stop(true);
 }, 20_000);
 
-test("what leaves the server about a process is its program and script, never an argument", () => {
-  expect(procName(["mysql", "-pSECRET", "db"])).toBe("mysql");
-  expect(procName(["python3", "--token", "sk.abc", "x.py"])).toBe("python3");
-  expect(procName(["bash", "-c", "curl -H 'Authorization: x' h"])).toBe("bash");
-  expect(procName(["node", "/srv/app/server.js", "--key=abc", "pw"])).toBe("node server.js");
-  expect(procName(["env", "API_KEY=abc", "x"])).toBe("env");
+test("a process's name is its program or script, never an argument", () => {
+  expect(programOf(["mysql", "-pSECRET", "db"]).name).toBe("mysql");
+  expect(programOf(["python3", "--token", "sk.abc", "x.py"]).name).toBe("python3");
+  expect(programOf(["bash", "-c", "curl -H 'Authorization: x' h"]).name).toBe("bash");
+  expect(programOf(["node", "/srv/app/server.js", "--key=abc", "pw"]).name).toBe("server.js");
+  expect(programOf(["env", "API_KEY=abc", "x"]).name).toBe("env");
   expect(containerOf("0::/system.slice/docker-1ea9.scope\n")).toContain("docker-1ea9");
   expect(containerOf("12:cpu:/docker/abc\n")).toBe("/docker/abc");
   expect(containerOf("0::/system.slice/claude-terminal.service\n")).toBe("");

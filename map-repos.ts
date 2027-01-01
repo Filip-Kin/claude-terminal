@@ -2,7 +2,7 @@
 // a wire from each chat to the branch it works in, and its work as events on that wire.
 import type { Touch } from "./map-scan.ts";
 import { shownBranches, treeName, worktreeAt, type RepoState } from "./map-git.ts";
-import { stackLines } from "./app/map-model.ts";
+import { ITEMS_MAX, stackOf } from "./map-run.ts";
 import type { MapEvent, MapLink, MapObject } from "./app/map-model.ts";
 
 export type RepoChat = { id: string; cwd?: string; touches: readonly Touch[] };
@@ -50,7 +50,11 @@ export function repoMap(repos: ReadonlyMap<string, RepoState>, chats: readonly R
       out.objects.push({ id: idOf(s.name), kind: "branch", label: s.name, sub: s.sub, group: hub, at: s.at, ...(s.dim ? { dim: true } : {}), ...(s.path ? { detail: { rows: [{ label: "Path", value: s.path }] } } : {}) });
     }
     const folded = rest.filter((n) => !gone.some((m) => m.branch === n));
-    if (folded.length) out.objects.push({ id: `branches:${key}`, kind: "branch-stack", label: "Branches", sub: String(folded.length), group: hub, detail: { lines: stackLines(folded) } });
+    if (folded.length) {
+      const commit = new Map(repo.branches.map((b) => [b.name, b.at])), trees = new Set(repo.worktrees.map(treeName));
+      const items = folded.slice(0, ITEMS_MAX).map((name) => ({ id: idOf(name), label: name, sub: trees.has(name) ? "Worktree" : "Branch", ...(commit.has(name) ? { at: commit.get(name)! } : {}) }));
+      out.objects.push({ id: `branches:${key}`, kind: "branch-stack", label: "Branches", group: hub, ...stackOf(items, folded.length) });
+    }
     if (repo.main) for (const m of repo.merges) if (m.branch !== repo.main) out.events.push({ ts: m.ts, from: idOf(m.branch), to: idOf(repo.main), kind: "merge" });
     for (const chat of work) {
       for (const t of chat.touched) if (now - t.at <= windowMs) out.events.push(t.op === "write" ? { ts: t.at, from: chat.id, to: idOf(t.name), kind: "write" } : { ts: t.at, from: idOf(t.name), to: chat.id, kind: "read" });

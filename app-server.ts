@@ -45,7 +45,8 @@ import { repoStore, type RepoState } from "./map-git.ts";
 import { repoMap, thin } from "./map-repos.ts";
 import { machineMap, machineStore, type MapHosts, type Snapshot } from "./map-machines.ts";
 import { UNTITLED } from "./app/artifact-parse.ts";
-import { stackLines, weightOf, type MapData, type MapLink, type MapObject } from "./app/map-model.ts";
+import { ITEMS_MAX, stackOf } from "./map-run.ts";
+import { weightOf, type MapData, type MapLink, type MapObject } from "./app/map-model.ts";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { backgroundIndex, type BackgroundIndex, type IndexedChat, savedReads, type SavedRead } from "./search-index";
 import { metaLine } from "./chat-meta";
@@ -433,7 +434,9 @@ function circleResolver(ctx: AppCtx, defs: CircleDef[], cwd: (id: string) => str
 // Closed chats per circle, newest first: the dim chips. Built off the whole list, so it is kept for
 // PAST_TTL and rebuilt behind the next poll, not in it.
 type PastChat = { id: string; circle: string; title: string; mtime: number };
-const PAST_SHOWN = 5, PAST_PER_CIRCLE = 12, PAST_SPARE = 12, PAST_FOLDERS = 600, PAST_TTL = 60_000, PAST_WAIT = 800; // spare: some are open or talking
+const PAST_SHOWN = 5, PAST_SPARE = 12, PAST_FOLDERS = 600, PAST_TTL = 60_000, PAST_WAIT = 800;
+const PAST_KEPT = PAST_SHOWN + ITEMS_MAX + PAST_SPARE; // spare: some are open or talking
+type Past = { chats: PastChat[]; total: Map<string, number> }; // total: every closed chat of a circle, kept or not
 // What a closed chat's chip needs, from the two ends of its transcript: hundreds of closed chats are
 // gigabytes, so none is read whole for the map.
 const HEAD_BYTES = 256 * 1024, END_BYTES = 128 * 1024;
@@ -455,13 +458,12 @@ async function endsMeta(path: string, next: typeof endsRead): Promise<ConvMeta> 
   next.set(path, { key, meta });
   return meta;
 }
-const pastCache = new Map<string, { at: number; asked: number; busy: Promise<void> | null; chats: PastChat[] | null }>();
-async function scanPast(ctx: AppCtx): Promise<PastChat[]> {
+const pastCache = new Map<string, { at: number; asked: number; busy: Promise<void> | null; past: Past | null }>();
+async function scanPast(ctx: AppCtx): Promise<Past> {
   const paths = circlePaths(ctx.circles), defs = readRoots(paths.roots);
   const titles = await loadTitles(ctx.titlesFile), autoTitles = await loadAutoTitles(ctx.autoTitlesFile);
   const out: PastChat[] = [], count = new Map<string, number>();
   const agents = { ...chosenNames(ctx), ...loadSpawned(ctx) }, typed = typedChats(ctx);
-  const full = (circle: string) => (count.get(circle) ?? 0) >= PAST_PER_CIRCLE + PAST_SPARE;
   const rows = await listConversations(ctx);
   const next: typeof endsRead = new Map(), paths_ = new Map(rows.map((r) => [r.sessionId, r.path]));
   const circleFor = circleResolver(ctx, defs, () => undefined, {}, async (id) => { const p = paths_.get(id); return p ? (await endsMeta(p, next)).cwd : null; });
@@ -477,30 +479,30 @@ async function scanPast(ctx: AppCtx): Promise<PastChat[]> {
     // one that touched several projects is filed by where it worked; counted behind this, used from the next scan
     if (touchedRoots.has(r.sessionId) && new Set(stateRoots(paths.state, r.sessionId).map((p) => projectAt(defs, p)?.id).filter(Boolean)).size > 1) workOfClosed(ctx).add(r.sessionId, r.path, defs);
     const circle = await circleFor(r.sessionId);
-    if (full(circle)) continue;
     const meta = await endsMeta(r.path, next);
     if (ctx.historyHide.some((h) => (meta.cwd || "").startsWith(h))) continue;
     if (!isChat(r.sessionId, meta.entry, ctx) && !titles[r.sessionId]) continue;
     const title = pickTitle(r.sessionId, meta, titles, autoTitles);
     if (!title) continue;
     const label = mapLabel({ id: r.sessionId, provider: chatProvider(r.sessionId), meta, titles, autos: autoTitles, title: cleanTitle(title), agent: agents[r.sessionId], typed: typed.has(r.sessionId) });
-    out.push({ id: r.sessionId, circle, title: label, mtime: r.mtime });
-    count.set(circle, (count.get(circle) ?? 0) + 1);
+    const n = (count.get(circle) ?? 0) + 1;
+    count.set(circle, n);
+    if (n <= PAST_KEPT) out.push({ id: r.sessionId, circle, title: label, mtime: r.mtime });
   }
   endsRead = next; // only what this scan looked at is kept
-  return out;
+  return { chats: out, total: count };
 }
 // `wait`: how long a caller with nothing yet waits for the first scan (seconds on a cold start); the next poll has it.
-async function pastChats(ctx: AppCtx, now: number, wait = Infinity): Promise<PastChat[]> {
+async function pastChats(ctx: AppCtx, now: number, wait = Infinity): Promise<Past> {
   const key = `${ctx.dataDir} ${ctx.mcpFile}`;
-  const k = pastCache.get(key) ?? { at: 0, asked: Date.now(), busy: null, chats: null };
+  const k = pastCache.get(key) ?? { at: 0, asked: Date.now(), busy: null, past: null };
   pastCache.set(key, k);
-  if (!k.busy && (!k.chats || now - k.at > PAST_TTL)) {
-    k.busy = new Promise<void>((go) => setTimeout(go, 0)).then(() => scanPast(ctx)).then((chats) => { k.chats = chats; k.at = now; }).catch((e) => console.error("[chat-map] past chats not read:", e)).finally(() => { k.busy = null; });
+  if (!k.busy && (!k.past || now - k.at > PAST_TTL)) {
+    k.busy = new Promise<void>((go) => setTimeout(go, 0)).then(() => scanPast(ctx)).then((past) => { k.past = past; k.at = now; }).catch((e) => console.error("[chat-map] past chats not read:", e)).finally(() => { k.busy = null; });
   }
   const left = wait === Infinity ? wait : k.asked + wait - Date.now(); // a poll waits only for the first picture
-  if (!k.chats && k.busy && left > 0) await (left === Infinity ? k.busy : Promise.race([k.busy, new Promise((done) => setTimeout(done, left))]));
-  return k.chats ?? [];
+  if (!k.past && k.busy && left > 0) await (left === Infinity ? k.busy : Promise.race([k.busy, new Promise((done) => setTimeout(done, left))]));
+  return k.past ?? { chats: [], total: new Map() };
 }
 // What POST /app/api/start needs for a chat started in a circle; null: no such circle.
 export async function circleStart(ctx: AppCtx, wanted: string): Promise<{ id: string; cwd: string; block: string } | null> {
@@ -512,7 +514,7 @@ export async function circleStart(ctx: AppCtx, wanted: string): Promise<{ id: st
   const notes = (readNotes(paths.memory, defs).get(info.id) ?? []).map((n) => join(paths.memory, n.file));
   const index = join(paths.memory, "MEMORY.md");
   const rules = (defs.find((d) => d.id === info.id)?.rules ?? []).filter((f) => existsSync(f));
-  const chats = (await pastChats(ctx, Date.now())).filter((c) => c.circle === info.id).slice(0, 8).map((c) => c.title);
+  const chats = (await pastChats(ctx, Date.now())).chats.filter((c) => c.circle === info.id).slice(0, 8).map((c) => c.title);
   return { id: info.id, cwd: info.root, block: circleContext({ name: info.name, root: info.root, rules, notes, index: existsSync(index) ? index : null, chats }) };
 }
 // #endregion
@@ -623,13 +625,16 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     return { ts: m.at, from: chat.id, to: id, kind: "write" };
   }));
   const past = new Map<string, PastChat[]>(), circles = new Set([...defs.map((d) => d.id), HOME_ID, ...chats.map((c) => c.circle)]);
-  for (const c of await pastChats(ctx, now, PAST_WAIT)) if (!ids.has(c.id)) past.set(c.circle, [...(past.get(c.circle) ?? []), c]);
+  const closed = await pastChats(ctx, now, PAST_WAIT), total = new Map(closed.total);
+  for (const c of closed.chats) {
+    if (ids.has(c.id)) total.set(c.circle, total.get(c.circle)! - 1); // open or talking: a chat of its own
+    else past.set(c.circle, [...(past.get(c.circle) ?? []), c]);
+  }
   for (const [circle, list] of past) {
     circles.add(circle);
     for (const c of list.slice(0, PAST_SHOWN)) objects.push(weigh({ id: c.id, kind: "past-chat", label: c.title, icon: chatProvider(c.id), group: hubId(circle), status: "off", dim: true, open: { chat: c.id }, ...(store.has(c.id) ? { direct: true } : {}), at: c.mtime }));
     const rest = list.slice(PAST_SHOWN);
-    // the scan stops at a circle's cap, so a count that reaches it is a floor
-    if (rest.length) objects.push(weigh({ id: `past:${circle}`, kind: "past-stack", label: "Past chats", sub: list.length >= PAST_PER_CIRCLE + PAST_SPARE ? `${rest.length}+` : String(rest.length), group: hubId(circle), dim: true, detail: { lines: stackLines(rest.map((c) => c.title)) } }));
+    if (rest.length) objects.push(weigh({ id: `past:${circle}`, kind: "past-stack", label: "Past chats", group: hubId(circle), dim: true, ...stackOf(rest.map((c) => ({ id: c.id, label: c.title, at: c.mtime, open: { chat: c.id } })), total.get(circle)! - PAST_SHOWN) }));
   }
   // one hub per repository: the first circle whose root is in it, listed projects before folders
   const wanted = [...circles].filter((c) => c !== HOME_ID).sort((a, b) => Number(a.startsWith("dir:")) - Number(b.startsWith("dir:")))
@@ -648,7 +653,8 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     const list = notes.get(circle) ?? [], rest = list.slice(NOTES_SHOWN);
     for (const n of list.slice(0, NOTES_SHOWN)) objects.push(weigh({ id: `note:${n.file}`, kind: "note", label: n.label, group: hubId(circle), dim: true, ...(n.description ? { detail: { rows: [{ label: n.label, value: n.description }] } } : {}) }));
     // drawn as the branch stack is: a window of names in the files layer
-    if (rest.length) objects.push(weigh({ id: `notes:${circle}`, kind: "branch-stack", label: "Notes", sub: String(rest.length), group: hubId(circle), dim: true, detail: { lines: stackLines(rest.map((n) => n.label)) } }));
+    // a note is opened by nothing of its own: its id carries its file
+    if (rest.length) objects.push(weigh({ id: `notes:${circle}`, kind: "branch-stack", label: "Notes", group: hubId(circle), dim: true, ...stackOf(rest.map((n) => ({ id: `note:${n.file}`, label: n.label, at: n.at, ...(n.description ? { sub: n.description.slice(0, 80) } : {}) }))) }));
   }
   const hosted: MapLink[] = [];
   // machines, containers and processes are the owner's to turn on (config.json `machines`/`devices`)
@@ -657,8 +663,13 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   if (probing) await Promise.race([probing, new Promise((done) => setTimeout(done, HOST_WAIT))]);
   const snap = from.hosts === undefined ? store_?.peek() ?? null : from.hosts;
   if (snap) {
-    const roots = [...circles].flatMap((c) => { const info = c === HOME_ID ? null : circleInfo(c, defs, ctx.defaultCwd); return info ? [{ hub: hubId(c), root: info.root }] : []; });
-    const found = machineMap(snap, store_?.devices ?? [], roots, ids);
+    // every root of a listed project (a worktree folder is one), and the folder of a folder's own circle
+    const roots = [...circles].flatMap((c) => {
+      const all = c === HOME_ID ? [] : defs.find((d) => d.id === c)?.roots ?? [circleInfo(c, defs, ctx.defaultCwd)?.root ?? ""];
+      return all.filter(Boolean).map((root) => ({ hub: hubId(c), root }));
+    });
+    const labels = new Map(objects.filter((o) => o.kind === "chat").map((o) => [o.id, o.label]));
+    const found = machineMap(snap, store_?.devices ?? [], roots, ids, (id) => labels.get(id));
     hosted.push(...found.links);
     const inside = new Map<string, number>();
     for (const o of found.objects) if (o.group) inside.set(o.group, (inside.get(o.group) ?? 0) + 1);
