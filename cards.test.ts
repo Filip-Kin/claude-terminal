@@ -1,171 +1,285 @@
-// Dashboard cards (cards.ts) and bin/ct-card: store, importance-3 cap, series points,
-// 30-day TTL, update route, chat-map integration (objects, links, seenOnMap), and MCP tools.
+// Map widget cards (cards.ts) and bin/ct-card: store, multi-resolution series, caps,
+// partial updates, ETA parsing, compact map payloads, chat-map links, and CLI tests.
 import { test, expect, mock } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpTracker } from "./tmpdirs";
 import {
+  appendSeriesPoint,
+  cardUpdateCommand,
+  compactSeries,
   DEFAULT_MINUTES,
   dismissCard,
+  initCards,
   listCards,
+  MAP_POINTS_MAX,
   MAX_MINUTES,
+  MAX_TOTAL_CARDS,
+  MIN_ETA_MS,
+  parseEta,
   pinCard,
   POINTS_MAX,
+  readCardsForMap,
   resetCardsCache,
+  toMapCard,
   unpinCard,
   updateCard,
-  type Card,
+  type CardPoint,
+  type MapCard,
+  type SeriesMeta,
   type StoredCard,
 } from "./cards";
 import { needsApproval } from "./plugins";
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 if (!process.env.CT_CARDS_CHILD) {
   const tmp = tmpTracker();
   const makeFile = () => join(tmp.dir("ct-cards-"), "claude-app-cards.json");
 
-  // #region store, caps, importance, series, expiry, update
-  test("card shape, defaults, 30-day max TTL, and ordering by importance then recency", () => {
+  // #region store, caps, importance, partial updates, fixed kind
+  test("card shape, UUID ids, defaults, 30-day max TTL, and importance ordering", () => {
     const f = makeFile();
-    const t = 1_000_000;
-    const a = pinCard(f, "c1", { project: "project:coc-bot", kind: "progress", title: "Export", value: 40, max: 100, unit: "%", eta: t + 300_000, tone: "info" }, t);
+    const t = Date.UTC(2027, 0, 1, 17, 0);
+    const a = pinCard(f, "c1", { project: "project:coc-bot", kind: "progress", title: "Export", value: 40, max: 100, unit: "%", eta_minutes: 5, tone: "info" }, t);
     const b = pinCard(f, "c1", { project: "coc-bot", kind: "status", title: "Monitor", importance: 3, minutes: 999_999 }, t + 100);
     const c = pinCard(f, "c1", { kind: "number", title: "Low", value: 7, importance: 1, minutes: 10 }, t + 200);
     if ("error" in a || "error" in b || "error" in c) throw new Error("unexpected");
 
+    expect(a.card.id).toMatch(UUID_RE);
     expect(a.card).toMatchObject({
       chat: "c1", project: "project:coc-bot", kind: "progress", title: "Export",
       value: 40, max: 100, unit: "%", eta: t + 300_000, tone: "info",
       importance: 2, at: t, until: t + DEFAULT_MINUTES * 60_000,
     });
-    expect("slot" in a.card).toBe(false);
-    expect("size" in a.card).toBe(false);
     expect(b.card.project).toBe("project:coc-bot");
     expect(b.card.until).toBe(t + 100 + MAX_MINUTES * 60_000); // capped at 43200 min (30 days)
     expect(c.card.project).toBe("project:home");
-    expect(listCards(f, t + 500).cards.map((x) => x.id)).toEqual([b.card.id, a.card.id, c.card.id]);
+    expect(listCards(f, t + 500).map((x) => x.id)).toEqual([b.card.id, a.card.id, c.card.id]);
   });
 
-  test("importance 3 cap: at most one per chat on create and update; another chat gets its own", () => {
+  test("partial pin_card update preserves omitted fields, null clears, and kind is fixed", () => {
     const f = makeFile();
-    const t = 2_000_000;
+    const t = Date.UTC(2027, 0, 1, 17, 0);
+    const r = pinCard(f, "c1", { kind: "progress", title: "Export", text: "Pass 1", value: 40, max: 100, unit: "%", eta_minutes: 10, tone: "info", minutes: 20_000 }, t);
+    if ("error" in r) throw new Error(r.error);
+
+    // Partial update: only text changes; value, max, unit, eta, tone, title, until stay intact
+    const u1 = pinCard(f, "c1", { id: r.card.id, text: "Pass 2" }, t + 1000);
+    if ("error" in u1) throw new Error(u1.error);
+    expect(u1.card).toMatchObject({
+      kind: "progress", title: "Export", text: "Pass 2", value: 40, max: 100, unit: "%",
+      eta: t + 600_000, tone: "info", until: r.card.until,
+    });
+
+    // null clears specific optional fields without touching others
+    const u2 = pinCard(f, "c1", { id: r.card.id, text: null, eta: null, tone: null }, t + 2000);
+    if ("error" in u2) throw new Error(u2.error);
+    expect(u2.card.text).toBeUndefined();
+    expect(u2.card.eta).toBeUndefined();
+    expect(u2.card.tone).toBeUndefined();
+    expect(u2.card).toMatchObject({ value: 40, max: 100, unit: "%" });
+
+    // Changing kind on update is refused ("Kind is fixed")
+    expect(pinCard(f, "c1", { id: r.card.id, kind: "status", text: "Changed" }, t + 3000)).toEqual({ error: "Kind is fixed" });
+
+    // Series card: changing kind is refused and points are preserved
+    const s = pinCard(f, "c1", { kind: "series", title: "Rate", value: 12 }, t + 4000);
+    if ("error" in s) throw new Error(s.error);
+    expect(pinCard(f, "c1", { id: s.card.id, kind: "number", value: 15 }, t + 5000)).toEqual({ error: "Kind is fixed" });
+    expect(listCards(f, t + 5000).find((x) => x.id === s.card.id)?.points).toEqual([{ t: t + 4000, v: 12 }]);
+  });
+
+  test("importance 3 cap (1 per chat), per-chat cap (3), and global cap (40 live cards)", () => {
+    const f = makeFile();
+    const t = Date.UTC(2027, 0, 1, 17, 0);
     const h1 = pinCard(f, "c1", { kind: "status", title: "Main", importance: 3 }, t);
     if ("error" in h1) throw new Error(h1.error);
-
-    // Second importance-3 card on same chat is refused
-    const h2 = pinCard(f, "c1", { kind: "status", title: "Second", importance: 3 }, t + 100);
-    expect(h2).toEqual({ error: `Importance 3 limit: 1 per chat (${h1.card.id})` });
-
-    // Importance 2 card succeeds, but upgrading it to 3 is refused
-    const m = pinCard(f, "c1", { kind: "status", title: "Med", importance: 2 }, t + 200);
-    if ("error" in m) throw new Error(m.error);
-    expect(pinCard(f, "c1", { id: m.card.id, kind: "status", title: "Med", importance: 3 }, t + 300))
+    expect(pinCard(f, "c1", { kind: "status", title: "Second", importance: 3 }, t + 100))
       .toEqual({ error: `Importance 3 limit: 1 per chat (${h1.card.id})` });
 
-    // Updating the existing importance-3 card in place succeeds
-    expect("card" in pinCard(f, "c1", { id: h1.card.id, kind: "status", title: "Main 2", importance: 3 }, t + 400)).toBe(true);
+    const m = pinCard(f, "c1", { kind: "status", title: "Med", importance: 2 }, t + 200);
+    if ("error" in m) throw new Error(m.error);
+    expect(pinCard(f, "c1", { id: m.card.id, importance: 3 }, t + 300))
+      .toEqual({ error: `Importance 3 limit: 1 per chat (${h1.card.id})` });
+    expect("card" in pinCard(f, "c1", { id: h1.card.id, title: "Main 2" }, t + 400)).toBe(true);
 
-    // Downgrading h1 to 2 allows upgrading m to 3
-    expect("card" in pinCard(f, "c1", { id: h1.card.id, kind: "status", title: "Main 2", importance: 2 }, t + 500)).toBe(true);
-    expect("card" in pinCard(f, "c1", { id: m.card.id, kind: "status", title: "Med", importance: 3 }, t + 600)).toBe(true);
-
-    // Another chat can have its own importance-3 card
-    expect("card" in pinCard(f, "c2", { kind: "status", title: "Other", importance: 3 }, t + 700)).toBe(true);
-  });
-
-  test("kind series appends timestamped points on pin and update, keeping the last 300", () => {
-    const f = makeFile();
-    const t0 = 5_000_000;
-    const created = pinCard(f, "c1", { kind: "series", title: "Upload", value: 12.5, unit: "MB/s", minutes: 20160 }, t0);
-    if ("error" in created) throw new Error(created.error);
-    expect(created.card.points).toEqual([{ t: t0, v: 12.5 }]);
-
-    // Update text only -> points preserved, until preserved
-    const textOnly = updateCard(f, { id: created.card.id, text: "steady" }, t0 + 1000);
-    if ("error" in textOnly) throw new Error(textOnly.error);
-    expect(textOnly.card.points).toEqual([{ t: t0, v: 12.5 }]);
-    expect(textOnly.card.until).toBe(created.card.until);
-
-    // Append 305 more points -> only the last 300 kept
-    let last: StoredCard = textOnly.card;
-    for (let i = 1; i <= 305; i++) {
-      const r = i % 2 === 0
-        ? updateCard(f, { id: created.card.id, value: i }, t0 + 1000 + i * 1000)
-        : pinCard(f, "c1", { id: created.card.id, kind: "series", title: "Upload", value: i, unit: "MB/s" }, t0 + 1000 + i * 1000);
-      if ("error" in r) throw new Error(r.error);
-      last = r.card;
+    // Fill up to global cap of 40 across chats
+    const fg = makeFile();
+    let firstId = "";
+    for (let i = 0; i < MAX_TOTAL_CARDS; i++) {
+      const r = pinCard(fg, `chat-${Math.floor(i / 3)}`, { kind: "number", title: `N${i}`, value: i }, t + i);
+      if ("error" in r) throw new Error(`pin ${i} failed: ${r.error}`);
+      if (i === 0) firstId = r.card.id;
     }
-    expect(last.points).toHaveLength(POINTS_MAX);
-    expect(last.points![0]).toEqual({ t: t0 + 1000 + 6 * 1000, v: 6 });
-    expect(last.points![POINTS_MAX - 1]).toEqual({ t: t0 + 1000 + 305 * 1000, v: 305 });
-    expect(last.until).toBe(created.card.until); // 14-day TTL preserved across updates without minutes
+    expect(pinCard(fg, "chat-new", { kind: "status", title: "41st" }, t + 1000)).toEqual({ error: `Card limit: ${MAX_TOTAL_CARDS}` });
+    // Updating an existing card while at 40 still succeeds
+    expect("card" in pinCard(fg, "chat-0", { id: firstId, value: 99 }, t + 1100)).toBe(true);
   });
 
-  test("cap of 3 per chat, ownership, invalid kinds, and partial updates", () => {
+  test("long monitors: minutes extension, distinct Card expired vs Card not found", () => {
     const f = makeFile();
-    const t = 3_000_000;
-    const ids: string[] = [];
-    for (let i = 0; i < 3; i++) {
-      const r = pinCard(f, "chat-a", { kind: "status", title: `S${i}` }, t + i);
-      if ("error" in r) throw new Error(r.error);
-      ids.push(r.card.id);
-    }
-    expect(pinCard(f, "chat-a", { kind: "status", title: "S4" }, t + 10))
-      .toEqual({ error: `Card limit: 3 per chat (${ids.join(", ")})` });
-    expect(pinCard(f, "chat-b", { id: ids[0], kind: "status", title: "Steal" }, t + 10))
-      .toEqual({ error: "Card belongs to another chat" });
-    expect(unpinCard(f, "chat-b", ids[0], t + 10))
-      .toEqual({ error: "Card belongs to another chat" });
-    expect(pinCard(f, "chat-b", { kind: "question", title: "Nope?" }, t + 10))
-      .toEqual({ error: "Invalid card kind" });
-    expect(pinCard(f, "chat-b", { kind: "text", title: "Old kind" }, t + 10))
-      .toEqual({ error: "Invalid card kind" });
-
-    // updateCard partial update and null clear
-    const p = pinCard(f, "chat-b", { kind: "progress", title: "Copy", value: 10, max: 100, eta: t + 60_000, tone: "info" }, t + 20);
-    if ("error" in p) throw new Error(p.error);
-    const u1 = updateCard(f, { id: p.card.id, value: 55, text: "55/100" }, t + 30);
-    if ("error" in u1) throw new Error(u1.error);
-    expect(u1.card).toMatchObject({ value: 55, max: 100, text: "55/100", eta: t + 60_000, tone: "info", at: t + 30 });
-    const u2 = updateCard(f, { id: p.card.id, value: 100, eta: null, tone: "ok" }, t + 40);
-    if ("error" in u2) throw new Error(u2.error);
-    expect(u2.card.eta).toBeUndefined();
-    expect(u2.card.tone).toBe("ok");
-    expect(updateCard(f, { id: "missing", value: 1 }, t + 50)).toEqual({ error: "Card not found", status: 404 });
-    expect(updateCard(f, { id: p.card.id, tone: "purple" }, t + 50)).toEqual({ error: "Invalid tone", status: 400 });
-  });
-
-  test("expiry prunes from disk, atomic write leaves no .tmp, restart preserves state, corrupt file throws", () => {
-    const f = makeFile();
-    const t = 8_000_000;
-    const short = pinCard(f, "c1", { project: "project:alpha", kind: "status", title: "Short", minutes: 5 }, t);
-    const long = pinCard(f, "c1", { project: "project:alpha", kind: "number", title: "Long", value: 99, minutes: 20_000 }, t);
+    const t = Date.UTC(2027, 0, 1, 17, 0);
+    const short = pinCard(f, "c1", { kind: "series", title: "Upload", value: 10, minutes: 5 }, t);
+    const long = pinCard(f, "c1", { kind: "series", title: "Long", value: 20, minutes: 20_160 }, t);
     if ("error" in short || "error" in long) throw new Error("unexpected");
-    expect(existsSync(f + ".tmp")).toBe(false);
 
-    // Restart reloads state and v
-    const vBefore = long.v;
+    // Default 12h does NOT overwrite explicit 14d lifetime on update
+    const uLong = updateCard(f, { id: long.card.id, value: 25 }, t + 60_000);
+    if ("error" in uLong) throw new Error(uLong.error);
+    expect(uLong.card.until).toBe(t + 20_160 * 60_000);
+
+    // Extending lifetime via updateCard minutes works (capped at 30d)
+    const ext = updateCard(f, { id: short.card.id, value: 11, minutes: 10 }, t + 4 * 60_000);
+    if ("error" in ext) throw new Error(ext.error);
+    expect(ext.card.until).toBe(t + 14 * 60_000);
+
+    // Advance past short's expiry and prune via listCards + restart
+    const afterPrune = listCards(f, t + 15 * 60_000);
+    expect(afterPrune.map((c) => c.id)).toEqual([long.card.id]);
     resetCardsCache(f);
-    const reloaded = listCards(f, t + 1000);
-    expect(reloaded.v).toBe(vBefore);
-    expect(reloaded.cards.map((c) => c.id).sort()).toEqual([short.card.id, long.card.id].sort());
 
-    // After 5 min, short is dropped and pruned from disk
-    const afterExp = listCards(f, t + 5 * 60_000);
-    expect(afterExp.v).toBe(vBefore + 1);
-    expect(afterExp.cards.map((c) => c.id)).toEqual([long.card.id]);
-    const onDisk = JSON.parse(readFileSync(f, "utf8")) as { v: number; cards: StoredCard[] };
-    expect(onDisk.v).toBe(vBefore + 1);
-    expect(onDisk.cards.map((c) => c.id)).toEqual([long.card.id]);
+    // Expired card answers 404 "Card expired"; unknown id answers 404 "Card not found"
+    expect(updateCard(f, { id: short.card.id, value: 12 }, t + 16 * 60_000)).toEqual({ error: "Card expired", status: 404 });
+    expect(updateCard(f, { id: "00000000-0000-4000-8000-000000000000", value: 12 }, t + 16 * 60_000)).toEqual({ error: "Card not found", status: 404 });
+    expect(pinCard(f, "c1", { id: short.card.id, value: 12 }, t + 16 * 60_000)).toEqual({ error: "Card expired" });
+    expect(pinCard(f, "c1", { id: "00000000-0000-4000-8000-000000000000", value: 12 }, t + 16 * 60_000)).toEqual({ error: "Card not found" });
+  });
+  // #endregion
 
-    // Dismiss removes card
-    expect(dismissCard(f, long.card.id, t + 6 * 60_000)).toEqual({ ok: true, v: vBefore + 2 });
-    expect(dismissCard(f, long.card.id, t + 6 * 60_000)).toEqual({ error: "Card not found", status: 404 });
+  // #region multi-resolution series (14 simulated days at 1/s) and compact map payload
+  test("series 1 update/s for 14 simulated days keeps <= 300 points spanning whole life with bounded file size", () => {
+    const t0 = Date.UTC(2027, 0, 1, 0, 0, 0);
+    const totalSec = 14 * 86_400; // 1,209,600 updates
+    let points: CardPoint[] = [];
+    const meta: SeriesMeta = { bucketMs: 0, counts: [] };
+    let trueMin = Infinity, trueMax = -Infinity;
 
-    // Corrupt file is not overwritten
-    const bad = makeFile();
-    writeFileSync(bad, "{broken");
-    expect(() => listCards(bad)).toThrow();
-    expect(readFileSync(bad, "utf8")).toBe("{broken");
+    for (let s = 0; s < totalSec; s++) {
+      const v = 50 + 30 * Math.sin(s / 10_000) + (s === 500_000 ? 100 : 0) - (s === 900_000 ? 45 : 0);
+      if (v < trueMin) trueMin = v;
+      if (v > trueMax) trueMax = v;
+      points = appendSeriesPoint(points, t0 + s * 1000, v, meta);
+    }
+
+    expect(points.length).toBeLessThanOrEqual(POINTS_MAX);
+    expect(points.length).toBeGreaterThanOrEqual(150);
+    // First point within the first hour of life
+    expect(points[0].t - t0).toBeLessThan(3_600_000);
+    // Last point near day 14
+    const tEnd = t0 + (totalSec - 1) * 1000;
+    expect(tEnd - points[points.length - 1].t).toBeLessThan(2 * 3_600_000);
+    // Min/max envelopes preserved across merges
+    const minLo = Math.min(...points.map((p) => p.lo ?? p.v));
+    const maxHi = Math.max(...points.map((p) => p.hi ?? p.v));
+    expect(minLo).toBeCloseTo(trueMin, 4);
+    expect(maxHi).toBeCloseTo(trueMax, 4);
+
+    // Bounded file size when stored on disk
+    const f = makeFile();
+    const created = pinCard(f, "c1", { project: "project:net", kind: "series", title: "Upload", value: 50, unit: "Mbps", minutes: 43200 }, t0);
+    if ("error" in created) throw new Error(created.error);
+    writeFileSync(f, JSON.stringify({ cards: [{ ...created.card, points }], expired: {} }));
+    const diskBytes = statSync(f).size;
+    expect(diskBytes).toBeLessThan(25_000);
+
+    // Compact map representation: <= 120 points, 3 sig figs, seconds offsets, much smaller than raw
+    const rawCard = { ...created.card, chatTitle: "Net", points };
+    const mapCard = toMapCard(rawCard);
+    expect("points" in mapCard).toBe(false);
+    expect(mapCard.p).toBeDefined();
+    expect(mapCard.p!.t.length).toBeLessThanOrEqual(MAP_POINTS_MAX);
+    expect(mapCard.p!.v.length).toBe(mapCard.p!.t.length);
+    expect(mapCard.p!.t[0]).toBe(0);
+    expect(mapCard.p!.t0).toBe(Math.round(points[0].t));
+    const rawBytes = JSON.stringify(rawCard).length;
+    const wireBytes = JSON.stringify(mapCard).length;
+    expect(wireBytes).toBeLessThan(rawBytes / 5);
+  });
+
+  test("compactSeries emits dt when spacing is uniform and rounds values to 3 significant digits", () => {
+    const t0 = Date.UTC(2027, 0, 1, 12, 0, 0);
+    const pts: CardPoint[] = [
+      { t: t0, v: 12.3456 },
+      { t: t0 + 60_000, v: 0.0045678 },
+      { t: t0 + 120_000, v: 12345.6 },
+    ];
+    expect(compactSeries(pts)).toEqual({ t0, dt: 60, t: [0, 60, 120], v: [12.3, 0.00457, 12300] });
+  });
+  // #endregion
+
+  // #region ETA parsing, NaN/Infinity guards, corrupt/invalid logging once
+  test("parseEta accepts +MINUTES, epoch ms, epoch seconds, local HH:MM, and refuses pre-2026 or NaN", () => {
+    const now = new Date(2027, 0, 1, 14, 30, 0, 0).getTime();
+    expect(parseEta("+15", now)).toEqual({ eta: now + 15 * 60_000 });
+    const targetMs = Date.UTC(2027, 5, 1, 12, 0, 0);
+    expect(parseEta(targetMs, now)).toEqual({ eta: targetMs });
+    expect(parseEta(Math.floor(targetMs / 1000), now)).toEqual({ eta: targetMs }); // seconds < 1e11
+    expect(parseEta(String(Math.floor(targetMs / 1000)), now)).toEqual({ eta: targetMs });
+
+    // Local HH:MM: later today -> today; earlier today -> tomorrow
+    const laterToday = parseEta("16:45", now);
+    expect("eta" in laterToday && laterToday.eta).toBe(new Date(2027, 0, 1, 16, 45, 0, 0).getTime());
+    const tomorrow = parseEta("09:15", now);
+    expect("eta" in tomorrow && tomorrow.eta).toBe(new Date(2027, 0, 2, 9, 15, 0, 0).getTime());
+
+    // Before 2026 and malformed values refused
+    expect("error" in parseEta(MIN_ETA_MS - 1000, now)).toBe(true);
+    expect("error" in parseEta(1_700_000_000, now)).toBe(true); // 2023 in seconds
+    expect("error" in parseEta("25:00", now)).toBe(true);
+    expect("error" in parseEta("", now)).toBe(true);
+    expect("error" in parseEta(Number.NaN, now)).toBe(true);
+    expect("error" in parseEta(Number.POSITIVE_INFINITY, now)).toBe(true);
+
+    // NaN / Infinity rejected in pinCard & updateCard
+    const f = makeFile();
+    expect("error" in pinCard(f, "c1", { kind: "number", title: "X", value: Number.NaN }, now)).toBe(true);
+    expect("error" in pinCard(f, "c1", { kind: "progress", title: "X", max: Number.POSITIVE_INFINITY }, now)).toBe(true);
+    expect("error" in pinCard(f, "c1", { kind: "status", title: "X", minutes: Number.NaN }, now)).toBe(true);
+    expect("error" in pinCard(f, "c1", { kind: "status", title: "X", eta_minutes: Number.POSITIVE_INFINITY }, now)).toBe(true);
+  });
+
+  test("corrupt file logs once per mtime; invalid stored cards log once per id without dropping valid cards", () => {
+    const logged: string[] = [];
+    const origErr = console.error;
+    console.error = (...args: unknown[]) => { logged.push(args.map(String).join(" ")); };
+    try {
+      const bad = makeFile();
+      writeFileSync(bad, "{broken");
+      expect(readCardsForMap(bad)).toEqual([]);
+      expect(readCardsForMap(bad)).toEqual([]);
+      expect(readCardsForMap(bad)).toEqual([]);
+      expect(logged.filter((l) => l.includes("[cards] read failed:"))).toHaveLength(1);
+      expect(readFileSync(bad, "utf8")).toBe("{broken");
+
+      // Touch mtime -> logs once more
+      const future = new Date(Date.now() + 5000);
+      utimesSync(bad, future, future);
+      expect(readCardsForMap(bad)).toEqual([]);
+      expect(logged.filter((l) => l.includes("[cards] read failed:"))).toHaveLength(2);
+
+      // Invalid stored card inside valid JSON logs once per id, valid card kept
+      const mixed = makeFile();
+      const now = Date.UTC(2027, 0, 1, 17, 0);
+      const valid: StoredCard = {
+        id: crypto.randomUUID(), chat: "c1", project: "project:home", kind: "status",
+        title: "Good", importance: 2, at: now, until: now + 60_000,
+      };
+      writeFileSync(mixed, JSON.stringify({ cards: [valid, { id: "bad-1", chat: "c1", kind: "bogus" }], expired: {} }));
+      expect(listCards(mixed, now)).toHaveLength(1);
+      resetCardsCache(mixed);
+      expect(listCards(mixed, now)).toHaveLength(1);
+      expect(logged.filter((l) => l.includes("[cards] dropped invalid stored card bad-1"))).toHaveLength(1);
+    } finally {
+      console.error = origErr;
+    }
+  });
+
+  test("cardUpdateCommand returns absolute checkout bin/ct-card path plus non-default URL/owner", () => {
+    const f = makeFile();
+    initCards(f, undefined, { bin: "/srv/ct/bin/ct-card", url: "http://127.0.0.1:7782/app/api/cards/update", owner: "guest-alex" });
+    const cmd = cardUpdateCommand("abc-123");
+    expect(cmd).toBe("CT_CARD_URL=http://127.0.0.1:7782/app/api/cards/update CT_OWNER=guest-alex /srv/ct/bin/ct-card abc-123 --value N");
   });
 
   test("pin_card and unpin_card require no provider tool approval", () => {
@@ -175,7 +289,7 @@ if (!process.env.CT_CARDS_CHILD) {
   // #endregion
 
   // #region end-to-end: MCP tools, routes, chat-map, seenOnMap, bin/ct-card (child process)
-  test("tools, routes, chat-map objects/links/seenOnMap, and bin/ct-card CLI (child process)", async () => {
+  test("tools, returned command, routes, chat-map link direction, compact payload, and ct-card validation (child process)", async () => {
     const home = tmp.dir("ct-cards-home-");
     const p = Bun.spawn([process.execPath, "test", "./cards.test.ts"], {
       cwd: import.meta.dir, stdout: "pipe", stderr: "pipe",
@@ -214,12 +328,19 @@ if (!process.env.CT_CARDS_CHILD) {
         if (text.startsWith("steal:")) {
           const targetId = text.slice("steal:".length);
           const u = await tool("unpin_card").handler({ id: targetId }, {});
-          const p = await tool("pin_card").handler({ id: targetId, kind: "status", title: "Hijack" }, {});
+          const p = await tool("pin_card").handler({ id: targetId, text: "Hijack" }, {});
           toolResults.stealUnpin = { text: u.content[0].text, isError: u.isError };
           toolResults.stealPin = { text: p.content[0].text, isError: p.isError };
         } else {
-          const p1 = await tool("pin_card").handler({ kind: "progress", title: "Video export", value: 10, max: 100, unit: "%", importance: 3, tone: "info" }, {});
+          const p1 = await tool("pin_card").handler({ kind: "progress", title: "Video export", value: 10, max: 100, unit: "%", importance: 3, tone: "info", eta_minutes: 15 }, {});
           toolResults.pin1 = { text: p1.content[0].text, isError: p1.isError };
+          const id1 = p1.content[0].text.split("\n")[0];
+          // Partial update via pin_card keeps value/max/unit
+          const p1Upd = await tool("pin_card").handler({ id: id1, text: "Encoding pass 1" }, {});
+          toolResults.pin1Upd = { text: p1Upd.content[0].text, isError: p1Upd.isError };
+          // Kind change refused
+          const p1Kind = await tool("pin_card").handler({ id: id1, kind: "status" }, {});
+          toolResults.pin1Kind = { text: p1Kind.content[0].text, isError: p1Kind.isError };
           // Second importance-3 refused
           const p1Dup = await tool("pin_card").handler({ kind: "status", title: "Another big", importance: 3 }, {});
           toolResults.pinHighDup = { text: p1Dup.content[0].text, isError: p1Dup.isError };
@@ -228,10 +349,11 @@ if (!process.env.CT_CARDS_CHILD) {
           toolResults.pin2 = { text: p2.content[0].text, isError: p2.isError };
           const p3 = await tool("pin_card").handler({ kind: "number", title: "Queue", value: 3, unit: "jobs", importance: 1 }, {});
           toolResults.pin3 = { text: p3.content[0].text, isError: p3.isError };
+          const id3 = p3.content[0].text.split("\n")[0];
           // 4th card refused
           const p4 = await tool("pin_card").handler({ kind: "status", title: "Over cap" }, {});
           toolResults.pin4 = { text: p4.content[0].text, isError: p4.isError };
-          const unpin = await tool("unpin_card").handler({ id: p3.content[0].text }, {});
+          const unpin = await tool("unpin_card").handler({ id: id3 }, {});
           toolResults.unpin3 = { text: unpin.content[0].text, isError: unpin.isError };
         }
         yield { type: "assistant", session_id: sid, parent_tool_use_id: null, message: { id: "m1", content: [{ type: "text", text: "Done." }] } };
@@ -264,137 +386,126 @@ if (!process.env.CT_CARDS_CHILD) {
     favoritesFile: join(HOME, "claude-app-favorites.json"),
     circles: { roots: join(HOME, "roots.txt"), state: STATE, memory: MEMORY },
   } as unknown as Parameters<typeof app.appRoutes>[2];
-  cardsMod.initCards(stateFile, (id) => app.cardProject(ctx, id));
+
+  const srv = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: async (req) => (await app.appRoutes(req, new URL(req.url).pathname, ctx)) ?? new Response("Not Found", { status: 404 }),
+  });
+  const cliBin = join(import.meta.dir, "bin", "ct-card");
+  cardsMod.initCards(stateFile, (id) => app.cardProject(ctx, id), {
+    bin: cliBin,
+    url: `http://127.0.0.1:${srv.port}/app/api/cards/update`,
+    owner: "tester",
+  });
 
   const route = async (path: string, body?: unknown, user = "tester") =>
     (await app.appRoutes(new Request("http://x" + path, { method: body !== undefined ? "POST" : "GET", headers: { "remote-user": user }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }), path.split("?")[0], ctx))!;
   const until = async (check: () => boolean) => { for (let i = 0; !check() && i < 400; i++) await Bun.sleep(10); expect(check()).toBe(true); };
 
-  test("pin_card, unpin_card, /app/api/cards, /update, /dismiss, chat-map, seenOnMap, and bin/ct-card", async () => {
-    const c = runner.getOrCreate(null, { cwd: PROJ, spawnName: "export-bot", mcpFile: ctx.mcpFile });
-    c.send("start", undefined, true);
-    await until(() => !c.statusInfo().busy && !!toolResults.unpin3);
-
-    expect(toolResults.pin1.isError).toBeUndefined();
-    expect(toolResults.pinHighDup).toEqual({ text: `Importance 3 limit: 1 per chat (${toolResults.pin1.text})`, isError: true });
-    expect(toolResults.pin4.isError).toBe(true);
-    expect(toolResults.pin4.text).toContain("Card limit: 3 per chat");
-    expect(toolResults.unpin3).toEqual({ text: "Unpinned", isError: undefined });
-
-    // Cross-chat protection through real MCP tools
-    const intruder = runner.getOrCreate(null, { cwd: HOME, spawnName: "intruder", mcpFile: ctx.mcpFile });
-    intruder.send(`steal:${toolResults.pin1.text}`, undefined, true);
-    await until(() => !!toolResults.stealPin);
-    expect(toolResults.stealUnpin).toEqual({ text: "Card belongs to another chat", isError: true });
-    expect(toolResults.stealPin).toEqual({ text: "Card belongs to another chat", isError: true });
-    intruder.close();
-
-    // GET /app/api/cards reflects project:coc-bot, importance ordering, chatTitle
-    const r1 = await route("/app/api/cards");
-    expect(r1.status).toBe(200);
-    const body1 = (await r1.json()) as { cards: Card[]; v: number };
-    expect(body1.cards).toHaveLength(2);
-    expect(body1.cards[0]).toMatchObject({
-      id: toolResults.pin1.text, chat: c.id, chatTitle: "export-bot",
-      project: "project:coc-bot", kind: "progress", title: "Video export", value: 10, max: 100, unit: "%", importance: 3,
-    });
-    expect(body1.cards[1]).toMatchObject({
-      id: toolResults.pin2.text, chat: c.id, project: "project:coc-bot", kind: "series", title: "Upload speed", value: 42.5, unit: "Mbps", importance: 2,
-    });
-    expect(body1.cards[1].points).toHaveLength(1);
-
-    // ?v=<current> returns { v } only
-    const unchanged = await route(`/app/api/cards?v=${body1.v}`);
-    expect(unchanged.status).toBe(200);
-    expect(await unchanged.json()).toEqual({ v: body1.v });
-
-    // POST /app/api/cards/update updates progress + eta and appends series point
-    const etaMs = Date.now() + 10 * 60_000;
-    const upd1 = await route("/app/api/cards/update", { id: toolResults.pin1.text, value: 65, text: "Encoding", eta: etaMs, tone: "ok" });
-    expect(upd1.status).toBe(200);
-    const upd1Body = (await upd1.json()) as { ok: true; card: StoredCard; v: number };
-    expect(upd1Body.card).toMatchObject({ value: 65, max: 100, text: "Encoding", eta: etaMs, tone: "ok" });
-
-    // Chat-map while chat c is live: card object + member link + card->chat link
-    type MapObj = { id: string; kind: string; label: string; group?: string; weight: number; load?: number; open?: { chat: string }; card?: Card };
-    type MapRes = { objects: MapObj[]; links: { from: string; to: string; kind: string }[] };
-    const map1 = (await app.chatMap(ctx, Date.now())) as unknown as MapRes;
-    const cardObj1 = map1.objects.find((o) => o.id === `card:${toolResults.pin1.text}`);
-    expect(cardObj1).toMatchObject({
-      id: `card:${toolResults.pin1.text}`, kind: "card", label: "Video export",
-      group: "project:coc-bot", weight: 1, load: 0.65, open: { chat: c.id },
-    });
-    expect(cardObj1?.card).toMatchObject({ id: toolResults.pin1.text, project: "project:coc-bot", value: 65, max: 100, eta: etaMs, importance: 3 });
-    expect(map1.links).toContainEqual({ from: "project:coc-bot", to: `card:${toolResults.pin1.text}`, kind: "member" });
-    expect(map1.links).toContainEqual({ from: `card:${toolResults.pin1.text}`, to: c.id, kind: "card" });
-    const allIds1 = new Set(map1.objects.map((o) => o.id));
-    for (const l of map1.links) { expect(allIds1.has(l.from)).toBe(true); expect(allIds1.has(l.to)).toBe(true); }
-
-    // seenOnMap keeps the card's map-places entry alive when chatMapBody runs
-    const cardPlaceKey = `project:coc-bot/card:${toolResults.pin1.text}`;
-    const staleKey = "project:coc-bot/card:gone-long-ago";
-    const tPlace = Date.now() - mapPlaces.GONE_MS - 10_000;
-    mapPlaces.addMapPlaces(placesFile, { [cardPlaceKey]: [120, 240], [staleKey]: [10, 20] }, tPlace);
-    await app.chatMapBody(ctx, false, "", () => app.chatMap(ctx, Date.now()));
-    const keptPlaces = mapPlaces.readMapPlaces(placesFile);
-    expect(keptPlaces.places[cardPlaceKey]).toEqual([120, 240]);
-    expect(keptPlaces.places[staleKey]).toBeUndefined();
-
-    // Rename chat -> chatTitle updates at list time and bumps v
-    expect((await route("/app/api/title", { id: c.id, title: "Render Farm" })).status).toBe(200);
-    const r2 = await route(`/app/api/cards?v=${upd1Body.v}`);
-    const body2 = (await r2.json()) as { cards: Card[]; v: number };
-    expect(body2.cards[0].chatTitle).toBe("Render Farm");
-
-    // Close chat & simulate restart: card outlives chat, keeps its project, and has NO card->chat link on map
-    c.close();
-    cardsMod.resetCardsCache(stateFile);
-    const mapClosed = (await app.chatMap(ctx, Date.now())) as unknown as MapRes;
-    const closedCard = mapClosed.objects.find((o) => o.id === `card:${toolResults.pin1.text}`);
-    expect(closedCard).toMatchObject({ group: "project:coc-bot", kind: "card" });
-    expect(mapClosed.objects.some((o) => o.id === "project:coc-bot" && o.kind === "project")).toBe(true);
-    expect(mapClosed.links.some((l) => l.from === `card:${toolResults.pin1.text}` && l.kind === "card")).toBe(false);
-    const allIdsClosed = new Set(mapClosed.objects.map((o) => o.id));
-    for (const l of mapClosed.links) { expect(allIdsClosed.has(l.from)).toBe(true); expect(allIdsClosed.has(l.to)).toBe(true); }
-
-    // bin/ct-card CLI updates both progress (+MINUTES eta) and series card against a real HTTP server
-    const srv = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch: async (req) => (await app.appRoutes(req, new URL(req.url).pathname, ctx)) ?? new Response("Not Found", { status: 404 }),
-    });
+  test("pin_card returned command, partial update, chat-map direction & compact series, ct-card CLI, dismiss", async () => {
     try {
-      const cli = join(import.meta.dir, "bin", "ct-card");
-      const env = { ...(process.env as Record<string, string>), CT_URL: `http://127.0.0.1:${srv.port}`, CT_OWNER: "tester" };
-      const beforeCli = Date.now();
-      const run1 = Bun.spawn([cli, toolResults.pin1.text, "--value", "90", "--max", "100", "--text", "Muxing", "--eta", "+5", "--tone", "info"], { env, stdout: "pipe", stderr: "pipe" });
-      expect(await run1.exited).toBe(0);
-      const run2 = Bun.spawn([cli, toolResults.pin2.text, "--value", "55.2"], { env, stdout: "pipe", stderr: "pipe" });
-      expect(await run2.exited).toBe(0);
-      const badRun = Bun.spawn([cli, "does-not-exist", "--value", "1"], { env, stdout: "pipe", stderr: "pipe" });
-      expect(await badRun.exited).toBe(1);
+      const c = runner.getOrCreate(null, { cwd: PROJ, spawnName: "export-bot", mcpFile: ctx.mcpFile });
+      c.send("start", undefined, true);
+      await until(() => !c.statusInfo().busy && !!toolResults.unpin3);
 
-      const afterCli = (await (await route("/app/api/cards")).json()) as { cards: Card[]; v: number };
-      const c1 = afterCli.cards.find((x) => x.id === toolResults.pin1.text)!;
-      expect(c1).toMatchObject({ value: 90, max: 100, text: "Muxing", tone: "info" });
-      expect(c1.eta!).toBeGreaterThanOrEqual(beforeCli + 5 * 60_000 - 1000);
-      expect(c1.eta!).toBeLessThanOrEqual(Date.now() + 5 * 60_000 + 1000);
-      const c2 = afterCli.cards.find((x) => x.id === toolResults.pin2.text)!;
-      expect(c2.value).toBe(55.2);
-      expect(c2.points).toHaveLength(2);
-      expect(c2.points![1].v).toBe(55.2);
+      expect(toolResults.pin1.isError).toBeUndefined();
+      const id1 = toolResults.pin1.text.split("\n")[0];
+      const id2 = toolResults.pin2.text.split("\n")[0];
+      expect(id1).toMatch(UUID_RE);
+      expect(toolResults.pin1.text).toContain(cliBin);
+      expect(toolResults.pin1.text).toContain(`CT_CARD_URL=http://127.0.0.1:${srv.port}/app/api/cards/update`);
+      expect(toolResults.pin1.text).toContain("CT_OWNER=tester");
+      expect(toolResults.pin1Upd.isError).toBeUndefined();
+      expect(toolResults.pin1Kind).toEqual({ text: "Kind is fixed", isError: true });
+      expect(toolResults.pinHighDup).toEqual({ text: `Importance 3 limit: 1 per chat (${id1})`, isError: true });
+      expect(toolResults.pin4.isError).toBe(true);
+      expect(toolResults.pin4.text).toContain("Card limit: 3 per chat");
+      expect(toolResults.unpin3).toEqual({ text: "Unpinned", isError: undefined });
+
+      // Cross-chat protection
+      const intruder = runner.getOrCreate(null, { cwd: HOME, spawnName: "intruder", mcpFile: ctx.mcpFile });
+      intruder.send(`steal:${id1}`, undefined, true);
+      await until(() => !!toolResults.stealPin);
+      expect(toolResults.stealUnpin).toEqual({ text: "Card belongs to another chat", isError: true });
+      expect(toolResults.stealPin).toEqual({ text: "Card belongs to another chat", isError: true });
+      intruder.close();
+
+      // GET /app/api/cards is removed (404); map is the sole reader
+      expect((await route("/app/api/cards")).status).toBe(404);
+
+      // Run the EXACT command returned by pin_card (replacing `--value N` with `--value 65`) without ct-card on PATH
+      const cmdLine = toolResults.pin1.text.split("\n")[1].replace(/^Update from a job: /, "").replace(/ \[--max.*/, "").replace("--value N", "--value 65 --minutes 120");
+      const execReturned = Bun.spawn(["bash", "-c", cmdLine], { env: { PATH: "/usr/bin:/bin:/usr/local/bin:" + join(process.execPath, "..") }, stdout: "pipe", stderr: "pipe" });
+      expect(await execReturned.exited).toBe(0);
+
+      // ct-card refuses empty/non-numeric --value and pre-2026 --eta with exit code 2
+      const envCli = { ...(process.env as Record<string, string>), CT_URL: `http://127.0.0.1:${srv.port}`, CT_OWNER: "tester" };
+      for (const badArgs of [
+        [id1, "--value", ""],
+        [id1, "--value", "not-a-num"],
+        [id1, "--value", "NaN"],
+        [id1, "--eta", "1000"],
+        [id1, "--eta", ""],
+        [id1, "--minutes", "0"],
+      ]) {
+        const bad = Bun.spawn([cliBin, ...badArgs], { env: envCli, stdout: "pipe", stderr: "pipe" });
+        const [code, errText] = await Promise.all([bad.exited, new Response(bad.stderr).text()]);
+        expect(code).toBe(2);
+        expect(errText.trim().split("\n")).toHaveLength(1);
+      }
+
+      // Valid ct-card updates: epoch seconds ETA, HH:MM ETA, series append
+      const secEta = Math.floor(Date.UTC(2027, 6, 1, 12, 0, 0) / 1000);
+      expect(await Bun.spawn([cliBin, id1, "--eta", String(secEta), "--tone", "ok"], { env: envCli }).exited).toBe(0);
+      expect(await Bun.spawn([cliBin, id2, "--value", "55.2"], { env: envCli }).exited).toBe(0);
+
+      // Chat-map: partial update preserved value/unit, compact series p (no raw points), link direction chat -> card
+      type MapObj = { id: string; kind: string; label: string; group?: string; weight: number; load?: number; open?: { chat: string }; card?: MapCard & { points?: unknown } };
+      type MapRes = { objects: MapObj[]; links: { from: string; to: string; kind: string }[] };
+      const map1 = (await app.chatMap(ctx, Date.now())) as unknown as MapRes;
+      const obj1 = map1.objects.find((o) => o.id === `card:${id1}`);
+      expect(obj1).toMatchObject({
+        id: `card:${id1}`, kind: "card", label: "Video export", group: "project:coc-bot", weight: 1, load: 0.65, open: { chat: c.id },
+      });
+      expect(obj1?.card).toMatchObject({
+        id: id1, project: "project:coc-bot", text: "Encoding pass 1", value: 65, max: 100, unit: "%",
+        eta: secEta * 1000, tone: "ok", importance: 3, chatTitle: "export-bot",
+      });
+      const obj2 = map1.objects.find((o) => o.id === `card:${id2}`);
+      expect(obj2?.card?.points).toBeUndefined();
+      expect(obj2?.card?.p?.v).toEqual([42.5, 55.2]);
+
+      // Link direction: chat -> card (NOT card -> chat)
+      expect(map1.links).toContainEqual({ from: c.id, to: `card:${id1}`, kind: "card" });
+      expect(map1.links).not.toContainEqual({ from: `card:${id1}`, to: c.id, kind: "card" });
+      expect(map1.links).toContainEqual({ from: "project:coc-bot", to: `card:${id1}`, kind: "member" });
+
+      // seenOnMap keeps card place alive
+      const cardPlaceKey = `project:coc-bot/card:${id1}`;
+      const staleKey = "project:coc-bot/card:old";
+      mapPlaces.addMapPlaces(placesFile, { [cardPlaceKey]: [120, 240], [staleKey]: [1, 2] }, Date.now() - mapPlaces.GONE_MS - 10_000);
+      await app.chatMapBody(ctx, false, "", () => app.chatMap(ctx, Date.now()));
+      const keptPlaces = mapPlaces.readMapPlaces(placesFile);
+      expect(keptPlaces.places[cardPlaceKey]).toEqual([120, 240]);
+      expect(keptPlaces.places[staleKey]).toBeUndefined();
+
+      // Close chat & restart: card keeps project, no chat->card link
+      c.close();
+      cardsMod.resetCardsCache(stateFile);
+      const mapClosed = (await app.chatMap(ctx, Date.now())) as unknown as MapRes;
+      expect(mapClosed.objects.find((o) => o.id === `card:${id1}`)).toMatchObject({ group: "project:coc-bot", kind: "card" });
+      expect(mapClosed.links.some((l) => l.to === `card:${id1}` && l.kind === "card")).toBe(false);
+
+      // Dismiss works, unknown id returns 404
+      expect((await route("/app/api/cards/dismiss", { id: id2 })).status).toBe(200);
+      expect((await route("/app/api/cards/dismiss", { id: id2 })).status).toBe(404);
     } finally {
       srv.stop(true);
     }
-
-    // Dismiss removes card
-    expect((await route("/app/api/cards/dismiss", { id: toolResults.pin2.text })).status).toBe(200);
-    const finalList = (await (await route("/app/api/cards")).json()) as { cards: Card[]; v: number };
-    expect(finalList.cards.map((x) => x.id)).toEqual([toolResults.pin1.text]);
   });
 
-  test("cards routes enforce owner auth", async () => {
-    expect((await route("/app/api/cards", undefined, "stranger")).status).toBe(403);
+  test("card mutation routes enforce owner auth", async () => {
     expect((await route("/app/api/cards/update", { id: "x", value: 1 }, "stranger")).status).toBe(403);
     expect((await route("/app/api/cards/dismiss", { id: "x" }, "stranger")).status).toBe(403);
   });

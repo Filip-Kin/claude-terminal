@@ -482,7 +482,12 @@ initNotices({
   title: (id) => noticeTitle(appCtx, id), worker: (id) => workerChat(appCtx, id),
   push: (p) => void pushAll(p).then((r) => console.log(`[notice] ${p.tag} sent=${r.sent} pruned=${r.pruned}`)),
 });
-initCards(join(STATE_DIR, "claude-app-cards.json"), (id) => cardProject(appCtx, id));
+const cardCliBin = existsSync(join(import.meta.dir, "bin", "ct-card")) ? join(import.meta.dir, "bin", "ct-card") : "/usr/local/bin/ct-card";
+initCards(join(STATE_DIR, "claude-app-cards.json"), (id) => cardProject(appCtx, id), {
+  bin: cardCliBin,
+  url: `http://127.0.0.1:${PORT}/app/api/cards/update`,
+  owner: OWNER,
+});
 const pushPrefs = () => appNotices()?.prefs() ?? PUSH_DEFAULTS;
 try { startSearch(appCtx); } catch (e) { console.error("[search] not set up:", e); }
 setTimeout(() => void warmApp(appCtx).catch((e) => console.error("[warm] not read:", e)), 1000).unref();

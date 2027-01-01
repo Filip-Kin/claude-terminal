@@ -36,7 +36,7 @@ import { chatPlanEnv, recordSessionPlan, refreshExpiringPlans, isLoginPlan, logi
 import { bridgeMcp, type McpBridge } from "./mcp-bridge.ts";
 import { CHATS_PROMPT, chatsServer } from "./chats.ts";
 import { appNotices } from "./chat-notices.ts";
-import { appCardsFile, cardsRenamed, pinCard, resolveCardProject, unpinCard } from "./cards.ts";
+import { appCardsFile, cardsRenamed, cardUpdateCommand, pinCard, resolveCardProject, unpinCard } from "./cards.ts";
 import { followLimits } from "./provider-ration.ts";
 import { makeUsageCache } from "./usage-cache.ts";
 import { chatRenamed, type Tokens } from "./self-usage.ts";
@@ -1708,27 +1708,30 @@ export class Conversation {
         ),
         tool(
           "pin_card",
-          "Pin or update a live widget card on the user's mind map (grouped under this chat's project). Use it for something worth watching at a glance without opening the chat: a long transfer/export/build with progress and ETA, a status that matters, or a long-term metric/series monitor (up to 30 days; outlives the chat). Not for routine replies or questions. Pin the card once, then have the running job or script update it directly with `ct-card <id> --value N [--max N] [--text S] [--eta EPOCH_MS|+MINUTES] [--tone T]` (or POST /app/api/cards/update) so progress moves without a chat turn; pass eta when it can be computed from a measured rate. Max 3 cards per chat and at most 1 importance-3 card per chat. Pass id to update in place; unpin when done. Returns the card id.",
+          "Pin or update a live widget on the map (grouped under this chat's project) for a job the user will come back to check (a transfer, export, or long build with progress and ETA) or a metric watched for days (up to 30 days; outlives the chat). Never for a reply, a finished result, or routine status. Pin once, then have the running job or script update it directly with the command in the result so progress moves without a chat turn; pass eta or eta_minutes when it can be computed from a measured rate. Max 3 cards per chat, max 1 importance-3 per chat, max 40 live cards total. Pass id to update only the given fields in place (null clears a field; kind is fixed); unpin when done.",
           {
             id: z.string().optional().describe("Existing card id from this chat to update in place. Omit to pin a new card."),
-            kind: z.enum(["progress", "number", "status", "series"]).describe("Card display kind (series appends each value with its timestamp, keeping the last 300)"),
-            title: z.string().describe("Short label for the card"),
-            text: z.string().optional().describe("Short detail or status line"),
-            value: z.number().optional().describe("Current number (for progress, number, or series cards)"),
-            max: z.number().optional().describe("Maximum value (for progress cards)"),
-            unit: z.string().optional().describe("Short unit label, e.g. %, MB/s, files"),
-            eta: z.number().optional().describe("Expected end time as epoch ms, when computed from a measured rate"),
-            tone: z.enum(["ok", "warn", "bad", "info"]).optional().describe("Visual tone for the state"),
+            kind: z.enum(["progress", "number", "status", "series"]).optional().describe("Card display kind (required on create; fixed after creation)"),
+            title: z.string().optional().describe("Short label for the card (required on create)"),
+            text: z.string().nullable().optional().describe("Short detail or status line (null clears on update)"),
+            value: z.number().nullable().optional().describe("Current number (for progress, number, or series cards; null clears on update)"),
+            max: z.number().nullable().optional().describe("Maximum value (for progress cards; null clears on update)"),
+            unit: z.string().nullable().optional().describe("Short unit label, e.g. %, MB/s, files (null clears on update)"),
+            eta: z.union([z.number(), z.string()]).nullable().optional().describe("Expected end time: epoch ms, epoch seconds, +MINUTES, or local HH:MM (2026+; null clears on update)"),
+            eta_minutes: z.number().nullable().optional().describe("Minutes from now until expected end time (null clears on update)"),
+            tone: z.enum(["ok", "warn", "bad", "info"]).nullable().optional().describe("Visual tone for the state (null clears on update)"),
             importance: z.number().int().min(1).max(3).optional().describe("1 = low, 2 = default, 3 = stays readable when zoomed far out (max 1 per chat)"),
-            minutes: z.number().min(1).max(43200).optional().describe("Minutes until the card expires (default 720, max 43200 = 30 days)"),
+            minutes: z.number().min(1).max(43200).optional().describe("Minutes until the card expires (default 720 on create, max 43200 = 30 days; omitted on update keeps current expiry)"),
           },
-          async (args: { id?: string; kind: "progress" | "number" | "status" | "series"; title: string; text?: string; value?: number; max?: number; unit?: string; eta?: number; tone?: "ok" | "warn" | "bad" | "info"; importance?: number; minutes?: number }) => {
+          async (args: { id?: string; kind?: "progress" | "number" | "status" | "series"; title?: string; text?: string | null; value?: number | null; max?: number | null; unit?: string | null; eta?: number | string | null; eta_minutes?: number | null; tone?: "ok" | "warn" | "bad" | "info" | null; importance?: number; minutes?: number }) => {
             const cf = this.cardsFile();
             if (!cf) return { content: [{ type: "text" as const, text: "Cards are off on this server" }], isError: true };
             try {
               const project = await resolveCardProject(this.id);
               const r = pinCard(cf, this.id, { ...args, project });
-              return "error" in r ? { content: [{ type: "text" as const, text: r.error }], isError: true } : { content: [{ type: "text" as const, text: r.card.id }] };
+              if ("error" in r) return { content: [{ type: "text" as const, text: r.error }], isError: true };
+              const cmd = cardUpdateCommand(r.card.id);
+              return { content: [{ type: "text" as const, text: `${r.card.id}\nUpdate from a job: ${cmd} [--max N] [--text S] [--eta +MINUTES|HH:MM|EPOCH] [--tone ok|warn|bad|info] [--minutes N]` }] };
             } catch (e) {
               console.error("[cards] pin_card failed:", e);
               return { content: [{ type: "text" as const, text: "Card not saved" }], isError: true };
@@ -1737,7 +1740,7 @@ export class Conversation {
         ),
         tool(
           "unpin_card",
-          "Remove a card this chat pinned on the user's dashboard when it no longer matters.",
+          "Remove a card this chat pinned on the map when it no longer matters.",
           {
             id: z.string().describe("Id of the card to remove"),
           },
