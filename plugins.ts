@@ -57,6 +57,7 @@ export type PluginManifest = {
 export type WidgetResult = { data: unknown } | { cancelled: true };
 export type ToolCall = {
   conversationId: string;
+  run?: string; // the Claude process that calls, CT_RUN in its environment: two can run one conversation
   cwd: string;
   // Show one of this plug-in's widgets in the chat and wait until the person submits or cancels.
   showWidget: (widget: string, props?: Record<string, unknown>, title?: string) => Promise<WidgetResult>;
@@ -632,10 +633,10 @@ export function pluginPrompt(): string {
 }
 
 // SDK hooks for one conversation: every plug-in pre/post tool hook, bound like its tools.
-type Bind = { conversationId: string; cwd: string; requestWidget: (plugin: string, widget: string, props: Record<string, unknown>, title?: string) => Promise<WidgetResult> };
+type Bind = { conversationId: string; run?: string; cwd: string; requestWidget: (plugin: string, widget: string, props: Record<string, unknown>, title?: string) => Promise<WidgetResult> };
 function callFor(L: Loaded, bind: Bind): ToolCall {
   return {
-    conversationId: bind.conversationId, cwd: bind.cwd,
+    conversationId: bind.conversationId, run: bind.run, cwd: bind.cwd,
     showWidget: (widget, props, title) => {
       if (!L.m.widgets?.[widget]) return Promise.reject(new Error(`unknown widget ${L.m.id}/${widget}`));
       return bind.requestWidget(L.m.id, widget, props || {}, title);
