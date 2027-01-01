@@ -41,6 +41,7 @@ export const KINDS: Record<string, Kind> = {
   container: { satellite: true, layer: "machines", full: { ...leaf, disc: 36 }, tap: "info", icon: "container", title: "Container" },
   "container-stack": { satellite: true, layer: "machines", full: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "stack" },
   process: { satellite: true, layer: "machines", full: { ...leaf, disc: 32 }, tap: "info", icon: "process", title: "Process" },
+  "process-stack": { satellite: true, layer: "machines", full: { ...leaf, disc: 32 }, tap: "info", icon: "stack", title: "Processes" },
   device: { layer: "machines", node: { ...leaf, disc: 40 }, full: { ...leaf, disc: 40 }, tap: "info", icon: "device", title: "Device" },
   note: { satellite: true, layer: "files", full: leaf, tap: "info", icon: "note", title: "Note" },
 };

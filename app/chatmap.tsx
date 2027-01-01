@@ -12,7 +12,8 @@ import {
 } from "./chatmap-layout";
 import { HUB_H, HUB_W, kindOf, linkOf, tintOf, type Look } from "./map-kinds";
 import { Glyph, hasGlyph } from "./map-icons";
-import { createFx } from "./map-fx";
+import { createFx, type Scene } from "./map-fx";
+import { flyEnd, hitWire, wireKey, HIT_MOUSE, HIT_TOUCH, type EndName, type Tag } from "./map-wires";
 import { partsOf, paint, type Elements, type Here, type PaintHub, type PaintInput, type PaintItem, type PaintLink, type PaintSpark } from "./map-paint";
 import { openness, BLOOM, FORM, HUB_DISC, READ, REST_MS, boost, roles } from "./map-zoom";
 import { BODY, FRAME, LABEL, createBuilt, levelOf, type Built } from "./map-built";
@@ -232,6 +233,36 @@ const Hub = React.memo(function Hub({ object: h, state, found, onZoom }: HubProp
 }, (a, b) => a.state === b.state && a.found === b.found && a.object.label === b.object.label && a.object.sub === b.object.sub && a.object.icon === b.object.icon && a.object.kind === b.object.kind && a.object.load === b.object.load && a.object.detail === b.object.detail);
 // #endregion
 
+// #region wire names
+// The few names painted at the ends of wires, on the screen and not in the scene. Only this renders when
+// they move.
+type Tags = { get: () => Tag[]; set: (tags: Tag[]) => void; watch: (changed: () => void) => () => void };
+function createTags(): Tags {
+  let now: Tag[] = [], sig = "";
+  const watched = new Set<() => void>();
+  return {
+    get: () => now,
+    set(tags) {
+      const next = tags.map((t) => `${t.key} ${t.x.toFixed(1)} ${t.y.toFixed(1)} ${t.alpha.toFixed(3)} ${t.wire}`).join("|");
+      if (next === sig) return;
+      sig = next; now = tags; watched.forEach((f) => f());
+    },
+    watch(changed) { watched.add(changed); return () => { watched.delete(changed); }; },
+  };
+}
+const WireTags = React.memo(function WireTags({ tags, objects }: { tags: Tags; objects: ReadonlyMap<string, MapObject> }) {
+  const list = useSyncExternalStore(tags.watch, tags.get);
+  return <>{list.map((t) => {
+    const o = objects.get(t.end);
+    return o ? (
+      <div key={t.key} className="cm-tag" data-tap={"wire:" + t.wire} style={{ left: t.x, top: t.y, opacity: t.alpha, ...tint(o.group ?? o.id) } as React.CSSProperties}>
+        <span className="cm-mini"><Icon object={o} /></span><span className="cm-tag-name">{o.label}</span>
+      </div>
+    ) : null;
+  })}</>;
+});
+// #endregion
+
 // #region composer
 // `now`: the server's clock, so a result of this chat counts as unread from here.
 export type StartInCircle = (text: string, circle: string, now: number) => Promise<{ id: string } | { error: string }>;
@@ -268,6 +299,13 @@ function Composer({ circle, name, now, start, onStarted, onClose }: { circle: st
   );
 }
 // #endregion
+
+// What a tap on an object with nothing to open shows: its rows, or its list, under its name where that is more than one line.
+export function noteRows(o: Pick<MapObject, "label" | "sub" | "detail">): { label: string; value: string }[] {
+  const rows = o.detail?.rows ?? o.detail?.lines?.map((line) => ({ label: line, value: "" }));
+  if (!rows?.length) return [{ label: o.label, value: o.sub ?? "" }];
+  return rows.length > 1 ? [{ label: o.label, value: "" }, ...rows] : rows;
+}
 
 // What the pointers are doing: one drags the scene or an object, two pinch.
 type Gesture = { at: Map<number, Point>; node: string | null; start: Point; origin: Point; moved: boolean; pinched: boolean };
@@ -320,6 +358,9 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const canvasRef = useRef<HTMLCanvasElement>(null), fx = useRef<ReturnType<typeof createFx> | null>(null);
   const [here, setHere] = useState<string | null>(null); // the hub the screen is in, while its label is off it
   const title = useRef<HTMLDivElement>(null), titled = useRef<Here | null>(null);
+  const tags = useRef<Tags>(null!), painted = useRef<Scene | null>(null), hot = useRef<string | null>(null);
+  tags.current ??= createTags();
+  const flown = useRef<{ wire: string; from: View; to: View } | null>(null); // the last jump along a wire
   // its strength follows the view as everything else does, written straight onto it
   const showTitle = useCallback(() => {
     const el = title.current, at = titled.current;
@@ -364,7 +405,9 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     last.current = new Map([...items, ...hubs].map((o) => [o.id, { x: o.x, y: o.y }]));
     if (done >= 1) tween.current = null; else dirty.current = true;
     const { built, els } = stage.current!;
-    const out = paint({ ...base, items, hubs, now: serverNow(), at: now, rest: now - zoomed.current >= REST_MS }, view.current, els, fresh);
+    const out = paint({ ...base, items, hubs, now: serverNow(), at: now, rest: now - zoomed.current >= REST_MS, hot: hot.current }, view.current, els, fresh);
+    painted.current = out.scene;
+    tags.current.set(out.tags);
     if (base.ease.turn()) dirty.current = true;
     for (const [id, need] of out.need) built.set(id, levelOf(built.get(id), need)); // what renders for it paints again
     spread.current = out.spread;
@@ -583,6 +626,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   };
   const onPointerMove = (e: React.PointerEvent) => {
     const g = gesture.current, was = g?.at.get(e.pointerId);
+    if (!g && e.pointerType === "mouse") point(e);
     if (!g || !was) return;
     const p = local(e), v = view.current;
     if (g.at.size > 1) {
@@ -621,6 +665,9 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     if (e.type !== "pointerup" || g.moved || g.pinched) { lastTap.current = null; tapped.current = null; return; }
     if (tapped.current) { lastTap.current = null; return; }
     const p = local(e), last = lastTap.current, t = e.timeStamp;
+    // a wire under the finger: after every object, before the empty space
+    const wire = !dismissed.current && t - downAt.current < TAP_MS ? wireAt(p, e.pointerType === "mouse" ? HIT_MOUSE : HIT_TOUCH) : null;
+    if (wire) { lastTap.current = null; tapped.current = { tap: "wire:" + wireKey(wire), at: p }; return; }
     if (last && t - last.t < DOUBLE_MS && Math.hypot(p.x - last.x, p.y - last.y) < DOUBLE_PX) { lastTap.current = null; moved.current = false; fly(fitAll()); return; }
     lastTap.current = { t, x: p.x, y: p.y };
     if (t - downAt.current >= TAP_MS || dismissed.current) return; // the tap that closes a note does nothing else
@@ -633,13 +680,37 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     const home = can.find(([id]) => id === HOME_HUB)?.[0] ?? null, to = hubUnder(at, can, home);
     setComposer((open) => (!open ? to : draftText(open) ? open : open === to ? null : to));
   };
+  const wireAt = (p: Point, tol: number) => (painted.current ? hitWire(painted.current.wires, painted.current.covers, view.current, p, tol) : null);
+  const point = (e: React.PointerEvent) => {
+    const el = (e.target as Element).closest("[data-tap]")?.getAttribute("data-tap");
+    const wire = el ? null : wireAt(local(e), HIT_MOUSE), next = el?.startsWith("wire:") ? el.slice(5) : wire ? wireKey(wire) : null;
+    if (next === hot.current) return;
+    hot.current = next; dirty.current = true;
+    stageRef.current!.style.cursor = next ? "pointer" : "";
+  };
+  // To the far end of a wire, the way a chat picked in the sidebar is gone to; the same wire again: back.
+  const along = (key: string, at: Point) => {
+    const back = flown.current, v = view.current;
+    if (back?.wire === key && Math.abs(v.x - back.to.x) * v.k < 40 && Math.abs(v.y - back.to.y) * v.k < 40 && Math.abs(v.k / back.to.k - 1) < 0.05) {
+      flown.current = null; moved.current = true; setFound(null); fly(back.from); return;
+    }
+    const wire = painted.current?.wires.find((w) => wireKey(w) === key);
+    const o = wire ? byId.get(flyEnd(wire, v, size, at)) : undefined;
+    if (!o) return;
+    const to = o.group ? target(o.group, o.id) : target(o.id);
+    if (!to) return;
+    flown.current = { wire: key, from: v, to: keepIn(to, world(to.k), size) };
+    hot.current = null;
+    lastAwake.set(o.id, data!.now);
+    moved.current = true; fly(to); setFound(o.id);
+  };
   const openObject = (id: string, at: Point) => {
     const o = byId.get(id);
     if (!o) return;
     const what = kindOf(o.kind).tap;
     if (what === "open" && o.open) onOpen(o.open.chat, o.at);
     else if (what === "view" && o.open?.artifact) void onView(o.open.chat, o.open.artifact).then((why) => { if (why) setNote({ rows: [{ label: o.label, value: why }], ...at }); });
-    else if (what === "info") setNote({ rows: o.detail?.rows ?? [{ label: o.label, value: o.sub ?? "" }], ...at });
+    else if (what === "info") setNote({ rows: noteRows(o), ...at });
     else if (o.group) zoomTo(o.group, id);
     else zoomTo(o.id);
   };
@@ -654,7 +725,8 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     if (!hit) return;
     const cut = hit.tap.indexOf(":"), what = hit.tap.slice(0, cut), id = hit.tap.slice(cut + 1);
     // a project opens, with what its mark is about picked out; the mark itself goes to that chat
-    if (what === "hub") { zoomTo(id); setFound(hubState.get(id)?.cause?.id ?? null); }
+    if (what === "wire") along(id, hit.at);
+    else if (what === "hub") { zoomTo(id); setFound(hubState.get(id)?.cause?.id ?? null); }
     else if (what === "badge") { const cause = hubState.get(id)?.cause?.id; zoomTo(id, cause === id ? undefined : cause); setFound(cause ?? null); }
     else if (what === "area") { if (byId.get(id) && kindOf(byId.get(id)!.kind).compose) setComposer(id); }
     else if (what === "stack") zoomTo(byId.get(id)?.group ?? "", id);
@@ -666,7 +738,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const composing = composer ? byId.get(composer) : undefined;
   const hover = (e: React.PointerEvent) => {
     if (e.pointerType !== "mouse" || gesture.current) return;
-    if (e.type === "pointerleave") { setFocus(null); return; } // off the map: everything readable again
+    if (e.type === "pointerleave") { setFocus(null); if (hot.current) { hot.current = null; dirty.current = true; } return; } // off the map: everything readable again
     const tap = (e.target as Element).closest("[data-tap]")?.getAttribute("data-tap");
     setFocus(tap?.startsWith("object:") ? tap.slice("object:".length) : null);
   };
@@ -754,7 +826,9 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
       return <Item key={o.id} object={o} status={o.status} label={o.sub ?? kindOf(o.kind).title ?? ""} pile={flags[0]} lit={flags[1]} found={flags[2]} into={into} onTap={onTap}
         sig={`${o.sig}|${flags.map(Number).join("")}|${into ? `${into.x},${into.y}` : ""}`} />;
     });
-    const input: PaintInput = { items, hubs: paintHubs, links: paintLinks, sparks: paintSparks, marked, active, size, narrow: size.w <= NARROW, now: 0, held: HELD_MS, at: 0, rest: false, ease: ease.current };
+    const calls: Record<MapStatus, number> = { waiting: 5, ready: 4, busy: 3, idle: 1, off: 1 };
+    const names = new Map(objects.map((o): [string, EndName] => [o.id, { label: o.label, group: o.group ?? o.id, rank: active.has(o.id) ? Math.max(2, calls[o.status]) : calls[o.status] }]));
+    const input: PaintInput = { names, items, hubs: paintHubs, links: paintLinks, sparks: paintSparks, marked, active, size, narrow: size.w <= NARROW, now: 0, held: HELD_MS, at: 0, rest: false, ease: ease.current };
     return { input, itemNodes };
   }, [objects, links, laid, drag, focus, markedSig, pulses, data?.events, size]);
   useLayoutEffect(() => {
@@ -782,6 +856,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
           {itemNodes}
           {hubNodes}
         </div>
+        <WireTags tags={tags.current} objects={byId} />
       </div>
       {here && byId.get(here) && (
         <div ref={title} data-hub={here} className={`cm-title here ${hubState.get(here)?.urgent ?? "off"}`} style={tint(here) as React.CSSProperties}>
@@ -790,7 +865,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
       )}
       {note && (
         <div className="cm-note" style={{ left: Math.max(8, Math.min(note.x, size.w - 288)), top: Math.max(8, Math.min(note.y + 12, size.h - 180)) }}>
-          {note.rows.map((r) => <React.Fragment key={r.label}><strong>{r.label}</strong>{r.value && <p>{r.value}</p>}</React.Fragment>)}
+          {note.rows.map((r, i) => <React.Fragment key={i}><strong>{r.label}</strong>{r.value && <p>{r.value}</p>}</React.Fragment>)}
         </div>
       )}
       <button className="icon-btn cm-menu" onClick={onMenu} aria-label="Menu">
