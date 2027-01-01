@@ -4,7 +4,7 @@
 import { BLOOM, DOT_PX, FORM, HUB_DISC, KIND, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, narrowOpen, restBy, smooth, unfold, type Drawn, type Item, type Role } from "./map-zoom";
 import { DIAL_R, stackDrawn, stackSpread, tintOf } from "./map-kinds";
 import { DIALS_R, IO_R, IO_X, IO_Y, SHOW } from "./map-gauge";
-import { clearOf, nameSize, type Box } from "./map-labels";
+import { clearOf, fromSecond, nameSize, type Box } from "./map-labels";
 import { BODY, FRAME, LABEL, type Need } from "./map-built";
 import { ringFor } from "./map-attention";
 import { createTrail, type Ease, type Trail } from "./map-ease";
@@ -22,8 +22,8 @@ export type PaintLink = { a: string; b: string; tint: string; alpha: number; wid
 export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string };
 // What the map was drawn with at the zoom it stands at. While the zoom stands, what arrives changes no spread and
 // makes no mark smaller; a project moves only out of a circle grown into it (push), and stays there.
-export type Keep = { k: number; s: number; rim: Map<string, number>; push: Map<string, Point>; shown: Map<string, Point>; fixed: Set<string> }; // fixed: projects that are not moved (picked, or read in view)
-export const createKeep = (): Keep => ({ k: 0, s: 1, rim: new Map(), push: new Map(), shown: new Map(), fixed: new Set() });
+export type Keep = { k: number; s: number; rim: Map<string, number>; push: Map<string, Point>; shown: Map<string, Point>; fixed: Set<string>; side?: Set<string> /* names standing in their second place */ }; // fixed: projects that are not moved (picked, or read in view)
+export const createKeep = (): Keep => ({ k: 0, s: 1, rim: new Map(), push: new Map(), shown: new Map(), fixed: new Set(), side: new Set() });
 export type PaintInput = { keep?: Keep; items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; rest: boolean; ease: Ease; names?: ReadonlyMap<string, EndName>; hot?: string | null; selected?: ReadonlySet<string>; straight?: boolean; typing?: string | null; arrived?: ReadonlyMap<string, number> }; // arrived: when each began to ask, for its one ripple. // typing: the window written in, held open. // hot: the wire pointed at. now: the server's clock; at: the frame's; rest: the zoom stands
 export type Painted = { occupied: Box[]; scene: Scene; tails: boolean; here: Here | null; need: Map<string, Need>; tags: Along[]; inside: Map<string, number> }; // inside: how many of each stack's members show. tags: names at the ends of wires
 export type Here = { id: string; alpha: number }; // the project the screen is in, and how far its pinned name shows
@@ -195,7 +195,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   // Names wait for all places. A project that asks or works is named first; then the other projects, where
   // there is room beside the discs and badges; a member's badge stays off all of those; then the names of the
   // members, off every window and every other dot, and last the small lines under them.
-  type Name = { el: HTMLElement; shows: number; box: Box; rank: string; key: string; place?: [string, string] }; // place: its transform at the box and at the box's second place
+  type Name = { el: HTMLElement; shows: number; box: Box; rank: string; key: string; place?: [string, string]; swapped?: boolean }; // place: its transform at the box and at the box's second place
   const machines: Name[] = [], urgent: Name[] = [], quiet: Name[] = [], badges: Name[] = [], names: Name[] = [], kinds: Name[] = [];
   const hubTaken: Box[] = [], taken: Box[] = [];
   // a badge keeps its size on screen
@@ -367,12 +367,18 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   // what gives way does so as far as it is covered; a change of who wins takes a moment, not a frame
   const settle = (list: Name[], fixed: Box[], always = false): Box[] => { // always: where neither place is free it stays in the first
     list.sort(byRank);
+    // a name stays on the side it went to for as long as that is free: it does not jump back and forth as things come and go
+    const side = input.keep?.side;
+    for (const n of list) if (n.box.alt && n.place && side?.has(n.key)) { n.box = fromSecond(n.box); n.place = [n.place[1], n.place[0]]; n.swapped = true; }
     const clear = clearOf(list.map((n) => n.box), fixed);
     return list.map((n, j) => {
       const share = ease.toward(n.key, always && clear[j] < 0.85 ? 1 : smooth(0.4, 0.85, clear[j]), now); // shown to be read, or not at all
       if (always && clear[j] < 0.85) n.box.moved = false;
       fade(n.el, n.shows * share);
-      if (n.place) put(n.el, "transform", n.place[Number(n.box.moved)]);
+      if (n.place) {
+        put(n.el, "transform", n.place[Number(n.box.moved)]);
+        if (!!n.swapped !== !!n.box.moved) side?.add(n.key); else side?.delete(n.key);
+      }
       return { ...(n.box.moved ? n.box.alt! : n.box), alpha: n.box.alpha * share };
     });
   };

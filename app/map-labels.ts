@@ -12,6 +12,8 @@ const into = (n: Box, b: Box): number => {
   return (b.x1 - b.x0) / 2 - Math.hypot(Math.max(n.x0 - x, 0, x - n.x1), Math.max(n.y0 - y, 0, y - n.y1));
 };
 // `fixed` never give way. The answer: for each of `names`, in their order, the share of it to show.
+// A name that stands in its second place, as one with that place first: it is left only when that is taken.
+export const fromSecond = (box: Box): Box => ({ ...box.alt!, alt: { ...box, alt: undefined } });
 export function clearOf(names: Box[], fixed: readonly Box[]): number[] {
   const there = [...fixed];
   const free = (n: Box): number => {

@@ -4,6 +4,7 @@ import { expect, test } from "bun:test";
 import { clustersFor, layoutGraph, type GraphLayout } from "./chatmap-layout";
 import { arrange, createKeep, pushApart, type PaintHub, type PaintItem } from "./map-paint";
 import type { MapObject } from "./map-model";
+import { clearOf, fromSecond } from "./map-labels";
 import { readFileSync } from "fs";
 import { join } from "path";
 
@@ -62,4 +63,13 @@ test("data never moves the view: it is fitted on the first sight and to another 
   const map = readFileSync(join(import.meta.dir, "chatmap.tsx"), "utf8");
   expect(map).toContain("if (!typing.current && (fitted.current !== tall || (!moved.current && other)))");
   expect(map).not.toContain("anchor.current");
+});
+
+test("a name that gave way keeps its side when what was in the way goes, and does not flip back", () => {
+  const box = (y0: number) => ({ x0: 0, y0, x1: 100, y1: y0 + 20, alpha: 1 });
+  const name = () => ({ ...box(100), alt: box(0) }), inWay = box(100);
+  const first = name(); clearOf([first], [inWay]);
+  expect(first.moved).toBe(true);
+  const later = fromSecond(name()); clearOf([later], []);
+  expect([later.moved, later.y0]).toEqual([false, 0]);
 });
