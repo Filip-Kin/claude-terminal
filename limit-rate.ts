@@ -7,7 +7,7 @@
 import { Database } from "bun:sqlite";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { RATION_DIR } from "./ration.ts";
+import { rationDir } from "./ration.ts";
 import { costOf, type TokenSet } from "./wrapped-stats.ts";
 
 export type Win = { utilization: number | null; resetsAt: string | null };
@@ -19,8 +19,7 @@ export type ClaudeRate = {
 };
 export type Quota = { week: number | null; fiveHour: number | null; margin: number }; // percent points; the true value lies within / and * margin
 
-const dir = () => process.env.CT_RATION_DIR || (process.env.NODE_ENV === "test" ? join(RATION_DIR, "test-off") : RATION_DIR);
-export const rateFile = () => join(dir(), "claude-rate.json");
+export const rateFile = () => join(rationDir(), "claude-rate.json");
 const LOOKBACK_MS = 48 * 3600_000, MIN_POINTS = 3, READ_MS = 60_000, RATE_MS = 10 * 60_000, STALE_MS = 15 * 60_000;
 // model_usage adds a reply's usage once per transcript line, and a reply has one line per content block.
 // By cost that is 2.51 times the real count (239 transcripts, 2026-12-25; single chats 1.0 to 3.7). A

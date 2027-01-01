@@ -5,16 +5,14 @@
 // (provider_limit_samples, db.ts). Also the one cache of providers' plan limits.
 import { accessSync, constants, existsSync, readFileSync, renameSync, writeFileSync } from "fs";
 import { join } from "path";
-import { RATION_DIR, blockBudget, rationLine } from "./ration";
+import { rationDir, blockBudget, rationLine } from "./ration";
 import { STALE_MS, trackOf, type ProviderState } from "./provider-track";
 import { inGuest } from "./plan.ts";
 import { openDb, type LimitSample } from "./db.ts";
 import { providerList, providerModels, type LimitWindow, type LoadedProvider, type ProviderLimits } from "./plugins";
 
 const SAMPLE_MS = 5 * 60_000, LIMITS_TTL = 60_000, FIRST_MS = 20_000;
-// a test run never touches the box's ration folder
-const dir = () => process.env.CT_RATION_DIR || (process.env.NODE_ENV === "test" ? join(RATION_DIR, "test-off") : RATION_DIR);
-const fileOf = (provider: string) => join(dir(), `provider-${provider}.json`);
+const fileOf = (provider: string) => join(rationDir(), `provider-${provider}.json`);
 // Models of one group share their limits; a provider with a single limit has one group.
 const groupOf = (p: LoadedProvider, model: string): string => p.spec.plans?.limitGroup?.(model) ?? "";
 
@@ -72,7 +70,7 @@ function keepSamples(rows: LimitSample[]): void {
 // One sample of every provider's shared plan. Only the box that owns the ration folder writes: in a
 // guest it is mounted read-only.
 export async function sampleProviderRation(now = Date.now()): Promise<void> {
-  try { accessSync(dir(), constants.W_OK); } catch { return; }
+  try { accessSync(rationDir(), constants.W_OK); } catch { return; }
   const known = providerList().some((p) => p.spec.plans?.limits) ? (await providerModels(undefined, 30_000)).models : [];
   for (const p of providerList()) {
     if (!p.spec.plans?.limits || !p.spec.plans.signedIn(null)) continue;
@@ -119,11 +117,11 @@ export async function planLimits(p: LoadedProvider, plan: string, home: string |
   return s ? { limits: { sevenDay: s.groups[group] ?? null, fiveHour: s.fiveHour?.[group] ?? null }, at: Date.parse(s.computedAt) } : null;
 }
 // #region owner bypass: one provider's ration off until the next block starts
-const bypassFile = (provider: string) => join(dir(), `provider-${provider}-bypass.json`);
+const bypassFile = (provider: string) => join(rationDir(), `provider-${provider}-bypass.json`);
 // Only the owner's server: never a guest container, and only where the ration folder is its own to write.
 export function canBypass(): boolean {
   if (inGuest()) return false;
-  try { accessSync(dir(), constants.W_OK); return true; } catch { return false; }
+  try { accessSync(rationDir(), constants.W_OK); return true; } catch { return false; }
 }
 // The time the running bypass ends, or null.
 export function bypassUntil(provider: string, now = Date.now()): string | null {
