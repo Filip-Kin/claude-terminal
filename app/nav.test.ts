@@ -50,3 +50,10 @@ test("a jump along a wire can be gone back over", () => {
   h.forward();
   expect(nav.current()).toEqual({ chat: null, view: to });
 });
+
+test("opening the chat a link names pushes nothing", () => {
+  const h = browser(), nav = createNav(h);
+  nav.open("abc");
+  nav.start("abc", "/app?c=abc");
+  expect([h.length, h.url]).toEqual([1, "/app?c=abc"]);
+});

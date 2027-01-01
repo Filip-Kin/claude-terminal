@@ -18,8 +18,9 @@ export function createNav(log: Log) {
     // a move a person made; `view`: where the map stands, kept in its entry on the way out of it
     open(chat: string | null, view?: View | null): void {
       const at = current();
-      if (at && at.chat === chat) return;
-      if (at && at.chat === null && view) replace({ chat: null, view });
+      if (!at) { replace({ chat }); return; } // the page is still opening: no move
+      if (at.chat === chat) return;
+      if (at.chat === null && view) replace({ chat: null, view });
       push({ chat });
     },
     // the chat on screen changed its id (a new one got one, an edit forked): no move, and never over the map

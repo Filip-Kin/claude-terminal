@@ -857,7 +857,9 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     // an object is selected first; a tap on the selected one does what it does
     if (what === "object" || what === "hub") {
       const next = tapObject(picked.current, id);
-      select(next.selected); setNote(null);
+      // going into a circle is not looking at one thing: nothing stays selected
+      const goes = next.act && (what === "hub" || !!slotOf(byId.get(id) ?? { kind: "" })?.circle);
+      select(goes ? null : next.selected); setNote(null);
       if (!next.act) return;
     }
     if (what === "wire") along(id, hit.at);
@@ -918,7 +920,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     side.current = mine;
     const real = [...links.filter((l) => !linkOf(l.kind).faint && !isMembership(byId, l.from, l.to) && drawnLink(l, selected)), ...(data?.events ?? [])];
     const lit = shown ? neighbours(shown, real) : null;
-    if (lit) for (const id of mine) for (const n of neighbours(id, real)) if (n !== id) { lit.add(n); lit.add(id); }
+    if (lit) for (const id of mine) { lit.add(id); for (const n of neighbours(id, real)) lit.add(n); }
     // where an object is, drawn or dragged, as a centre
     const centre = (id: string): Point | null => {
       const o = byId.get(id), p = drag?.id === id ? drag : laid.at.get(id), l = o ? slotOf(o) : null;
