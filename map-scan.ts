@@ -160,8 +160,9 @@ export function workStore(file: string, clock: () => number = Date.now) {
     unsaved = fresh = false; savedAt = clock();
     try { writeFileSync(file, JSON.stringify(all)); } catch (e) { console.error("[map-scan] work not written:", e); }
   };
-  // a chat counted for the first time is written at once; appended bytes can be read again after a restart
-  const settle = () => { if (unsaved && !running.size && !queued.size && (fresh || clock() - savedAt >= SAVE_MS)) save(); };
+  // Written every SAVE_MS, also while chats wait, and at once when the last first count is done. Appended
+  // bytes can be read again after a restart.
+  const settle = () => { if (unsaved && (clock() - savedAt >= SAVE_MS || (fresh && !running.size && !queued.size))) save(); };
   const count = async (id: string, path: string, defs: CircleDef[], homes: string[]) => {
     const info = await stat(path), rule = defsKey(defs, homes), was = Object.hasOwn(all, id) ? all[id] : undefined;
     if (was && was.rule === rule && was.size === info.size && was.mtimeMs === info.mtimeMs) return;

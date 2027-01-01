@@ -1,6 +1,6 @@
 // The chat map's circles (circles.ts): which circle a chat or a note is in, and the hidden context block.
 import { test, expect, afterAll } from "bun:test";
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpTracker } from "./tmpdirs";
 import { HOME_ID, circleContext, circleInfo, circleOf, circlePaths, dirCircle, noteCircle, noteLabel, parseRoots, readNotes, readRoots, recordStore, setCircleContext, stateRoots, placeIn, ownFolders, type CircleSources, type Work } from "./circles";
@@ -301,5 +301,17 @@ test("a transcript is counted from where it was left; another beginning or a sho
   expect(await later()).toEqual({ wiki: [2, 0] });
   now = 1000;
   expect(await later()).toEqual({ wiki: [3, 0] });
+});
+test("counts reach the disk while other chats still wait", async () => {
+  const d = disk(), path = d.at("t.jsonl"), file = d.at("work.json"), seen = new Set<string>();
+  writeFileSync(path, d.call("Edit", { file_path: d.at("Projects/wiki/a") }) + "\n");
+  let now = 0;
+  const store = workStore(file, () => { // every look at the clock is a minute later; it notes what is on disk
+    if (existsSync(file)) seen.add(Object.keys(JSON.parse(readFileSync(file, "utf8"))).join());
+    return (now += 60_000);
+  });
+  for (const id of ["a", "b", "c"]) store.later(id, path, d.defs, d.homes);
+  await store.idle();
+  expect([...seen]).toContain("a");
 });
 // #endregion
