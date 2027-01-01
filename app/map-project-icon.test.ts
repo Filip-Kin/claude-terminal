@@ -178,3 +178,31 @@ test("a failed image is asked again after 30 s, then at a data change; one verdi
   } finally { console.warn = warn; setIconIo(null); }
 });
 // #endregion
+
+// #region a silhouette keeps its proportions
+// The glyph goes image -> 128 px square (contain) -> mask (crop, one scale) -> a square element with
+// `mask-size: contain`, in the disc it fills, in the ringed disc and beside an open project's name.
+const boxRatio = (rgba: Uint8ClampedArray, w: number) => {
+  let a = w, b = w, x = -1, y = -1;
+  for (let j = 0; j < w; j++) for (let i = 0; i < w; i++) if (rgba[(j * w + i) * 4 + 3]! > 127) { a = Math.min(a, i); x = Math.max(x, i); b = Math.min(b, j); y = Math.max(y, j); }
+  return (x - a + 1) / (y - b + 1);
+};
+test.each([[16, 20], [20, 10], [20, 20]])("a %ix%i glyph is masked at its own ratio, within 2%%", (gw, gh) => {
+  const size = 128, s = 4, buf = blank(size, size), x = (size - gw * s) / 2, y = (size - gh * s) / 2;
+  fillRect(buf, size, x, y, x + gw * s, y + gh * s, 0, 0, 0, 255);
+  const res = buildMonochromeMask(buf, size, size)!;
+  expect(Math.abs(boxRatio(res.rgba, size) / (gw / gh) - 1)).toBeLessThan(0.02);
+});
+test("the mask is drawn contained and centred in a square, in all three places", () => {
+  const css = readFileSync(join(import.meta.dir, "styles.css"), "utf8");
+  const rules = (selector: string) => css.split("\n").filter((l) => l.startsWith(selector + " {")).join();
+  for (const selector of [".cm-icon-mask", ".cm-name-mark"]) {
+    expect(rules(selector)).toContain(" mask-size: contain;");
+    expect(rules(selector)).toContain(" mask-position: center;");
+    expect(css).not.toMatch(new RegExp(`\\${selector}[^{]*\\{[^}]*mask-size: (?!contain)`));
+  }
+  // in the disc, ringed (--bare 0) and filling it (--bare 1): one expression for both sides of the element
+  const disc = /\.cm-disc > \.cm-icon-mask \{ width: (.*?); height: (.*?); \}/.exec(css)!;
+  expect(disc[1]).toBe(disc[2]!);
+});
+// #endregion
