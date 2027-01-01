@@ -57,7 +57,7 @@ export type Along = { key: string; wire: string; end: string; text: string; d: s
 export const CHAR_PX = 7.4; // a letter of the 12px face the names are written in
 const LEAD = 12, SHORTEST = 36, LINE_STEPS = 96;
 const BELOW = 22; // px from a wire to a name written under it
-const HEAD = 32; // a window's title bar, in scene units
+const HEAD = 42; // a window's title bar and the bell's tap target under it, in scene units
 // Whether text written from `a` towards `b` would stand on its head: then it is written from `b`'s side.
 export const flipped = (a: Point, b: Point): boolean => b.x < a.x - 0.5 || (Math.abs(b.x - a.x) <= 0.5 && b.y > a.y);
 

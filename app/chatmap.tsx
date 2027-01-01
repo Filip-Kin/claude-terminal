@@ -461,8 +461,9 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
   // its strength follows the view as everything else does, written straight onto it
   const showTitle = useCallback(() => {
     const el = title.current, at = titled.current;
+    const alpha = el && at && at.id === el.dataset.hub ? at.alpha : 0;
+    document.documentElement.toggleAttribute("data-cm-title", alpha >= 0.02); // for what must keep clear of it (styles.css)
     if (!el) return;
-    const alpha = at && at.id === el.dataset.hub ? at.alpha : 0;
     el.style.opacity = alpha.toFixed(3);
     el.style.visibility = alpha < 0.02 ? "hidden" : "";
   }, []);
