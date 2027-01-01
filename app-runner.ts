@@ -1096,25 +1096,16 @@ export class Conversation {
     // A closed conversation can still be in the map: the reaper skips one that has a watcher, and a
     // client tab reconnects to it. Dropping the turn here meant messages were "accepted" and then
     // silently never ran (a chat closed overnight would not start in the morning). Reopen instead:
-    // supersede the old run, resume this session, and let the normal path below run the turn.
-    if (this.closed) {
-      this.closed = false;
-      this.runGen++;
-      this.running = false; this.starting = 0;
-      if (!this.resume && this.inited) this.resume = this.id;
-      tlog("reopen", { conv: this.id });
-    }
+    // startRun() supersedes the old run, resumes this session, and starts a fresh query.
+    const reopened = this.closed;
+    if (reopened) tlog("reopen", { conv: this.id });
     // A plan change applies from this message: an idle live process started under the other plan
     // is replaced by a fresh one resuming this session, so the turn runs on the new token.
     const turnStart = !this.busy;
     let restarted = false;
     const want = this.usable(this.planChoice);
-    if (this.running && turnStart && ((this.plan !== want && !this.planHeld()) || planTokenStale(this.plan, this.tokenUsed))) {
+    if (!reopened && this.running && turnStart && ((this.plan !== want && !this.planHeld()) || planTokenStale(this.plan, this.tokenUsed))) {
       tlog("plan-restart", { conv: this.id, from: this.plan });
-      if (!this.resume && this.inited) this.resume = this.id;
-      this.runGen++; // supersede the old run so its finally stays quiet
-      try { this.q?.close(); } catch { /* */ }
-      this.q = null; this.running = false; this.waiter = undefined;
       this.pendingModel = undefined; // the fresh query starts on this.model
       this.plan = want; this.runModel = this.model;
       restarted = true;
@@ -1133,7 +1124,7 @@ export class Conversation {
     // no longer wanted (this counts as the "easy cancel" for the default-on behaviour).
     // Another chat's message is not that: a turn the limit cut off still resumes.
     if (!fromChat) try { cancelResume(this.id); } catch { /* */ }
-    const midTurn = this.running; // folded into the running turn by the SDK, not a turn of its own
+    const midTurn = !reopened && !restarted && this.running; // folded into the running turn by the SDK, not a turn of its own
     this.runStart = this.log.length; // a new turn begins here (replay boundary for late subscribers)
     const uuid = release ?? messageId(cid);
     if (!human) this.emit({ t: "notice", kind: "info", ...(fromChat ? chatNotice(text, this.id) : machineNotice(text)) });
@@ -1144,17 +1135,11 @@ export class Conversation {
     // nor the queue, and its dead inputGen is parked exactly at the waiter below, so the healthy-path
     // early return must be covered too. handle() clears this the instant any real message arrives.
     this.armHungWatch();
-    if (this.waiter) { const w = this.waiter; this.waiter = undefined; w(msg); return; }
+    if (!reopened && !restarted && this.waiter) { const w = this.waiter; this.waiter = undefined; w(msg); return; }
     this.queue.push(msg);
-    // If the query loop has ended (the subprocess crashed or was killed), inputGen already returned
-    // and nothing will ever consume this queue -> the conversation accepts messages but never
-    // answers. Restart the query, resuming this session, so the queued turn is actually processed.
-    // A run that is starting takes the queue itself.
-    if (!this.inFlight) {
-      if (!this.resume && this.inited) this.resume = this.id; // resume THIS session, not a fresh one
-      tlog("requery", { conv: this.id });
-      void this.run();
-    }
+    // If the query loop has ended, or we are reopening / restarting for a plan change, startRun()
+    // checks and claims the single run synchronously; a run already starting takes the queue itself.
+    void this.startRun({ replace: restarted, reopen: reopened, resumeIfInited: true, reason: restarted ? "plan-restart" : reopened ? "reopen" : "requery" });
   }
 
   // A trigger's text for the running turn (self-usage.ts): the model reads it before its next step. True
@@ -1201,19 +1186,13 @@ export class Conversation {
       return;
     }
     this.lastRecycleAt = now;
-    if (!this.resume && this.inited) this.resume = this.id;
     const pending = this.currentTurnText;
-    this.runGen++;                 // supersede the hung run so its finally stays quiet
-    try { this.q?.close(); } catch { /* */ }
-    this.q = null;
-    this.running = false; this.starting = 0;
-    this.waiter = undefined;       // detach the orphaned inputGen's resolver
     // The hung query usually swallowed the turn into its dead waiter, leaving the queue empty; only
     // re-inject when nothing is queued, so a turn still sitting in the queue is never double-sent.
     if (pending && this.queue.length === 0) {
       this.queue.push(userMsg(this.carry(pending) + pending + "\n\n" + this.turnContext(), this.currentTurnHuman, undefined, this.currentTurnFromChat));
     }
-    void this.run();
+    void this.startRun({ replace: true, resumeIfInited: true, reason: "hung-recycle" });
     this.armHungWatch();           // the fresh query must answer too, or recycle again (now rate-limited)
   }
 
@@ -1503,7 +1482,7 @@ export class Conversation {
     this.setPhase("waiting");
     if (this.waiter) { const w = this.waiter; this.waiter = undefined; w(msg); return; }
     this.queue.push(msg);
-    if (!this.inFlight) { if (!this.resume && this.inited) this.resume = this.id; void this.run(); }
+    void this.startRun({ resumeIfInited: true, reason: "wake-hook" });
   }
   // #endregion
 
@@ -1564,9 +1543,8 @@ export class Conversation {
   // has a query to call rewindFiles on. Waits until the session reports init.
   async bootForRewind(): Promise<void> {
     if (this.q) return;
-    this.closed = false;
-    void this.run();
-    await this.waitForInit();
+    void this.startRun({ reopen: true, reason: "boot-rewind" });
+    if (this.inFlight) await this.waitForInit();
   }
 
   private waitForInit(ms = 8000): Promise<void> {
@@ -1601,15 +1579,10 @@ export class Conversation {
         if (r) rewind = { canRewind: r.canRewind, error: r.error, filesChanged: r.filesChanged, insertions: r.insertions, deletions: r.deletions };
       } catch (e: any) { rewind = { canRewind: false, error: String(e?.message || e) }; }
     }
-    const oldQ = this.q;
     this.queue = [];
-    if (this.waiter) { const w = this.waiter; this.waiter = undefined; w(null); } // release the old input generator
     if (forkAtUuid) { this.resume = this.id; this.forkAt = forkAtUuid; this.forkNext = true; }
     else { this.resume = undefined; this.forkAt = undefined; this.forkNext = false; setDelivered(this.id, false); this.carried = false; } // editing the first turn -> fresh session
-    this.closed = false;
-    this.running = false; this.starting = 0;     // the one deliberate replacement of a live run
-    void this.run(text, cid, true);              // the edit box is a person typing; bumps runGen, starts the forked query, emits the edited user turn
-    try { oldQ?.close(); } catch { /* the old run's finally is superseded (older gen) -> stays silent */ }
+    void this.startRun({ first: text, cid, human: true, replace: true, reopen: true, reason: "edit-turn" });
     return rewind;
   }
 
@@ -1736,7 +1709,9 @@ export class Conversation {
   close() {
     if (this.closed) return;
     this.closed = true;
+    this.running = false;
     this.starting = 0;
+    liveRuns.delete(this);
     this.endLimitsClock();
     this.queue = [];
     if (this.hungWatch) { clearTimeout(this.hungWatch); this.hungWatch = undefined; }
@@ -1746,7 +1721,9 @@ export class Conversation {
     this.pendingAskMeta.clear();
     for (const [, w] of this.pendingWidgets) w.resolve({ cancelled: true }); // unblock any open widget
     this.pendingWidgets.clear();
-    try { this.q?.close(); } catch {}
+    const oldQ = this.q;
+    this.q = undefined;
+    try { oldQ?.close(); } catch {}
     this.claudeHooks?.close();
     this.emit({ t: "closed" });
   }
@@ -1789,28 +1766,80 @@ export class Conversation {
 
   // Start the SDK query. `first` is the opening user turn for a brand-new chat;
   // omit it when resuming (the client sends the next turn via send()).
-  // Every start goes through here: a chat has one run at a time, and `first` joins the one there is.
-  async run(first?: string, cid?: string, human = false, fromChat = false): Promise<void> {
+  // Public entry point into the single startRun() choke point.
+  run(first?: string, cid?: string, human = false, fromChat = false): Promise<void> {
+    return this.startRun({ first, cid, human, fromChat, reason: first !== undefined ? "first" : this.resume ? "resume" : "new" });
+  }
+
+  // The single choke point that starts or restarts a process for this chat. Every path (run(),
+  // send() reopen/plan-restart/requery, recycleHungQuery(), wakeByHook(), bootForRewind(), editTurn())
+  // enters here so check, optional replacement teardown, and claim run in one synchronous step with
+  // no await between check and claim.
+  private startRun(opts: {
+    first?: string;
+    cid?: string;
+    human?: boolean;
+    fromChat?: boolean;
+    replace?: boolean;
+    reopen?: boolean;
+    resumeIfInited?: boolean;
+    reason: string;
+  }): Promise<void> {
     if (this.dropped) {
-      tlog("dropped-refused", { conv: this.id, path: first !== undefined ? "first" : "requery" });
+      tlog("dropped-refused", { conv: this.id, path: opts.reason });
       this.queue = [];
       this.emit({ t: "error", message: "Send failed: chat was reloaded" });
       this.setPhase("idle");
-      return;
+      return Promise.resolve();
     }
-    if (this.inFlight) {
-      if (first !== undefined) this.send(first, cid, human, undefined, fromChat);
-      return;
+    if (opts.reopen && this.closed) {
+      this.closed = false;
+      this.runGen++;
+      this.running = false;
+      this.starting = 0;
     }
+    if (this.closed) {
+      this.setPhase("idle");
+      return Promise.resolve();
+    }
+    if (!opts.replace && this.inFlight) {
+      if (opts.first !== undefined) this.send(opts.first, opts.cid, !!opts.human, undefined, !!opts.fromChat);
+      return Promise.resolve();
+    }
+    if (opts.resumeIfInited && !this.resume && this.inited) this.resume = this.id;
+    let oldQ: Query | undefined;
+    if (opts.replace) {
+      oldQ = this.q;
+      this.q = undefined;
+      this.runGen++; // supersede the old run so its finally stays quiet
+      this.running = false;
+      this.starting = 0;
+      if (this.waiter) { const w = this.waiter; this.waiter = undefined; w(null); }
+    }
+    if ([...liveRuns].some((c) => c !== this && c.id === this.id && !c.isClosed())) {
+      tlog("dup-refused", { conv: this.id, path: opts.reason });
+      this.queue = [];
+      this.emit({ t: "error", message: "Send failed: session already running" });
+      this.setPhase("idle");
+      if (oldQ) { try { oldQ.close(); } catch { /* */ } }
+      return Promise.resolve();
+    }
+    if (opts.reason === "requery") tlog("requery", { conv: this.id });
+    // Claim synchronously BEFORE any await (mcpServersForQuery, bridgeMcp, etc.).
+    const myGen = ++this.runGen;
     const start = this.starting = ++this.startSeq;
-    try { await this.launch(first, cid, human, fromChat); }
-    finally {
-      if (this.starting === start) this.starting = 0; // a refusal or a throw before the query
-      if (!this.inFlight) liveRuns.delete(this);
-    }
+    liveRuns.add(this);
+    if (oldQ) { try { oldQ.close(); } catch { /* old run's finally is superseded -> stays silent */ } }
+    return (async () => {
+      try { await this.launch(myGen, opts.first, opts.cid, !!opts.human, !!opts.fromChat); }
+      finally {
+        if (this.starting === start) this.starting = 0; // a refusal or a throw before the query
+        if (!this.inFlight) liveRuns.delete(this);
+      }
+    })();
   }
 
-  private async launch(first?: string, cid?: string, human = false, fromChat = false) {
+  private async launch(myGen: number, first?: string, cid?: string, human = false, fromChat = false) {
     // One process per session id (session-lock.ts). A plain resume of an id that a terminal tab or
     // another process runs is refused here, whichever path asked: start, reopen, requery, recycle,
     // restart-wake, auto-resume. A fork is let through: it only reads the transcript and runs under a new id.
@@ -1824,10 +1853,6 @@ export class Conversation {
         return;
       }
     }
-    // A refork tears down the current query and starts a fresh one; each run() gets a generation
-    // token so the OLD run's finally (fired when its query ends) knows it was superseded and stays
-    // quiet — otherwise it would emit a spurious closed/busy:false that drops the client's stream.
-    const myGen = ++this.runGen;
     // Fork options for an edit-and-rerun: resume the current session but truncate at forkAt (drop
     // the edited turn + everything after) into a new forked session. One-shot: cleared after use.
     const forkOpts = this.forkNext ? { ...(this.forkAt ? { resumeSessionAt: this.forkAt } : {}), forkSession: true } : {};
@@ -1845,14 +1870,6 @@ export class Conversation {
     if (this.mcpFile) { try { stored = await mcpServersForQuery(this.mcpFile); } catch {} }
     // replaced or closed while it started; closed leaves no turn, so the next send starts one
     if (myGen !== this.runGen || this.closed) { if (this.closed) this.setPhase("idle"); return; }
-    if ([...liveRuns].some((c) => c !== this && c.id === this.id && !c.isClosed())) {
-      tlog("dup-refused", { conv: this.id, path: first !== undefined ? "first" : this.resume ? "resume" : "new" });
-      this.queue = [];
-      this.emit({ t: "error", message: "Send failed: session already running" });
-      this.setPhase("idle");
-      return;
-    }
-    liveRuns.add(this);
     const spawn = spawnQueryOpts(this.spawnName, !!this.resume);
     // The child gets this chat's plan and that plan's current token (re-read from its credentials file).
     this.plan = this.usable(this.planChoice); this.runModel = this.model; this.tokenUsed = this.plan === "shared" ? undefined : planToken(this.plan) ?? undefined;
