@@ -1262,8 +1262,8 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
       const r = around() ?? before, sheet = document.querySelector<HTMLElement>(".mc-panel");
       if (!r) return;
       const box = root.getBoundingClientRect(), foot = sheet && getComputedStyle(sheet).position === "fixed" ? sheet.getBoundingClientRect().top : box.bottom;
-      if (r.left >= box.left && r.top >= box.top + TOP_BAR && r.right <= box.right - 8 && r.bottom <= foot - 8) return; // already clear of it and of the controls
-      const d = panToSee(r, { left: box.left + 8, right: box.right - 8, top: box.top + TOP_BAR + 4, bottom: foot - 8 }), v = view.current;
+      if (r.left >= box.left && r.top >= box.top + TOP_BAR + PILL_ROOM - 12 && r.right <= box.right - 8 && r.bottom <= foot - 8) return; // already clear of it and of the controls
+      const d = panToSee(r, { left: box.left + 8, right: box.right - 8, top: box.top + TOP_BAR + PILL_ROOM - 12, bottom: foot - 8 }), v = view.current;
       if (d.x || d.y) fly({ ...v, x: v.x + d.x / v.k, y: v.y + d.y / v.k });
     }, 80);
     return () => clearTimeout(t);
