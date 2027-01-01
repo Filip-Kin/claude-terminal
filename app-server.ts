@@ -634,7 +634,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   if (scans.length) await Promise.race([Promise.all(scans), new Promise((done) => setTimeout(done, ARTIFACT_WAIT))]);
   // filed once the transcripts are read: where a chat worked is in them
   for (const c of chats) { c.circle = await circleFor(c.object.id); c.object.group = hubId(c.circle); c.object.label = mapLabel({ ...c.named, typed: store.has(c.object.id) }); }
-  for (const { object } of chats) if (!object.direct && store.has(object.id)) Object.assign(object, weigh({ ...object, direct: true }));
+  for (const { object } of chats) if (!object.direct && store.has(object.id)) Object.assign(object, weigh({ ...object, direct: true, weight: undefined }));
   // each is drawn as a chat, in its parent's project, wired to its parent
   const agents = running.flatMap((chat) => inner.list(chat, now).map((a) => ({ ...a, chat, id: `sub:${chat}:${a.agent}` })));
   const spawnLinks: MapLink[] = [], spoke: MapData["events"] = [];
