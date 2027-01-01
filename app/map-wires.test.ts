@@ -79,3 +79,19 @@ test("branches of several projects are each named with theirs", () => {
   expect(texts(out)).toEqual(["alpha · main", "beta · main"]);
   expect(texts(out.slice(0, 1))).toEqual(["main"]);
 });
+
+test("two wires that leave one end side by side are both named", () => {
+  const ends: Record<string, EndName> = { proc: { label: "castle.py", rank: 1, group: "machine:nas" }, chat: { label: "Army choice", rank: 2, group: "project:coc" }, "project:coc": { label: "coc-bot", rank: 1, group: "project:coc" } };
+  const out = [wire("chat", "proc", [900, 120], [100, 600], [500, 360]), wire("project:coc", "proc", [900, 110], [100, 600], [500, 355])];
+  const named = alongNames(out, [], v, size, (id) => id === "proc", (id) => ends[id]);
+  expect(named.map((n) => n.text).sort()).toEqual(["Army choice", "coc-bot"]);
+});
+
+test("no name is written on a window's title bar", () => {
+  const out = [wire("win", "far", [300, 300], [900, 300])];
+  const named = (covers: { id: string; x: number; y: number; w: number; h: number }[]) => alongNames(out, covers, v, size, (id) => id === "win", (id) => ({ label: id, rank: 1, group: id }));
+  const bar = { id: "other", x: 300, y: 280, w: 220, h: 160 };
+  const start = (d: string) => Number(d.slice(1).split(" ")[0]);
+  expect(start(named([])[0].d)).toBeLessThan(330);
+  for (const n of named([bar])) expect(start(n.d) >= bar.x + bar.w || Number(n.d.slice(1).split(" ")[1].split("L")[0]) > bar.y + 32).toBe(true);
+});
