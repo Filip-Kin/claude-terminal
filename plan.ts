@@ -362,7 +362,7 @@ export function defaultName(home = homedir(), provider = CLAUDE): string {
   for (let i = 1; ; i++) { const n = i === 1 ? "Plan" : `Plan ${i}`; if (!taken.has(n.toLowerCase())) return n; }
 }
 
-type Signin = { id: string; dir: string; keep?: boolean; proc: any; out: string; wake: (() => void) | null; timer: ReturnType<typeof setTimeout> };
+type Signin = { id: string; dir: string; target?: string; keep?: boolean; proc: any; out: string; wake: (() => void) | null; timer: ReturnType<typeof setTimeout> };
 let signin: Signin | null = null;
 
 // Kill the running sign-in (Claude or a provider's) and forget it. Safe to call with none running.
@@ -386,7 +386,8 @@ async function until<T>(s: Signin, check: () => T | null, ms: number): Promise<T
   }
 }
 // Starts a sign-in, replacing any running one, and returns the link to open, or null.
-export async function startSignin(cmd: string[] = ["claude", "auth", "login"], cwd = homedir(), home = homedir(), mirrorDir: string | null = mirrorDirOf()): Promise<string | null> {
+// `target`: the plan "Sign in again" was pressed on (placeLogin).
+export async function startSignin(cmd: string[] = ["claude", "auth", "login"], cwd = homedir(), home = homedir(), mirrorDir: string | null = mirrorDirOf(), target?: string): Promise<string | null> {
   cancelSignin();
   const id = newId(home, mirrorDir), dir = loginDir(home, id);
   const env = { ...(process.env as Record<string, string>), TERM: "xterm-256color", CLAUDE_CONFIG_DIR: dir };
@@ -398,7 +399,7 @@ export async function startSignin(cmd: string[] = ["claude", "auth", "login"], c
       cwd, env,
       terminal: { cols: 500, rows: 50, data(_t: unknown, d: Uint8Array) { if (signin === s) { s.out = (s.out + new TextDecoder().decode(d)).slice(-64_000); s.wake?.(); } } },
     } as any);
-    s = { id, dir, proc, out: "", wake: null, timer: setTimeout(cancelSignin, SIGNIN_MS) };
+    s = { id, dir, target, proc, out: "", wake: null, timer: setTimeout(cancelSignin, SIGNIN_MS) };
   } catch (e) { console.error("[plan] sign-in start failed:", (e as Error).message); try { rmSync(dir, { recursive: true, force: true }); } catch { /* none */ } return null; }
   signin = s;
   void s.proc.exited.then(() => { if (signin === s) { s.wake?.(); } });
@@ -407,8 +408,8 @@ export async function startSignin(cmd: string[] = ["claude", "auth", "login"], c
   return url;
 }
 // Feeds the pasted code to the running sign-in, waits for the token or a refusal, checks the token
-// and stores it as a new plan under a default name. Returns the new plan's id, or an error line.
-export async function finishSignin(code: string, home = homedir(), mirrorDir: string | null = mirrorDirOf()): Promise<{ id: string } | { error: string }> {
+// and files it (placeLogin). Returns the plan's id, or an error line.
+export async function finishSignin(code: string, home = homedir(), mirrorDir: string | null = mirrorDirOf()): Promise<Outcome> {
   const s = signin;
   if (!s) return { error: "Sign-in expired. Log in again" };
   if (!/^[A-Za-z0-9_#.~-]{8,300}$/.test(code.trim())) return { error: "Code not accepted" };
@@ -427,29 +428,52 @@ export async function finishSignin(code: string, home = homedir(), mirrorDir: st
   cancelSignin();
   if (got === "refused") return { error: "Code not accepted. Log in again" };
   if (!got) { console.error("[plan] sign-in: no credentials written within 60 s. Screen:", screen); return { error: "Sign-in failed" }; }
-  return placeLogin(id, await accountOf(loginDir(home, id)), home, mirrorDir);
+  return placeLogin(id, await accountOf(loginDir(home, id)), home, mirrorDir, CLAUDE, s.target);
+}
+// How a sign-in ended: the plan it was filed as (`renewed`: a plan the person already had, not a new
+// one), or an error line.
+type Outcome = { id: string; renewed?: true } | { error: string };
+// The account a connected plan is for, signed in or not: the record's, else what its login dir still
+// says (.claude.json outlives a logout), else, for a live login, the CLI's status call.
+async function planAccount(p: PlanInfo, home: string): Promise<string | null> {
+  const dir = loginDir(home, p.id);
+  return p.account ?? storedAccount(dir) ?? (planProvider(p) === CLAUDE && isLoginPlan(p.id, home) ? await accountOf(dir) : null);
 }
 // Files a fresh sign-in (its config dir under `id`) by account, so usage stays on one plan id per account:
-// an account that is connected now gets the new credentials in its own dir (running chats on it move to
-// the new token before their next turn); an account connected before gets its old id and name back;
-// any other account becomes a new plan under a default name.
-export async function placeLogin(id: string, account: string | null, home = homedir(), mirrorDir: string | null = mirrorDirOf(), provider = CLAUDE): Promise<{ id: string } | { error: string }> {
+// an account that has a plan now, logged out or not, gets the new credentials in that plan's dir
+// (running chats on it move to the new token before their next turn); an account connected before gets
+// its old id and name back; any other account becomes a new plan under a default name.
+// `target` (a "Sign in again") takes the login itself unless both accounts are known and differ.
+export async function placeLogin(id: string, account: string | null, home = homedir(), mirrorDir: string | null = mirrorDirOf(), provider = CLAUDE, target?: string): Promise<Outcome> {
   const fresh = loginDir(home, id), plans = readPlans(home);
   const own = provider === CLAUDE ? {} : { provider };
   const drop = () => { try { rmSync(fresh, { recursive: true, force: true }); } catch { /* none */ } };
-  if (account) {
-    for (const p of plans) {
-      if (planProvider(p) !== provider || (provider === CLAUDE && !isLoginPlan(p.id, home))) continue;
-      if ((p.account ?? (provider === CLAUDE ? await accountOf(loginDir(home, p.id)) : null)) !== account) continue;
-      try {
-        const old = loginDir(home, p.id), aside = `${old}.old`;
-        renameSync(old, aside); renameSync(fresh, old); rmSync(aside, { recursive: true, force: true });
-      } catch (e) { console.error("[plan] credential swap failed:", p.id, (e as Error).message); drop(); return { error: "Sign-in failed" }; }
-      writePlans(plans.map((q) => (q.id === p.id ? { ...q, account } : q)), home);
-      syncMirror(home, mirrorDir, Date.now());
-      console.error("[plan] sign-in renewed plan", p.id);
-      return { id: p.id };
+  const mine = plans.filter((p) => planProvider(p) === provider);
+  let match = mine.find((p) => p.id === target);
+  if (match && account) {
+    const had = await planAccount(match, home);
+    if (had && had !== account) match = undefined;
+  }
+  if (!match && account) {
+    for (const p of mine) {
+      if ((await planAccount(p, home)) === account) { match = p; break; }
     }
+  }
+  if (match) {
+    const old = loginDir(home, match.id), aside = `${old}.old`;
+    try {
+      // A logged-out or setup-token plan may have no dir: then there is nothing to move aside.
+      if (existsSync(old)) renameSync(old, aside);
+      renameSync(fresh, old);
+      rmSync(aside, { recursive: true, force: true });
+    } catch (e) { console.error("[plan] credential swap failed:", match.id, (e as Error).message); drop(); return { error: "Sign-in failed" }; }
+    const renewed = match.id;
+    if (account) writePlans(plans.map((q) => (q.id === renewed ? { ...q, account } : q)), home);
+    syncMirror(home, mirrorDir, Date.now());
+    console.error("[plan] sign-in renewed plan", renewed);
+    return { id: renewed, renewed: true };
+  }
+  if (account) {
     const back = mirrorDir ? readMirror(mirrorDir).retired.find((r) => r.account === account && planProvider(r) === provider) : undefined;
     if (back && !plans.some((p) => p.id === back.id) && !existsSync(loginDir(home, back.id))) {
       const named = checkName(back.name, home, undefined, provider), n = "error" in named ? checkName(defaultName(home, provider), home, undefined, provider) : named;
@@ -458,7 +482,7 @@ export async function placeLogin(id: string, account: string | null, home = home
       writePlans([...plans, { id: back.id, name: n.name, account, ...own }], home);
       syncMirror(home, mirrorDir, Date.now(), (r) => r.filter((x) => x.id !== back.id));
       console.error("[plan] sign-in reconnected plan", back.id);
-      return { id: back.id };
+      return { id: back.id, renewed: true };
     }
   }
   const n = checkName(defaultName(home, provider), home, undefined, provider);
@@ -472,8 +496,7 @@ export async function placeLogin(id: string, account: string | null, home = home
 // #region provider sign-in
 // The same steps for a model provider's plan. The provider (plugins.ts ProviderPlans.signin) does the
 // sign-in into the home made here; the record is filed like a Claude one.
-type Outcome = { id: string } | { error: string };
-type Pending = { provider: string; id: string; dir: string; flow: ProviderSignin; timer: ReturnType<typeof setTimeout> };
+type Pending = { provider: string; id: string; dir: string; target?: string; flow: ProviderSignin; timer: ReturnType<typeof setTimeout> };
 let pending: Pending | null = null;
 let polled: Outcome | null = null; // how the last polled sign-in ended
 const EXPIRED = "Sign-in expired. Log in again";
@@ -486,12 +509,12 @@ export function cancelProviderSignin(): void {
   try { rmSync(s.dir, { recursive: true, force: true }); } catch { /* none */ }
 }
 // `wait`: nothing to paste back; providerSigninState() says when it is done.
-export async function startProviderSignin(provider: string, flow: ProviderSignin, home = homedir(), mirrorDir: string | null = mirrorDirOf(), pollMs = 2000, timeoutMs = SIGNIN_MS): Promise<{ url: string; userCode?: string; wait?: boolean } | { error: string }> {
+export async function startProviderSignin(provider: string, flow: ProviderSignin, home = homedir(), mirrorDir: string | null = mirrorDirOf(), pollMs = 2000, timeoutMs = SIGNIN_MS, target?: string): Promise<{ url: string; userCode?: string; wait?: boolean } | { error: string }> {
   cancelSignin();
   polled = null;
   const id = newId(home, mirrorDir), dir = loginDir(home, id);
   const expire = () => { if (flow.status) polled = { error: EXPIRED }; cancelProviderSignin(); };
-  const s: Pending = { provider, id, dir, flow, timer: setTimeout(expire, timeoutMs) };
+  const s: Pending = { provider, id, dir, target, flow, timer: setTimeout(expire, timeoutMs) };
   pending = s;
   try {
     mkdirSync(dir, { recursive: true, mode: 0o770 });
@@ -526,7 +549,7 @@ export function providerSigninState(): { pending: true } | Outcome {
 function fileSignin(s: Pending, account: string | null, home: string, mirrorDir: string | null): Promise<Outcome> {
   pending = null;
   clearTimeout(s.timer);
-  return placeLogin(s.id, account, home, mirrorDir, s.provider);
+  return placeLogin(s.id, account, home, mirrorDir, s.provider, s.target);
 }
 export async function finishProviderSignin(code: string, home = homedir(), mirrorDir: string | null = mirrorDirOf()): Promise<Outcome> {
   const s = pending;
