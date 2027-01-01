@@ -55,9 +55,11 @@ export type EndName = { label: string; rank: number; group: string }; // rank: h
 export type Along = { key: string; wire: string; end: string; text: string; d: string; alpha: number };
 
 export const CHAR_PX = 7.4; // a letter of the 12px face the names are written in
-const LEAD = 12, SHORTEST = 36, LINE_STEPS = 96;
+const LEAD = 12, LINE_STEPS = 96;
 const BELOW = 22; // px from a wire to a name written under it
-const HIDDEN_MOST = 0.5; // of a name: more of it under a window than this and it is not there to be read
+const SLIDE = 12; // px between the places tried along a wire
+const PROBE = 7; // half the height of a name, and of each square of it that is tested
+const ABOVE = 8; // px from a wire to the middle of the name written on it
 // Whether text written from `a` towards `b` would stand on its head: then it is written from `b`'s side.
 export const flipped = (a: Point, b: Point): boolean => b.x < a.x - 0.5 || (Math.abs(b.x - a.x) <= 0.5 && b.y > a.y);
 
@@ -79,11 +81,34 @@ const pointAt = (line: readonly { p: Point; s: number }[], s: number): Point => 
 };
 const flip = (q: Curve): Curve => ({ a: q.b, c: q.c, b: q.a });
 
+// Where a name of `wide` px would lie from `start` along `line`, `under` px below it: the line it is written
+// on, left to right, and the squares its letters cover.
+function placed(line: readonly { p: Point; s: number }[], start: number, wide: number, under: number): { points: Point[]; boxes: Box[] } {
+  const n = Math.max(12, Math.ceil(wide / PROBE));
+  const on = Array.from({ length: n + 1 }, (_, i) => pointAt(line, start + (wide * i) / n));
+  const ordered = flipped(on[0], on[n]) ? on.reverse() : on;
+  const dx = ordered[n].x - ordered[0].x, dy = ordered[n].y - ordered[0].y, long = Math.hypot(dx, dy) || 1, down = { x: -dy / long, y: dx / long };
+  const points = ordered.map((p) => ({ x: p.x + down.x * under, y: p.y + down.y * under }));
+  const boxes = points.map((p, i): Box => {
+    const a = points[Math.max(0, i - 1)], b = points[Math.min(n, i + 1)], l = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+    const x = p.x + ((b.y - a.y) / l) * ABOVE, y = p.y - ((b.x - a.x) / l) * ABOVE; // the letters stand over their line
+    return { x0: x - PROBE, y0: y - PROBE, x1: x + PROBE, y1: y + PROBE, alpha: 1 };
+  });
+  return { points, boxes };
+}
+function meets(n: Box, b: Box): boolean {
+  if (!b.round) return n.x0 < b.x1 && b.x0 < n.x1 && n.y0 < b.y1 && b.y0 < n.y1;
+  const cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2;
+  return Math.hypot(Math.max(n.x0 - cx, 0, cx - n.x1), Math.max(n.y0 - cy, 0, cy - n.y1)) < (b.x1 - b.x0) / 2;
+}
+
 // The names along the wires of what is selected (`mine`: its side of a wire) and along the wire pointed at.
-// Each starts just off the selected end; one that would lie on another moves further along, or is left out.
+// A name is written whole or not at all: on the first stretch of its wire, from the selected end, where all of
+// it is clear of the windows, of `blocked` (cards, other objects and their names) and of the other wire names.
+// `kept`: the share of its wire at which each name stood, tried first, so that it does not move about.
 // `straight`: on a straight line over the name's own length instead of the curve.
 export function alongNames(wires: readonly Wire[], covers: readonly Cover[], v: View, size: Size, mine: (id: string) => boolean,
-  names: (id: string) => EndName | undefined, hot?: string | null, straight = false): Along[] {
+  names: (id: string) => EndName | undefined, hot?: string | null, straight = false, blocked: readonly Box[] = [], kept?: Map<string, number>): Along[] {
   const cover = new Map(covers.map((c) => [c.id, c]));
   // what is selected has branches in several projects: each branch's name says which (three wires reading "main")
   const branch = (id: string) => id.startsWith("branch:");
@@ -106,36 +131,32 @@ export function alongNames(wires: readonly Wire[], covers: readonly Cover[], v: 
     const q = onScreenCurve(w.curve, v), from = end === w.to ? q : flip(q), ends = drawnEnds(w, q, v.k, cover);
     return [{ w, end, label, from, most: pointed ? 1 : ends[end === w.to ? 0 : 1] >= 0.5 ? 1 : ends[end === w.to ? 0 : 1], rank: (pointed ? 100 : 0) + named.rank }];
   }).sort((x, y) => y.rank - x.rank || x.end.localeCompare(y.end));
-  // the names are drawn with their wires, under the windows: one takes a place where it can be read
+  // the names are drawn with their wires, under the windows
   const windows: Box[] = covers.filter((c) => (c.form ?? 1) >= 0.5).map((c): Box => ({ x0: (c.x - v.x) * v.k, y0: (c.y - v.y) * v.k, x1: (c.x + c.w - v.x) * v.k, y1: (c.y + c.h - v.y) * v.k, alpha: 1 }));
-  const hidden = (boxes: readonly Box[]) => boxes.filter((b) => { const x = (b.x0 + b.x1) / 2, y = (b.y0 + b.y1) / 2; return windows.some((w) => x > w.x0 && x < w.x1 && y > w.y0 && y < w.y1); }).length / boxes.length;
-  const taken: Box[] = [];
+  const there = [...windows, ...blocked], taken: Box[] = [];
   const out: Along[] = [], written = new Set<string>();
   for (const f of found) {
     if (written.has(f.end + "\n" + f.label)) continue; // two wires to one end (holds it, and used it) are named once
-    const line = run(f.from, f.most, size), long = line[line.length - 1].s, room = long - LEAD - 6;
-    if (room < SHORTEST) continue; // the far end's own name is right there
-    const chars = Math.floor((room - 10) / CHAR_PX);
-    const text = f.label.length <= chars ? f.label : f.label.slice(0, Math.max(1, chars - 1)) + "…", wide = text.length * CHAR_PX + 10;
-    // Wires that leave one end side by side (a process to its chat and to that chat's project) stay within a
-    // name's height of each other all along: where no place above is free, the name goes under its wire.
-    const starts = [LEAD, LEAD + wide * 0.55, LEAD + wide + 12];
-    for (let s = LEAD + wide * 1.5 + 12; s + wide <= long; s += wide / 2) starts.push(s); // the visible stretch may be further on
-    const places = [0, BELOW].flatMap((u) => starts.map((s) => [s, u])).filter(([start]) => start + wide <= long).map(([start, under]) => {
-      const on = Array.from({ length: 13 }, (_, i) => pointAt(line, start + (wide * i) / 12));
-      const back = flipped(on[0], on[on.length - 1]), ordered = back ? [...on].reverse() : on;
-      const dx = ordered[12].x - ordered[0].x, dy = ordered[12].y - ordered[0].y, long_ = Math.hypot(dx, dy) || 1;
-      const points = ordered.map((p) => ({ x: p.x - (dy / long_) * under, y: p.y + (dx / long_) * under }));
-      const boxes = points.map((p): Box => ({ x0: p.x - 6, y0: p.y - 15, x1: p.x + 6, y1: p.y, alpha: 1 }));
-      return { points, boxes, hidden: hidden(boxes) };
-    }).filter((p) => p.hidden <= HIDDEN_MOST && !p.boxes.some((n) => taken.some((t) => n.x0 < t.x1 && t.x0 < n.x1 && n.y0 < t.y1 && t.y0 < n.y1)));
-    // in the clear where it can be, else partly under a window
-    const place = places.find((p) => p.hidden === 0) ?? places[0];
-    if (place) {
-      const { points, boxes } = place;
+    const line = run(f.from, f.most, size), long = line[line.length - 1].s, wide = f.label.length * CHAR_PX + 10;
+    const last = long - wide - 6; // the latest it can start
+    if (last < LEAD) continue;
+    const xs = line.map((q) => q.p.x), ys = line.map((q) => q.p.y), reach = BELOW + ABOVE + PROBE;
+    const around: Box = { x0: Math.min(...xs) - reach, y0: Math.min(...ys) - reach, x1: Math.max(...xs) + reach, y1: Math.max(...ys) + reach, alpha: 1 };
+    const near = there.filter((b) => meets(around, { ...b, round: false }));
+    const key = wireKey(f.w), was = kept?.get(key);
+    const starts = Array.from({ length: Math.floor((last - LEAD) / SLIDE) + 1 }, (_, i) => LEAD + i * SLIDE);
+    starts.push(last);
+    const tries: [number, number][] = [0, BELOW].flatMap((under) => starts.map((start): [number, number] => [start, under]));
+    // under its wire where no place over it is free: wires that leave one end side by side stay within a name's height
+    if (was !== undefined) tries.unshift([Math.min(last, Math.max(LEAD, Math.abs(was) * long)), was < 0 ? BELOW : 0]);
+    for (const [start, under] of tries) {
+      const { points, boxes } = placed(line, start, wide, under);
+      if (boxes.some((n) => near.some((b) => meets(n, b)) || taken.some((t) => meets(n, t)))) continue;
       taken.push(...boxes); written.add(f.end + "\n" + f.label);
+      kept?.set(key, (under ? -1 : 1) * (start / long));
       const used = straight ? [points[0], points[points.length - 1]] : points;
-      out.push({ key: wireKey(f.w), wire: wireKey(f.w), end: f.end, text, d: "M" + used.map((p) => `${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join("L"), alpha: 1 });
+      out.push({ key, wire: key, end: f.end, text: f.label, d: "M" + used.map((p) => `${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join("L"), alpha: 1 });
+      break;
     }
   }
   return out;

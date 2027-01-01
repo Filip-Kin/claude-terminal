@@ -26,8 +26,8 @@ export type PaintLink = { a: string; b: string; tint: string; alpha: number; wid
 export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string };
 // What the map was drawn with at the zoom it stands at. While the zoom stands, what arrives changes no spread and
 // makes no mark smaller; a project moves only out of a circle grown into it (push), and stays there.
-export type Keep = { k: number; s: number; rim: Map<string, number>; push: Map<string, Point>; shown: Map<string, Point>; fixed: Set<string>; side?: Set<string> /* names standing in their second place */; off?: Map<string, Move> /* how far a pinned card stands from its own place */; beside?: Map<string, Beside> /* how it stands at its project's disc */ }; // fixed: projects that are not moved (picked, or read in view)
-export const createKeep = (): Keep => ({ k: 0, s: 1, rim: new Map(), push: new Map(), shown: new Map(), fixed: new Set(), side: new Set(), off: new Map(), beside: new Map() });
+export type Keep = { k: number; s: number; rim: Map<string, number>; push: Map<string, Point>; shown: Map<string, Point>; fixed: Set<string>; side?: Set<string> /* names standing in their second place */; tags?: Map<string, number> /* where each wire name stands along its wire */; off?: Map<string, Move> /* how far a pinned card stands from its own place */; beside?: Map<string, Beside> /* how it stands at its project's disc */ }; // fixed: projects that are not moved (picked, or read in view)
+export const createKeep = (): Keep => ({ k: 0, s: 1, rim: new Map(), push: new Map(), shown: new Map(), fixed: new Set(), side: new Set(), tags: new Map(), off: new Map(), beside: new Map() });
 export type PaintInput = { keep?: Keep; items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; rest: boolean; ease: Ease; names?: ReadonlyMap<string, EndName>; hot?: string | null; selected?: ReadonlySet<string>; straight?: boolean; typing?: string | null; lead?: string | null; foot?: number /* what a sheet over the map leaves of it */; arrived?: ReadonlyMap<string, number> }; // arrived: when each began to ask, for its one ripple. // typing: the window written in, held open. // hot: the wire pointed at. now: the server's clock; at: the frame's; rest: the zoom stands
 export type Painted = { follows: boolean; occupied: Box[]; scene: Scene; tails: boolean; here: Here | null; need: Map<string, Need>; tags: Along[]; inside: Map<string, number> }; // inside: how many of each stack's members show. tags: names at the ends of wires
 export type Here = { id: string; alpha: number }; // the project the screen is in, and how far its pinned name shows
@@ -578,9 +578,11 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   }
   // names along the wires of what is selected, and along the one pointed at, which also lights
   const hot = input.hot ? wires.find((w) => wireKey(w) === input.hot) : undefined;
-  const tags = alongNames(wires, [...covers, ...cardCovers], v, size, (id) => !!input.selected?.has(id), (id) => input.names?.get(id), input.hot, input.straight);
+  const occupied = [...hubs, ...pills, ...laidCards, ...taken, ...named].filter((b) => b.alpha > 0.2);
+  // a wire name keeps off all of that, and off the controls and the pinned project name along the top
+  const along: Box[] = [...occupied, { x0: controls.x0, y0: 0, x1: size.w, y1: controls.y1, alpha: 1 }, ...(here ? [{ x0: size.w / 2 - 110, y0: 0, x1: size.w / 2 + 110, y1: controls.y1, alpha: 1 }] : [])];
+  const tags = alongNames(wires, [...covers, ...cardCovers], v, size, (id) => !!input.selected?.has(id), (id) => input.names?.get(id), input.hot, input.straight, along, input.keep?.tags);
   if (hot) wires[wires.indexOf(hot)] = { ...hot, alphaA: 0.9, alphaB: 0.9, width: hot.width * 2, stub: 0 };
   ease.keep((key) => { const cut = key.indexOf("\n"), id = key.slice(0, cut); return SORTS.includes(id) ? true : need.has(id) || discs.has(id); });
-  const occupied = [...hubs, ...pills, ...laidCards, ...taken, ...named].filter((b) => b.alpha > 0.2);
   return { follows: follows || tags.length > 0 || !!input.hot, occupied, inside, scene: { regions, lights: shownLights, wires, halos: shownHalos, sparks, covers, spots }, tails, here, tags, need };
 }
