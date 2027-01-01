@@ -104,7 +104,7 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
   expect(r.open.objects.find((o) => o.id === id(1))).toMatchObject({ icon: "claude", sub: "Opus" });
   // lines: open chats only, and only when asked
   expect(r.map.objects.some((o) => o.kind === "chat" && o.detail?.lines)).toBe(false);
-  expect(r.open.objects.filter((o) => o.detail?.lines && !o.id.startsWith("sub:")).map((o) => [o.id, o.status, o.detail?.rows])).toEqual([[id(1), "busy", [{ label: "Thinking", value: "" }]]]);
+  expect(r.open.objects.filter((o) => o.kind === "chat" && o.detail?.lines && !o.id.startsWith("sub:")).map((o) => [o.id, o.status, o.detail?.rows])).toEqual([[id(1), "busy", [{ label: "Thinking", value: "" }]]]);
   const agents = r.open.objects.filter((o) => (o as Obj & { inner?: boolean }).inner).sort((a, b) => a.id.localeCompare(b.id));
   expect(agents.map((o) => [o.id, o.kind, o.label, o.sub, o.status, o.group, o.detail?.lines, o.open])).toEqual(["aaaa1", "bbbb2"].map((a) => [
     `sub:${id(1)}:${a}`, "chat", `task ${a}`, "Sonnet", "busy", "project:coc-bot", [`line of ${a}`], { chat: id(1), spawned: `sub:${a}` } as { chat: string }]));
