@@ -1,5 +1,6 @@
 import { test, expect } from "bun:test";
 import { dialMost, dialRadius, DIAL_SHARE } from "./map-gauge";
+import { CHROME_PX, TEXT_MOST, LINE_PX, textScale, windowRows } from "./map-window";
 
 test("a machine's dial is a share of its open circle, up to a share of the screen", () => {
   const at = (k: number, over = {}) => dialRadius({ markR: 150, R: 1000, k, open: 1, short: 900, ...over });
@@ -14,4 +15,16 @@ test("a machine's dial is a share of its open circle, up to a share of the scree
   // on the screen it only grows as the map is zoomed into
   let was = 0;
   for (let k = 0.1; k < 3; k *= 1.05) { const px = 2 * at(k) * k; expect(px).toBeGreaterThanOrEqual(was - 1e-9); was = px; }
+});
+
+test("zoomed into, a window's type stays a readable size and it holds more lines", () => {
+  expect(textScale(0.5)).toBe(1);
+  expect(textScale(1)).toBe(1);
+  for (const k of [1.4, 2, 3.3, 5]) {
+    const px = LINE_PX * k * textScale(k);
+    expect(px).toBeLessThanOrEqual(TEXT_MOST + 1e-9);
+    expect(px).toBeGreaterThan(TEXT_MOST / 1.11);
+  }
+  expect(windowRows(160, 1)).toBe(Math.floor((160 - CHROME_PX) / 14));
+  expect(windowRows(160, textScale(3))).toBeGreaterThan(3 * windowRows(160, 1));
 });

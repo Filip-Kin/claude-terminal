@@ -306,6 +306,7 @@ function ItemView({ object, status, label, pile, onTap, lit, into, found, picked
         onKeyDown={(e) => { if (e.key === "Enter") onTap(object.id); }}>
         {window_ && !!(level & FRAME) && (
           <div className="cm-frame" data-el="frame" style={{ width: full.w, height: full.h, left: -full.w / 2, top: -full.h / 2 }}>
+            <div className="cm-body">
             <div className="cm-head" data-drag={drag} {...(titleOpens(object) ? { "data-tap": "title:" + object.id } : {})}>
               <span className="cm-mini"><Icon object={object} /></span>
               <span className="cm-name">{object.label}</span>
@@ -314,6 +315,7 @@ function ItemView({ object, status, label, pile, onTap, lit, into, found, picked
             {<Lines lines={unseen.length ? [...server, ...unseen.map((m) => m.text)] : server} ops={unseen.length ? [...server.map((_, i) => object.detail?.ops?.[i] ?? ""), ...unseen.map(() => "you")] : object.detail?.ops} />}
             <div className={"cm-phase" + (status === "waiting" ? (noticed ? " noticed" : " waiting") : "")}>{status === "waiting" ? (noticed ? "Notice" : "Waiting") : rows.map((r) => [r.label, r.value].filter(Boolean).join(" · ")).join("  ")}</div>
             {canSay(object) && <Say chat={object.open!.chat} id={object.id} status={own} onSent={(text, ok) => setSent((s) => (ok ? [...s.slice(-4), { text, at: Date.now() }] : s.filter((m) => m.text !== text)))} />}
+            </div>
           </div>
         )}
         <span className="cm-face" data-el="face" data-drag={drag}>

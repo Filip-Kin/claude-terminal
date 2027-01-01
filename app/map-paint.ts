@@ -14,6 +14,7 @@ import { farRadius, spreadFactor, type Disc, type Point, type Size, type View } 
 import type { MapStatus } from "./map-model";
 import { HUB_OPENS, STACK_OPENS, openSet, presence } from "./map-open";
 import { PAN_STEP } from "./map-pan";
+import { NAME_PX, textScale } from "./map-window";
 import { CARD_FACE, CARD_SMALL, MARK_PX, besideDisc, cardShow, keepOff, type Beside, type Move, type Obstacle } from "./map-card";
 
 // What there is to draw: fixed between two renders.
@@ -59,13 +60,13 @@ function needOf(i: PaintItem, ke: number, sooner: number, f: number, off: number
 }
 // A style is written only when it changes.
 const written = new WeakMap<HTMLElement, Record<string, string>>();
-function put(el: HTMLElement | undefined, prop: "transform" | "opacity" | "display" | "clipPath" | "pointerEvents" | "--bare" | "--open", value: string): void {
+function put(el: HTMLElement | undefined, prop: "transform" | "opacity" | "display" | "clipPath" | "pointerEvents" | "--bare" | "--open" | "--tz", value: string): void {
   if (!el) return;
   let had = written.get(el);
   if (!had) written.set(el, (had = {}));
   if (had[prop] === value) return;
   had[prop] = value;
-  if (prop === "--bare" || prop === "--open") el.style.setProperty(prop, value); else el.style[prop] = value;
+  if (prop === "--bare" || prop === "--open" || prop === "--tz") el.style.setProperty(prop, value); else el.style[prop] = value;
 }
 const num = (v: number) => v.toFixed(3);
 const at = (x: number, y: number, scale: number) => `translate(${x.toFixed(2)}px, ${y.toFixed(2)}px) scale(${scale.toFixed(4)})`;
@@ -375,7 +376,8 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
       put(p.slot, "transform", at(d.x, y, Math.max(0.05, d.scale)));
       put(p.slot, "opacity", alpha > 0.995 ? "" : num(alpha));
       stretch(p, ringR, i.circle, Math.min(n, i.held ?? n));
-      for (const m of p.members ?? []) put(m, "opacity", within > 0.995 ? "" : num(within));
+      const tz = textScale(k * Math.max(0.05, d.scale), NAME_PX).toFixed(4);
+      for (const m of p.members ?? []) { put(m, "opacity", within > 0.995 ? "" : num(within)); put(m, "--tz", tz); }
       // names from outside do not run into its ring
       if (n) { const r = ringR * d.scale * k, px = (d.x - v.x) * k, py = (y - v.y) * k; taken.push({ x0: px - r, y0: py - r, x1: px + r, y1: py + r, alpha, of: i.id, round: true }); }
       const ls = counter(12, k, 11, 15);
@@ -413,6 +415,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     if (p.hit) { put(p.hit, "display", narrow && R0 * 2 * k < 40 && f < 0.5 ? "" : "none"); put(p.hit, "transform", at(0, 0, u)); }
     if (p.frame) {
       put(p.frame, "transform", `scale(${g})`);
+      put(p.frame, "--tz", textScale(k * g).toFixed(4)); // zoomed in, a window shows more rather than larger
       fade(p.frame, smooth(0, 0.2, f));
       put(p.say, "display", f > 0.9 || input.typing === i.id ? "" : "none"); // written in only when it is a window to read
       const inX = lerp(W / 2 - R0, 0, f) / g, inY = lerp(H / 2 - R0, 0, f) / g;
