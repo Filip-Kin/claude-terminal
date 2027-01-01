@@ -1293,9 +1293,12 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .mc-panel .empty { display: none; }
 .mc-panel .composer-wrap { flex: none; padding: 8px 10px calc(10px + env(safe-area-inset-bottom)); }
 .mc-panel .composer-foot { flex-wrap: wrap; row-gap: 6px; }
+/* the list of running work keeps to a few lines: the messages are what is answered */
+.mc-panel .as-rows { max-height: 96px; overflow-y: auto; }
 @media (max-width: 820px) {
   .mc-panel { position: fixed; z-index: 30; left: 0; right: 0; bottom: auto; border-left: 0; border-top: 1px solid var(--line); border-radius: 16px 16px 0 0; box-shadow: 0 -10px 30px rgba(0, 0, 0, .35); overflow: hidden; }
   .mc-head { padding-top: 6px; }
+  .mc-panel .as-strip, .mc-panel .td-panel { display: none; } /* the sheet's height is the messages' */
   .mc-close { width: 44px; height: 44px; }
   :root[data-mc="full"] .mc-panel { border-radius: 0; }
   :root[data-mc="full"] .mc-head { padding-top: calc(6px + env(safe-area-inset-top)); }

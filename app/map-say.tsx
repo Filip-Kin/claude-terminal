@@ -32,7 +32,7 @@ export function Say({ chat, id, status, onSent }: { chat: string; id: string; st
   const api = useContext(SayContext);
   const [text, setText] = useState(() => loadDraft(chat)); // the chat view's own draft
   useEffect(() => onDraft((key, v, by) => { if (by === "app" && key === draftKey(chat)) setText(v); }), [chat]);
-  const files = useSyncExternalStore(onAttached, () => attachedCount(chat), () => 0);
+  const files = useSyncExternalStore(onAttached, () => attachedCount(chat), () => attachedCount(chat));
   const [note, setNote] = useState<string | null>(null);
   const [question, setQuestion] = useState<string | null>(null);
   const focused = useRef(false), sending = useRef(false), waiting = status === "waiting";
@@ -66,7 +66,7 @@ export function Say({ chat, id, status, onSent }: { chat: string; id: string; st
   return (
     <>
       <form className={"cm-say" + (status === "busy" ? " busy" : "")} data-el="say" data-chat={chat} onSubmit={(e) => { e.preventDefault(); void send(); }}>
-        <input value={text} placeholder="Message" aria-label="Message" enterKeyHint="send" onChange={(e) => write(e.target.value)}
+        <input value={text.replace(/\n+/g, " ")} placeholder="Message" aria-label="Message" enterKeyHint="send" onChange={(e) => write(e.target.value)}
           onPaste={(e) => { const add = pastedImages(e.clipboardData); if (add.length) { e.preventDefault(); expand(add); } }}
           // a one-line box would lose the lines of a draft: that one is written in the composer
           onFocus={() => { if (text.includes("\n")) { expand(); return; } focused.current = true; api?.focus(id); }} onBlur={() => { focused.current = false; api?.focus(null); }}

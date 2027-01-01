@@ -474,6 +474,8 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
   const places = useRef<{ laid: GraphLayout; size: Size } | null>(null);
   const moved = useRef(kept?.moved ?? false); // a person moved the view: until then it follows the whole map
   const restore = useRef(kept);
+  const beside = useRef(false); // the composer is beside the map, or has only just gone
+  if (panel) beside.current = true;
 
   const saying = useRef(say);
   saying.current = say;
@@ -746,6 +748,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
     const back = restore.current;
     if (back) { restore.current = null; show(back.view); return; }
     // a keyboard coming up is not a new screen
+    if (beside.current) fitted.current = tall; // room given to the composer is no new screen: the view stays
     if (!typing.current && (fitted.current !== tall || !moved.current)) { fitted.current = tall; halt(); show(fitFirst()); }
   }, [laid, size.w, size.h]);
   // the last of the map, for the way back
@@ -972,7 +975,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
   }, [found]);
   // The chat written to beside the map is selected and stays where it can be seen.
   useEffect(() => {
-    if (!panel) return;
+    if (!panel) { const t = setTimeout(() => { beside.current = false; }, 500); return () => clearTimeout(t); }
     moved.current = true; // the map keeps its zoom as its room changes
     const show_ = setTimeout(() => { wanted.current = { id: panel, n: 0, stay: true, pick: true }; setWent((n) => n + 1); }, 60);
     const clear = setTimeout(() => {

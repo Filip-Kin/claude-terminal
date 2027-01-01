@@ -2309,7 +2309,8 @@ function App() {
   const parkedChips = useRef<Map<string | null, string[]> | null>(null);
   const swapChips = (from: string | null, to: string | null) => {
     const parked = parkedChips.current;
-    if (!parked || from === to) return;
+    if (from === to) return;
+    if (!parked) { setAttached(from, 0); return; } // they follow to the next chat, as they always have
     parked.set(from, attachmentsRef.current);
     attachmentsRef.current = parked.get(to) ?? [];
     setAttachments(attachmentsRef.current);
@@ -2500,6 +2501,7 @@ function App() {
   const artifact = side && "artifact" in side ? side.artifact : null, browserView = side && "browser" in side ? side.browser : null;
   const terminalView = side && "terminal" in side ? side.terminal : null;
   const terminalReady = useTerminalReady();
+  const panelOn = mapOpen && !!mapPanel && !(side && !phone); // on a desktop the side panel takes its place
   const setArtifact = useCallback((a: Artifact | null) => setSide(a && { artifact: a }), []);
   // An artifact picked on the chat map: its code is read only now.
   const viewArtifact = useCallback(async (chat: string, key: string): Promise<string | null> => {
@@ -2919,7 +2921,7 @@ function App() {
   useEffect(() => { saveDraft(draftId(), input); }, [input]);
   // Text typed in a window's row on the map is this box's too, when it is the same chat.
   useEffect(() => onDraft((key, text, by) => { if (by === "map" && key === "ct-draft:" + (draftId() || "__new__")) setInput(text); }), []);
-  useEffect(() => { setAttached(draftId(), attachments.length); }, [attachments]);
+  useEffect(() => { setAttached(draftId(), attachments.length); }, [attachments, activeId]);
   // Switching conversation / starting a new chat swaps the composer text programmatically (loadDraft),
   // which doesn't fire the onInput auto-resize. Recompute the textarea height so it fits the new draft
   // and shrinks back down from a tall unsent message left in the previous chat.
@@ -2927,7 +2929,7 @@ function App() {
     const ta = taRef.current; if (!ta) return;
     ta.style.height = "auto";
     ta.style.height = Math.min(ta.scrollHeight, 220) + "px";
-  }, [activeId, mapPanel]);
+  }, [activeId, mapPanel, panelOn]);
   const convsRef = useRef<Conv[]>([]);
   useEffect(() => { convsRef.current = convs; }, [convs]); // latest list for read-marking / lookups
   const busyRef = useRef(false);
@@ -3041,7 +3043,8 @@ function App() {
   // visible "scrolls from the top again" jump when opening a cached conversation).
   useLayoutEffect(() => {
     const el = scrollRef.current; if (!el) return;
-    if (listIn.current !== mapPanel) { listIn.current = mapPanel; forceBottom.current = true; } // the list moved into or out of the panel
+    const list = panelOn ? mapPanel : null;
+    if (listIn.current !== list) { listIn.current = list; forceBottom.current = true; } // the list moved into or out of the panel
     if (highlightRef.current) {
       const blocks = Array.from(el.querySelectorAll(".thread > :not(.chunk), .chunk > *"));
       const found: Element | null = blocks[findHitIndex(blocks.map((n) => n.textContent || ""), highlightRef.current)] ?? null;
@@ -3059,7 +3062,7 @@ function App() {
     // The first upward input turns the trail off (app/trail.ts) and this stops moving the view.
     trail.pin(el, items.length);
     syncJump(el);
-  }, [items, busy, compacting, visible, heldHere, loadingConv, mapPanel]);
+  }, [items, busy, compacting, visible, heldHere, loadingConv, mapPanel, panelOn]);
 
   // Every scroll: update the trail and the jump-to-latest button.
   const onThreadScroll = useCallback(() => {
@@ -3178,7 +3181,7 @@ function App() {
     const watch = new ResizeObserver(() => { if (el.clientWidth === width) return; width = el.clientWidth; sizeChunks(el.querySelectorAll<HTMLElement>(".chunk")); });
     watch.observe(el);
     return () => watch.disconnect();
-  }, [mapPanel]);
+  }, [panelOn]);
 
   // A different conversation starts from the tail again (and drops the old one's mounted blocks).
   useEffect(() => { setVisible(VIS_FIRST); growAnchor.current = null; }, [activeId]);
@@ -4424,7 +4427,6 @@ function App() {
   }, [items, visible, busy, activeId, sendState, reading, answerAsk, onMsgMenu, setArtifact, heldNote, ranNotes, sendHeldNow, browserReady, terminalReady]);
 
   // The message list and the box: in the chat view, or in the composer over the map.
-  const panelOn = mapOpen && !!mapPanel && !(side && !phone);
   const thread = (
     <div className="scroll" ref={scrollRef} onScroll={onThreadScroll} {...trail.handlers}>
       {items.length === 0 && !heldHere ? (
@@ -4609,7 +4611,7 @@ function App() {
   );
   const ui = (
     <div className={"app" + (drawer ? " drawer-open" : "")} onTouchStart={onAppTouchStart} onTouchMove={onAppTouchMove} onTouchEnd={onAppTouchEnd}>
-      <NoticeToasts open={mapOpen ? null : activeId} onOpen={openNotice} />
+      <NoticeToasts open={mapOpen ? (panelOn && mapPanel && "chat" in mapPanel ? mapPanel.chat : null) : activeId} onOpen={openNotice} />
       {updateAvail && (
         <div className="update-toast" role="status">
           <span>A new version is available.</span>

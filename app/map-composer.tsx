@@ -59,8 +59,9 @@ export function MapComposer({ title, model, chat, onClose, onFiles, children }: 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (document.querySelector('.model-menu, .ctx-menu, .modal-scrim, .nt-tray, [role="dialog"]:not(.mc-panel)')) return; // its own Escape
       e.stopPropagation();
-      if (!document.querySelector('.model-menu, .ctx-menu, .modal-scrim, .nt-tray, [role="dialog"]:not(.mc-panel)')) close.current();
+      close.current();
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
