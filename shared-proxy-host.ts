@@ -8,7 +8,7 @@ import http from "node:http";
 import { basename, dirname, join } from "node:path";
 import type { SharedProxy } from "./plugins.ts";
 import { sharedProxyDir } from "./providers.ts";
-import { RATION_DIR } from "./ration.ts";
+import { rationDir } from "./ration.ts";
 import { USER_RE, revokedIn } from "./shared-proxy.ts";
 
 export const PROXY_NAME = "ct-shared-proxy";
@@ -145,7 +145,7 @@ const listed = async (name: string, d: Docker) => new Map((await must(d, ["ps", 
 // the names it started. A container of ours that should not be there is removed.
 export async function reconcile(image: string, cfg: HostConfig, dir = sharedProxyDir(), d: Docker = docker, env?: Record<string, string>): Promise<string[]> {
   const name = cfg.name ?? PROXY_NAME, users = proxiedGuests(dir);
-  const spec: RunSpec = { name, image, dir, rationDir: process.env.CT_RATION_DIR || RATION_DIR };
+  const spec: RunSpec = { name, image, dir, rationDir: rationDir() };
   for (const u of users) for (const sub of ["send/d", "usage"]) { mkdirSync(join(dir, sub, u), { recursive: true }); chmodSync(join(dir, sub, u), 0o777); }
   const want = [senderArgs({ ...spec, env }), ...users.map((u) => filterArgs(spec, u))], have = await listed(name, d), started: string[] = [];
   for (const n of have.keys()) if (!want.some((a) => nameOf(a) === n)) await must(d, ["rm", "-f", n]);

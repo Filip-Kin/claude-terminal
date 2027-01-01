@@ -20,7 +20,7 @@ import type { Database as Db } from "bun:sqlite";
 import { IMPORT_PEER, rebuildExternal, ensureClaudeaiTables } from "./claudeai-import.ts";
 
 // Resolved per call, not at import: the env override (tests only) must win even when another file imported this module first.
-export const linksDbPath = (): string => process.env.CT_CLAUDEAI_LINKS_DB || "/var/lib/claude-terminal/claudeai-links.db";
+export const linksDbPath = (): string => process.env.CT_CLAUDEAI_LINKS_DB || (process.env.NODE_ENV === "test" ? "/nonexistent/claudeai-links.db" : "/var/lib/claude-terminal/claudeai-links.db");
 export const CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"; // Claude Code CLI client
 export const AUTHORIZE_URL = "https://claude.com/cai/oauth/authorize";
 export const TOKEN_URL = "https://platform.claude.com/v1/oauth/token";

@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { USAGE_URL } from "./claudeai-link.ts";
 import type { SubscriptionUsage, SubscriptionWindow, ModelScopedWindow } from "./app-runner.ts";
 
-export const SHARED_TOKEN_FILE = process.env.CT_SHARED_USAGE_TOKEN || "/var/lib/claude-terminal/shared-usage-token.json"; // env: tests only
+export const SHARED_TOKEN_FILE = process.env.CT_SHARED_USAGE_TOKEN || (process.env.NODE_ENV === "test" ? "/nonexistent/shared-usage-token.json" : "/var/lib/claude-terminal/shared-usage-token.json"); // env: tests only
 
 export type SharedUsageToken = { access_token: string; refresh_token?: string; scope?: string; minted_at?: number; expires_at?: number };
 

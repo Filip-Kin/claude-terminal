@@ -12,7 +12,7 @@ import type { ProxySide, ProxyUsage } from "./plugins.ts";
 import { tooManyValues } from "./shared-proxy-schema.ts";
 import { STALE_MS, trackOf, type ProviderState } from "./provider-track.ts";
 import { sharedUsageFile } from "./providers.ts";
-import { RATION_DIR, rationLine } from "./ration.ts";
+import { rationDir, rationLine } from "./ration.ts";
 
 export const USER_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 export const MAX_BODY = 16 << 20;
@@ -60,7 +60,7 @@ type Refusal = { line: string; status: number };
 export function rationRefusal(provider: string, group: string, now = Date.now()): Refusal | null {
   const closed = { line: "Ration state unavailable", status: 503 };
   let state: ProviderState;
-  try { state = JSON.parse(readFileSync(join(process.env.CT_RATION_DIR || RATION_DIR, `provider-${provider}.json`), "utf8")) as ProviderState; }
+  try { state = JSON.parse(readFileSync(join(rationDir(), `provider-${provider}.json`), "utf8")) as ProviderState; }
   catch (e) { console.error(`[shared-proxy] ration of ${provider}:`, (e as Error).message); return closed; }
   const age = now - Date.parse(state.computedAt), week = state.groups?.[group];
   if (!(age <= STALE_MS && age >= -60_000) || typeof week?.utilization !== "number") return closed;

@@ -25,8 +25,12 @@ export type RationState = { computedAt: string; tracks: { weekly: Track; fable: 
 type Db = { query: (q: string) => { all: (...a: unknown[]) => unknown[] } };
 
 export const RATION_DIR = "/var/lib/claude-terminal/ration";
-export const RATION_FILE = join(RATION_DIR, "ration.json");
-export const RATION_LINK = "/var/lib/claude-terminal/ration.json";
+const RATION_LINK = "/var/lib/claude-terminal/ration.json";
+// CT_RATION_DIR moves every ration file. A test run without it gets no folder, never the box's.
+export const rationDir = (): string => process.env.CT_RATION_DIR || (process.env.NODE_ENV === "test" ? "/nonexistent/ration" : RATION_DIR);
+const rationFile = () => join(rationDir(), "ration.json");
+// The legacy link sits beside the box's folder only.
+const rationLink = () => (rationDir() === RATION_DIR ? RATION_LINK : null);
 
 const H = 3600_000;
 export const PERIOD_MS = 6 * H;
@@ -223,14 +227,15 @@ export const rationLine = (t: Pick<Track, "spent" | "remaining" | "nextAtLabel">
   (t.spent ? `${name} spent` : `${name} ${t.remaining.toFixed(2)}% left`) + (t.nextAtLabel ? ` · next at ${t.nextAtLabel}` : "");
 
 const writeJsonAtomic = (path: string, v: unknown) => {
-  mkdirSync(RATION_DIR, { recursive: true, mode: 0o755 });
+  mkdirSync(rationDir(), { recursive: true, mode: 0o755 });
   writeFileSync(path + ".tmp", JSON.stringify(v, null, 2) + "\n", { mode: 0o644 });
   renameSync(path + ".tmp", path);
 };
 
 /** Read the shared state. Stale (> 10 min) or missing = off, so a dead timer never locks anyone out. */
 export function readRation(nowMs = Date.now()): RationState | null {
-  for (const p of [RATION_FILE, RATION_LINK]) {
+  for (const p of [rationFile(), rationLink()]) {
+    if (!p) continue;
     try {
       const s = JSON.parse(readFileSync(p, "utf8")) as RationState;
       if (nowMs - Date.parse(s.computedAt) > 600_000) return null;
@@ -242,7 +247,9 @@ export function readRation(nowMs = Date.now()): RationState | null {
 
 /** Writes ration.json atomically and keeps the legacy symlink pointing at it. */
 export function writeRation(s: RationState) {
-  writeJsonAtomic(RATION_FILE, s);
-  try { if (!existsSync(RATION_LINK) || !lstatSync(RATION_LINK).isSymbolicLink()) { try { unlinkSync(RATION_LINK); } catch {} symlinkSync("ration/ration.json", RATION_LINK); } } catch { /* best effort */ }
+  writeJsonAtomic(rationFile(), s);
+  const link = rationLink();
+  if (!link) return;
+  try { if (!existsSync(link) || !lstatSync(link).isSymbolicLink()) { try { unlinkSync(link); } catch {} symlinkSync("ration/ration.json", link); } } catch { /* best effort */ }
 }
 // #endregion
