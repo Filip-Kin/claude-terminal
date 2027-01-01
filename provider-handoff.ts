@@ -1,6 +1,7 @@
 // A chat carried over to another provider: a new chat with the earlier turns copied. Core only, a
 // provider plug-in has nothing to implement. One record per new chat holds the turns it shows and,
 // until a first turn succeeds, the context its engine gets in front of the next message.
+import { takeCircleContext } from "./circles.ts";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "fs";
 import { join } from "path";
 import type { AppEvent } from "./app-runner";
@@ -91,6 +92,8 @@ export function contextText(events: AppEvent[], max = HANDOFF_MAX): string {
 // The block put in front of the next message; "" when the engine already has it. Every reader hides it
 // (HIDDEN_STRIP); `from` records in the transcript where the chat came from.
 export function pendingContext(id: string): string {
+  const circle = takeCircleContext(id); // a chat started in a circle of the chat map (circles.ts): a new chat, so no handoff
+  if (circle) return circle;
   const h = readHandoff(id);
   if (!h || h.delivered) return "";
   const body = contextText(h.events).replaceAll("</prior-conversation", "<\\/prior-conversation");

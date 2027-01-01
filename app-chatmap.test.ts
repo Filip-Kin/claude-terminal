@@ -1,7 +1,7 @@
 // The chat map's route and its traffic log. They run in a child process: the server modules read HOME
 // once and keep what they read.
 import { test, expect, afterAll } from "bun:test";
-import { mkdirSync, writeFileSync } from "fs";
+import { appendFileSync, mkdirSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpTracker } from "./tmpdirs";
 
@@ -9,17 +9,26 @@ const tmp = tmpTracker();
 afterAll(tmp.clean);
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+type Obj = { icon?: string; sub?: string; id: string; kind: string; label: string; group?: string; status?: string; dim?: boolean; direct?: boolean; weight: number; open?: { chat: string }; detail?: { lines?: string[]; rows?: { label: string; value: string }[] } };
+type Map_ = { objects: Obj[]; links: { from: string; to: string; kind: string }[]; events: { from: string; to: string }[]; now: number };
 interface Result {
-  map: { nodes: { id: string; name: string; title: string; open: boolean; parent: string | null; typed: boolean }[]; edges: { from: string; to: string }[]; now: number };
+  map: Map_; open: Map_; asked: Map_; block: { id: string; cwd: string; block: string } | null; unknown: unknown;
   kept: number; first: number; recent: number;
 }
 
 test("traffic window and ring cap; every edge end and parent is a node", async () => {
   const home = tmp.dir("ct-map-");
+  const proj = tmp.dir("ct-map-proj-");
+  const memory = join(home, "memory"), state = join(home, "state");
+  mkdirSync(memory, { recursive: true }); mkdirSync(state, { recursive: true });
+  writeFileSync(join(home, "roots.txt"), `${proj} ${home}/project-rules/coc-bot/CLAUDE.md\n`);
+  writeFileSync(join(memory, "project_coc_bot.md"), "---\nname: coc\ndescription: the bot\n---\nBODY");
   const projects = join(home, ".claude", "projects"), repo = join(projects, "-repo");
   mkdirSync(repo, { recursive: true });
   // chat 0 started 1, 1 started 2. Chat 3 has no transcript. Chat 4 is nobody's parent and in no edge.
+  writeFileSync(join(state, id(0)), `root:${proj}\n`);
   for (const n of [0, 1, 2, 4]) writeFileSync(join(repo, id(n) + ".jsonl"), JSON.stringify({ type: "user", cwd: home, message: { role: "user", content: "chat " + n }, ...(n === 0 ? { origin: { kind: "human" } } : {}) }) + "\n");
+  appendFileSync(join(repo, id(2) + ".jsonl"), JSON.stringify({ type: "assistant", timestamp: new Date().toISOString(), message: { role: "assistant", content: [{ type: "text", text: "```html\n<title>Board</title>\n```" }] } }) + "\n");
   writeFileSync(join(home, ".claude", "claude-app-triggers.json"), JSON.stringify({ triggers: [], parents: { [id(1)]: id(0), [id(2)]: id(1), [id(3)]: id(9) } }));
   writeFileSync(join(home, ".claude", "claude-app-spawned.json"), JSON.stringify({ [id(2)]: "worker-two" }));
   const script = `
@@ -32,11 +41,17 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
     const now = Date.now(), log = (ts, from, to) => chats.logTraffic({ ts, from, to, kind: "message", chars: 1 });
     log(now - 61 * 60_000, "${id(4)}", "${id(0)}"); // too old for the map
     log(now - 1000, "${id(2)}", "${id(3)}");
+    ctx.circles = { roots: h + "../roots.txt", state: h + "../state", memory: h + "../memory" };
+    ctx.defaultCwd = process.env.HOME;
     const map = await chatMap(ctx, now);
+    const open = await chatMap(ctx, now, { rows: [{ id: "${id(1)}", title: "one", provider: "claude", model: "claude-opus-5-6", busy: true, waiting: false, cwd: process.env.HOME, name: "one" }], edges: [], tail: () => ({ lines: ["hello"], phase: "thinking", detail: "" }) }, true);
+    const { circleStart } = await import("./app-server");
+    const asked = await chatMap(ctx, now, {}, false, "${id(4)}");
+    const block = await circleStart(ctx, "coc-bot"), unknown = await circleStart(ctx, "nope");
     const recent = chats.recentTraffic(now - 60_000).length;
     for (let i = 0; i < chats.TRAFFIC_MAX + 5; i++) log(now + i, "a", "b");
     const all = chats.recentTraffic(0);
-    await Bun.write(h + "out.json", JSON.stringify({ map, recent, kept: all.length, first: all[0].ts - now }));
+    await Bun.write(h + "out.json", JSON.stringify({ map, open, asked, block, unknown, recent, kept: all.length, first: all[0].ts - now }));
     process.exit(0);
   `;
   const p = Bun.spawn([process.execPath, "-e", script], { cwd: import.meta.dir, env: { ...process.env, HOME: home }, stdout: "ignore", stderr: "pipe" });
@@ -48,13 +63,38 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
   expect(r.kept).toBe(2000);
   expect(r.first).toBe(5);
 
-  const nodes = new Map(r.map.nodes.map((n) => [n.id, n]));
-  expect(r.map.edges.map((e) => [e.from, e.to])).toEqual([[id(2), id(3)]]);
-  // 2 and 3 from the edge, then 1 and 0 above 2; 9 above 3 is nowhere to be found
-  expect([...nodes.keys()].sort()).toEqual([0, 1, 2, 3].map(id));
-  for (const e of r.map.edges) { expect(nodes.has(e.from)).toBe(true); expect(nodes.has(e.to)).toBe(true); }
-  for (const n of r.map.nodes) if (n.parent) expect(nodes.has(n.parent)).toBe(true);
-  expect(nodes.get(id(2))).toMatchObject({ name: "worker-two", title: "chat 2", open: false, parent: id(1), typed: false });
-  expect(nodes.get(id(0))).toMatchObject({ parent: null, typed: true });
-  expect(nodes.get(id(3))?.parent).toBeNull();
+  const of = (m: Map_, kind: string) => m.objects.filter((o) => o.kind === kind);
+  const chats = new Map(of(r.map, "chat").map((o) => [o.id, o]));
+  const [board] = of(r.map, "artifact");
+  expect(board).toMatchObject({ label: "Board", sub: "Page", group: "project:coc-bot", open: { chat: id(2) } });
+  expect(r.map.links).toContainEqual({ from: id(2), to: board.id, kind: "made" });
+  expect(r.map.events.map((e) => [e.from, e.to])).toEqual([[id(2), id(3)], [id(2), board.id]]);
+  // 2 and 3 from the event, then 1 and 0 above 2; 9 above 3 is nowhere to be found
+  expect([...chats.keys()].sort()).toEqual([0, 1, 2, 3].map(id));
+  const all = new Set(r.map.objects.map((o) => o.id));
+  for (const e of [...r.map.events, ...r.map.links]) { expect(all.has(e.from)).toBe(true); expect(all.has(e.to)).toBe(true); }
+  for (const o of r.map.objects) if (o.group) expect(all.has(o.group)).toBe(true);
+  expect(chats.get(id(2))).toMatchObject({ label: "worker-two", status: "off", open: { chat: id(2) } });
+  expect(chats.get(id(2))?.direct).toBeUndefined();
+  expect(chats.get(id(0))).toMatchObject({ direct: true, label: "chat 0" });
+  expect(chats.get(id(0))!.weight).toBeGreaterThan(chats.get(id(1))!.weight);
+  expect(r.map.links.filter((l) => l.kind === "parent").map((l) => [l.from, l.to]).sort()).toEqual([[id(0), id(1)], [id(1), id(2)]]);
+
+  // projects: chat 0 touched this one, 1 and 2 follow their starter; 4 is a past chat of Home
+  expect([0, 1, 2].map((n) => chats.get(id(n))?.group)).toEqual(Array(3).fill("project:coc-bot"));
+  expect(of(r.map, "past-chat").map((o) => [o.id, o.group, o.label, o.dim])).toEqual([[id(4), "project:home", "chat 4", true]]);
+  expect(of(r.map, "project").map((o) => [o.id, o.label])).toEqual([["project:coc-bot", "coc-bot"], ["project:home", "Home"]]);
+  expect(of(r.map, "note")).toEqual([{ id: "note:project_coc_bot.md", kind: "note", label: "coc", group: "project:coc-bot", dim: true, weight: 0.1, detail: { rows: [{ label: "coc", value: "the bot" }] } }]);
+  expect(JSON.stringify(r.map)).not.toContain("BODY");
+  // the provider family is the glyph, the model family the small label
+  expect(r.open.objects.find((o) => o.id === id(1))).toMatchObject({ icon: "claude", sub: "Opus" });
+  // lines: open chats only, and only when asked
+  expect(r.map.objects.some((o) => o.detail?.lines)).toBe(false);
+  expect(r.open.objects.filter((o) => o.detail?.lines).map((o) => [o.id, o.status, o.detail?.rows])).toEqual([[id(1), "busy", [{ label: "Thinking", value: "" }]]]);
+  // a chat started in the circle: its root, and pointers to the note and the newest chats
+  expect(r.block?.cwd).toBe(proj);
+  expect(r.block?.block).toContain(join(memory, "project_coc_bot.md"));
+  expect(r.block?.block).toContain("- chat 0");
+  expect(r.unknown).toBeNull();
+  expect(r.asked.objects.find((o) => o.id === id(4))).toMatchObject({ kind: "chat", status: "off", open: { chat: id(4) } });
 }, 20_000);

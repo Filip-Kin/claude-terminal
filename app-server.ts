@@ -32,13 +32,21 @@ import { writeDigest } from "./setup-digest";
 import { configDir } from "./provider-instructions";
 import { lastRanModel } from "./tab-model";
 import { accountModel, onUnnamedModel, getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, planUsageRefreshing, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, setSetupDigests, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, onAppSession, onProviderTitle, openChats, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier, type Conversation } from "./app-runner";
-import { chatName, recentTraffic, setChatsHost, type ChatModel, type ChatPlan, type ChatRow, type SpawnRequest, type SwitchPicks, type SwitchTarget } from "./chats";
+import { chatName, familyOf, recentTraffic, setChatsHost, type ChatModel, type ChatPlan, type ChatRow, type SpawnRequest, type SwitchPicks, type SwitchTarget, type Traffic } from "./chats";
 import { saidIn, type Said } from "./user-asks";
 import { sessionHolders, heldMessage } from "./session-lock";
 import { folded, typedStore, type TypedStore } from "./app-typed";
 import { family, parentOf } from "./self-usage.ts";
+import { HOME_ID, circleContext, circleInfo, circleOf, circlePaths, readNotes, readRoots, recentNotes, recordStore, setCircleContext, stateRoots, type CircleConfig, type CircleDef } from "./circles.ts";
+import type { ChatTail } from "./chat-tail.ts";
+import { chatScan } from "./map-scan.ts";
+import { failed, ok } from "./map-run.ts";
+import { repoStore, type RepoState } from "./map-git.ts";
+import { repoMap, thin } from "./map-repos.ts";
+import { machineMap, machineStore, type MapHosts, type Snapshot } from "./map-machines.ts";
+import { stackLines, weightOf, type MapData, type MapLink, type MapObject } from "./app/map-model.ts";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
-import { backgroundIndex, type BackgroundIndex, type IndexedChat } from "./search-index";
+import { backgroundIndex, type BackgroundIndex, type IndexedChat, savedReads, type SavedRead } from "./search-index";
 import { metaLine } from "./chat-meta";
 export { metaLine };
 import { gzip } from "zlib";
@@ -89,6 +97,8 @@ export interface AppCtx {
   ownerUsage?: () => { output5h: number; url: string } | null; // rolling 5h output + link to the usage page
   activeUsers?: () => number | null; // local users active on this box in the last ~15 min (null = unknown, e.g. guest sidecar with no DB)
   configPath?: string; // config.json this server loaded; the Wrapped scan reads the same file
+  circles?: CircleConfig; // where the chat map's circles come from (config.circles); unset: under $HOME
+  hosts?: MapHosts; // the chat map's machines and devices (config.machines, config.devices); unset: this host only
   subscriptionWarnPct?: number; // 5-hour utilisation at/above which the shared-limit toast fires (config.subscriptionWarnPct)
 }
 
@@ -373,42 +383,304 @@ export async function chatRows(ctx: AppCtx): Promise<ChatRow[]> {
     return { id: c.id, title: await chatTitle(ctx, c), provider: c.providerId(), model: c.model ?? "", busy: s.busy, waiting: s.waiting, cwd: c.cwd, name: chatName(c) };
   }));
 }
-// #region chat map (app/chatmap.tsx): the chats as a tree and the last hour of messages between them
+// #region chat map (app/chatmap.tsx): projects, their chats and notes, and the last hour of messages between them
 const MAP_WINDOW_MS = 60 * 60_000;
-export type MapNode = { id: string; name: string; title: string; model: string; provider: string; open: boolean; busy: boolean; waiting: boolean; parent: string | null; typed: boolean };
+const TAIL_LINES = 12;
 const ranModels = new Map<string, { mtimeMs: number; model: string }>(); // a closed chat's transcript is read once
+const MAP_PATHS_MAX = 2000;
 function closedModel(path: string): string {
   try {
     const { mtimeMs } = statSync(path), hit = ranModels.get(path);
     if (hit?.mtimeMs === mtimeMs) return hit.model;
     const model = lastRanModel(path) ?? "";
+    if (ranModels.size >= MAP_PATHS_MAX) ranModels.clear();
     ranModels.set(path, { mtimeMs, model });
     return model;
   } catch (e) { console.error(`[chat-map] model not read: ${path}`, (e as Error).message); return ""; }
 }
-export async function chatMap(ctx: AppCtx, now = Date.now()) {
-  const rows = new Map((await chatRows(ctx)).map((r) => [r.id, r]));
-  const edges = recentTraffic(now - MAP_WINDOW_MS);
+// #region circles of the map (circles.ts)
+let circleRecords: { file: string; store: ReturnType<typeof recordStore> } | null = null;
+function circlesOfChats(ctx: AppCtx) {
+  const file = join(dirname(ctx.mcpFile), "claude-app-circles.json"); // beside the other claude-app-* state
+  if (circleRecords?.file !== file) circleRecords = { file, store: recordStore(file) };
+  return circleRecords.store;
+}
+// The circle of a chat: `cwd` answers for the chats whose folder is known without reading a transcript.
+function circleResolver(ctx: AppCtx, defs: CircleDef[], cwd: (id: string) => string | null | undefined, records: Record<string, string> = {}, folderOf?: (id: string) => Promise<string | null>) {
+  const paths = circlePaths(ctx.circles), store = circlesOfChats(ctx);
+  const sources = {
+    defs, homes: [...new Set([process.env.HOME ?? "", ctx.defaultCwd ?? ""].filter(Boolean))],
+    record: (id: string) => records[id] ?? store.get(id),
+    roots: (id: string) => stateRoots(paths.state, id),
+    cwd: async (id: string) => {
+      const known = cwd(id);
+      if (known !== undefined) return known;
+      if (folderOf) return folderOf(id);
+      const found = findTranscript(ctx, id);
+      return found ? (await convMeta(found.path)).cwd : null;
+    },
+    parent: parentOf,
+  };
+  return (id: string) => circleOf(id, sources);
+}
+// Closed chats per circle, newest first: the dim chips. Built off the whole list, so it is kept for
+// PAST_TTL and rebuilt behind the next poll, not in it.
+type PastChat = { id: string; circle: string; title: string; mtime: number };
+const PAST_SHOWN = 5, PAST_PER_CIRCLE = 12, PAST_SPARE = 12, PAST_FOLDERS = 600, PAST_TTL = 60_000, PAST_WAIT = 800; // spare: some are open or talking
+// What a closed chat's chip needs, from the two ends of its transcript: hundreds of closed chats are
+// gigabytes, so none is read whole for the map.
+const HEAD_BYTES = 256 * 1024, END_BYTES = 128 * 1024;
+let endsRead = new Map<string, { key: string; meta: ConvMeta }>();
+async function endsMeta(path: string, next: typeof endsRead): Promise<ConvMeta> {
+  if (metaCache.has(path) || saved?.(path)) return convMeta(path); // read before: only what was appended since
+  let st: ReturnType<typeof statSync>;
+  try { st = statSync(path); } catch { return noMeta(); } // gone while listing
+  const key = `${st.size} ${st.mtimeMs}`, hit = next.get(path) ?? endsRead.get(path);
+  if (hit?.key === key) { next.set(path, hit); return hit.meta; }
+  const meta = noMeta(), file = Bun.file(path);
+  try {
+    const head = await file.slice(0, HEAD_BYTES).text();
+    for (const line of head.split("\n")) if (line) metaLine(meta, line);
+    if (st.size > HEAD_BYTES) for (const line of (await file.slice(Math.max(HEAD_BYTES, Number(st.size) - END_BYTES)).text()).split("\n").slice(1)) if (line) metaLine(meta, line);
+    // a first line too long for the head (a pasted screenshot) still states its folder
+    meta.cwd ??= /"cwd":"((?:[^"\\]|\\.)*)"/.exec(head)?.[1] ?? null;
+  } catch (e) { console.error(`[chat-map] past chat not read: ${path}`, (e as Error).message); }
+  next.set(path, { key, meta });
+  return meta;
+}
+const pastCache = new Map<string, { at: number; asked: number; busy: Promise<void> | null; chats: PastChat[] | null }>();
+async function scanPast(ctx: AppCtx): Promise<PastChat[]> {
+  const paths = circlePaths(ctx.circles), defs = readRoots(paths.roots);
+  const titles = await loadTitles(ctx.titlesFile), autoTitles = await loadAutoTitles(ctx.autoTitlesFile);
+  const out: PastChat[] = [], count = new Map<string, number>();
+  const full = (circle: string) => (count.get(circle) ?? 0) >= PAST_PER_CIRCLE + PAST_SPARE;
+  const rows = await listConversations(ctx);
+  const next: typeof endsRead = new Map(), paths_ = new Map(rows.map((r) => [r.sessionId, r.path]));
+  const circleFor = circleResolver(ctx, defs, () => undefined, {}, async (id) => { const p = paths_.get(id); return p ? (await endsMeta(p, next)).cwd : null; });
+  // one listing of the hook's folder, not a failed stat per chat
+  let touchedRoots = new Set<string>();
+  try { touchedRoots = new Set(readdirSync(paths.state)); }
+  catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") console.error(`[chat-map] not listed: ${paths.state}`, (e as Error).message); }
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (i % 50 === 49) await new Promise((go) => setImmediate(go));
+    // an old chat that touched no project root would cost a transcript read to place it: left out
+    if (i >= PAST_FOLDERS && !touchedRoots.has(r.sessionId) && !circlesOfChats(ctx).get(r.sessionId)) continue;
+    const circle = await circleFor(r.sessionId);
+    if (full(circle)) continue;
+    const meta = await endsMeta(r.path, next);
+    if (ctx.historyHide.some((h) => (meta.cwd || "").startsWith(h))) continue;
+    if (!isChat(r.sessionId, meta.entry, ctx) && !titles[r.sessionId]) continue;
+    const title = pickTitle(r.sessionId, meta, titles, autoTitles);
+    if (!title) continue;
+    out.push({ id: r.sessionId, circle, title: cleanTitle(title), mtime: r.mtime });
+    count.set(circle, (count.get(circle) ?? 0) + 1);
+  }
+  endsRead = next; // only what this scan looked at is kept
+  return out;
+}
+// `wait`: how long a caller with nothing yet waits for the first scan (seconds on a cold start); the next poll has it.
+async function pastChats(ctx: AppCtx, now: number, wait = Infinity): Promise<PastChat[]> {
+  const key = `${ctx.dataDir} ${ctx.mcpFile}`;
+  const k = pastCache.get(key) ?? { at: 0, asked: Date.now(), busy: null, chats: null };
+  pastCache.set(key, k);
+  if (!k.busy && (!k.chats || now - k.at > PAST_TTL)) {
+    k.busy = new Promise<void>((go) => setTimeout(go, 0)).then(() => scanPast(ctx)).then((chats) => { k.chats = chats; k.at = now; }).catch((e) => console.error("[chat-map] past chats not read:", e)).finally(() => { k.busy = null; });
+  }
+  const left = wait === Infinity ? wait : k.asked + wait - Date.now(); // a poll waits only for the first picture
+  if (!k.chats && k.busy && left > 0) await (left === Infinity ? k.busy : Promise.race([k.busy, new Promise((done) => setTimeout(done, left))]));
+  return k.chats ?? [];
+}
+// What POST /app/api/start needs for a chat started in a circle; null: no such circle.
+export async function circleStart(ctx: AppCtx, wanted: string): Promise<{ id: string; cwd: string; block: string } | null> {
+  const paths = circlePaths(ctx.circles), defs = readRoots(paths.roots);
+  const info = circleInfo(wanted, defs, ctx.defaultCwd);
+  if (!info) return null;
+  try { if (!statSync(info.root).isDirectory()) return null; }
+  catch (e) { console.error(`[circles] root of ${wanted}: ${info.root}`, (e as Error).message); return null; }
+  const notes = (readNotes(paths.memory, defs).get(info.id) ?? []).map((n) => join(paths.memory, n.file));
+  const index = join(paths.memory, "MEMORY.md");
+  const rules = (defs.find((d) => d.id === info.id)?.rules ?? []).filter((f) => existsSync(f));
+  const chats = (await pastChats(ctx, Date.now())).filter((c) => c.circle === info.id).slice(0, 8).map((c) => c.title);
+  return { id: info.id, cwd: info.root, block: circleContext({ name: info.name, root: info.root, rules, notes, index: existsSync(index) ? index : null, chats }) };
+}
+// #endregion
+
+const scanned = chatScan(), repos = repoStore();
+// findTranscript looks through every project folder; the map asks for each of its chats at every poll.
+const transcripts = new Map<string, { at: number; found: ReturnType<typeof findTranscript> }>();
+const MISS_MS = 10_000;
+function transcriptOf(ctx: AppCtx, id: string): ReturnType<typeof findTranscript> {
+  const key = `${ctx.dataDir} ${id}`, hit = transcripts.get(key);
+  if (hit && (hit.found ? existsSync(hit.found.path) : Date.now() - hit.at < MISS_MS)) return hit.found;
+  const found = findTranscript(ctx, id);
+  if (transcripts.size >= MAP_PATHS_MAX) transcripts.clear();
+  transcripts.set(key, { at: Date.now(), found });
+  return found;
+}
+// When a chat was first asked for: a poll waits for its transcript only then, later reads go on behind it.
+const firstScans = new Map<string, number>();
+function firstLook(key: string): boolean {
+  if (firstScans.size >= MAP_PATHS_MAX) firstScans.clear();
+  const at = firstScans.get(key);
+  if (at === undefined) firstScans.set(key, Date.now());
+  return at === undefined || Date.now() - at < ARTIFACT_WAIT;
+}
+const hostStores = new WeakMap<AppCtx, ReturnType<typeof machineStore>>();
+const hostStore = (ctx: AppCtx) => {
+  let s = hostStores.get(ctx);
+  if (!s) hostStores.set(ctx, (s = machineStore(ctx.hosts, { sessionsDir: join(ctx.claudeDir, "sessions") })));
+  return s;
+};
+const HOST_WAIT = 800;
+const REPO_WAIT = 800; // a first read of a repository goes on behind the poll
+const ARTIFACT_WAIT = 800, ARTIFACT_DIM_MS = 24 * 60 * 60_000; // a first read of long chats goes on behind the poll
+export const chatArtifact = (chat: string, key: string) => scanned.list(chat).find((m) => m.key === key)?.artifact ?? null;
+export type ChatMapSources = {
+  rows?: ChatRow[]; // the open chats
+  edges?: Traffic[];
+  records?: Record<string, string>; // chat -> circle, over claude-app-circles.json
+  tail?: (id: string) => ChatTail | null;
+  hosts?: Snapshot | null; // over the probes; null: no machines on the map
+};
+const PHASE_LABELS: Record<string, string> = { starting: "Starting", waiting: "Sent", thinking: "Thinking", writing: "Writing", tool: "Tool", retrying: "Retrying", limited: "Rate limited", compacting: "Compacting" };
+// The chat's name, else its title: a name made of provider and id says nothing.
+const mapLabel = (id: string, name: string, title: string): string => (name && !name.endsWith(`-${id.slice(0, 8)}`) ? name : title || name);
+// The model's family as the small label under a chat's name: "Opus", "Fable".
+const familyLabel = (model: string) => familyOf(model).replace(/\b[a-z]/g, (c) => c.toUpperCase());
+const hubId = (circle: string) => `project:${circle}`;
+const ARTIFACT_LABELS: Record<string, string> = { html: "Page", svg: "Image", react: "Component", js: "Script", mermaid: "Diagram", markdown: "Document" };
+// The map's objects, links and events (app/map-model.ts): a project per circle, its chats and notes.
+export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSources = {}, tails = false, asked = ""): Promise<MapData> { // asked: a chat to show even if it is old
+  const rows = new Map((from.rows ?? await chatRows(ctx)).map((r) => [r.id, r]));
+  const edges = from.edges ?? recentTraffic(now - MAP_WINDOW_MS);
   const names = { ...chosenNames(ctx), ...loadSpawned(ctx) };
   const ids = new Set([...rows.keys(), ...edges.flatMap((e) => [e.from, e.to])]);
+  if (asked && !ids.has(asked) && transcriptOf(ctx, asked)) ids.add(asked);
   for (const id of ids) { // a Set also visits what is added on the way: the whole chain above
     const p = parentOf(id);
-    if (p && !ids.has(p) && (names[p] || findTranscript(ctx, p))) ids.add(p);
+    if (p && !ids.has(p) && (names[p] || transcriptOf(ctx, p))) ids.add(p);
   }
+  const traffic = new Map<string, number>();
+  for (const e of edges) for (const id of [e.from, e.to]) traffic.set(id, (traffic.get(id) ?? 0) + 1);
   const titles = await loadTitles(ctx.titlesFile), autoTitles = await loadAutoTitles(ctx.autoTitlesFile);
   await loadModelChoices(join(dirname(ctx.mcpFile), "claude-app-models.json"));
   const store = typedChats(ctx);
-  const nodes = await Promise.all([...ids].map(async (id): Promise<MapNode> => {
-    const row = rows.get(id), found = findTranscript(ctx, id), parent = parentOf(id);
-    if (found) await store.scan(id, found.path);
-    const tree = { id, parent: parent && parent !== id && ids.has(parent) ? parent : null, typed: store.has(id) };
-    if (row) return { ...tree, name: row.name, title: row.title, model: row.model, provider: row.provider, open: true, busy: row.busy, waiting: row.waiting };
-    const provider = chatProvider(id), name = names[id] ?? `${provider}-${id.slice(0, 8)}`;
-    const title = found ? pickTitle(id, await convMeta(found.path), titles, autoTitles, provider) : titles[id];
-    const model = modelChoices?.[id] ?? (found ? closedModel(found.path) : "");
-    return { ...tree, name, title: cleanTitle(title ?? name), model, provider, open: false, busy: false, waiting: false };
+  const paths = circlePaths(ctx.circles), defs = readRoots(paths.roots);
+  const circleFor = circleResolver(ctx, defs, (id) => rows.get(id)?.cwd, from.records);
+  const tail = from.tail ?? ((id: string) => get(id)?.tail(TAIL_LINES) ?? null);
+  const weigh = (o: Omit<MapObject, "weight">): MapObject => ({ ...o, weight: weightOf({ status: o.status, direct: o.direct, idleMs: o.at === undefined ? 0 : now - o.at, events: traffic.get(o.id) }) });
+  const scans: Promise<void>[] = [];
+  const chats = await Promise.all([...ids].map(async (id): Promise<{ object: MapObject; circle: string }> => {
+    const row = rows.get(id), found = transcriptOf(ctx, id);
+    if (found) {
+      const reading = Promise.all([scanned.scan(id, found.path), store.scan(id, found.path)]).then(() => {});
+      if (firstLook(found.path)) scans.push(reading);
+    }
+    // last activity as the conversations list has it: the page marks a result nobody has read with it
+    let at: number | undefined;
+    if (found) try { const st = statSync(found.path); at = Date.now() - st.mtimeMs < RECENT_MS ? await lastActivityMs(found.path, st.size, st.mtimeMs) : st.mtimeMs; }
+    catch (e) { console.error(`[chat-map] activity not read: ${found.path}`, (e as Error).message); }
+    const circle = await circleFor(id), provider = row?.provider ?? chatProvider(id);
+    const name = row?.name ?? names[id] ?? `${provider}-${id.slice(0, 8)}`;
+    const title = row?.title ?? cleanTitle((found ? pickTitle(id, await convMeta(found.path), titles, autoTitles, provider) : titles[id]) ?? name);
+    const model = row ? row.model : modelChoices?.[id] ?? (found ? closedModel(found.path) : "");
+    const lines = row && tails ? tail(id) : null, phase = lines ? PHASE_LABELS[lines.phase] : undefined;
+    return { circle, object: weigh({
+      id, kind: "chat", label: mapLabel(id, name, title), icon: provider, ...(model ? { sub: familyLabel(model) } : {}), group: hubId(circle),
+      status: row?.waiting ? "waiting" : row?.busy ? "busy" : row ? "idle" : "off",
+      open: { chat: id }, ...(store.has(id) ? { direct: true } : {}), ...(at ? { at } : {}),
+      ...(lines ? { detail: { lines: lines.lines, ...(lines.ops?.some(Boolean) ? { ops: lines.ops } : {}), ...(phase ? { rows: [{ label: phase, value: lines.detail }] } : {}) } } : {}),
+    }) };
   }));
-  return { nodes, edges, now };
+  const objects = chats.map((c) => c.object);
+  if (scans.length) await Promise.race([Promise.all(scans), new Promise((done) => setTimeout(done, ARTIFACT_WAIT))]);
+  for (const { object } of chats) if (!object.direct && store.has(object.id)) Object.assign(object, weigh({ ...object, direct: true }));
+  const writes = chats.flatMap(({ object: chat }) => scanned.list(chat.id).map((m) => {
+    const id = `art:${chat.id}:${m.key}`;
+    objects.push(weigh({ id, kind: "artifact", label: m.artifact.title, sub: ARTIFACT_LABELS[m.artifact.kind], group: chat.group, at: m.at, ...(now - m.at > ARTIFACT_DIM_MS ? { dim: true } : {}), open: { chat: chat.id, artifact: m.key } }));
+    return { ts: m.at, from: chat.id, to: id, kind: "write" };
+  }));
+  const past = new Map<string, PastChat[]>(), circles = new Set([...defs.map((d) => d.id), HOME_ID, ...chats.map((c) => c.circle)]);
+  for (const c of await pastChats(ctx, now, PAST_WAIT)) if (!ids.has(c.id)) past.set(c.circle, [...(past.get(c.circle) ?? []), c]);
+  for (const [circle, list] of past) {
+    circles.add(circle);
+    for (const c of list.slice(0, PAST_SHOWN)) objects.push(weigh({ id: c.id, kind: "past-chat", label: c.title, icon: chatProvider(c.id), group: hubId(circle), status: "off", dim: true, open: { chat: c.id }, ...(store.has(c.id) ? { direct: true } : {}), at: c.mtime }));
+    const rest = list.slice(PAST_SHOWN);
+    // the scan stops at a circle's cap, so a count that reaches it is a floor
+    if (rest.length) objects.push(weigh({ id: `past:${circle}`, kind: "past-stack", label: "Past chats", sub: list.length >= PAST_PER_CIRCLE + PAST_SPARE ? `${rest.length}+` : String(rest.length), group: hubId(circle), dim: true, detail: { lines: stackLines(rest.map((c) => c.title)) } }));
+  }
+  // one hub per repository: the first circle whose root is in it, listed projects before folders
+  const wanted = [...circles].filter((c) => c !== HOME_ID).sort((a, b) => Number(a.startsWith("dir:")) - Number(b.startsWith("dir:")))
+    .flatMap((circle) => { const info = circleInfo(circle, defs, ctx.defaultCwd); return info ? [{ circle, root: info.root }] : []; });
+  const reads = wanted.map((w) => ({ ...w, done: repos.read(w.root).done }));
+  await Promise.race([Promise.all(reads.map((r) => r.done)), new Promise((done) => setTimeout(done, REPO_WAIT))]);
+  const byHub = new Map<string, RepoState>(), seen = new Set<string>();
+  for (const r of reads) {
+    const state = repos.peek(r.root);
+    if (state && !seen.has(state.common)) { seen.add(state.common); byHub.set(hubId(r.circle), state); }
+  }
+  const git = repoMap(byHub, chats.map((c) => ({ id: c.object.id, cwd: rows.get(c.object.id)?.cwd, touches: scanned.touches(c.object.id) })), now, MAP_WINDOW_MS);
+  objects.push(...git.objects.map(weigh));
+  const notes = recentNotes(paths.memory, defs);
+  for (const circle of circles) for (const n of notes.get(circle) ?? []) {
+    objects.push(weigh({ id: `note:${n.file}`, kind: "note", label: n.name, group: hubId(circle), dim: true, ...(n.description ? { detail: { rows: [{ label: n.name, value: n.description }] } } : {}) }));
+  }
+  const hosted: MapLink[] = [];
+  // machines, containers and processes are the owner's to turn on (config.json `machines`/`devices`)
+  const store_ = from.hosts === undefined && ctx.claudeDir && (ctx.hosts?.machines || ctx.hosts?.devices) ? hostStore(ctx) : null;
+  const probing = store_?.read().done;
+  if (probing) await Promise.race([probing, new Promise((done) => setTimeout(done, HOST_WAIT))]);
+  const snap = from.hosts === undefined ? store_?.peek() ?? null : from.hosts;
+  if (snap) {
+    const roots = [...circles].flatMap((c) => { const info = c === HOME_ID ? null : circleInfo(c, defs, ctx.defaultCwd); return info ? [{ hub: hubId(c), root: info.root }] : []; });
+    const found = machineMap(snap, store_?.devices ?? [], roots, ids);
+    hosted.push(...found.links);
+    const inside = new Map<string, number>();
+    for (const o of found.objects) if (o.group) inside.set(o.group, (inside.get(o.group) ?? 0) + 1);
+    objects.push(...found.objects.map((o) => (o.group ? weigh(o) : { ...o, weight: weightOf({ status: o.status, members: inside.get(o.id) }) })));
+  }
+  const links: MapLink[] = [...objects.filter((o) => o.group).map((o) => ({ from: o.group!, to: o.id, kind: "member" })), ...git.links, ...hosted];
+  for (const o of objects) {
+    if (o.kind === "artifact") { links.push({ from: o.open!.chat, to: o.id, kind: "made" }); continue; }
+    const p = o.open ? parentOf(o.id) : null;
+    if (p && p !== o.id && ids.has(p)) links.push({ from: p, to: o.id, kind: "parent" });
+  }
+  const members = new Map<string, number>();
+  for (const o of objects) if (o.group && !o.dim) members.set(o.group, (members.get(o.group) ?? 0) + 1);
+  for (const circle of circles) {
+    const id = hubId(circle); // a recorded circle whose project left the list keeps its id as name
+    objects.push({ id, kind: "project", label: circleInfo(circle, defs, ctx.defaultCwd)?.name ?? circle, weight: weightOf({ members: members.get(id) }) });
+  }
+  const sent = edges.map(({ ts, from: a, to: b, kind }) => ({ ts, from: a, to: b, kind }));
+  return { objects, links, events: [...sent, ...thin([...writes, ...git.events].filter((w) => w.ts >= now - MAP_WINDOW_MS))], now };
+}
+// Every open page polls: those that ask alike within MAP_TTL_MS, or while one is being built, get one answer.
+const MAP_TTL_MS = 1000, MAP_KEYS = 8;
+type Poll = { at: number; body: string; busy: Promise<string> | null };
+const polls = new WeakMap<AppCtx, Map<string, Poll>>();
+export function chatMapBody(ctx: AppCtx, tails: boolean, focus: string, build: () => Promise<MapData> = () => chatMap(ctx, Date.now(), {}, tails, focus)): Promise<string> {
+  let mine = polls.get(ctx);
+  if (!mine) polls.set(ctx, (mine = new Map()));
+  const key = `${tails ? 1 : 0} ${focus}`, k = mine.get(key) ?? { at: 0, body: "", busy: null };
+  if (k.busy) return k.busy;
+  if (k.body && Date.now() - k.at < MAP_TTL_MS) return Promise.resolve(k.body);
+  mine.delete(key);
+  mine.set(key, k);
+  for (const [old, p] of mine) { if (mine.size <= MAP_KEYS) break; if (!p.busy) mine.delete(old); }
+  return (k.busy = build().then((map) => { ok("chat-map", "poll"); k.at = Date.now(); return (k.body = JSON.stringify(map)); })
+    .catch((e) => { // the page keeps the last picture, else an empty one
+      failed("chat-map", "poll", (e as Error).stack ?? (e as Error).message);
+      return k.body || JSON.stringify({ objects: [], links: [], events: [], now: Date.now() } satisfies MapData);
+    }).finally(() => { k.busy = null; }));
+}
+// The first list of chats and the first map read hundreds of MB of transcripts. Done once at server start,
+// the first page that asks finds them read.
+export async function warmApp(ctx: AppCtx): Promise<void> {
+  const from = Date.now();
+  useSavedReads(ctx);
+  await Promise.all([conversationPage(ctx, 0, 40), chatMapBody(ctx, false, "")]); // a file both want is read once
+  console.log(`[warm] chat list and map read in ${Date.now() - from} ms`);
 }
 // #endregion
 async function chatModels(ctx: AppCtx): Promise<ChatModel[]> {
@@ -678,6 +950,7 @@ async function listConversations(ctx: AppCtx): Promise<{ path: string; sessionId
     try { names = readdirSync(root); } catch { if (root === ctx.dataDir) return []; continue; }
     for (const project of names) pdirs.push({ project, pdir: join(root, project) });
   }
+  let listed = 0;
   for (const { project, pdir } of pdirs) {
     if (project.startsWith("-tmp-")) continue; // scratch/ephemeral cwds
     // Skip whole agent/automation project dirs (billed to a non-owner extraUser). This is the same
@@ -687,6 +960,7 @@ async function listConversations(ctx: AppCtx): Promise<{ path: string; sessionId
     try { files = readdirSync(pdir); } catch { continue; }
     for (const f of files) {
       if (!f.endsWith(".jsonl")) continue;
+      if (++listed % 500 === 0) await new Promise((go) => setImmediate(go)); // thousands of files: requests run between
       const p = join(pdir, f);
       let st; try { st = statSync(p); } catch { continue; }
       rows.push({ path: p, sessionId: f.slice(0, -6), project, mtime: st.mtimeMs, size: st.size, statMtime: st.mtimeMs });
@@ -702,6 +976,114 @@ async function listConversations(ctx: AppCtx): Promise<{ path: string; sessionId
   return rows;
 }
 
+// Whether a person typed in a worker chat is read off its whole transcript, gigabytes over all of them. A page
+// waits TYPED_WAIT_MS in all; what is found later folds through the list's own refresh (the `convs` event).
+const TYPED_WAIT_MS = 300;
+let typedQueue: Promise<void> = Promise.resolve();
+async function typedSoon(store: TypedStore, id: string, path: string, until: number): Promise<void> {
+  let late = false;
+  const read = (typedQueue = typedQueue.then(() => store.scan(id, path))).then(() => { if (late && store.has(id)) notifyListChanged(); });
+  const left = until - Date.now();
+  late = !(left > 0 && await Promise.race([read.then(() => true), new Promise<false>((done) => setTimeout(done, left, false))]));
+}
+// One page of the sidebar's chat list.
+async function conversationPage(ctx: AppCtx, offset: number, limit: number) {
+  const rows = await listConversations(ctx);
+  const titles = await loadTitles(ctx.titlesFile);
+  const autoTitles = await loadAutoTitles(ctx.autoTitlesFile);
+  const out: ConvRow[] = [];
+  // `limit` counts the rows the sidebar shows at top level. A worker comes along without taking a place, so a
+  // swarm never leaves a page of a few rows. Whether a person typed in a child is read off its transcript.
+  const favIds = await loadFavs(ctx.favoritesFile);
+  const store = typedChats(ctx);
+  // Spawned with no recorded starter and no workers of its own: a worker too (the sidebar's Workers group).
+  const spawnedIds = loadSpawned(ctx);
+  const loose = (id: string) => id in spawnedIds && !parentOf(id) && family(id).length === 1;
+  const until = Date.now() + TYPED_WAIT_MS;
+  const isFolded = async (id: string, path?: string) => {
+    const worker = !!parentOf(id) || loose(id);
+    if (worker && path && !store.has(id)) await typedSoon(store, id, path, until);
+    return folded(worker, store.has(id), favIds.has(id));
+  };
+  // A row for a chat this page's walk does not reach: a favorite, or the chat a worker sits under.
+  const rowOf = async (id: string): Promise<ConvRow | null> => {
+    const t = findTranscript(ctx, id);
+    if (!t) return null;
+    const meta = await convMeta(t.path);
+    const title = pickTitle(id, meta, titles, autoTitles);
+    if (!title) return null;
+    let mtime = 0;
+    try {
+      const st = statSync(t.path);
+      mtime = Date.now() - st.mtimeMs < RECENT_MS ? await lastActivityMs(t.path, st.size, st.mtimeMs) : st.mtimeMs;
+    } catch {}
+    return { sessionId: id, title, cwd: meta.cwd, mtime, project: t.project };
+  };
+  let i = offset;
+  for (let top = 0; i < rows.length && top < limit; i++) {
+    const r = rows[i];
+    const meta = await convMeta(r.path);
+    if (ctx.historyHide.some((h) => (meta.cwd || "").startsWith(h))) continue;
+    if (!isChat(r.sessionId, meta.entry, ctx) && !titles[r.sessionId]) continue; // another app's SDK run
+    const title = pickTitle(r.sessionId, meta, titles, autoTitles);
+    if (!title) continue;
+    out.push({ sessionId: r.sessionId, title, cwd: meta.cwd, mtime: r.mtime, project: r.project });
+    if (!(await isFolded(r.sessionId, r.path))) top++;
+  }
+  const hasMore = i < rows.length;
+  // A chat exists from the moment its first message is sent: until its transcript has a title of
+  // its own, the first page lists it under that message.
+  if (offset === 0) {
+    const present = new Set(out.map((o) => o.sessionId));
+    for (const c of startedChats()) {
+      if (present.has(c.id) || ctx.historyHide.some((h) => (c.cwd || "").startsWith(h))) continue;
+      const t = findTranscript(ctx, c.id);
+      if (t && pickTitle(c.id, await convMeta(t.path), titles, autoTitles)) continue; // listed from its transcript, on its own page
+      const title = chatProvider(c.id) === "claude" ? c.text.replace(HIDDEN_TAG, "").replace(/\s+/g, " ").trim().slice(0, 400)
+        : pickTitle(c.id, { title: null, cwd: c.cwd, first: c.text }, titles, autoTitles);
+      if (title) out.push({ sessionId: c.id, title, cwd: c.cwd, mtime: c.at, project: "" });
+    }
+    for (const h of listHandoffs()) {
+      if (present.has(h.id) || out.some((o) => o.sessionId === h.id) || findTranscript(ctx, h.id) || ctx.historyHide.some((d) => h.cwd.startsWith(d))) continue;
+      out.push({ sessionId: h.id, title: titles[h.id] ?? h.title, cwd: h.cwd, mtime: h.createdAt, project: "" });
+    }
+    out.sort((a, b) => b.mtime - a.mtime);
+  }
+  // First page always carries the favorited conversations too — even if a starred chat has aged
+  // out of the recent window it must never vanish from the Favorites section.
+  let favorites: ConvRow[] = [];
+  if (offset === 0) {
+    const present = new Set(out.map((o) => o.sessionId));
+    for (const id of favIds) {
+      if (present.has(id)) continue;
+      const row = await rowOf(id);
+      if (row) favorites.push(row);
+    }
+  }
+  // The chats above this page's workers come with it, however old: without them a worker has no row to sit under.
+  const listed = new Set([...out, ...favorites].map((r) => r.sessionId));
+  for (const r of [...out]) {
+    let id = r.sessionId;
+    while (await isFolded(id, findTranscript(ctx, id)?.path)) {
+      const parent = parentOf(id);
+      if (!parent || listed.has(parent)) break; // its own chain is walked from its own row
+      const row = await rowOf(parent);
+      if (!row || ctx.historyHide.some((h) => (row.cwd || "").startsWith(h))) break;
+      out.push(row);
+      listed.add(parent);
+      id = parent;
+    }
+  }
+  // Who started each chat, and whether a person typed in it.
+  for (const r of [...out, ...favorites]) {
+    const parent = parentOf(r.sessionId);
+    if (parent) r.parent = parent;
+    if (loose(r.sessionId)) r.spawned = true;
+    if (store.has(r.sessionId)) r.typed = true;
+  }
+  return { conversations: out, favorites, nextOffset: i, hasMore };
+}
+
 // Pull a title + cwd from a transcript. Cached on size+mtime: the conversations list calls this
 // for up to 40 files on every refresh and the conversation route on every delta fetch, and each
 // call read and JSON-parsed the whole file (see the replay cache note in app-runner.ts for what
@@ -712,9 +1094,21 @@ type ConvMeta = { title: string | null; cwd: string | null; first?: string | nul
 interface MetaState { st: ReadState; size: number; mtimeMs: number; meta: Required<ConvMeta>; busy: Promise<unknown> }
 const metaCache = new Map<string, MetaState>();
 const noMeta = (): Required<ConvMeta> => ({ title: null, cwd: null, first: null, aiTitle: null, entry: null, short: null });
-export async function convMeta(path: string): Promise<ConvMeta> {
+// The search index's reads outlive a restart: without them the first list reads gigabytes of transcripts.
+let savedIn = "", saved: ((path: string) => SavedRead | null) | null = null;
+function useSavedReads(ctx: AppCtx): void {
+  if (ctx.searchDb && ctx.searchDb !== savedIn) saved = savedReads(savedIn = ctx.searchDb);
+}
+function metaState(path: string): MetaState {
   let k = metaCache.get(path);
-  if (!k) metaCache.set(path, k = { st: newState(), size: -1, mtimeMs: -1, meta: noMeta(), busy: Promise.resolve() });
+  if (k) return k;
+  const was = saved?.(path);
+  k = was ? { ...was, meta: { ...noMeta(), ...was.meta }, busy: Promise.resolve() } : { st: newState(), size: -1, mtimeMs: -1, meta: noMeta(), busy: Promise.resolve() };
+  metaCache.set(path, k);
+  return k;
+}
+export async function convMeta(path: string): Promise<ConvMeta> {
+  const k = metaState(path);
   const me = k;
   const run = me.busy.catch(() => {}).then(async () => { // one reader per file
     let size = -1, mtimeMs = -1;
@@ -900,6 +1294,7 @@ const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js
 
 export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promise<Response | null> {
   ensureModelChoices(ctx);
+  useSavedReads(ctx);
   loadAppSessions(ctx); // registers the init hook before any chat can start
   registerChats(ctx);
   // normalize: allow both /app* (router, no strip) and a stray /_ct/app* (prefix strip)
@@ -1382,7 +1777,15 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   // Live per-conversation status (thinking / waiting-for-input) for the sidebar indicators.
   // The chat registry: the chats open on this server, on every provider (claude-agents reads it).
   if (req.method === "GET" && path === "/app/api/chats") return jsonRes({ chats: await chatRows(ctx) }, ctx, req);
-  if (req.method === "GET" && path === "/app/api/chat-map") return jsonRes(await chatMap(ctx), ctx, req);
+  if (req.method === "GET" && path === "/app/api/chat-map/artifact") {
+    const q = new URL(req.url).searchParams, found = chatArtifact(q.get("chat") ?? "", q.get("id") ?? "");
+    return jsonRes(found ?? { error: "Not found" }, ctx, req, found ? 200 : 404);
+  }
+  if (req.method === "GET" && path === "/app/api/chat-map") {
+    const q = new URL(req.url).searchParams, focus = q.get("focus") ?? "";
+    const body = await chatMapBody(ctx, q.get("tails") === "1", /^[A-Za-z0-9-]{6,80}$/.test(focus) ? focus : "");
+    return new Response(body, { headers: { ...ctx.cors(req), "Content-Type": "application/json", "Cache-Control": "no-store" } });
+  }
   if (req.method === "GET" && path === "/app/api/statuses") {
     return jsonRes({ statuses: liveStatuses() }, ctx, req);
   }
@@ -1465,99 +1868,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const url = new URL(req.url);
     const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 40, 1), 100);
     const offset = Math.max(Number(url.searchParams.get("offset")) || 0, 0);
-    const rows = await listConversations(ctx);
-    const titles = await loadTitles(ctx.titlesFile);
-    const autoTitles = await loadAutoTitles(ctx.autoTitlesFile);
-    const out: ConvRow[] = [];
-    // `limit` counts the rows the sidebar shows at top level. A worker comes along without taking a place, so a
-    // swarm never leaves a page of a few rows. Whether a person typed in a child is read off its transcript.
-    const favIds = await loadFavs(ctx.favoritesFile);
-    const store = typedChats(ctx);
-    // Spawned with no recorded starter and no workers of its own: a worker too (the sidebar's Workers group).
-    const spawnedIds = loadSpawned(ctx);
-    const loose = (id: string) => id in spawnedIds && !parentOf(id) && family(id).length === 1;
-    const isFolded = async (id: string, path?: string) => {
-      const worker = !!parentOf(id) || loose(id);
-      if (worker && path && !store.has(id)) await store.scan(id, path);
-      return folded(worker, store.has(id), favIds.has(id));
-    };
-    // A row for a chat this page's walk does not reach: a favorite, or the chat a worker sits under.
-    const rowOf = async (id: string): Promise<ConvRow | null> => {
-      const t = findTranscript(ctx, id);
-      if (!t) return null;
-      const meta = await convMeta(t.path);
-      const title = pickTitle(id, meta, titles, autoTitles);
-      if (!title) return null;
-      let mtime = 0;
-      try {
-        const st = statSync(t.path);
-        mtime = Date.now() - st.mtimeMs < RECENT_MS ? await lastActivityMs(t.path, st.size, st.mtimeMs) : st.mtimeMs;
-      } catch {}
-      return { sessionId: id, title, cwd: meta.cwd, mtime, project: t.project };
-    };
-    let i = offset;
-    for (let top = 0; i < rows.length && top < limit; i++) {
-      const r = rows[i];
-      const meta = await convMeta(r.path);
-      if (ctx.historyHide.some((h) => (meta.cwd || "").startsWith(h))) continue;
-      if (!isChat(r.sessionId, meta.entry, ctx) && !titles[r.sessionId]) continue; // another app's SDK run
-      const title = pickTitle(r.sessionId, meta, titles, autoTitles);
-      if (!title) continue;
-      out.push({ sessionId: r.sessionId, title, cwd: meta.cwd, mtime: r.mtime, project: r.project });
-      if (!(await isFolded(r.sessionId, r.path))) top++;
-    }
-    const hasMore = i < rows.length;
-    // A chat exists from the moment its first message is sent: until its transcript has a title of
-    // its own, the first page lists it under that message.
-    if (offset === 0) {
-      const present = new Set(out.map((o) => o.sessionId));
-      for (const c of startedChats()) {
-        if (present.has(c.id) || ctx.historyHide.some((h) => (c.cwd || "").startsWith(h))) continue;
-        const t = findTranscript(ctx, c.id);
-        if (t && pickTitle(c.id, await convMeta(t.path), titles, autoTitles)) continue; // listed from its transcript, on its own page
-        const title = chatProvider(c.id) === "claude" ? c.text.replace(HIDDEN_TAG, "").replace(/\s+/g, " ").trim().slice(0, 400)
-          : pickTitle(c.id, { title: null, cwd: c.cwd, first: c.text }, titles, autoTitles);
-        if (title) out.push({ sessionId: c.id, title, cwd: c.cwd, mtime: c.at, project: "" });
-      }
-      for (const h of listHandoffs()) {
-        if (present.has(h.id) || out.some((o) => o.sessionId === h.id) || findTranscript(ctx, h.id) || ctx.historyHide.some((d) => h.cwd.startsWith(d))) continue;
-        out.push({ sessionId: h.id, title: titles[h.id] ?? h.title, cwd: h.cwd, mtime: h.createdAt, project: "" });
-      }
-      out.sort((a, b) => b.mtime - a.mtime);
-    }
-    // First page always carries the favorited conversations too — even if a starred chat has aged
-    // out of the recent window it must never vanish from the Favorites section.
-    let favorites: ConvRow[] = [];
-    if (offset === 0) {
-      const present = new Set(out.map((o) => o.sessionId));
-      for (const id of favIds) {
-        if (present.has(id)) continue;
-        const row = await rowOf(id);
-        if (row) favorites.push(row);
-      }
-    }
-    // The chats above this page's workers come with it, however old: without them a worker has no row to sit under.
-    const listed = new Set([...out, ...favorites].map((r) => r.sessionId));
-    for (const r of [...out]) {
-      let id = r.sessionId;
-      while (await isFolded(id, findTranscript(ctx, id)?.path)) {
-        const parent = parentOf(id);
-        if (!parent || listed.has(parent)) break; // its own chain is walked from its own row
-        const row = await rowOf(parent);
-        if (!row || ctx.historyHide.some((h) => (row.cwd || "").startsWith(h))) break;
-        out.push(row);
-        listed.add(parent);
-        id = parent;
-      }
-    }
-    // Who started each chat, and whether a person typed in it.
-    for (const r of [...out, ...favorites]) {
-      const parent = parentOf(r.sessionId);
-      if (parent) r.parent = parent;
-      if (loose(r.sessionId)) r.spawned = true;
-      if (store.has(r.sessionId)) r.typed = true;
-    }
-    return jsonRes({ conversations: out, favorites, nextOffset: i, hasMore }, ctx, req);
+    return jsonRes(await conversationPage(ctx, offset, limit), ctx, req);
   }
 
   // Delete a conversation: remove its transcript (+ any subagents sidecar dir) and drop it from
@@ -1679,7 +1990,11 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     }
     let transcriptCwd: string | null = null;
     if (resume) { const found = findTranscript(ctx, resume); if (found) transcriptCwd = (await convMeta(found.path)).cwd || null; }
-    const cwd = unstarted?.cwd ?? startCwd({ resume: !!resume, transcriptCwd, clientCwd: b.cwd, defaultCwd: ctx.defaultCwd });
+    // A new chat started in a circle of the chat map: it runs in the circle's root and its first message carries pointers to what the circle holds.
+    const wanted: string | null = !asked && typeof b.circle === "string" && b.circle ? b.circle : null;
+    const circle = wanted ? await circleStart(ctx, wanted) : null;
+    if (wanted && !circle) return jsonRes({ error: "Unknown circle" }, ctx, req, 400);
+    const cwd = circle?.cwd ?? unstarted?.cwd ?? startCwd({ resume: !!resume, transcriptCwd, clientCwd: b.cwd, defaultCwd: ctx.defaultCwd });
     // A resume that names no model (a restart wake) keeps the chat's pick.
     const kept = resume ? (await loadModelChoices(modelChoicesFile))[resume] : undefined;
     const model: string | undefined = typeof b.model === "string" && b.model && b.model !== "default" ? b.model : unstarted?.model ?? kept;
@@ -1704,6 +2019,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const conv = getOrCreate(resume || unstarted?.id || null, { cwd, model, plan, effort, resume, spawnName: resume ? loadSpawned(ctx)[resume] : undefined, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile });
     tlog("accept", { route: "start", conv: conv.id, cid: shortCid(b.cid), chars: text.length, mode: resume ? "resume" : "new" });
     conv.setClientTz(b.tz);
+    if (circle) { circlesOfChats(ctx).set(conv.id, circle.id); setCircleContext(conv.id, circle.block); }
     void conv.run(text, typeof b.cid === "string" ? b.cid : undefined, human);
     if (human) typedChats(ctx).add(conv.id);
     dedupRecord(b.cid, conv.id);

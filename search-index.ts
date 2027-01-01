@@ -69,6 +69,27 @@ function openDb(path: string): Database {
   return db;
 }
 
+// What the index already read of each transcript, for a server that has just started: the title and folder
+// with the position they were read to, so only what was appended since is read again. Null: not indexed,
+// no index, or one of another version.
+export type SavedRead = { st: ReadState; size: number; mtimeMs: number; meta: ChatMeta };
+export function savedReads(path: string): (file: string) => SavedRead | null {
+  let db: Database | null = null, broken = false;
+  return (file) => {
+    if (broken) return null;
+    try {
+      if (!db) {
+        if (!existsSync(path)) return null; // not built yet: looked for again at the next ask
+        db = new Database(path, { readonly: true });
+        if (db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version !== VERSION) { broken = true; db.close(); return null; }
+      }
+      const r = db.query<FileRow, [string]>("SELECT * FROM file WHERE path = ?").get(file);
+      if (!r || !r.at) return null;
+      return { st: { ino: r.ino, at: r.at, sig: r.sig }, size: r.size, mtimeMs: r.statMtime, meta: { title: r.title, cwd: r.cwd, first: r.first, aiTitle: r.aiTitle, entry: r.entry, short: r.short } };
+    } catch (e) { broken = true; console.error("[search] saved reads not used:", (e as Error).message); return null; }
+  };
+}
+
 export class SearchIndex {
   private db: Database;
   private running: Promise<void> | null = null;

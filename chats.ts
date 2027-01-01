@@ -123,7 +123,7 @@ export const EFFORTS = ["auto", "low", "medium", "high", "xhigh", "max"] as cons
 const planChoices = (plans: ChatPlan[]): Choice[] => plans.map((p) => ({ id: p.id, words: [p.name] }));
 const effortChoices: Choice[] = EFFORTS.map((e) => ({ id: e, words: [e] }));
 // A model is named by its family: "opus" for opus, claude-opus-5-6 and opus[1m].
-const familyOf = (model: string): string => model.toLowerCase().replace(/\[.*$/, "").split(/[^a-z]+/).filter((w) => w.length > 2 && !["claude", "gemini", "low", "medium", "high"].includes(w)).join(" ") || model;
+export const familyOf = (model: string): string => model.toLowerCase().replace(/\[.*$/, "").split(/[^a-z]+/).filter((w) => w.length > 2 && !["claude", "gemini", "low", "medium", "high"].includes(w)).join(" ") || model;
 const planNamed = (provider: string, name: string): ChatPlan | undefined => host!.plans(provider).find((p) => p.id === name || p.name.toLowerCase() === name.trim().toLowerCase());
 const noPlanNamed = (provider: string, name: string): string => `No plan "${name}". Plans: ${host!.plans(provider).map((p) => p.name).join(", ")}`;
 const notAsked = (what: string, other?: string): string => `Not done: the user's latest words in this chat do not ask for or allow ${what}${other === undefined ? "" : ` for "${other}", a chat this one did not start`}. If it serves the task, ask with ask_user and name it in the question.`;

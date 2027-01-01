@@ -39,6 +39,7 @@ import { findHitIndex, mergeTitleMatches } from "./search-match";
 import { buildConvTree, leadWorker, workersOf, type TreeNode } from "./conv-tree";
 import { stripLeadingTitle, thoughtText } from "./thought-text";
 import { initPlugins, WidgetCard, PluginToolCard, isPluginTool, cachedPluginThemes, usePluginThemes, setHostBridge, PluginPanelButtons, PluginComposerButtons, PluginSettings, PluginManager, PluginFrame, transformPrompt } from "./pluginhost";
+import { isUnread } from "./unread";
 const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
 const ChatMapOverlay = React.lazy(() => import("./chatmap"));
 
@@ -398,7 +399,7 @@ const api = {
   // `store`: the answer goes into the cache with its cursor, so without the half-written reply.
   conversation: (id: string, since?: string, store?: boolean) =>
     withTimeout(fetch(`/app/api/conversation/${encodeURIComponent(id)}?${new URLSearchParams({ ...(since ? { since } : {}), ...(store ? { src: "sw" } : {}) })}`).then(J)),
-  start: (b: { text: string; resume?: string; model?: string; effort?: string; cwd?: string; cid?: string; voice?: boolean }) =>
+  start: (b: { text: string; resume?: string; model?: string; effort?: string; cwd?: string; cid?: string; voice?: boolean; circle?: string }) =>
     fetch("/app/api/start", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...b, human: true, tz: clientTz() }) }).then(J),
   send: (b: { id: string; text: string; cid?: string }) =>
     fetch("/app/api/send", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...b, human: true, tz: clientTz() }) }).then(J),
@@ -2014,7 +2015,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M17 8l4 4-4 4" /><path d="M7 8l-4 4 4 4" /><path d="M14 4l-4 16" /></svg>
               <span>{agent.from}</span>
             </div>
-            <AssistantContent text={agent.body} convId={convId} onOpenArtifact={onOpenArtifact} v={i} />
+            <AssistantContent text={agent.body} convId={convId} onOpenArtifact={onOpenArtifact} v={i} streaming={false} />
           </div>
           {it.at && <div className="msg-time"><MessageTime at={it.at} /></div>}
           {raPill}
@@ -2098,7 +2099,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
   return (
     <div className="msg bubble-assistant" {...menuBind(answer, "assistant")}>
       {showRole && <div className="role">{it.by || role || "Claude"}</div>}
-      <AssistantContent text={answer} convId={convId} onOpenArtifact={onOpenArtifact} v={i} />
+      <AssistantContent text={answer} convId={convId} onOpenArtifact={onOpenArtifact} v={i} streaming={!next && busy} />
       {raPill}
       {(it.at || summary) && <div className="msg-time">{it.at && <MessageTime at={it.at} />}{it.at && summary && " · "}{summary && <span title={tip}>{summary}</span>}</div>}
     </div>
@@ -2260,7 +2261,15 @@ function App() {
   const heldHere = [...uploadSnap.helds.values()].filter((h) => h.convKey === (activeStore?.id ?? null)).length;
   const [drawer, setDrawer] = useState(false);
   const [wrappedOpen, setWrappedOpen] = useState<boolean>(() => new URLSearchParams(location.search).get("wrapped") === "1");
-  const [mapOpen, setMapOpen] = useState<boolean>(() => new URLSearchParams(location.search).get("map") === "1");
+  // The map is a mode of the main area, kept per device. In it a chat can be on screen ("peek"), with the map one button away.
+  const [mapMode, setMapMode] = useState<boolean>(() => new URLSearchParams(location.search).get("map") === "1" || localStorage.getItem("ct-app-map") === "1");
+  const [mapPeek, setMapPeek] = useState<boolean>(() => { const q = new URLSearchParams(location.search); return q.get("map") !== "1" && q.has("c"); });
+  const mapOpen = mapMode && !mapPeek;
+  // Over the map a chat row in the sidebar shows the chat there first; the same row again opens it.
+  const [mapGo, setMapGo] = useState<{ id: string; n: number } | null>(null);
+  const [mapEnter, setMapEnter] = useState(0);
+  const mapPicked = useRef<string | null>(null);
+  useEffect(() => { if (!mapOpen) mapPicked.current = null; }, [mapOpen]);
   // Wrapped: the season's year comes from the server (wrappedSeason in wrapped.ts), as does whether it was already opened or dismissed.
   const [wrappedYear, setWrappedYear] = useState<number | null>(null);
   const [wrapPrompt, setWrapPrompt] = useState(false);
@@ -2437,6 +2446,15 @@ function App() {
   const terminalView = side && "terminal" in side ? side.terminal : null;
   const terminalReady = useTerminalReady();
   const setArtifact = useCallback((a: Artifact | null) => setSide(a && { artifact: a }), []);
+  // An artifact picked on the chat map: its code is read only now.
+  const viewArtifact = useCallback(async (chat: string, key: string): Promise<string | null> => {
+    try {
+      const res = await fetch(`/app/api/chat-map/artifact?chat=${encodeURIComponent(chat)}&id=${encodeURIComponent(key)}`);
+      if (!res.ok) return res.status === 404 ? "Not found" : `HTTP ${res.status}`;
+      setArtifact((await res.json()) as Artifact);
+      return null;
+    } catch (e) { console.error("[chat-map] artifact not read:", e); return (e as Error).message; }
+  }, [setArtifact]);
   const browserReady = useBrowserReady();
   const [artifactW, setArtifactW] = useState<number>(() => { const v = Number(localStorage.getItem("ct-artifact-w")); return v >= 360 && v <= 1400 ? v : 560; }); // desktop split panel width (px), draggable + persisted
   const sideRef = useRef(side); sideRef.current = side;
@@ -2837,7 +2855,7 @@ function App() {
   // Mark the open conversation read on open and whenever its turn finishes (busy flips off).
   // Re-mark on convs updates too: after a turn finishes, refreshConvs bumps the active conversation's
   // mtime a beat later — without this, switching away right then would show it falsely unread.
-  useEffect(() => { if (activeId && !busy) markRead(activeId, convs); }, [activeId, busy, convs, markRead]);
+  useEffect(() => { if (activeId && !busy && !mapOpen) markRead(activeId, convs); }, [activeId, busy, convs, markRead, mapOpen]); // under the map it is not read
   useEffect(() => { itemsRef.current = items; }, [items]); // for the context estimate
   // Persist the composer draft under the current conversation as it changes (so a switch or reload keeps
   // it). activeIdRef holds the live conversation id; a new chat saves under the "__new__" key.
@@ -3181,6 +3199,7 @@ function App() {
       if (editChipsRef.current) { editChipsRef.current = false; clearChips(); }
     }
     const switching = activeIdRef.current !== id; // a real switch (not a same-conv reconnect/reload)
+    if (switching) setMapPeek(true); // from wherever a chat is opened, the chat shows
     const s = manager.ensure(id);
     setActiveStore(s); activeStoreRef.current = s;
     activeIdRef.current = id;
@@ -3291,7 +3310,7 @@ function App() {
 
   loadConvRef.current = loadConv;
   useEffect(() => { setOpenConversation((id) => { void loadConv(id); }); return () => setOpenConversation(null); }, [loadConv]);
-  const newChat = () => { setActiveStore(null); activeStoreRef.current = null; activeIdRef.current = null; clearChips(); setEditing(null); setEditError(null); setInput(loadDraft(null)); cwdRef.current = defaultCwd; history.replaceState(null, "", "/app"); setDrawer(false); taRef.current?.focus(); };
+  const newChat = () => { setMapPeek(true); setActiveStore(null); activeStoreRef.current = null; activeIdRef.current = null; clearChips(); setEditing(null); setEditError(null); setInput(loadDraft(null)); cwdRef.current = defaultCwd; history.replaceState(null, "", "/app"); setDrawer(false); taRef.current?.focus(); };
   newChatRef.current = newChat;
   // View a queued (offline) new chat immediately — show its message + a note, without waiting for it
   // to drain into a real conversation. A pending- store never caches or connects.
@@ -3990,10 +4009,27 @@ function App() {
   const onKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => { if (e.key === "Enter" && !e.shiftKey && !IS_TOUCH) { e.preventDefault(); void doSend(); } };
   const onInput = (e: React.ChangeEvent<HTMLTextAreaElement>) => { setInput(e.target.value); const ta = e.target; ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 220) + "px"; };
 
-  const closeMap = useCallback(() => {
-    setMapOpen(false);
+  const switchMap = useCallback((on: boolean) => {
+    setMapMode(on); setMapPeek(false);
+    localStorage.setItem("ct-app-map", on ? "1" : "");
     const u = new URL(location.href);
-    if (u.searchParams.has("map")) { u.searchParams.delete("map"); history.replaceState(null, "", u); }
+    if (!on && u.searchParams.has("map")) { u.searchParams.delete("map"); history.replaceState(null, "", u); }
+  }, []);
+  // A chat started on the map: the new-chat page's picks, in a circle. The cid stays with a text that failed,
+  // so a retry of a send that did arrive is not a second chat. null: started; else why not.
+  const mapSends = useRef(new Map<string, string>());
+  const startInCircle = useCallback(async (text: string, circle: string, now: number): Promise<{ id: string } | { error: string }> => {
+    if (!navigator.onLine) return { error: "offline" };
+    const key = `${circle}\n${text}`, cid = mapSends.current.get(key) ?? newId();
+    mapSends.current.set(key, cid);
+    try {
+      const r = await withTimeout(api.start({ text: transformPrompt(text), circle, cid, model: modelRef.current || undefined, effort: effortRef.current || undefined }));
+      if (!r?.id) { if (r?.code === "plan") openConnect(r.provider); return { error: String(r?.error ?? "not sent") }; }
+      mapSends.current.delete(key);
+      markRead(r.id, [{ sessionId: r.id, title: "", cwd: null, mtime: now }]); // written here, so its result counts as unread
+      refreshConvs();
+      return { id: String(r.id) };
+    } catch (e) { console.error("[chatmap] not started:", e); return { error: (e as Error).message || "not sent" }; }
   }, []);
   const modelLabel = modelEntry?.label || prettyModel(model);
   // A built-in Claude model keeps the mark even when no list carries its row (a retired version).
@@ -4010,6 +4046,10 @@ function App() {
   }, [models]);
   // The line under a held message (what it waits for and what it will run on, from the picks as they
   // are now) and under one that was held (what it ran on). The plan is named only to a person with one.
+  const providerMark = (provider: string): React.ReactNode => {
+    const svg = provider === "claude" ? CLAUDE_ICON : [...models, ...moreModels].find((m) => m.provider === provider)?.icon;
+    return svg ? <ModelIcon svg={svg} /> : null;
+  };
   const shortModel = (id: string) => {
     const all = [...models, ...moreModels], entry = all.find((m) => runsModel(m, canonicalModelId(id, all)));
     if (entry?.provider) return [entry.label, entry.efforts?.find((e) => e.model === id)?.label].filter(Boolean).join(" ");
@@ -4077,8 +4117,7 @@ function App() {
     if (st?.waiting) return "waiting";
     if (st?.busy) return "thinking";
     void readTick; // re-read lastRead when it bumps
-    const lr = lastReadRef.current[c.sessionId];
-    if (c.sessionId !== activeId && lr != null && c.mtime > lr) return "unread";
+    if (isUnread(c.sessionId, c.mtime, lastReadRef.current, activeId)) return "unread";
     return null;
   };
   const STATUS_LABEL: Record<string, string> = { queued: "Queued — will send", thinking: "Thinking…", waiting: "Waiting for your input", unread: "Unread activity" };
@@ -4092,6 +4131,17 @@ function App() {
         <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round"><path d="M9 6l6 6-6 6" /></svg>
       </button>
     );
+  };
+  const pickChat = (id: string, find?: string) => {
+    if (mapOpen && mapPicked.current !== id) {
+      mapPicked.current = id;
+      setMapGo((go) => ({ id, n: (go?.n ?? 0) + 1 }));
+      setDrawer(false);
+      return;
+    }
+    mapPicked.current = null;
+    setMapPeek(true);
+    void loadConv(id, find);
   };
   const renderConv = (c: Conv, depth = 0, pill: React.ReactNode = null) => {
     const nest = depth ? " nested" : "";
@@ -4109,7 +4159,7 @@ function App() {
       );
     }
     return (
-      <div key={c.sessionId} className={"conv-item" + nest + (c.sessionId === activeId ? " active" : "")} style={indent} title={c.title} onClick={() => loadConv(c.sessionId, search.trim() || undefined)} {...longPressBind((x, y) => setConvMenu({ x, y, id: c.sessionId, title: c.title, fav }))}>
+      <div key={c.sessionId} className={"conv-item" + nest + (c.sessionId === activeId ? " active" : "")} style={indent} title={c.title} onClick={() => pickChat(c.sessionId, search.trim() || undefined)} {...longPressBind((x, y) => setConvMenu({ x, y, id: c.sessionId, title: c.title, fav }))}>
         {status
           ? <span className={"conv-status " + status + (convIsTerminal(c) ? " terminal" : "")} title={STATUS_LABEL[status]} aria-label={STATUS_LABEL[status]} />
           : <svg className="conv-ic" width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M21 11.5a8.5 8.5 0 0 1-9 8.32 8.5 8.5 0 0 1-3.6-.8L3 20l1.3-3.9A8.5 8.5 0 1 1 21 11.5z" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>}
@@ -4375,11 +4425,6 @@ function App() {
           <WrappedOverlay year={wrappedYear ?? undefined} onClose={() => { setWrappedOpen(false); if (new URLSearchParams(location.search).get("wrapped")) { const u = new URL(location.href); u.searchParams.delete("wrapped"); history.replaceState(null, "", u); } }} />
         </React.Suspense>
       )}
-      {mapOpen && (
-        <React.Suspense fallback={null}>
-          <ChatMapOverlay modelName={shortModel} onClose={closeMap} onOpen={(id) => { closeMap(); setDrawer(false); void loadConv(id); }} />
-        </React.Suspense>
-      )}
       <aside className="sidebar">
         <div className="sb-head">
           <span className="brand">Claude</span>
@@ -4396,7 +4441,8 @@ function App() {
         </button>
         <div className="sb-search">
           <svg className="sb-search-ic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><path d="M21 21l-4.3-4.3" /></svg>
-          <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search chats & messages" />
+          <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search chats & messages"
+            onKeyDown={(e) => { if (e.key === "Enter" && mapOpen) { e.currentTarget.blur(); setMapEnter((n) => n + 1); setDrawer(false); } }} />
           {search && <button className="sb-search-x" onClick={() => setSearch("")} aria-label="Clear search">×</button>}
         </div>
         <div className="conv-list" ref={convListRef} onScroll={(e) => {
@@ -4409,7 +4455,7 @@ function App() {
               {titleMatches.length > 0 && (<><div className="conv-group-label">Conversations</div>{titleMatches.map((c) => renderConv(c))}</>)}
               {(contentMatches.length > 0 || searching) && <div className="conv-group-label">Messages{searching ? " …" : ""}</div>}
               {contentMatches.map((h) => (
-                <div key={h.sessionId} className={"conv-item search-hit" + (h.sessionId === activeId ? " active" : "")} title={h.title} onClick={() => loadConv(h.sessionId, q)}>
+                <div key={h.sessionId} className={"conv-item search-hit" + (h.sessionId === activeId ? " active" : "")} title={h.title} onClick={() => pickChat(h.sessionId, q)}>
                   <div className="hit-title">{h.title}{h.count > 1 && <span className="hit-count">{h.count}</span>}</div>
                   <div className="hit-snippet">{h.snippet}</div>
                 </div>
@@ -4449,9 +4495,9 @@ function App() {
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M12 3l2.6 5.6 6.1.7-4.5 4.2 1.2 6L12 16.5 6.6 19.5l1.2-6L3.300 9.300l6.100-.7z" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" /></svg>
             Wrapped{wrappedYear ? " " + wrappedYear : ""}
           </button>
-          <button className="term-link" onClick={() => { setMapOpen(true); setDrawer(false); }}>
+          <button className="term-link" onClick={() => { switchMap(!mapMode); setDrawer(false); }}>
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"><circle cx="12" cy="5" r="2.5" /><circle cx="5" cy="19" r="2.5" /><circle cx="19" cy="19" r="2.5" /><path d="M10.8 7.2 6.2 16.8M13.2 7.2l4.6 9.6" /></svg>
-            Map
+            {mapMode ? "Chats" : "Map"}
           </button>
           <PluginPanelButtons onOpen={() => setDrawer(false)} />
           <a className="term-link" href="/_phone/">
@@ -4462,6 +4508,12 @@ function App() {
       </aside>
 
       <main className="main">
+        {mapOpen && (
+          <React.Suspense fallback={null}>
+            <ChatMapOverlay markOf={providerMark} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
+              onOpen={(id, mtime) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); setMapPeek(true); void loadConv(id); }} />
+          </React.Suspense>
+        )}
         {noPlan ? null : ownPlanLabel !== null ? <PlanLimitsBar name={ownPlanLabel} u={planUsage} /> : <><UsageNotesBar /><RationBar fableSelected={fableSelected} own={null} /></>}
         <div className="topbar">
           <button className="icon-btn" onClick={() => setDrawer((d) => !d)} aria-label="Menu">
@@ -4482,6 +4534,7 @@ function App() {
               )}
             </div>
           )}
+          {mapMode && mapPeek && <button className="topbar-map" onClick={() => setMapPeek(false)}>Map</button>}
           {browserReady && <button className="icon-btn browser-btn" aria-label="Browser" title="Browser" aria-pressed={!!browserView} onClick={() => setSide(browserView ? null : { browser: { chat: activeId } })}><GlobeIcon size={20} /></button>}
           {terminalReady && <button className={"icon-btn terminal-btn" + (browserReady ? "" : " first")} aria-label="Terminal" title="Terminal" aria-pressed={!!terminalView} onClick={() => setSide(terminalView ? null : { terminal: { chat: activeId } })}><TerminalIcon size={20} /></button>}
         </div>
