@@ -45,7 +45,7 @@ import { chatScan, workStore } from "./map-scan.ts";
 import { failed, ok } from "./map-run.ts";
 import { repoStore, type RepoState } from "./map-git.ts";
 import { repoMap, thin } from "./map-repos.ts";
-import { machineMap, machineStore, type MapHosts, type Snapshot } from "./map-machines.ts";
+import { machineMap, resolveChats, machineStore, type MapHosts, type Snapshot } from "./map-machines.ts";
 import { UNTITLED } from "./app/artifact-parse.ts";
 import { ITEMS_MAX, stackOf, type StackItem, type Stacked } from "./map-run.ts";
 import { innerStore } from "./map-inner.ts";
@@ -592,8 +592,10 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   }
   // machines, containers and processes are the owner's to turn on (config.json `machines`/`devices`)
   const store_ = from.hosts === undefined && ctx.claudeDir && (ctx.hosts?.machines || ctx.hosts?.devices) ? hostStore(ctx) : null;
-  // who holds a device or waits for it is on the map, open or not
-  for (const d of (from.hosts === undefined ? store_?.peek() : from.hosts)?.states?.values() ?? []) {
+  // who holds a device or waits for it is on the map, open or not; by id, also where the file has a name
+  const chatRef = (ref: string): string => [...rows.values()].find((r) => r.name === ref)?.id ?? savedId(ctx, ref) ?? ref;
+  const hostsNow = (): Snapshot | null => { const s = from.hosts === undefined ? store_?.peek() ?? null : from.hosts; return s && resolveChats(s, chatRef); };
+  for (const d of hostsNow()?.states?.values() ?? []) {
     for (const id of [d.holder, ...d.queue]) if (id && !ids.has(id) && transcriptOf(ctx, id)) ids.add(id);
   }
   const traffic = new Map<string, number>();
@@ -696,7 +698,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   const hosted: MapLink[] = [];
   const probing = store_?.read().done;
   if (probing) await Promise.race([probing, new Promise((done) => setTimeout(done, HOST_WAIT))]);
-  const snap = from.hosts === undefined ? store_?.peek() ?? null : from.hosts;
+  const snap = hostsNow();
   if (snap) {
     // every root of a listed project (a worktree folder is one), and the folder of a folder's own circle
     const roots = [...circles].flatMap((c) => {

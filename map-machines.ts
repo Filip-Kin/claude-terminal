@@ -483,6 +483,18 @@ type Out = { objects: Stacked[]; links: MapLink[] };
 const two = (n: number) => String(n).padStart(2, "0");
 const clockTime = (ms: number) => { const d = new Date(ms); return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`; };
 const hubName = (hub: string) => { const id = hub.slice(hub.indexOf(":") + 1); return id.startsWith("dir:") ? basename(id) : id; };
+// A device's holder and queue, as the phone plug-in writes them: a chat's id (its tools) or a name (the
+// `phone` command, `--as`). `idOf` gives the chat a name means; anything it does not know stays as written.
+export function resolveChats(snap: Snapshot, idOf: (ref: string) => string): Snapshot {
+  const end = (x: string) => (x.startsWith("device:") ? x : idOf(x));
+  return {
+    ...snap,
+    held: new Map([...snap.held].map(([d, who]) => [d, idOf(who)])),
+    ...(snap.states ? { states: new Map([...snap.states].map(([d, s]) => [d, { ...s, holder: s.holder && idOf(s.holder), queue: s.queue.map(idOf) }])) } : {}),
+    ...(snap.locks ? { locks: snap.locks.map((e) => ({ ...e, from: end(e.from), to: end(e.to) })) } : {}),
+  };
+}
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 export function machineMap(snap: Snapshot, devices: readonly DeviceDef[], roots: readonly { hub: string; root: string }[], chats: ReadonlySet<string>, chatName: (id: string) => string | undefined = () => undefined): Out {
   const out: Out = { objects: [], links: [] };
   const local = `machine:${snap.machines[0].def.id}`;
@@ -516,7 +528,7 @@ export function machineMap(snap: Snapshot, devices: readonly DeviceDef[], roots:
   }
   for (const d of devices) {
     const state = snap.states?.get(d.id), holder = snap.held.get(d.id), queue = state?.queue ?? [], off = state?.connected === false, id = `device:${d.id}`;
-    const nameOf = (chat: string) => chatName(chat) ?? chat.slice(0, 8);
+    const nameOf = (chat: string) => chatName(chat) ?? (UUID.test(chat) ? chat.slice(0, 8) : chat);
     const rows = ([["Holder", holder && nameOf(holder)], ["Note", holder && state?.note], ["Until", holder && state?.until && clockTime(state.until).slice(11)],
       ["Queue", queue.map(nameOf).join(", ")], ["Connected since", state?.connected && state.changed && clockTime(state.changed).slice(11)]] as const)
       .flatMap(([label, value]) => (value ? [{ label, value }] : []));

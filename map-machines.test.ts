@@ -5,7 +5,7 @@ import { tmpTracker } from "./tmpdirs";
 
 const tmp = tmpTracker();
 afterAll(tmp.clean);
-import { hostsOf, hubOfContainer, hubOfDir, lanOf, machineMap, machineStore, ownedProcs, parseContainers, parseProc, parseStat, deviceState, programOf, scrubbed, described, sameSubnet, usage, usageRows, type Snapshot } from "./map-machines";
+import { resolveChats, hostsOf, hubOfContainer, hubOfDir, lanOf, machineMap, machineStore, ownedProcs, parseContainers, parseProc, parseStat, deviceState, programOf, scrubbed, described, sameSubnet, usage, usageRows, type Snapshot } from "./map-machines";
 
 const proc = (busy: number, idle: number, disk: number, rx: number) => `cpu  ${busy} 0 0 ${idle} 0 0 0 0\nMemTotal: 1000 kB\nMemAvailable: 250 kB\n   8 0 sda 1 0 ${disk} 0 1 0 0 0\n   8 1 sda1 1 0 999 0 1 0 999 0\n  eth0: ${rx} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n    lo: 500 0 0 0 0 0 0 0 500 0 0 0 0 0 0 0\n`;
 
@@ -124,3 +124,21 @@ test("a held device with two waiting: held, one holds wire, two waits wires, hea
   expect(store.peek()!.locks).toEqual([{ ts: t, from: "device:phone", to: "a", kind: "read" }, { ts: t, from: "b", to: "device:phone", kind: "write" }]);
   expect(of().objects.find((o) => o.id === "device:phone")).toMatchObject({ status: "off", dim: true, waiting: 0 });
 }, 20_000);
+
+test("a holder and a queue written as a name or an id: the chat, its label and its wires; an unknown one as given", () => {
+  const id = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0", other = "11111111-2222-3333-4444-555555555555";
+  const names: Record<string, string> = { "coc-merge2": id };
+  const raw: Snapshot = {
+    machines: [{ def: { id: "local" }, up: true, use: {} }], containers: [], procs: [], tailscale: false, lan: null,
+    held: new Map([["a", "coc-merge2"], ["b", other], ["c", "shell-filip"]]),
+    states: new Map([["a", { holder: "coc-merge2", connected: true, queue: [other, "coc-merge2", "shell-filip"] }]]),
+    locks: [{ ts: 1, from: "coc-merge2", to: "device:a", kind: "write" }],
+  };
+  const snap = resolveChats(raw, (ref) => names[ref] ?? ref);
+  const out = machineMap(snap, [{ id: "a" }, { id: "b" }, { id: "c" }], [], new Set([id, other]), (chat) => (chat === id ? "Merge and release" : chat === other ? "War league" : undefined));
+  const of = (d: string) => out.objects.find((o) => o.id === `device:${d}`)!;
+  expect([of("a").sub, of("b").sub, of("c").sub]).toEqual(["Merge and release", "War league", "shell-filip"]);
+  expect(out.links.filter((l) => l.to.startsWith("device:")).map((l) => `${l.from}>${l.to}:${l.kind}`).sort())
+    .toEqual([`${id}>device:a:holds`, `${id}>device:a:waits`, `${other}>device:a:waits`, `${other}>device:b:holds`]);
+  expect(snap.locks).toEqual([{ ts: 1, from: id, to: "device:a", kind: "write" }]);
+});
