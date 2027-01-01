@@ -13,7 +13,7 @@ import { CHAT_ENV, memoryPrompt } from "./memory";
 import { query, createSdkMcpServer, tool, type SDKMessage, type SDKUserMessage, type Query, type McpServerConfig, type McpServerStatus, type EffortLevel } from "@anthropic-ai/claude-agent-sdk";
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { armResume, cancelResume } from "./subscription-resume.ts";
@@ -28,6 +28,7 @@ import { hookBlockNotice, hookBlockedPrompt } from "./chat-meta.ts";
 export { hookBlockNotice, hookBlockedPrompt };
 import { tailRows, type ChatTail } from "./chat-tail.ts";
 import { classifyUserRow, HIDDEN_STRIP, noticeBody, noticeOf, RESUME_PROMPT_RE, skillLoadName, textOfContent, type RowState } from "./user-rows.ts";
+import { defuse, guardQuotes, leadingQuotes, quotesRenamed, shown, type ShownQuote } from "./user-quotes.ts";
 import { sessionHolders, heldMessage } from "./session-lock.ts";
 import { transcriptLines } from "./transcript-lines.ts";
 import { typedText, type Said } from "./user-asks.ts";
@@ -106,7 +107,7 @@ export type AppEvent =
   | { t: "result"; subtype: string; sessionId: string; costUsd: number; usage?: TurnUsage; error?: string } // error: why a turn stopped, as its engine says it
   // A background/peer event surfaced in the thread: a subagent task settling, or a message from
   // another of Filip's running sessions (peer-send-message). kind drives how it renders.
-  | { t: "notice"; kind: "task" | "peer" | "info" | "skill" | "error"; text: string; full?: string; from?: string; status?: string } // full: the whole text, when text shows only part
+  | { t: "notice"; kind: "task" | "peer" | "info" | "skill" | "error"; text: string; full?: string; from?: string; status?: string; quotes?: ShownQuote[] } // full: the whole text, when text shows only part; quotes: the person's words that came with it
   | { t: "busy"; busy: boolean }
   | { t: "error"; message: string }
   // This chat's plan needs a sign-in (token dead and not renewable): the client shows a sign-in card.
@@ -549,6 +550,11 @@ export function cronNext(expr: string, from: number): number | null {
 const WAKE_TEXT_RE = /^The service hosting this conversation restarted/;
 const WAKE_NOTICE = "Resumed after a service restart.";
 const machineNotice = (t: string) => noticeBody(WAKE_TEXT_RE.test(t.trim()) ? WAKE_NOTICE : "Automated: " + noticeOf(t).text, t);
+// Another chat's message: the verified quotes in front of it are shown apart from the chat's own text.
+function chatNotice(text: string, chat: string): { text: string; full?: string; quotes?: ShownQuote[] } {
+  const { quotes, rest } = leadingQuotes(text, chat);
+  return quotes.length ? { ...noticeOf(rest), quotes: quotes.map(shown) } : noticeOf(text);
+}
 // A person's turn carries origin {kind:"human"} into the transcript row, which is what replay trusts.
 const agentFields = (a?: GateAgent): Record<string, unknown> => (a ? { agent_id: a.id, agent_type: a.type } : {});
 // Another chat's message (chats.ts) is stamped too. A provider's transcript keeps that stamp; the Claude
@@ -1050,6 +1056,8 @@ export class Conversation {
       this.emit({ t: "user", text, uuid, at, ...(cid ? { cid } : {}), held: true });
       return;
     }
+    // Only the app writes a quote (user-quotes.ts): a delivered one stays, anything else like it is defused.
+    text = human ? defuse(text) : guardQuotes(text, this.id);
     // A closed conversation can still be in the map: the reaper skips one that has a watcher, and a
     // client tab reconnects to it. Dropping the turn here meant messages were "accepted" and then
     // silently never ran (a chat closed overnight would not start in the morning). Reopen instead:
@@ -1093,10 +1101,10 @@ export class Conversation {
     const midTurn = this.running; // folded into the running turn by the SDK, not a turn of its own
     this.runStart = this.log.length; // a new turn begins here (replay boundary for late subscribers)
     const uuid = release ?? messageId(cid);
-    if (!human) this.emit({ t: "notice", kind: "info", ...(fromChat ? noticeOf(text) : machineNotice(text)) });
+    if (!human) this.emit({ t: "notice", kind: "info", ...(fromChat ? chatNotice(text, this.id) : machineNotice(text)) });
     else this.emit({ t: "user", text, uuid, ...(cid ? { cid } : {}), ...(midTurn ? { midTurn } : {}), ...(release ? { ranOn: { model: this.turnModel || "", plan: this.plan } } : {}) });
     this.setPhase(this.inited ? "waiting" : "starting");
-    const msg = userMsg(this.carry(text) + text + "\n\n" + this.turnContext(), human, uuid, fromChat);
+    const msg = userMsg(this.carry(text) + text + (human ? this.refBlocks.get(text) ?? "" : "") + "\n\n" + this.turnContext(), human, uuid, fromChat);
     // Arm the hung-query watchdog before dispatching. A dead subprocess answers neither a live waiter
     // nor the queue, and its dead inputGen is parked exactly at the waiter below, so the healthy-path
     // early return must be covered too. handle() clears this the instant any real message arrives.
@@ -1209,6 +1217,12 @@ export class Conversation {
     const text = typedText(raw);
     if (text) this.said.push({ text, at: Date.now(), ...(question === undefined ? {} : { question }) });
     if (this.said.length > 200) this.said.shift();
+  }
+  // The quotes for the references in a typed message (chats.ts refQuotes), added where the model reads it.
+  private refBlocks = new Map<string, string>(); // by that message's text
+  attachRefs(text: string, block: string): void {
+    const key = defuse(text);
+    if (block) this.refBlocks.set(key, block); else this.refBlocks.delete(key);
   }
   private planWaits = false;   // the plan pick came from switch_chat: it waits for background work, a person's does not
   private switchNext?: string; // the text that wakes the chat once the switch can apply
@@ -1447,7 +1461,7 @@ export class Conversation {
   // Something the app or a hook sends by itself; nothing shows it as a message.
   private wakeByHook(text: string): void {
     if (this.closed) return;
-    const msg = { ...userMsg(text, false), origin: { kind: "task-notification" } } as unknown as SDKUserMessage;
+    const msg = { ...userMsg(guardQuotes(text, this.id), false), origin: { kind: "task-notification" } } as unknown as SDKUserMessage;
     this.setPhase("waiting");
     if (this.waiter) { const w = this.waiter; this.waiter = undefined; w(msg); return; }
     this.queue.push(msg);
@@ -1561,9 +1575,11 @@ export class Conversation {
   }
 
   // The user tapped an option (or dismissed) for an ask_user prompt.
-  answerAsk(askId: string, answer: string): boolean {
-    const resolve = this.pendingAsks.get(askId);
+  // person: the answer came from the page with a person behind it. Only that counts as their word (`said`).
+  answerAsk(askId: string, answer: string, person = false): boolean {
+    const resolve = this.pendingAsks.get(askId), card = this.pendingAskMeta.get(askId);
     if (!resolve) return false;
+    if (person && card && !card.approval) this.noteSaid(answer, card.question);
     this.pendingAsks.delete(askId);
     this.pendingAskMeta.delete(askId);
     this.emit({ t: "ask_done", askId, answer });
@@ -1622,7 +1638,6 @@ export class Conversation {
               // No one is streaming this conversation -> ping the owner so the turn doesn't hang unseen.
               if (!this.hasSubscribers()) { try { this.notifier?.({ sessionId: this.id, question: args.question, multiSelect: args.multiSelect, allowText: args.allowText }); } catch {} }
             });
-            this.noteSaid(answer, args.question);
             return { content: [{ type: "text" as const, text: answer }] };
           },
         ),
@@ -1687,18 +1702,19 @@ export class Conversation {
   }
   private async *inputGen(first?: string, cid?: string, human = false, fromChat = false): AsyncGenerator<SDKUserMessage> {
     if (first !== undefined) {
+      first = human ? defuse(first) : guardQuotes(first, this.id);
       this.currentTurnText = first; // re-sent if the subscription limit cuts this opening turn off
       this.currentTurnHuman = human;
       this.currentTurnFromChat = fromChat;
       this.runStart = this.log.length; // first turn's replay boundary
       const uuid = messageId(cid);
-      if (!human) this.emit({ t: "notice", kind: "info", ...(fromChat ? noticeOf(first) : machineNotice(first)) });
+      if (!human) this.emit({ t: "notice", kind: "info", ...(fromChat ? chatNotice(first, this.id) : machineNotice(first)) });
       else this.emit({ t: "user", text: first, uuid, ...(cid ? { cid } : {}) });
       this.setPhase("starting");
       // the conversation's first turn: a Claude chat is asked for a title, a provider's plug-in supplies one
       if (this.provider) this.takeTitle = true; else { this.titleScan = true; this.titleBuf = ""; }
       const ask = this.provider ? "" : TITLE_DIRECTIVE + "\n\n";
-      const msg = userMsg(this.carry(first) + first + "\n\n" + ask + this.turnContext(), human, uuid, fromChat);
+      const msg = userMsg(this.carry(first) + first + (human ? this.refBlocks.get(first) ?? "" : "") + "\n\n" + ask + this.turnContext(), human, uuid, fromChat);
       // A setup chat's built-in message is stamped as the app's, so it reopens as a notice, not as typed.
       this.turnUuid = uuid;
       yield !human && setupChatOf(this.id) ? { ...msg, origin: { kind: "channel" as const, server: "setup" } } : msg;
@@ -1904,7 +1920,7 @@ export class Conversation {
     // The query is alive: any message clears the hung-query watchdog until the next send arms it.
     this.lastMsgAt = Date.now();
     if (this.hungWatch) { clearTimeout(this.hungWatch); this.hungWatch = undefined; }
-    if (anyM.session_id && anyM.session_id !== this.id) { copyHandoff(this.id, anyM.session_id); copyCheckpoints(this.id, anyM.session_id); chatRenamed(this.id, anyM.session_id); browserRenamed(this.id, anyM.session_id); void terminalRenamed(this.id, anyM.session_id).catch((e) => console.error("[terminal] rename:", e)); this.id = anyM.session_id; }
+    if (anyM.session_id && anyM.session_id !== this.id) { copyHandoff(this.id, anyM.session_id); copyCheckpoints(this.id, anyM.session_id); chatRenamed(this.id, anyM.session_id); quotesRenamed(this.id, anyM.session_id); browserRenamed(this.id, anyM.session_id); void terminalRenamed(this.id, anyM.session_id).catch((e) => console.error("[terminal] rename:", e)); this.id = anyM.session_id; }
     switch (m.type) {
       case "system":
         if (anyM.subtype === "title" && this.takeTitle) {
@@ -2435,6 +2451,11 @@ async function parseTranscript(path: string, stats: { chars: number } = { chars:
   let turnOut = 0, turnThink = 0, turnStartTs = 0, apiErrors = 0;
   const rowState: RowState = { stamped: false }; // set once a human-stamped row is seen (user-rows.ts)
   let lastModel = ""; // the model of the last real assistant message: what the selector should show for a cold conversation
+  const chat = basename(path, ".jsonl"); // whose quotes a row may show
+  const notice = (txt: string, v: { text: string; full?: string }): AppEvent => {
+    const q = leadingQuotes(txt.trim(), chat);
+    return { t: "notice", kind: "info", ...(q.quotes.length ? chatNotice(txt.trim(), chat) : { text: v.text, ...(v.full ? { full: v.full } : {}) }) };
+  };
   let lines: string[];
   try { const r = await transcriptLines(path); lines = r.lines; stats.chars = r.chars; } catch { return out; }
   // The CLI does not append in time order. A batch of retried api_error records is written AFTER the
@@ -2494,7 +2515,7 @@ async function parseTranscript(path: string, stats: { chars: number } = { chars:
       if (sk) { out.push({ t: "notice", kind: "skill", text: sk }); continue; } // loaded skill -> compact card, not the raw file
       if (o.isMeta && RESUME_PROMPT_RE.test(txt.trim())) { out.push({ t: "notice", kind: "info", ...noticeBody("Resumed after a service restart. The interrupted turn was picked up automatically.", txt) }); continue; }
       const v = classifyUserRow(txt, o.origin, !!o.isMeta, rowState);
-      if (v.kind === "notice") out.push({ t: "notice", kind: "info", text: v.text, ...(v.full ? { full: v.full } : {}) });
+      if (v.kind === "notice") out.push(notice(txt, v));
       else if (v.kind === "user") {
         // New user turn -> reset the per-turn token/duration accumulators.
         turnOut = 0; turnThink = 0; apiErrors = 0; turnStartTs = o.timestamp ? Date.parse(o.timestamp) || 0 : 0;
@@ -2556,7 +2577,7 @@ async function parseTranscript(path: string, stats: { chars: number } = { chars:
       const txt = textOfContent(a.prompt).replace(HIDDEN_STRIP, "");
       // A wake or [auto] turn that landed mid-turn arrives here, not as a user row.
       const v = classifyUserRow(txt, a.origin ?? o.origin, !!(a.isMeta ?? o.isMeta), rowState);
-      if (v.kind === "notice") out.push({ t: "notice", kind: "info", text: v.text, ...(v.full ? { full: v.full } : {}) });
+      if (v.kind === "notice") out.push(notice(txt, v));
       else if (v.kind === "user") out.push({ t: "user", text: txt, ...at, midTurn: true, ...(a.source_uuid ? { uuid: String(a.source_uuid) } : {}) });
     } else if (o.type === "system" && hookBlockNotice(o)) {
       // The blocked message first, then why. A grey line, not a bubble: the block record carries no

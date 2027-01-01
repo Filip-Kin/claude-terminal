@@ -16,12 +16,12 @@ import { loadMcp, upsertServer, removeServer, mcpServersForQuery } from "./app-m
 import { listMemory, readMemory, writeMemory, listSkills, readSkill, writeSkill, setSkillEnabled, type MemSkillCtx } from "./app-mem-skills";
 import { listSpawned, getSpawnedTranscript, type SpawnedCtx } from "./spawned";
 import { wrappedApi } from "./wrapped";
-import { HIDDEN_STRIP, shortTitle } from "./user-rows";
+import { HIDDEN_STRIP, shortTitle, stripQuotes } from "./user-rows";
 import { dropCheckpoints, setCheckpointDir } from "./provider-checkpoints";
 import { createHandoff, deleteHandoff, listHandoffs, readHandoff, setHandoffDir } from "./provider-handoff";
 import { readRation, rationLine } from "./ration";
 import { bypassUntil, cachedLimits, canBypass, dropLimits, providerRationRefusal, startBypass, startProviderRation } from "./provider-ration";
-import { addPlan, applyPlanEnv, cancelSignin, defaultName, drawsOnRation, finishProviderSignin, finishSignin, isLoginPlan, pendingProviderSignin, planHome, providerSigninState, planName, plansOf, readPlan, removePlan, renamePlan, setPlan, signinMode, startProviderSignin, startSignin, usablePlan, usableProviderPlan, validateToken } from "./plan";
+import { addPlan, applyPlanEnv, cancelSignin, defaultName, drawsOnRation, finishProviderSignin, finishSignin, isLoginPlan, pendingProviderSignin, planHome, providerSigninState, planName, plansOf, readPlan, removePlan, renamePlan, setPlan, signinMode, startProviderSignin, startSignin, usablePlan, usableProviderPlan, validateToken, hostUserName } from "./plan";
 
 applyPlanEnv(); // new Claude children inherit the active plan's token
 // A login plan's token is refreshed by the CLI during its usage query; poll every 5 min, then re-read the token for new children.
@@ -32,8 +32,9 @@ import { writeDigest } from "./setup-digest";
 import { configDir } from "./provider-instructions";
 import { lastRanModel } from "./tab-model";
 import { accountModel, onUnnamedModel, getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, planUsageRefreshing, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, setSetupDigests, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, onAppSession, onProviderTitle, openChats, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier, type Conversation } from "./app-runner";
-import { chatName, familyOf, recentTraffic, setChatsHost, type ChatModel, type ChatPlan, type ChatRow, type SpawnRequest, type SwitchPicks, type SwitchTarget, type Traffic } from "./chats";
-import { saidIn, type Said } from "./user-asks";
+import { chatName, familyOf, refQuotes, recentTraffic, setChatsHost, type ChatModel, type ChatPlan, type ChatRow, type SpawnRequest, type SwitchPicks, type SwitchTarget, type Traffic } from "./chats";
+import { chatRecord, emptyRecord, saidIn, type Said } from "./user-asks";
+import { noteTap, useQuoteFile } from "./user-quotes";
 import { sessionHolders, heldMessage } from "./session-lock";
 import { folded, typedStore, type TypedStore } from "./app-typed";
 import { family, parentOf } from "./self-usage.ts";
@@ -337,7 +338,7 @@ function chosenNames(ctx: AppCtx): Record<string, string> {
   catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") console.error("[chat-names] read failed:", e); }
   return chosen;
 }
-export function startSpawned(ctx: AppCtx, o: { prompt: string; cwd: string; name?: unknown; model?: string; plan?: string; effort?: string; fromChat?: boolean }): { id: string; name: string } {
+export function startSpawned(ctx: AppCtx, o: { prompt: string; cwd: string; name?: unknown; model?: string; plan?: string; effort?: string; fromChat?: boolean; head?: (id: string) => string }): { id: string; name: string } {
   loadAppSessions(ctx); // registers the hook that lists this chat
   ensureModelChoices(ctx);
   registerChats(ctx); // a spawned chat can be the first one after a restart
@@ -347,8 +348,8 @@ export function startSpawned(ctx: AppCtx, o: { prompt: string; cwd: string; name
   m[conv.id] = name;
   try { writeFileSync(spawnedFile(ctx), JSON.stringify(m)); } catch (e) { console.error("[app-spawned] write failed:", e); }
   tlog("accept", { route: "spawn", conv: conv.id, name, chars: o.prompt.length, cwd: o.cwd });
-  conv.brief = o.prompt;
-  void conv.run(o.prompt, undefined, false, o.fromChat); // a brief is not a person typing: it renders as a notice
+  conv.brief = stripQuotes(o.prompt);
+  void conv.run((o.head?.(conv.id) ?? "") + o.prompt, undefined, false, o.fromChat); // a brief is not a person typing: it renders as a notice
   notifyListChanged();
   return { id: conv.id, name };
 }
@@ -794,7 +795,7 @@ async function spawnForChat(ctx: AppCtx, o: SpawnRequest): Promise<{ id: string;
   if (o.effort && provider !== "claude") return { error: "Effort not supported for this model" };
   const refused = messageRefusal(provider, model, o.plan);
   if (refused) return { error: refused.body.error };
-  return startSpawned(ctx, { prompt: o.prompt, cwd: o.cwd, name: o.name, model, plan: o.plan, effort: o.effort, fromChat: true });
+  return startSpawned(ctx, { prompt: o.prompt, head: o.head, cwd: o.cwd, name: o.name, model, plan: o.plan, effort: o.effort, fromChat: true });
 }
 // #region switch_chat: a chat's plan, model and effort, open or saved
 const savedId = (ctx: AppCtx, ref: string): string | null =>
@@ -819,16 +820,19 @@ async function switchChat(ctx: AppCtx, t: SwitchTarget, o: SwitchPicks): Promise
   if (o.effort) saveEffortChoice(t.id, asEffort(o.effort));
   if (o.model) saveModelChoice(t.id, o.model);
   if (!o.next) return null;
-  const woken = await wakeForChat(ctx, t.id, o.next, false);
+  const woken = await wakeForChat(ctx, t.id, () => o.next!, false);
   return !woken ? `No chat "${t.name}"` : "error" in woken ? woken.error : null;
 }
 async function saidTo(ctx: AppCtx, c: Conversation): Promise<Said[]> {
-  const found = findTranscript(ctx, c.id);
-  return [...(found ? await saidIn(found.path) : []), ...c.said];
+  return saidOf(ctx, c.id);
+}
+async function saidOf(ctx: AppCtx, id: string): Promise<Said[]> {
+  const found = findTranscript(ctx, id);
+  return [...(found ? await saidIn(found.path) : []), ...(get(id)?.said ?? [])];
 }
 // #endregion
 // A message to a chat that is not open: resumed as a typed message resumes it (/app/api/start).
-async function wakeForChat(ctx: AppCtx, ref: string, text: string, fromChat = true): Promise<{ conv: Conversation } | { error: string } | null> {
+async function wakeForChat(ctx: AppCtx, ref: string, compose: (id: string) => string, fromChat = true): Promise<{ conv: Conversation } | { error: string } | null> {
   const id = savedId(ctx, ref);
   const found = id ? findTranscript(ctx, id) : null;
   if (!id || !found) return null;
@@ -839,8 +843,9 @@ async function wakeForChat(ctx: AppCtx, ref: string, text: string, fromChat = tr
   const model = choices[id], refused = messageRefusal(provider, model ?? "", planChoices[id]);
   if (refused) return { error: refused.body.error };
   const open = get(id); // reopened by someone else meanwhile
-  if (open) { open.send(text, undefined, false, undefined, fromChat); return { conv: open }; }
+  if (open) { open.send(compose(id), undefined, false, undefined, fromChat); return { conv: open }; }
   const conv = getOrCreate(id, { cwd: startCwd({ resume: true, transcriptCwd: meta.cwd || null, defaultCwd: ctx.defaultCwd }), model, plan: planChoices[id], effort: effortChoice(id), resume: id, spawnName: loadSpawned(ctx)[id], notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile });
+  const text = compose(id);
   tlog("accept", { route: "chat-message", conv: id, chars: text.length, mode: "resume" });
   void conv.run(text, undefined, false, fromChat);
   return { conv };
@@ -849,13 +854,20 @@ async function wakeForChat(ctx: AppCtx, ref: string, text: string, fromChat = tr
 export async function tellChat(ctx: AppCtx, id: string, text: string): Promise<string | null> {
   ensureModelChoices(ctx); registerChats(ctx); // it can be the first thing after a restart
   const open = get(id);
-  if (!open || open.isClosed()) { const woken = await wakeForChat(ctx, id, text); return !woken ? "gone" : "error" in woken ? woken.error : null; }
+  if (!open || open.isClosed()) { const woken = await wakeForChat(ctx, id, () => text); return !woken ? "gone" : "error" in woken ? woken.error : null; }
   const refused = messageRefusal(open.providerId(), open.model ?? "", open.planChoice);
   if (refused) return refused.body.error;
   open.send(text, undefined, false, undefined, true);
   return null;
 }
+// A message a person sent from the page: the messages its references point at go with it (chats.ts).
+async function attachRefs(ctx: AppCtx, c: Conversation, text: string): Promise<void> {
+  registerChats(ctx);
+  try { c.attachRefs(text, await refQuotes(c, text)); }
+  catch (e) { console.error("[quotes] references not resolved:", e); } // the message still goes
+}
 function registerChats(ctx: AppCtx) {
+  useQuoteFile(join(dirname(ctx.mcpFile), "claude-app-quotes.jsonl"));
   setChatsHost({
     list: () => chatRows(ctx),
     open: openChats,
@@ -867,6 +879,16 @@ function registerChats(ctx: AppCtx) {
     models: () => chatModels(ctx),
     spawn: (o) => spawnForChat(ctx, o),
     wake: (ref, text) => wakeForChat(ctx, ref, text),
+    saidOf: (id) => saidOf(ctx, id),
+    record: async (id) => { const found = findTranscript(ctx, id); return found ? chatRecord(found.path) : emptyRecord(); },
+    title: (c) => chatTitle(ctx, c),
+    titleOf: async (id) => {
+      const open = get(id);
+      if (open) return chatTitle(ctx, open);
+      const found = findTranscript(ctx, id);
+      return found ? pickTitle(id, await convMeta(found.path), await loadTitles(ctx.titlesFile), await loadAutoTitles(ctx.autoTitlesFile)) ?? "Chat" : null;
+    },
+    userName: () => { const n = hostUserName() ?? "The user"; return n[0].toUpperCase() + n.slice(1); },
     model: (id) => knownModel(ctx, id),
     providerOf: (model) => providerForModel(model)?.spec.id ?? "claude",
     plans: chatPlans,
@@ -1358,6 +1380,7 @@ function sseStream(conv: ReturnType<typeof getOrCreate>, ctx: AppCtx, req: Reque
 const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".map": "application/json", ".svg": "image/svg+xml", ".ico": "image/x-icon", ".png": "image/png", ".woff2": "font/woff2" };
 
 export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promise<Response | null> {
+  useQuoteFile(join(dirname(ctx.mcpFile), "claude-app-quotes.jsonl")); // beside the other claude-app-* state
   ensureModelChoices(ctx);
   useSavedReads(ctx);
   loadAppSessions(ctx); // registers the init hook before any chat can start
@@ -2082,13 +2105,14 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       if (connect) return jsonRes({ error: connect, code: "plan", provider: other }, ctx, req, 409);
     }
     const effort = typeof b.effort === "string" ? asEffort(b.effort) : resume ? effortChoice(resume) : undefined;
-    if (existing) { tlog("accept", { route: "start", conv: existing.id, cid: shortCid(b.cid), chars: text.length, mode: "resumed-live" }); existing.setClientTz(b.tz); if (typeof b.effort === "string") await existing.setEffort(effort); existing.send(text, typeof b.cid === "string" ? b.cid : undefined, human); if (human) typedChats(ctx).add(existing.id); dedupRecord(b.cid, existing.id); return jsonRes({ id: existing.id, resumed: true }, ctx, req); }
+    if (existing) { tlog("accept", { route: "start", conv: existing.id, cid: shortCid(b.cid), chars: text.length, mode: "resumed-live" }); existing.setClientTz(b.tz); if (typeof b.effort === "string") await existing.setEffort(effort); if (human) await attachRefs(ctx, existing, text); existing.send(text, typeof b.cid === "string" ? b.cid : undefined, human); if (human) typedChats(ctx).add(existing.id); dedupRecord(b.cid, existing.id); return jsonRes({ id: existing.id, resumed: true }, ctx, req); }
     // The chat's plan: the sender's pick, else the plan this chat was last set to, else the selection.
     const plan: string | undefined = typeof b.plan === "string" ? b.plan : resume ? planChoices[resume] : undefined;
     const conv = getOrCreate(resume || unstarted?.id || null, { cwd, model, plan, effort, resume, spawnName: resume ? loadSpawned(ctx)[resume] : undefined, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile });
     tlog("accept", { route: "start", conv: conv.id, cid: shortCid(b.cid), chars: text.length, mode: resume ? "resume" : "new" });
     conv.setClientTz(b.tz);
     if (circle) { circlesOfChats(ctx).set(conv.id, circle.id); setCircleContext(conv.id, circle.block); }
+    if (human) await attachRefs(ctx, conv, text);
     void conv.run(text, typeof b.cid === "string" ? b.cid : undefined, human);
     if (human) typedChats(ctx).add(conv.id);
     dedupRecord(b.cid, conv.id);
@@ -2108,7 +2132,9 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     if (dedupSeen(b.cid)) { tlog("dedup", { route: "send", conv: conv.id, cid: shortCid(b.cid) }); return jsonRes({ ok: true, id: conv.id, deduped: true }, ctx, req); } // redelivery -> ack, don't re-send
     tlog("accept", { route: "send", conv: conv.id, cid: shortCid(b.cid), chars: rawText.length });
     conv.setClientTz(b.tz);
-    conv.send(b.voice ? decorateVoiceTurn(rawText, b.voice) : rawText, typeof b.cid === "string" ? b.cid : undefined, b.human === true); // voice mode -> append the brief/TTS directive
+    const sent = b.voice ? decorateVoiceTurn(rawText, b.voice) : rawText;
+    if (b.human === true) await attachRefs(ctx, conv, sent);
+    conv.send(sent, typeof b.cid === "string" ? b.cid : undefined, b.human === true); // voice mode -> append the brief/TTS directive
     if (b.human === true) typedChats(ctx).add(conv.id);
     dedupRecord(b.cid, conv.id);
     return jsonRes({ ok: true, id: conv.id }, ctx, req);
@@ -2141,6 +2167,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const text = b.voice ? decorateVoiceTurn(rawText, b.voice) : rawText;
     tlog("accept", { route: "edit", conv: conv.id, cid: shortCid(b.cid), chars: text.length, uuid });
     conv.setClientTz(b.tz);
+    await attachRefs(ctx, conv, text); // the edit box is a person typing
     const rewind = await conv.editTurn(points.forkAtUuid, points.rewindToUuid, text, typeof b.cid === "string" ? b.cid : undefined, points.dropped);
     dedupRecord(b.cid, conv.id);
     return jsonRes({ ok: true, id: conv.id, rewind }, ctx, req);
@@ -2255,7 +2282,10 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const askId = String(b.askId || "");
     const answer = String(b.answer ?? "");
     if (!conv || !askId) return jsonRes({ error: "id + askId required" }, ctx, req, 400);
-    const ok = conv.answerAsk(askId, answer);
+    const card = conv.listPendingAsks().find((a) => a.askId === askId);
+    const ok = conv.answerAsk(askId, answer, b.human === true);
+    // a person's answer from the page can be quoted to another chat (user-quotes.ts); an approval card is not a question
+    if (ok && b.human === true && card && !card.approval) noteTap(conv.id, card.question, answer);
     return jsonRes({ ok }, ctx, req);
   }
 

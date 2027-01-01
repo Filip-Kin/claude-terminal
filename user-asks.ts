@@ -9,25 +9,110 @@ import { HIDDEN_STRIP, textOfContent } from "./user-rows.ts";
 
 export type Subject = "plan" | "model" | "effort";
 export type Said = { text: string; at: number; question?: string }; // question: the card this answers
+// words: the whole message, for a quote of it (user-quotes.ts); reply: what the chat had written before it.
+export type Typed = { id: string; words: string; at: number; reply: () => string }; // id: the row's, part of its reference
+export type Asked = { id: string; question: string; answer: string; at: number }; // an ask_user card and what came back
+// What a chat's transcript holds now, for quotes. A deleted or edited-away turn is in none of these.
+// refs: the ct-msg references that reached the chat, typed into it or sent to it.
+export type ChatRecord = { typed: Typed[]; asked: Asked[]; quoteIds: Set<string>; refs: Set<string> };
 export type Choice = { id: string; words: string[] }; // the words that name it in a sentence
 
 // #region reading
 const PASTED = /<pasted_content\b[^>]*>[\s\S]*?<\/pasted_content\b[^>]*>/g;
 export const typedText = (raw: string): string => raw.replace(HIDDEN_STRIP, "").replace(PASTED, "").trim();
-type Row = { type?: string; timestamp?: string; isMeta?: boolean; origin?: { kind?: string }; message?: { content?: unknown }; attachment?: { type?: string; prompt?: unknown; origin?: { kind?: string } } };
-export async function saidIn(path: string): Promise<Said[]> {
-  const out: Said[] = [];
-  for (const line of (await transcriptLines(path)).lines) {
-    if (!line.includes('"human"')) continue;
-    let o: Row;
-    try { o = JSON.parse(line) as Row; } catch { continue; /* half-written last line */ }
-    const queued = o.type === "attachment" && o.attachment?.type === "queued_command" ? o.attachment : null; // sent while a turn ran
-    if ((queued ? queued.origin ?? o.origin : o.type === "user" ? o.origin : null)?.kind !== "human") continue;
-    const text = typedText(textOfContent(queued ? queued.prompt : o.message?.content));
-    if (text) out.push({ text, at: Date.parse(o.timestamp ?? "") || 0 });
-  }
-  return out;
+type Row = { type?: string; uuid?: string; timestamp?: string; isMeta?: boolean; isSidechain?: boolean; isCompactSummary?: boolean; origin?: { kind?: string }; message?: { model?: string; content?: unknown }; attachment?: { type?: string; prompt?: unknown; source_uuid?: string; origin?: { kind?: string } } };
+const parse = (line: string): Row | null => { try { return JSON.parse(line) as Row; } catch { return null; /* half-written last line */ } };
+const queuedOf = (o: Row) => (o.type === "attachment" && o.attachment?.type === "queued_command" ? o.attachment : null); // sent while a turn ran
+// The rows a person typed: stamped `human`, as a turn or as a message inside one.
+async function humanRows(path: string): Promise<{ lines: string[]; rows: { content: unknown; at: number; id: string; index: number }[] }> {
+  const { lines } = await transcriptLines(path);
+  const rows: { content: unknown; at: number; id: string; index: number }[] = [];
+  lines.forEach((line, index) => {
+    if (!line.includes('"human"')) return;
+    const o = parse(line);
+    if (!o || o.isMeta || o.isSidechain || o.isCompactSummary) return;
+    const queued = queuedOf(o);
+    if ((queued ? queued.origin ?? o.origin : o.type === "user" ? o.origin : null)?.kind !== "human") return;
+    rows.push({ content: queued ? queued.prompt : o.message?.content, at: Date.parse(o.timestamp ?? "") || 0, id: queued?.source_uuid ?? o.uuid ?? String(index), index });
+  });
+  return { lines, rows };
 }
+export async function saidIn(path: string): Promise<Said[]> {
+  return (await humanRows(path)).rows.flatMap((r) => { const text = typedText(textOfContent(r.content)); return text ? [{ text, at: r.at }] : []; });
+}
+
+type Block = { type?: string; text?: string };
+type ToolBlock = { type?: string; id?: string; name?: string; input?: { question?: unknown }; tool_use_id?: string; content?: unknown; is_error?: boolean };
+const blocksOf = (content: unknown): Block[] => (Array.isArray(content) ? (content as Block[]) : typeof content === "string" ? [{ type: "text", text: content }] : []);
+// The message as typed, whole: pasted text and attached files are named, not carried.
+function wordsOf(content: unknown): string {
+  const text = textOfContent(content).replace(HIDDEN_STRIP, "").replace(PASTED, "[pasted text]").trim();
+  const files = blocksOf(content).flatMap((b) => (b.type === "image" ? ["[image]"] : b.type === "document" ? ["[file]"] : []));
+  return [text, ...files].filter(Boolean).join(" ");
+}
+// The text of the turn before row `index`.
+function replyBefore(lines: string[], index: number): string {
+  const out: string[] = [];
+  for (let i = index - 1; i >= 0; i--) {
+    const o = parse(lines[i]);
+    if (!o || o.isSidechain) continue;
+    if (o.type === "assistant" && o.message?.model !== "<synthetic>") {
+      out.unshift(...blocksOf(o.message?.content).flatMap((b) => (b.type === "text" && b.text ? [b.text] : [])));
+    } else if (o.type === "user" || queuedOf(o)) {
+      if (blocksOf(o.message?.content).some((b) => b.type === "tool_result")) continue;
+      if (out.length || (o.origin ?? o.attachment?.origin)?.kind === "human") break;
+    }
+  }
+  return out.join("\n").replace(/<title>[\s\S]*?<\/title>/gi, "").trim();
+}
+// Every message the person typed here that can be quoted. A message that is only pasted text is not one.
+export async function typedIn(path: string): Promise<Typed[]> {
+  const { lines, rows } = await humanRows(path);
+  const out = new Map<string, Typed>(); // a row copied by a compaction or a resume counts once
+  for (const r of rows) {
+    const words = wordsOf(r.content);
+    if (words.replace(/\[pasted text\]/g, "").trim() && !words.startsWith("<")) out.set(r.id, { id: r.id, words, at: r.at, reply: () => replyBefore(lines, r.index) });
+  }
+  return [...out.values()];
+}
+async function askedIn(path: string): Promise<Asked[]> {
+  const open = new Map<string, string>(), out = new Map<string, Asked>(); // tool_use id -> its question
+  for (const line of (await transcriptLines(path)).lines) {
+    const asks = line.includes("__ask_user");
+    if (!asks && !(open.size && line.includes('"tool_result"'))) continue;
+    const o = parse(line);
+    if (!o || o.isSidechain) continue;
+    for (const b of Array.isArray(o.message?.content) ? (o.message.content as ToolBlock[]) : []) {
+      if (o.type === "assistant" && b.type === "tool_use" && b.name === "mcp__app-ui__ask_user" && b.id) open.set(b.id, String(b.input?.question ?? ""));
+      const question = b.type === "tool_result" && !b.is_error ? open.get(b.tool_use_id ?? "") : undefined;
+      if (question !== undefined) out.set(b.tool_use_id!, { id: b.tool_use_id!, question, answer: textOfContent(b.content), at: Date.parse(o.timestamp ?? "") || 0 });
+    }
+  }
+  return [...out.values()];
+}
+const QUOTE_ID = /<user-quote id="(q_[0-9a-f]+)">/g;
+export const REF_RE = /ct-msg:[A-Za-z0-9-]{6,64}\/[A-Za-z0-9_-]{1,80}/g;
+// What was put in front of the chat: the quotes delivered to it and still in it, and the references in its
+// messages. A tool result and the chat's own text are neither.
+async function sentTo(path: string): Promise<{ quoteIds: Set<string>; refs: Set<string> }> {
+  const quoteIds = new Set<string>(), refs = new Set<string>();
+  for (const line of (await transcriptLines(path)).lines) {
+    if (!line.includes("<user-quote id=") && !line.includes("ct-msg:")) continue;
+    const o = parse(line);
+    const queued = o && queuedOf(o);
+    if (!o || o.isSidechain || (o.type !== "user" && !queued)) continue;
+    const content = queued ? queued.prompt : o.message?.content;
+    if (blocksOf(content).some((b) => b.type === "tool_result")) continue;
+    const text = textOfContent(content);
+    // in front of another chat's message, or added behind a typed one for its references
+    const added = text.startsWith("<user-quote ") ? text : (queued ? queued.origin ?? o.origin : o.origin)?.kind === "human" ? /<ref-quotes>[\s\S]*?<\/ref-quotes>/.exec(text)?.[0] ?? "" : "";
+    for (const m of added.matchAll(QUOTE_ID)) quoteIds.add(m[1]);
+    for (const m of text.matchAll(REF_RE)) refs.add(m[0]);
+  }
+  return { quoteIds, refs };
+}
+export const emptyRecord = (): ChatRecord => ({ typed: [], asked: [], quoteIds: new Set(), refs: new Set() });
+export const chatRecord = async (path: string): Promise<ChatRecord> => ({ typed: await typedIn(path), asked: await askedIn(path), ...(await sentTo(path)) });
 // #endregion
 
 // #region judging
@@ -66,7 +151,10 @@ function subjectOf(kind: Subject, choices: Choice[]): (s: string) => boolean {
 }
 
 type Verdict = boolean | null; // null: says nothing on it
+// What a card returns when nobody answered it. Never a person's words, wherever it was stored.
+const NO_ANSWER = /^\((?:the user did not answer|conversation closed|ask_user needs)\b/;
 function judge(said: Said, target: string, choices: Choice[], about: (s: string) => boolean): Verdict {
+  if (NO_ANSWER.test(said.text)) return null;
   let named: string[] = [], refused: string[] = [], any = false, none = false;
   const idsIn = (s: string) => choices.filter((c) => names(s, c)).map((c) => c.id);
   for (const raw of said.text.split(/(?<=[.!?])\s+|\n+/)) {

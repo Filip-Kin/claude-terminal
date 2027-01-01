@@ -83,8 +83,9 @@ test("real transcripts: no automated row renders as a bubble", async () => {
   for (const { p } of files.slice(0, 60)) {
     const allowed = new Set<string>();
     let stamped = false;
-    for (const line of readFileSync(p, "utf8").split("\n")) {
-      if (!line.trim()) continue;
+    // read once: a running chat's transcript grows between two reads
+    const lines = readFileSync(p, "utf8").split("\n").filter((l) => l.trim());
+    for (const line of lines) {
       let o: { type?: string; isMeta?: boolean; origin?: { kind?: string }; message?: { content?: unknown }; attachment?: { type?: string; prompt?: unknown; origin?: { kind?: string }; isMeta?: boolean } };
       try { o = JSON.parse(line); } catch { continue; }
       const isQ = o.type === "attachment" && o.attachment?.type === "queued_command";
@@ -98,7 +99,7 @@ test("real transcripts: no automated row renders as a bubble", async () => {
       const ok = origin?.kind === "human" || (!origin && !meta && !stamped);
       if (ok) allowed.add(text.replace(/\s*<(voice-mode|turn-context|title-request)>[\s\S]*?<\/\1>\s*/g, ""));
     }
-    for (const b of await bubbles(readFileSync(p, "utf8").split("\n").filter((l) => l.trim()).map((l) => { try { return JSON.parse(l); } catch { return {}; } }))) {
+    for (const b of await bubbles(lines.map((l) => { try { return JSON.parse(l); } catch { return {}; } }))) {
       if (!allowed.has(b)) console.log("NOT ALLOWED", p, JSON.stringify(b.slice(0, 200)));
       expect(allowed.has(b)).toBe(true);
       checked++;

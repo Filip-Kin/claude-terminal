@@ -31,6 +31,9 @@ const HOOK_HOLD_TEXT = "Operation stopped by hook";
 const LEGACY_MACHINE_RE = /^(The service hosting this conversation restarted|\[auto\])/;
 
 export const FROM_CHAT_RE = /^From chat "/;
+// The quotes of the person's words in front of another chat's message (user-quotes.ts).
+const QUOTES_RE = /^(?:<user-quote id="q_[0-9a-f]+">\n[\s\S]*?\n<\/user-quote>\n*)+/;
+export const stripQuotes = (text: string): string => text.replace(QUOTES_RE, "");
 // This app's own messages to a chat (self-usage.ts, memory.ts, chats.ts).
 const APP_RE = /^(Memory: |Trigger t\d+ you set |Switched to )/;
 
@@ -65,7 +68,7 @@ export function classifyUserRow(txt: string, origin: Origin, isMeta: boolean, st
   if (origin?.kind === "peer") return { kind: "notice", ...peerNotice(origin, t) };
   // Task notifications render from their own system rows and tool cards.
   if (origin?.kind === "task-notification") return t === HOOK_HOLD_TEXT || t.startsWith("<") ? { kind: "skip" } : { kind: "notice", ...noticeOf(t) };
-  if (origin) return { kind: "notice", ...noticeOf(t) };
+  if (origin || QUOTES_RE.test(t)) return { kind: "notice", ...noticeOf(t) };
   if (isMeta) {
     if (IMAGE_NOTE_RE.test(t) || t === HOOK_HOLD_TEXT) return { kind: "skip" };
     if (t.startsWith("<")) return { kind: "skip" };
@@ -85,12 +88,12 @@ export function classifyUserRow(txt: string, origin: Origin, isMeta: boolean, st
 // #region row text, shared with the transcript readers
 // Machine-added blocks appended to a user turn. Stripped everywhere a turn is displayed, compared
 // or replayed, so the user only ever sees what they actually typed.
-export const HIDDEN_STRIP = /\s*<(voice-mode|turn-context|title-request|prior-conversation|circle-context)(?: [^>]*)?>[\s\S]*?<\/\1>\s*/g;
+export const HIDDEN_STRIP = /\s*<(voice-mode|turn-context|title-request|prior-conversation|circle-context|ref-quotes)(?: [^>]*)?>[\s\S]*?<\/\1>\s*/g;
 
 // A list title cut from a chat's first message, for a provider chat that nothing else has named: its
 // first line without the machine-added parts, up to six words.
 export function shortTitle(text: string): string {
-  const typed = text.replace(HIDDEN_STRIP, "").trim().replace(/^(?:From chat "[^"]*": )+/, "");
+  const typed = stripQuotes(text.replace(HIDDEN_STRIP, "").trim()).replace(/^(?:From chat "[^"]*": )+/, "");
   const line = typed.replace(/^Attached files:(?:\s+\/\S+)+/, "").trim().split("\n")[0] || typed.split("\n")[0];
   return line.trim().split(/\s+/).slice(0, 6).join(" ").slice(0, 60).replace(/[\s.,:;!?-]+$/, "");
 }
