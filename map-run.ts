@@ -4,8 +4,11 @@
 import { stackLines, STACK_LINES, type MapObject } from "./app/map-model.ts";
 
 // #region stacks: every member as a row the page can open, newest first
-export type StackItem = { id: string; label: string; sub?: string; at?: number; open?: MapObject["open"] };
-export type Stacked = Omit<MapObject, "weight"> & { items?: StackItem[] };
+// spawned: the key a subagent's transcript is read by (/app/api/spawned/transcript), in the chat `chat`.
+export type MapOpen = { chat: string; artifact?: string; spawned?: string };
+export type StackItem = { id: string; label: string; sub?: string; at?: number; open?: MapOpen };
+// inner: a subagent, which runs inside its parent chat and is no chat of the sidebar.
+export type Stacked = Omit<MapObject, "weight" | "open"> & { open?: MapOpen; items?: StackItem[]; inner?: boolean };
 export const ITEMS_MAX = 200;
 // `total`: how many there are, where the list given is already cut.
 export function stackOf(items: readonly StackItem[], total = items.length): { sub: string; items: StackItem[]; detail: { lines: string[] } } {

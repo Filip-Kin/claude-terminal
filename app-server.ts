@@ -46,6 +46,7 @@ import { repoMap, thin } from "./map-repos.ts";
 import { machineMap, machineStore, type MapHosts, type Snapshot } from "./map-machines.ts";
 import { UNTITLED } from "./app/artifact-parse.ts";
 import { ITEMS_MAX, stackOf } from "./map-run.ts";
+import { innerStore } from "./map-inner.ts";
 import { weightOf, type MapData, type MapLink, type MapObject } from "./app/map-model.ts";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { backgroundIndex, type BackgroundIndex, type IndexedChat, savedReads, type SavedRead } from "./search-index";
@@ -519,7 +520,7 @@ export async function circleStart(ctx: AppCtx, wanted: string): Promise<{ id: st
 }
 // #endregion
 
-const scanned = chatScan(), repos = repoStore();
+const scanned = chatScan(), repos = repoStore(), inner = innerStore();
 // findTranscript looks through every project folder; the map asks for each of its chats at every poll.
 const transcripts = new Map<string, { at: number; found: ReturnType<typeof findTranscript> }>();
 const MISS_MS = 10_000;
@@ -615,10 +616,32 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     }) };
   }));
   const objects = chats.map((c) => c.object);
+  // the subagents of the open chats
+  const running: string[] = [];
+  for (const id of rows.keys()) {
+    const found = transcriptOf(ctx, id);
+    if (!found) continue;
+    running.push(id);
+    const first = inner.read(id, found.path);
+    if (first && firstLook(`inner ${found.path}`)) scans.push(first);
+  }
   if (scans.length) await Promise.race([Promise.all(scans), new Promise((done) => setTimeout(done, ARTIFACT_WAIT))]);
   // filed once the transcripts are read: where a chat worked is in them
   for (const c of chats) { c.circle = await circleFor(c.object.id); c.object.group = hubId(c.circle); c.object.label = mapLabel({ ...c.named, typed: store.has(c.object.id) }); }
   for (const { object } of chats) if (!object.direct && store.has(object.id)) Object.assign(object, weigh({ ...object, direct: true }));
+  // each is drawn as a chat, in its parent's project, wired to its parent
+  const agents = running.flatMap((chat) => inner.list(chat, now).map((a) => ({ ...a, chat, id: `sub:${chat}:${a.agent}` })));
+  const spawnLinks: MapLink[] = [], spoke: MapData["events"] = [];
+  for (const a of agents) {
+    const parent = objects.find((o) => o.id === a.chat)!, ended = a.endedAt !== undefined;
+    objects.push(weigh({
+      id: a.id, kind: "chat", label: a.label, icon: parent.icon, ...(a.model ? { sub: familyLabel(a.model) } : {}), group: parent.group,
+      status: ended ? "off" : "busy", inner: true, open: { chat: a.chat, spawned: a.key }, at: a.at, ...(ended ? { dim: true } : {}),
+      ...(tails ? { detail: { lines: a.lines, ...(a.ops.some(Boolean) ? { ops: a.ops } : {}) } } : {}),
+    }));
+    spawnLinks.push({ from: a.chat, to: a.id, kind: "parent" });
+    spoke.push({ ts: a.startedAt, from: a.chat, to: a.id, kind: "message" }, ...(ended ? [{ ts: a.endedAt!, from: a.id, to: a.chat, kind: "message" }] : []));
+  }
   const writes = chats.flatMap(({ object: chat }) => scanned.list(chat.id).map((m) => {
     const id = `art:${chat.id}:${m.key}`;
     objects.push(weigh({ id, kind: "artifact", label: m.artifact.title, sub: ARTIFACT_LABELS[m.artifact.kind], group: chat.group, at: m.at, ...(now - m.at > ARTIFACT_DIM_MS ? { dim: true } : {}), open: { chat: chat.id, artifact: m.key } }));
@@ -646,7 +669,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     const state = repos.peek(r.root);
     if (state && !seen.has(state.common)) { seen.add(state.common); byHub.set(hubId(r.circle), state); }
   }
-  const git = repoMap(byHub, chats.map((c) => ({ id: c.object.id, cwd: rows.get(c.object.id)?.cwd, touches: scanned.touches(c.object.id) })), now, MAP_WINDOW_MS);
+  const git = repoMap(byHub, [...chats.map((c) => ({ id: c.object.id, cwd: rows.get(c.object.id)?.cwd, touches: scanned.touches(c.object.id) })), ...agents.map((a) => ({ id: a.id, cwd: a.cwd ?? undefined, touches: a.touches }))], now, MAP_WINDOW_MS);
   objects.push(...git.objects.map(weigh));
   const notes = recentNotes(paths.memory, defs);
   for (const circle of circles) {
@@ -675,7 +698,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     for (const o of found.objects) if (o.group) inside.set(o.group, (inside.get(o.group) ?? 0) + 1);
     objects.push(...found.objects.map((o) => (o.group ? weigh(o) : { ...o, weight: weightOf({ status: o.status, members: inside.get(o.id) }) })));
   }
-  const links: MapLink[] = [...objects.filter((o) => o.group).map((o) => ({ from: o.group!, to: o.id, kind: "member" })), ...git.links, ...hosted];
+  const links: MapLink[] = [...objects.filter((o) => o.group).map((o) => ({ from: o.group!, to: o.id, kind: "member" })), ...git.links, ...hosted, ...spawnLinks];
   for (const o of objects) {
     if (o.kind === "artifact") { links.push({ from: o.open!.chat, to: o.id, kind: "made" }); continue; }
     const p = o.open ? parentOf(o.id) : null;
@@ -688,7 +711,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     objects.push({ id, kind: "project", label: circleInfo(circle, defs, ctx.defaultCwd)?.name ?? circle, weight: weightOf({ members: members.get(id) }) });
   }
   const sent = edges.map(({ ts, from: a, to: b, kind }) => ({ ts, from: a, to: b, kind }));
-  return { objects, links, events: [...sent, ...thin([...writes, ...git.events].filter((w) => w.ts >= now - MAP_WINDOW_MS))], now };
+  return { objects, links, events: [...sent, ...thin([...spoke, ...writes, ...git.events].filter((w) => w.ts >= now - MAP_WINDOW_MS))], now };
 }
 // Every open page polls: those that ask alike within MAP_TTL_MS, or while one is being built, get one answer.
 const MAP_TTL_MS = 1000, MAP_KEYS = 8;

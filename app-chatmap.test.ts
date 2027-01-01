@@ -29,6 +29,13 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
   writeFileSync(join(state, id(0)), `root:${proj}\n`);
   for (const n of [0, 1, 2, 4]) writeFileSync(join(repo, id(n) + ".jsonl"), JSON.stringify({ type: "user", cwd: home, message: { role: "user", content: "chat " + n }, ...(n === 0 ? { origin: { kind: "human" } } : {}) }) + "\n");
   appendFileSync(join(repo, id(2) + ".jsonl"), JSON.stringify({ type: "assistant", timestamp: new Date().toISOString(), message: { role: "assistant", content: [{ type: "text", text: "```html\n<h1>Board</h1>\n```" }] } }) + "\n");
+  // chat 1 runs two subagents
+  const subs = join(repo, id(1), "subagents");
+  mkdirSync(subs, { recursive: true });
+  for (const agent of ["aaaa1", "bbbb2"]) {
+    writeFileSync(join(subs, `agent-${agent}.meta.json`), JSON.stringify({ description: "task " + agent }));
+    writeFileSync(join(subs, `agent-${agent}.jsonl`), JSON.stringify({ type: "assistant", message: { model: "claude-sonnet-5-6", stop_reason: "tool_use", content: [{ type: "text", text: "line of " + agent }] } }) + "\n");
+  }
   writeFileSync(join(home, ".claude", "claude-app-chat-names.json"), JSON.stringify({ [id(0)]: "sidebar-tree" }));
   writeFileSync(join(home, ".claude", "claude-app-triggers.json"), JSON.stringify({ triggers: [], parents: { [id(1)]: id(0), [id(2)]: id(1), [id(3)]: id(9) } }));
   writeFileSync(join(home, ".claude", "claude-app-spawned.json"), JSON.stringify({ [id(2)]: "worker-two" }));
@@ -91,7 +98,11 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
   expect(r.open.objects.find((o) => o.id === id(1))).toMatchObject({ icon: "claude", sub: "Opus" });
   // lines: open chats only, and only when asked
   expect(r.map.objects.some((o) => o.detail?.lines)).toBe(false);
-  expect(r.open.objects.filter((o) => o.detail?.lines).map((o) => [o.id, o.status, o.detail?.rows])).toEqual([[id(1), "busy", [{ label: "Thinking", value: "" }]]]);
+  expect(r.open.objects.filter((o) => o.detail?.lines && !o.id.startsWith("sub:")).map((o) => [o.id, o.status, o.detail?.rows])).toEqual([[id(1), "busy", [{ label: "Thinking", value: "" }]]]);
+  const agents = r.open.objects.filter((o) => (o as Obj & { inner?: boolean }).inner).sort((a, b) => a.id.localeCompare(b.id));
+  expect(agents.map((o) => [o.id, o.kind, o.label, o.sub, o.status, o.group, o.detail?.lines, o.open])).toEqual(["aaaa1", "bbbb2"].map((a) => [
+    `sub:${id(1)}:${a}`, "chat", `task ${a}`, "Sonnet", "busy", "project:coc-bot", [`line of ${a}`], { chat: id(1), spawned: `sub:${a}` } as { chat: string }]));
+  for (const a of agents) expect(r.open.links).toContainEqual({ from: id(1), to: a.id, kind: "parent" });
   // a chat started in the circle: its root, and pointers to the note and the newest chats
   expect(r.block?.cwd).toBe(proj);
   expect(r.block?.block).toContain(join(memory, "project_coc_bot.md"));

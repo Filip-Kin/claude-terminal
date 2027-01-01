@@ -364,7 +364,7 @@ function foldLine(scan: Scan, line: string): void {
 // a grown file only needs its new bytes folded in (the fold is order-independent for everything we
 // collect). A SHRUNK file means the transcript was rewound (the /app edit-and-fork path does that),
 // so we rescan from scratch.
-async function scanParent(path: string): Promise<Scan> {
+export async function scanParent(path: string): Promise<Scan> {
   const st = statOr(path);
   if (!st) return newScan();
   const size = st.size;
