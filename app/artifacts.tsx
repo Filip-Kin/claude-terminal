@@ -435,7 +435,7 @@ export function ArtifactViewer({ artifact, mode, onClose, onOpen, onPopOut, onBa
 
 // #region AssistantContent (drop-in replacement for main.tsx's <Assistant>)
 function Markdown({ text, convId, v, baseDir, onOpenArtifact }: { text: string; convId: string | null; v?: string | number; baseDir?: string | null; onOpenArtifact?: (a: Artifact) => void }) {
-  const matcher = useSyncExternalStore(watchChats, chatMatcher);
+  const matcher = useSyncExternalStore(watchChats, chatMatcher, chatMatcher);
   const html = useMemo(() => { const { text: pre, restore } = extractMath(text || ""); return rewriteLocalRefs(restore(linkChats(marked.parse(pre) as string, matcher, convId)), convId, v, baseDir); }, [text, convId, v, baseDir, matcher]);
   // one object per HTML: React writes innerHTML again for a new one, over what the chips were filled with
   const inner = useMemo(() => ({ __html: html }), [html]);

@@ -27,7 +27,7 @@ export function useChatChips(ref: RefObject<HTMLElement | null>, inner: { __html
 }
 
 export function ChatChip({ id, fallback }: { id: string; fallback: string }) {
-  useSyncExternalStore(watchChats, chatsVersion);
+  useSyncExternalStore(watchChats, chatsVersion, chatsVersion);
   const { title, status, icon } = chipLook(id);
   useEffect(() => { if (title === undefined) void findChat(id); }, [id, title]);
   const url = icon ? mask(icon) : undefined;
@@ -42,7 +42,7 @@ export function ChatChip({ id, fallback }: { id: string; fallback: string }) {
 
 // A chat another line names by its name or id: the chip where that is one chat, else the words as they are.
 export function ChatName({ name, id, own }: { name: string; id?: string | null; own?: string | null }) {
-  useSyncExternalStore(watchChats, chatsVersion);
+  useSyncExternalStore(watchChats, chatsVersion, chatsVersion);
   const chat = id ?? chatByName(name);
   return chat && chat !== own ? <ChatChip id={chat} fallback={name} /> : <>{name}</>;
 }
