@@ -1,6 +1,6 @@
 // The setup dialog's trigger and memory, the setup message, the two files a setup chat may write, and
 // the routes. The routes run in a child process with its own HOME, with the fake-llm fixture as provider.
-import { test, expect } from "bun:test";
+import { test, expect, setSystemTime } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpTracker } from "./tmpdirs";
@@ -196,6 +196,8 @@ Verdict for each rule
 
     // a model that keeps calling tools is stopped by the server, with one line
     fake.loopTools = 100;
+    // noon: a stop time on the next day is written with its weekday, and the budget is 10 minutes long
+    setSystemTime(new Date(new Date().setHours(12, 0, 0, 0)));
     runner.setupLimits.calls = 5;
     // the chat can see that budget itself (self-usage.ts)
     const self = await import("./self-usage"), seen: Promise<string>[] = [];
@@ -208,6 +210,7 @@ Verdict for each rule
     expect(events.filter((e) => e.t === "tool_use").length).toBeLessThanOrEqual(6);
     expect(conv.midTurn).toBe(false);
     expect(await seen[0]).toMatch(/Setup chat: this turn is stopped after 5 tool calls \(\d used\) or at \d\d:\d\d, in /);
+    setSystemTime();
     self.stopSelfUsage();
   }, 30_000);
 }
