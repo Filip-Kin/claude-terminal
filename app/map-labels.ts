@@ -4,6 +4,11 @@
 // comes and goes as the zoom moves them apart; its node stays either way.
 import { smooth } from "./map-zoom";
 
+// On a narrow screen only a project whose mark is this wide (px, from far out) is named there, or one that
+// asks or works. Zoomed in past the far view, all are.
+export const NAMED_PX = 14;
+export const farNamed = (markPx: number, asks: boolean, ke: number): number => (asks || markPx >= NAMED_PX ? 1 : smooth(0.09, 0.14, ke));
+
 export type Box = { x0: number; y0: number; x1: number; y1: number; alpha: number; of?: string; round?: boolean; alt?: Box; moved?: boolean }; // on screen, px; of: whose, which it does not give way to. round: the circle in the box
 const CLEAR = 3, COVERED = 4; // a gap this wide is free; this deep into one another, hidden
 // how deep a name reaches into a circle
