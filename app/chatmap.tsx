@@ -335,6 +335,7 @@ type Props = {
   unread: (id: string, at: number) => boolean; // the sidebar's definition
   onView: (chat: string, artifact: string) => Promise<string | null>; // null: shown, else why not
   markOf: MarkOf;
+  fit: number;                            // counts presses of the Map button on the map
   say: SayApi;                            // the chat view's send and stop
   goTo: { id: string; n: number } | null; // a chat picked outside the map: fly to it
   query: string; enter: number;           // the search text; enter: fly to its first match
@@ -348,7 +349,7 @@ const lastAwake = new Map<string, number>(); // when each object last had reason
 const pins = new Map<string, Point>(); // objects a person dragged, from their hub's centre: for the session
 const hubBox = (h: Disc, s: Size = { w: HUB_W, h: HUB_H }): Rect => ({ x: h.x - s.w / 2, y: h.y - s.h / 2, w: s.w, h: s.h });
 
-export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread, markOf, say, goTo, query, enter }: Props) {
+export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread, markOf, say, fit, goTo, query, enter }: Props) {
   const [tails, setTails] = useState(false); // a window is open enough to be read
   const [asked, setAsked] = useState<string | null>(null); // a chat the map does not hold until it is asked for
   const { data: live, error, pull } = useMapData(tails, asked);
@@ -652,6 +653,13 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   };
   useEffect(() => () => leave.current(), []);
   // #endregion
+
+  const fitted_ = useRef(fit);
+  useEffect(() => {
+    if (fit === fitted_.current) return;
+    fitted_.current = fit;
+    if (laid.hubs.size) { moved.current = false; fly(fitAll()); }
+  }, [fit]);
 
   // #region pointers
   const local = (e: React.PointerEvent): Point => { const r = stageRef.current!.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };

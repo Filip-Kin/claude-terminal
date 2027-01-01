@@ -40,6 +40,7 @@ import { isUnread } from "./unread";
 const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
 const ChatMapOverlay = React.lazy(() => import("./chatmap"));
 import { sendOutcome, type SayApi } from "./map-say";
+import { opensChat } from "./landing";
 
 marked.setOptions({ gfm: true, breaks: true });
 
@@ -2229,10 +2230,12 @@ function App() {
   const heldHere = [...uploadSnap.helds.values()].filter((h) => h.convKey === (activeStore?.id ?? null)).length;
   const [drawer, setDrawer] = useState(false);
   const [wrappedOpen, setWrappedOpen] = useState<boolean>(() => new URLSearchParams(location.search).get("wrapped") === "1");
-  // The map is a mode of the main area, kept per device. In it a chat can be on screen ("peek"), with the map one button away.
-  const [mapMode, setMapMode] = useState<boolean>(() => new URLSearchParams(location.search).get("map") === "1" || localStorage.getItem("ct-app-map") === "1");
-  const [mapPeek, setMapPeek] = useState<boolean>(() => { const q = new URLSearchParams(location.search); return q.get("map") !== "1" && q.has("c"); });
-  const mapOpen = mapMode && !mapPeek;
+  // The map is what the app opens on; a chat is shown over it (landing.ts says which at the start).
+  const [chatShown, setChatShown] = useState<boolean>(() => opensChat(location.search, navigator.onLine));
+  const chatShownRef = useRef(chatShown);
+  chatShownRef.current = chatShown;
+  const mapOpen = !chatShown;
+  const [mapFit, setMapFit] = useState(0); // Map pressed on the map: everything in view
   // Over the map a chat row in the sidebar shows the chat there first; the same row again opens it.
   const [mapGo, setMapGo] = useState<{ id: string; n: number } | null>(null);
   const [mapEnter, setMapEnter] = useState(0);
@@ -3182,7 +3185,7 @@ function App() {
       if (editChipsRef.current) { editChipsRef.current = false; clearChips(); }
     }
     const switching = activeIdRef.current !== id; // a real switch (not a same-conv reconnect/reload)
-    if (switching) setMapPeek(true); // from wherever a chat is opened, the chat shows
+    if (switching) setChatShown(true); // from wherever a chat is opened, the chat shows
     const s = manager.ensure(id);
     setActiveStore(s); activeStoreRef.current = s;
     activeIdRef.current = id;
@@ -3191,7 +3194,7 @@ function App() {
       setSearch(""); setSearchHits([]); setSearchTitles([]); // opening a result clears the search so the full list is back
       stopReadAloud(); setReading(null); // don't keep reading a message from the conversation you just left
       setDrawer(false);
-      history.replaceState(null, "", `/app?c=${id}`);
+      if (switching || chatShownRef.current) history.replaceState(null, "", `/app?c=${id}`);
     }
     // Jump to the end only when actually OPENING a different conversation. A same-conversation reload
     // (stall-watchdog resync, stream reconnect, offline-queue drain) must not force-scroll, or it yanks
@@ -3292,7 +3295,7 @@ function App() {
 
   loadConvRef.current = loadConv;
   useEffect(() => { setOpenConversation((id) => { void loadConv(id); }); return () => setOpenConversation(null); }, [loadConv]);
-  const newChat = () => { setMapPeek(true); setActiveStore(null); activeStoreRef.current = null; activeIdRef.current = null; clearChips(); setEditing(null); setEditError(null); setInput(loadDraft(null)); cwdRef.current = defaultCwd; history.replaceState(null, "", "/app"); setDrawer(false); taRef.current?.focus(); };
+  const newChat = () => { setChatShown(true); setActiveStore(null); activeStoreRef.current = null; activeIdRef.current = null; clearChips(); setEditing(null); setEditError(null); setInput(loadDraft(null)); cwdRef.current = defaultCwd; history.replaceState(null, "", "/app"); setDrawer(false); taRef.current?.focus(); };
   newChatRef.current = newChat;
   // View a queued (offline) new chat immediately — show its message + a note, without waiting for it
   // to drain into a real conversation. A pending- store never caches or connects.
@@ -3300,7 +3303,7 @@ function App() {
     const s = manager.ensure(c.sessionId);
     setActiveStore(s); activeStoreRef.current = s; activeIdRef.current = c.sessionId;
     s.showItems([{ kind: "user", text: c.queuedText || c.title }, { kind: "notice", noticeKind: "info", text: "Queued — this sends and starts the conversation as soon as you're back online." }]);
-    setDrawer(false); history.replaceState(null, "", "/app");
+    setChatShown(true); setDrawer(false); history.replaceState(null, "", "/app");
   }, []);
 
   // #region offline: online/offline detection + queued-message drain
@@ -3702,7 +3705,7 @@ function App() {
     if (!("serviceWorker" in navigator)) return;
     const onMsg = (ev: MessageEvent) => {
       const d: any = ev.data;
-      if (d?.type === "ct-notification-click" && d.sessionId) void loadConv(String(d.sessionId));
+      if (d?.type === "ct-notification-click" && d.sessionId) { setChatShown(true); history.replaceState(null, "", `/app?c=${String(d.sessionId)}`); void loadConv(String(d.sessionId)); }
     };
     navigator.serviceWorker.addEventListener("message", onMsg);
     return () => navigator.serviceWorker.removeEventListener("message", onMsg);
@@ -3742,7 +3745,7 @@ function App() {
       if (!rows.length) return;
       uploads.restore(rows);
       const fresh = rows.find((r) => r.convKey.startsWith("new-"));
-      if (fresh && !activeStoreRef.current && !new URLSearchParams(location.search).get("c")) { const s = manager.ensure(fresh.convKey); setActiveStore(s); activeStoreRef.current = s; }
+      if (fresh && !activeStoreRef.current && !new URLSearchParams(location.search).get("c")) { const s = manager.ensure(fresh.convKey); setActiveStore(s); activeStoreRef.current = s; setChatShown(true); }
     });
   }, []);
   // #endregion
@@ -3994,11 +3997,10 @@ function App() {
   const onKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => { if (e.key === "Enter" && !e.shiftKey && !IS_TOUCH) { e.preventDefault(); void doSend(); } };
   const onInput = (e: React.ChangeEvent<HTMLTextAreaElement>) => { setInput(e.target.value); const ta = e.target; ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 220) + "px"; };
 
-  const switchMap = useCallback((on: boolean) => {
-    setMapMode(on); setMapPeek(false);
-    localStorage.setItem("ct-app-map", on ? "1" : "");
-    const u = new URL(location.href);
-    if (!on && u.searchParams.has("map")) { u.searchParams.delete("map"); history.replaceState(null, "", u); }
+  const showMap = useCallback(() => {
+    if (!chatShownRef.current) { setMapFit((n) => n + 1); return; }
+    setChatShown(false);
+    history.replaceState(null, "", "/app"); // a reload from here is the map again
   }, []);
   // A chat started on the map: the new-chat page's picks, in a circle. The cid stays with a text that failed,
   // so a retry of a send that did arrive is not a second chat. null: started; else why not.
@@ -4140,7 +4142,7 @@ function App() {
       return;
     }
     mapPicked.current = null;
-    setMapPeek(true);
+    setChatShown(true);
     void loadConv(id, find);
   };
   const renderConv = (c: Conv, depth = 0, pill: React.ReactNode = null) => {
@@ -4472,9 +4474,9 @@ function App() {
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M12 3l2.6 5.6 6.1.7-4.5 4.2 1.2 6L12 16.5 6.6 19.5l1.2-6L3.300 9.300l6.100-.7z" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" /></svg>
             Wrapped{wrappedYear ? " " + wrappedYear : ""}
           </button>
-          <button className="term-link" onClick={() => { switchMap(!mapMode); setDrawer(false); }}>
+          <button className={"term-link map-link" + (mapOpen ? " on" : "")} aria-current={mapOpen ? "page" : undefined} onClick={() => { showMap(); setDrawer(false); }}>
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"><circle cx="12" cy="5" r="2.5" /><circle cx="5" cy="19" r="2.5" /><circle cx="19" cy="19" r="2.5" /><path d="M10.8 7.2 6.2 16.8M13.2 7.2l4.6 9.6" /></svg>
-            {mapMode ? "Chats" : "Map"}
+            Map
           </button>
           <PluginPanelButtons onOpen={() => setDrawer(false)} />
           <a className="term-link" href="/_phone/">
@@ -4487,8 +4489,8 @@ function App() {
       <main className="main">
         {mapOpen && (
           <React.Suspense fallback={null}>
-            <ChatMapOverlay markOf={providerMark} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
-              onOpen={(id, mtime) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); setMapPeek(true); void loadConv(id); }} />
+            <ChatMapOverlay markOf={providerMark} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} fit={mapFit} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
+              onOpen={(id, mtime) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); setChatShown(true); void loadConv(id); }} />
           </React.Suspense>
         )}
         {noPlan ? null : ownPlanLabel !== null ? <PlanLimitsBar name={ownPlanLabel} u={planUsage} /> : <><UsageNotesBar /><RationBar fableSelected={fableSelected} own={null} /></>}
@@ -4511,7 +4513,6 @@ function App() {
               )}
             </div>
           )}
-          {mapMode && mapPeek && <button className="topbar-map" onClick={() => setMapPeek(false)}>Map</button>}
           {browserReady && <button className="icon-btn browser-btn" aria-label="Browser" title="Browser" aria-pressed={!!browserView} onClick={() => setSide(browserView ? null : { browser: { chat: activeId } })}><GlobeIcon size={20} /></button>}
           {terminalReady && <button className={"icon-btn terminal-btn" + (browserReady ? "" : " first")} aria-label="Terminal" title="Terminal" aria-pressed={!!terminalView} onClick={() => setSide(terminalView ? null : { terminal: { chat: activeId } })}><TerminalIcon size={20} /></button>}
         </div>
