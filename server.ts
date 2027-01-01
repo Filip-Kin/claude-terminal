@@ -25,6 +25,7 @@ import { currentModel } from "./tab-model.ts";
 import { createUsageBoard } from "./usage-board.ts";
 import { appRoutes, findTranscript, tellChat, runnableModel, spawnRefusal, startSpawned, startSearch, warmApp, noticeTitle, workerChat, type AppCtx } from "./app-server.ts";
 import { initNotices, appNotices, statusNotification, PUSH_DEFAULTS, type NotifPayload } from "./chat-notices.ts";
+import { initCards } from "./cards.ts";
 import { MAX_UPLOAD_BYTES, MAX_UPLOAD_LABEL } from "./app/limits.ts";
 import { bodyGuard } from "./upload-stream.ts";
 import { initSubscriptionResume } from "./subscription-resume.ts";
@@ -481,6 +482,7 @@ initNotices({
   title: (id) => noticeTitle(appCtx, id), worker: (id) => workerChat(appCtx, id),
   push: (p) => void pushAll(p).then((r) => console.log(`[notice] ${p.tag} sent=${r.sent} pruned=${r.pruned}`)),
 });
+initCards(join(STATE_DIR, "claude-app-cards.json"));
 const pushPrefs = () => appNotices()?.prefs() ?? PUSH_DEFAULTS;
 try { startSearch(appCtx); } catch (e) { console.error("[search] not set up:", e); }
 setTimeout(() => void warmApp(appCtx).catch((e) => console.error("[warm] not read:", e)), 1000).unref();

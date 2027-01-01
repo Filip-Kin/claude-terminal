@@ -451,4 +451,6 @@ export const CHATS_PROMPT = [
   "  time. When the user gives you a budget or a deadline, set a trigger for it at once.",
   "- mcp__app-ui__notify_user: a notice to the user's phone, watch and open app. Only when they need to know",
   "  now: a result they wait on, something that needs them, a long job that ended or failed.",
+  "- mcp__app-ui__pin_card, mcp__app-ui__unpin_card: pin or remove a glanceable card on the user's dashboard",
+  "  (progress, status, number, text; max 3 per chat). Update the same card in place; unpin when done.",
 ].join("\n");

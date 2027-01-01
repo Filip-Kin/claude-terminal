@@ -36,6 +36,7 @@ import { chatPlanEnv, recordSessionPlan, refreshExpiringPlans, isLoginPlan, logi
 import { bridgeMcp, type McpBridge } from "./mcp-bridge.ts";
 import { CHATS_PROMPT, chatsServer } from "./chats.ts";
 import { appNotices } from "./chat-notices.ts";
+import { addCardQuestion, appCardsFile, cardsRenamed, pinCard, removeCardQuestion, removeChatCardQuestions, unpinCard } from "./cards.ts";
 import { followLimits } from "./provider-ration.ts";
 import { makeUsageCache } from "./usage-cache.ts";
 import { chatRenamed, type Tokens } from "./self-usage.ts";
@@ -1626,10 +1627,16 @@ export class Conversation {
     if (person && card && !card.approval) this.noteSaid(answer, card.question);
     this.pendingAsks.delete(askId);
     this.pendingAskMeta.delete(askId);
+    const cf = this.cardsFile();
+    if (cf && card && !card.approval) try { removeCardQuestion(cf, askId); } catch (e) { console.error("[cards] question remove failed:", e); }
     this.emit({ t: "ask_done", askId, answer });
     resolve(answer);
     if (!this.statusInfo().waiting) appNotices()?.answered(this.id);
     return true;
+  }
+
+  private cardsFile(): string | null {
+    return appCardsFile() ?? (this.mcpFile ? join(dirname(this.mcpFile), "claude-app-cards.json") : null);
   }
 
   // Show a plug-in widget card and wait for the person. Used by show_widget and by plug-in tools
@@ -1680,6 +1687,8 @@ export class Conversation {
             const answer = await new Promise<string>((resolve) => {
               this.pendingAsks.set(askId, resolve);
               this.pendingAskMeta.set(askId, meta);
+              const cf = this.cardsFile();
+              if (cf) try { addCardQuestion(cf, { askId, chat: this.id, title: args.question, options: options.map((o) => o.label) }); } catch (e) { console.error("[cards] question add failed:", e); }
               this.emit({ t: "ask", askId, question: args.question, options, multiSelect: args.multiSelect, allowText: args.allowText });
               // Every open question is a notice: the turn hangs until the person sees it.
               { try { this.notifier?.({ sessionId: this.id, question: args.question, multiSelect: args.multiSelect, allowText: args.allowText }); } catch {} }
@@ -1699,6 +1708,51 @@ export class Conversation {
             const n = appNotices();
             const r = n ? await n.raise(this.id, args) : { error: "Not sent: notices are off on this server" };
             return "error" in r ? { content: [{ type: "text" as const, text: r.error }], isError: true } : { content: [{ type: "text" as const, text: "Sent" }] };
+          },
+        ),
+        tool(
+          "pin_card",
+          "Pin or update a card on the user's dashboard grid. A card is for something the user needs to see at a glance now without opening the chat: progress of a long job, a state that matters, or a number they watch. Not for routine status, not a copy of the reply. Pass id to update an existing card from this chat in place instead of pinning a new one (max 3 per chat); unpin it when it no longer matters. Returns the card id.",
+          {
+            id: z.string().optional().describe("Existing card id from this chat to update in place. Omit to pin a new card."),
+            kind: z.enum(["progress", "status", "number", "text"]).describe("Card display kind (questions come from ask_user, not pin_card)"),
+            title: z.string().describe("Short label for the card"),
+            text: z.string().optional().describe("Short detail or status line"),
+            value: z.number().optional().describe("Current number (for progress or number cards)"),
+            max: z.number().optional().describe("Maximum value (for progress cards)"),
+            unit: z.string().optional().describe("Short unit label, e.g. %, MB, s"),
+            tone: z.enum(["ok", "warn", "bad", "info"]).optional().describe("Visual tone for the state"),
+            size: z.enum(["1x1", "2x1", "3x1", "3x2"]).optional().describe("Grid size in columns x rows (default 1x1; on update, keeps current size if omitted)"),
+            minutes: z.number().min(1).max(10080).optional().describe("Minutes until the card expires (default 720, max 10080)"),
+          },
+          async (args: { id?: string; kind: "progress" | "status" | "number" | "text"; title: string; text?: string; value?: number; max?: number; unit?: string; tone?: "ok" | "warn" | "bad" | "info"; size?: "1x1" | "2x1" | "3x1" | "3x2"; minutes?: number }) => {
+            const cf = this.cardsFile();
+            if (!cf) return { content: [{ type: "text" as const, text: "Cards are off on this server" }], isError: true };
+            try {
+              const r = pinCard(cf, this.id, args);
+              return "error" in r ? { content: [{ type: "text" as const, text: r.error }], isError: true } : { content: [{ type: "text" as const, text: r.card.id }] };
+            } catch (e) {
+              console.error("[cards] pin_card failed:", e);
+              return { content: [{ type: "text" as const, text: "Card not saved" }], isError: true };
+            }
+          },
+        ),
+        tool(
+          "unpin_card",
+          "Remove a card this chat pinned on the user's dashboard when it no longer matters.",
+          {
+            id: z.string().describe("Id of the card to remove"),
+          },
+          async (args: { id: string }) => {
+            const cf = this.cardsFile();
+            if (!cf) return { content: [{ type: "text" as const, text: "Cards are off on this server" }], isError: true };
+            try {
+              const r = unpinCard(cf, this.id, args.id);
+              return "error" in r ? { content: [{ type: "text" as const, text: r.error }], isError: true } : { content: [{ type: "text" as const, text: "Unpinned" }] };
+            } catch (e) {
+              console.error("[cards] unpin_card failed:", e);
+              return { content: [{ type: "text" as const, text: "Card not removed" }], isError: true };
+            }
           },
         ),
         tool(
@@ -1755,6 +1809,8 @@ export class Conversation {
     for (const [, resolve] of this.pendingAsks) resolve("(the user did not answer)"); // unblock any pending ask
     this.pendingAsks.clear();
     this.pendingAskMeta.clear();
+    const cf = this.cardsFile();
+    if (cf) try { removeChatCardQuestions(cf, this.id); } catch (e) { console.error("[cards] question clear failed:", e); }
     for (const [, w] of this.pendingWidgets) w.resolve({ cancelled: true }); // unblock any open widget
     this.pendingWidgets.clear();
     const oldQ = this.q;
@@ -2076,7 +2132,7 @@ export class Conversation {
     // The query is alive: any message clears the hung-query watchdog until the next send arms it.
     this.lastMsgAt = Date.now();
     if (this.hungWatch) { clearTimeout(this.hungWatch); this.hungWatch = undefined; }
-    if (anyM.session_id && anyM.session_id !== this.id) { copyHandoff(this.id, anyM.session_id); copyCheckpoints(this.id, anyM.session_id); chatRenamed(this.id, anyM.session_id); quotesRenamed(this.id, anyM.session_id); browserRenamed(this.id, anyM.session_id); void terminalRenamed(this.id, anyM.session_id).catch((e) => console.error("[terminal] rename:", e)); this.id = anyM.session_id; }
+    if (anyM.session_id && anyM.session_id !== this.id) { copyHandoff(this.id, anyM.session_id); copyCheckpoints(this.id, anyM.session_id); chatRenamed(this.id, anyM.session_id); quotesRenamed(this.id, anyM.session_id); browserRenamed(this.id, anyM.session_id); void terminalRenamed(this.id, anyM.session_id).catch((e) => console.error("[terminal] rename:", e)); const cf = this.cardsFile(); if (cf) try { cardsRenamed(cf, this.id, anyM.session_id); } catch (e) { console.error("[cards] rename failed:", e); } this.id = anyM.session_id; }
     switch (m.type) {
       case "system":
         if (anyM.subtype === "title" && this.takeTitle) {

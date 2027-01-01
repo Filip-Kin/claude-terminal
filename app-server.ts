@@ -6,6 +6,7 @@
 // or null to let server.ts keep matching its own routes.
 
 import { addMapPlaces, readMapPlaces, seenOnMap } from "./map-places.ts";
+import { dismissCard, initCards, listCards, syncCardQuestions, touchCardsForChat, type Card, type QuestionInput } from "./cards.ts";
 import { browserRoute } from "./browser.ts";
 import { terminalRoute } from "./terminal.ts";
 import { compareVersions } from "./app/updates.ts";
@@ -814,6 +815,36 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
 // Every open page polls: those that ask alike within MAP_TTL_MS, or while one is being built, get one answer.
 // the map's places are kept beside the read marks: one file per user (map-places.ts)
 const placesFile = (ctx: AppCtx): string => join(dirname(ctx.readsFile), "claude-app-map-places.json");
+const cardsFile = (ctx: AppCtx): string => join(dirname(ctx.readsFile || ctx.mcpFile), "claude-app-cards.json");
+
+function liveCardQuestions(): QuestionInput[] {
+  const out: QuestionInput[] = [];
+  for (const c of openChats()) {
+    for (const a of c.listPendingAsks()) {
+      if (a.approval) continue;
+      out.push({ askId: a.askId, chat: c.id, title: a.question, options: a.options.map((o) => o.label) });
+    }
+  }
+  return out;
+}
+
+async function cardChatTitle(ctx: AppCtx, id: string): Promise<string> {
+  try {
+    const c = get(id);
+    if (c) return await chatTitle(ctx, c);
+    const found = findTranscript(ctx, id);
+    const meta: ConvMeta = found ? await convMeta(found.path) : { title: null, cwd: null };
+    const [titles, autoTitles] = await Promise.all([
+      ctx.titlesFile ? loadTitles(ctx.titlesFile) : Promise.resolve<Record<string, string>>({}),
+      ctx.autoTitlesFile ? loadAutoTitles(ctx.autoTitlesFile) : Promise.resolve<Record<string, string>>({}),
+    ]);
+    const title = pickTitle(id, meta, titles, autoTitles) ?? loadSpawned(ctx)[id] ?? chosenNames(ctx)[id] ?? "Chat";
+    return cleanTitle(title);
+  } catch (e) {
+    console.error("[cards] title not read:", id, e);
+    return loadSpawned(ctx)[id] ?? "Chat";
+  }
+}
 // The shared places ride on the poll when the page has another version of them.
 export function withPlaces(file: string, body: string, have: number): string {
   try {
@@ -1504,6 +1535,7 @@ const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js
 
 export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promise<Response | null> {
   useQuoteFile(join(dirname(ctx.mcpFile), "claude-app-quotes.jsonl")); // beside the other claude-app-* state
+  initCards(cardsFile(ctx));
   ensureModelChoices(ctx);
   useSavedReads(ctx);
   loadAppSessions(ctx); // registers the init hook before any chat can start
@@ -1980,6 +2012,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     if (title) t[id] = title; else delete t[id]; // empty title clears the override
     await saveTitles(ctx.titlesFile);
     indexCache.delete(ctx); // the chips show the new name at their next read
+    touchCardsForChat(cardsFile(ctx), id);
     return jsonRes({ ok: true, title: t[id] || null }, ctx, req);
   }
 
@@ -2022,6 +2055,30 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       let b: any = {}; try { b = await req.json(); } catch {}
       return jsonRes(addMapPlaces(placesFile(ctx), b.places), ctx, req);
     } catch (e) { console.error("[map-places]", e); return jsonRes({ error: "Places not saved" }, ctx, req, 500); }
+  }
+  if (req.method === "GET" && path === "/app/api/cards") {
+    try {
+      const snap = listCards(cardsFile(ctx), liveCardQuestions());
+      const qv = new URL(req.url).searchParams.get("v");
+      if (qv !== null && qv !== "" && Number(qv) === snap.v) return jsonRes({ v: snap.v }, ctx, req);
+      const titles = new Map<string, Promise<string>>();
+      const titleOf = (id: string) => {
+        let p = titles.get(id);
+        if (!p) { p = cardChatTitle(ctx, id); titles.set(id, p); }
+        return p;
+      };
+      const cards: Card[] = await Promise.all(snap.cards.map(async (c) => ({ ...c, chatTitle: await titleOf(c.chat) })));
+      return jsonRes({ cards, v: snap.v }, ctx, req);
+    } catch (e) { console.error("[cards]", e); return jsonRes({ error: "Cards not loaded" }, ctx, req, 500); }
+  }
+  if (req.method === "POST" && path === "/app/api/cards/dismiss") {
+    try {
+      const b = await req.json().catch(() => null) as { id?: unknown } | null;
+      syncCardQuestions(cardsFile(ctx), liveCardQuestions());
+      const r = dismissCard(cardsFile(ctx), typeof b?.id === "string" ? b.id : "");
+      if ("error" in r) return jsonRes({ error: r.error }, ctx, req, r.status);
+      return jsonRes({ ok: true, v: r.v }, ctx, req);
+    } catch (e) { console.error("[cards]", e); return jsonRes({ error: "Card not dismissed" }, ctx, req, 500); }
   }
   if (req.method === "GET" && path === "/app/api/chat-map") {
     const q = new URL(req.url).searchParams, focus = q.get("focus") ?? "";
