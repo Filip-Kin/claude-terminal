@@ -14,20 +14,20 @@ import { farRadius, spreadFactor, type Disc, type Point, type Size, type View } 
 import type { MapStatus } from "./map-model";
 import { HUB_OPENS, STACK_OPENS, openSet, presence } from "./map-open";
 import { PAN_STEP } from "./map-pan";
-import { CARD_FACE, MARK_PX, cardShow, keepOff, type Move, type Obstacle } from "./map-card";
+import { CARD_FACE, CARD_SMALL, MARK_PX, besideDisc, cardShow, keepOff, type Beside, type Move, type Obstacle } from "./map-card";
 
 // What there is to draw: fixed between two renders.
 // window: one now; morph: of a kind that can be
 export const WAITING = "#a78bfa", NOTICE = "#38bdf8"; // a question; a notice (styles.css has the same)
-export type PaintItem = Item & { chars: number; w: number; h: number; window: boolean; morph: boolean; disc: number; ring: boolean; dot?: number; circle?: number; held?: number; win?: number; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role; noticed?: boolean; kindChars?: number; card?: number }; // card: a pinned card's importance. kindChars: the length of the small label under its name
+export type PaintItem = Item & { chars: number; w: number; h: number; window: boolean; morph: boolean; disc: number; ring: boolean; dot?: number; circle?: number; held?: number; win?: number; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role; noticed?: boolean; kindChars?: number; card?: number; side?: 1 | -1 }; // card: a pinned card's importance; side: of its project's disc. kindChars: the length of the small label under its name
 export type PaintHub = Disc & { px?: number; g?: number; chars: number; id: string; top: number; count: number; weight: number; status: MapStatus; noticed?: boolean; lively: boolean; ring: boolean; dials: boolean; load?: number };
 export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean; until?: number }; // until: a message's wire, faded out by then
 export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string };
 // What the map was drawn with at the zoom it stands at. While the zoom stands, what arrives changes no spread and
 // makes no mark smaller; a project moves only out of a circle grown into it (push), and stays there.
-export type Keep = { k: number; s: number; rim: Map<string, number>; push: Map<string, Point>; shown: Map<string, Point>; fixed: Set<string>; side?: Set<string> /* names standing in their second place */; off?: Map<string, Move> /* how far a pinned card stands from its own place */ }; // fixed: projects that are not moved (picked, or read in view)
-export const createKeep = (): Keep => ({ k: 0, s: 1, rim: new Map(), push: new Map(), shown: new Map(), fixed: new Set(), side: new Set(), off: new Map() });
-export type PaintInput = { keep?: Keep; items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; rest: boolean; ease: Ease; names?: ReadonlyMap<string, EndName>; hot?: string | null; selected?: ReadonlySet<string>; straight?: boolean; typing?: string | null; lead?: string | null; arrived?: ReadonlyMap<string, number> }; // arrived: when each began to ask, for its one ripple. // typing: the window written in, held open. // hot: the wire pointed at. now: the server's clock; at: the frame's; rest: the zoom stands
+export type Keep = { k: number; s: number; rim: Map<string, number>; push: Map<string, Point>; shown: Map<string, Point>; fixed: Set<string>; side?: Set<string> /* names standing in their second place */; off?: Map<string, Move> /* how far a pinned card stands from its own place */; beside?: Map<string, Beside> /* how it stands at its project's disc */ }; // fixed: projects that are not moved (picked, or read in view)
+export const createKeep = (): Keep => ({ k: 0, s: 1, rim: new Map(), push: new Map(), shown: new Map(), fixed: new Set(), side: new Set(), off: new Map(), beside: new Map() });
+export type PaintInput = { keep?: Keep; items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; rest: boolean; ease: Ease; names?: ReadonlyMap<string, EndName>; hot?: string | null; selected?: ReadonlySet<string>; straight?: boolean; typing?: string | null; lead?: string | null; foot?: number /* what a sheet over the map leaves of it */; arrived?: ReadonlyMap<string, number> }; // arrived: when each began to ask, for its one ripple. // typing: the window written in, held open. // hot: the wire pointed at. now: the server's clock; at: the frame's; rest: the zoom stands
 export type Painted = { follows: boolean; occupied: Box[]; scene: Scene; tails: boolean; here: Here | null; need: Map<string, Need>; tags: Along[]; inside: Map<string, number> }; // inside: how many of each stack's members show. tags: names at the ends of wires
 export type Here = { id: string; alpha: number }; // the project the screen is in, and how far its pinned name shows
 
@@ -439,31 +439,48 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   // #region pinned cards (map-card.ts)
   // Important first, so that it keeps its place and the lesser move. The controls along the top are kept clear.
   const controls: Obstacle = { x0: narrow ? 0 : size.w - 360, y0: -size.h, x1: size.w + 360, y1: 52 };
-  const laidCards: (Box & Obstacle)[] = [], leaders: { hub: string; id: string; alpha: number }[] = [], docked = new Map<string, number>(), marks_ = new Map<string, number>();
+  const laidCards: (Box & Obstacle)[] = [], leaders: { hub: string; id: string; alpha: number }[] = [], marks_ = new Map<string, number>(), cardCovers: Cover[] = [];
+  const foot = input.foot ?? size.h;
   for (const i of cards.sort((a, b) => b.card! - a.card! || (a.id < b.id ? -1 : 1))) {
     const hub = discs.get(i.hub)!, born = Math.min(fresh.get(i.id) ?? 1, i.born), ring = round.get(i.hub)!;
-    const s = cardShow(i.card as 1 | 2 | 3, k * boost(hub.r), hubOpen.get(i.hub)!, narrow), w = CARD_FACE.w * s.scale, h = CARD_FACE.h * s.scale;
+    const s = cardShow(i.card as 1 | 2 | 3, k * boost(hub.r), hubOpen.get(i.hub)!, narrow);
+    let w = CARD_FACE.w * s.scale, h = CARD_FACE.h * s.scale, scale = s.scale, small = false;
     const p = els.get(i.id), reach = (w + h) * u;
     const own = drawn.get(i.id)!; // where its slot is drawn: on a narrow screen further out, as its chat is
     let x = (own.x - v.x) * k, y = (own.y - v.y) * k;
-    if (s.home < 1) { // over its project's mark, one above the other
-      const up = docked.get(i.hub) ?? 0;
-      docked.set(i.hub, up + h + 6);
-      x = lerp((ring.x - v.x) * k, x, s.home);
-      y = lerp((ring.y - ring.r - v.y) * k - 24 - h / 2 - up, y, s.home);
-    }
-    const onScreen = seen(v.x + x * u, v.y + y * u, reach);
-    let box: Obstacle = { x0: x - w / 2, y0: y - h / 2, x1: x + w / 2, y1: y + h / 2 };
+    // its chat, as drawn: while that is in view, no side of the screen or sheet over it cuts the card
+    const chats = input.links.flatMap((l) => (l.b === i.id && l.a !== i.hub ? [drawn.get(l.a)] : []));
+    const inView = [chats[0] ?? ring].some((c) => c && (c.x - v.x) * k > 0 && (c.x - v.x) * k < size.w && (c.y - v.y) * k > 0 && (c.y - v.y) * k < foot);
+    let onScreen = inView || seen(v.x + x * u, v.y + y * u, reach);
+    const names_ = [...hubs, ...pills].filter((b) => b.alpha > 0.2);
     if (s.card > 0.02 && onScreen) {
       // one whose place is on the screen is not left cut by its side
-      const sides: Obstacle[] = x > 0 && x < size.w ? [{ x0: -size.w, y0: -size.h, x1: 0, y1: 2 * size.h }, { x0: size.w, y0: -size.h, x1: 2 * size.w, y1: 2 * size.h }] : [];
-      if (box.x0 < PAN_STEP || box.x1 > size.w - PAN_STEP) follows = true;
-      const by = keepOff(box, [...hubs.filter((b) => b.alpha > 0.2), ...pills.filter((b) => b.alpha > 0.2), ...laidCards, ...sides, controls], input.keep?.off?.get(i.id));
-      input.keep?.off?.set(i.id, by);
-      x += by.dx; y += by.dy;
-      box = { x0: box.x0 + by.dx, y0: box.y0 + by.dy, x1: box.x1 + by.dx, y1: box.y1 + by.dy };
-      if (box.y0 < 60 + PAN_STEP) follows = true; // the controls stay while the map is panned
+      const sides: Obstacle[] = inView || (x > 0 && x < size.w) ? [{ x0: -size.w, y0: -size.h, x1: 0, y1: 2 * size.h }, { x0: size.w, y0: -size.h, x1: 2 * size.w, y1: 2 * size.h }] : [];
+      if (x - w / 2 < PAN_STEP || x + w / 2 > size.w - PAN_STEP) follows = true;
+      if (s.home > 0) {
+        const by = keepOff({ x0: x - w / 2, y0: y - h / 2, x1: x + w / 2, y1: y + h / 2 }, [...names_, ...laidCards, ...sides, controls], input.keep?.off?.get(i.id));
+        input.keep?.off?.set(i.id, by);
+        x += by.dx; y += by.dy;
+      }
     }
+    if (s.home < 1) { // touching its own project
+      const others = [...discs].flatMap(([id, d]) => { const at = round.get(id); return id !== i.hub && at ? [{ x: (at.x - v.x) * k, y: (at.y - v.y) * k, r: d.markR * k }] : []; });
+      const b = besideDisc({ x: (ring.x - v.x) * k, y: (ring.y - v.y) * k, r: hub.markR * k, reach: ring.r * k, side: i.side ?? 1, scale: s.scale,
+        boxes: [...names_, ...taken.filter((t) => t.alpha > 0.2), ...laidCards, controls], discs: others, was: input.keep?.beside?.get(i.id) });
+      input.keep?.beside?.set(i.id, b.at);
+      small = b.small && s.home < 0.5;
+      const face = small ? CARD_SMALL : CARD_FACE;
+      x = lerp(b.x, x, s.home); y = lerp(b.y, y, s.home);
+      scale = lerp(b.scale, small ? 1 : s.scale, s.home);
+      w = face.w * scale; h = face.h * scale;
+      onScreen = inView || seen(v.x + x * u, v.y + y * u, reach);
+    }
+    if (inView && s.card > 0.02) {
+      x = Math.max(w / 2 + 4, Math.min(size.w - w / 2 - 4, x));
+      y = Math.max(h / 2 + 4, Math.min(foot - h / 2 - 4, y));
+    }
+    const box: Obstacle = { x0: x - w / 2, y0: y - h / 2, x1: x + w / 2, y1: y + h / 2 };
+    if (box.y0 < 60 + PAN_STEP && s.card > 0.02) follows = true; // the controls stay while the map is panned
     const alpha = s.card * born, mark = s.mark * born, n = marks_.get(i.hub) ?? 0;
     // its mark: on the right of the circle, where no name stands
     const turn = n * 0.5 - 0.5, mx = ring.x + Math.cos(turn) * ring.r, my = ring.y + Math.sin(turn) * ring.r;
@@ -478,13 +495,19 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     need.set(i.id, { build: near ? BODY : 0, keep: near ? BODY : 0 });
     put(p?.slot, "display", shown ? "" : "none");
     if (alpha >= 0.02 && onScreen) laidCards.push({ ...box, alpha, of: i.id });
+    if (alpha >= 0.5 && onScreen) cardCovers.push({ id: i.id, x: cx - (w / 2) * u, y: cy - (h / 2) * u, w: w * u, h: h * u, form: 1 });
     if (!p || !shown) continue;
     // its chat's line says whose it is; where that chat is not out, a card away from its place gets a line to its project
-    const astray = Math.max(1 - s.home, smooth(12, 60, Math.hypot(cx - own.x, cy - own.y) * k));
+    const astray = s.home * smooth(12, 60, Math.hypot(cx - own.x, cy - own.y) * k); // one beside its disc needs none
     const said = Math.max(0, ...input.links.flatMap((l) => (l.b === i.id && l.a !== i.hub ? [drawn.get(l.a)?.alpha ?? 0] : [])));
     if (alpha * astray * (1 - said) > 0.02) leaders.push({ hub: i.hub, id: i.id, alpha: 0.4 * alpha * astray * (1 - said) });
     spots.set(i.id, { x: cx, y: cy });
-    put(p.face, "transform", at(cx, cy, s.scale * u));
+    const face = small ? CARD_SMALL : CARD_FACE;
+    put(p.face, "width", face.w + "px"); put(p.face, "height", face.h + "px");
+    put(p.face, "left", -face.w / 2 + "px"); put(p.face, "top", -face.h / 2 + "px");
+    put(p.face, "padding", small ? "4px 7px" : ""); put(p.face, "gap", small ? "2px" : "");
+    p.slot.classList.toggle("cm-short", small);
+    put(p.face, "transform", at(cx, cy, scale * u));
     fade(p.face, alpha);
     put(p.badge, "transform", at(mx, my, u));
     fade(p.badge, mark);
@@ -539,7 +562,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   }
   // names along the wires of what is selected, and along the one pointed at, which also lights
   const hot = input.hot ? wires.find((w) => wireKey(w) === input.hot) : undefined;
-  const tags = alongNames(wires, covers, v, size, (id) => !!input.selected?.has(id), (id) => input.names?.get(id), input.hot, input.straight);
+  const tags = alongNames(wires, [...covers, ...cardCovers], v, size, (id) => !!input.selected?.has(id), (id) => input.names?.get(id), input.hot, input.straight);
   if (hot) wires[wires.indexOf(hot)] = { ...hot, alphaA: 0.9, alphaB: 0.9, width: hot.width * 2, stub: 0 };
   ease.keep((key) => { const cut = key.indexOf("\n"), id = key.slice(0, cut); return SORTS.includes(id) ? true : need.has(id) || discs.has(id); });
   const occupied = [...hubs, ...pills, ...laidCards, ...taken, ...named].filter((b) => b.alpha > 0.2);

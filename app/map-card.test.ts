@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { CARD_FACE, CARD_SLOT, cardShow, clockText, etaText, keepOff, lastValue, progressText, spanText, sparkline, type Card, type Obstacle } from "./map-card";
+import { BESIDE_GAP, besideDisc, CARD_FACE, CARD_SLOT, CARD_SMALL, cardShow, clockText, etaText, keepOff, lastValue, progressText, spanText, sparkline, type Card, type Obstacle } from "./map-card";
 import { clustersFor, layoutGraph } from "./chatmap-layout";
 import { tapAction } from "./map-tap";
 import { arrange, type PaintHub, type PaintItem } from "./map-paint";
+import { cardSides, freeSide } from "./map-shared";
 import type { MapLink, MapObject } from "./map-model";
 
 const info: Card = { id: "v", chat: "c1", chatTitle: "Export", project: "a", kind: "progress", title: "Video export", value: 43, max: 100, unit: "%", importance: 3, at: 0, until: 1 };
@@ -104,4 +105,27 @@ test("an open circle is drawn round its card; spread, pushes and every other pla
   expect([withIt.hubs[0].x, withIt.hubs[0].y]).toEqual([without.hubs[0].x, without.hubs[0].y]);
   expect(withIt.hubs[0].R).toBeGreaterThan(600);
   expect(without.hubs[0].R).toBeLessThan(600);
+});
+
+test("beside its disc: touching, off every name and disc, short and then smaller only where nothing else will do", () => {
+  const base = { x: 0, y: 0, r: 30, reach: 30, side: 1 as const, scale: 0.8, boxes: [] as Obstacle[], discs: [] };
+  const w = (b: ReturnType<typeof besideDisc>) => (b.small ? CARD_SMALL : CARD_FACE).w * b.scale, h = (b: ReturnType<typeof besideDisc>) => (b.small ? CARD_SMALL : CARD_FACE).h * b.scale;
+  const open = besideDisc(base);
+  expect([open.small, open.scale, Math.round(open.x - w(open) / 2 - 30), open.y]).toEqual([false, 0.8, BESIDE_GAP, 0]);
+  expect(besideDisc({ ...base, side: -1 }).x).toBe(-open.x);
+  const turned = besideDisc({ ...base, boxes: [{ x0: -60, y0: 25, x1: 200, y1: 60 }] }); // its own name below: the card goes up
+  expect([turned.small, turned.scale]).toEqual([false, 0.8]);
+  expect(turned.y + h(turned) / 2).toBeLessThanOrEqual(23);
+  const tight = besideDisc({ ...base, boxes: [{ x0: -300, y0: -300, x1: 300, y1: -34 }, { x0: -300, y0: 34, x1: 300, y1: 300 }] });
+  expect(tight.small).toBe(true);
+  expect(Math.round(tight.x - w(tight) / 2)).toBe(30 + BESIDE_GAP);
+});
+test("the side is the roomier one, and once stored it stays", () => {
+  const hubs = new Map([["project:a", { x: 0, y: 0 }], ["project:b", { x: 100, y: 0 }], ["project:c", { x: -500, y: 0 }]]);
+  expect(freeSide(hubs, "project:a")).toBe(-1);
+  const card = { id: "card:v", group: "project:a" };
+  const first = cardSides(hubs, { v: 1, places: {} }, [card]);
+  expect(first.unsent).toEqual({ "project:a/card:v|side": [-1, 0] });
+  const kept = cardSides(hubs, { v: 2, places: { "project:a/card:v|side": [1, 0] } }, [card]);
+  expect([kept.sides.get("card:v"), kept.unsent]).toEqual([1, {}]);
 });

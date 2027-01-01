@@ -32,3 +32,23 @@ export function unsent(layout: GraphLayout, shared: Shared, objects: readonly Th
   }
   return out;
 }
+
+// The side of its project's disc a pinned card stands on while the circle is closed: the one with more room
+// between it and the other projects, chosen by whoever places it first and kept with the places.
+export const sideKey = (o: Thing): string => placeKey(o) + "|side";
+export function freeSide(hubs: ReadonlyMap<string, { x: number; y: number }>, own: string): 1 | -1 {
+  const h = hubs.get(own);
+  if (!h) return 1;
+  const room = (side: 1 | -1) => Math.min(Infinity, ...[...hubs].flatMap(([id, o]) => (id !== own && (o.x - h.x) * side > 0 ? [Math.hypot(o.x - h.x, (o.y - h.y) * 2)] : [])));
+  return room(-1) > room(1) ? -1 : 1;
+}
+export function cardSides(hubs: ReadonlyMap<string, { x: number; y: number }>, shared: Shared | null, cards: readonly Thing[]): { sides: Map<string, 1 | -1>; unsent: Record<string, Spot> } {
+  const sides = new Map<string, 1 | -1>(), unsent: Record<string, Spot> = {};
+  for (const o of cards) {
+    const had = shared?.places[sideKey(o)];
+    const side = had ? (had[0] < 0 ? -1 : 1) : freeSide(hubs, o.group ?? "");
+    sides.set(o.id, side);
+    if (!had && hubs.has(o.group ?? "")) unsent[sideKey(o)] = [side, 0];
+  }
+  return { sides, unsent };
+}

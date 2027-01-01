@@ -37,7 +37,7 @@ import { nextOf, queueOf, readsOf, track, type Asking } from "./map-attention";
 import { holdsKind, hubUnder, itemObject, matching, noteRows, tapAction, TAP_MS, HOLD_MS, isTap, tapStep, titleOpens, chatOf, askOf, onlyNoticed } from "./map-tap";
 import { chatFocus } from "./map-focus";
 import { flowing, flowStarts } from "./map-flow";
-import { unsent, withShared, type Shared } from "./map-shared";
+import { cardSides, unsent, withShared, type Shared } from "./map-shared";
 import { inUse, LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
 import { CardContext, CardFace, type CardEnv } from "./map-pinned.tsx";
 import { WEIGHTS, type MapData, type MapEvent, type MapItem, type MapObject, type MapStatus } from "./map-model";
@@ -656,7 +656,9 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     last.current = new Map([...items, ...hubs].map((o) => [o.id, { x: o.x, y: o.y }]));
     if (done >= 1) tween.current = null; else dirty.current = true;
     const { built, els } = stage.current!;
-    const out = paint({ ...base, items, hubs, now: serverNow(), at: now, rest: now - zoomed.current >= REST_MS, lead: typing.current ?? picked.current ?? pickedMember.current?.split("\t")[0] ?? sought.current, hot: hot.current, selected: side.current, straight: localStorage.getItem("ct-map-straight") === "1", typing: typing.current }, view.current, els, fresh);
+    const sheet = base.narrow && items.some((i) => i.card) ? document.querySelector(".mc-panel") : null;
+    const foot = sheet && stageRef.current ? sheet.getBoundingClientRect().top - stageRef.current.getBoundingClientRect().top : undefined;
+    const out = paint({ ...base, items, hubs, foot: foot && foot > 120 ? foot : undefined, now: serverNow(), at: now, rest: now - zoomed.current >= REST_MS, lead: typing.current ?? picked.current ?? pickedMember.current?.split("\t")[0] ?? sought.current, hot: hot.current, selected: side.current, straight: localStorage.getItem("ct-map-straight") === "1", typing: typing.current }, view.current, els, fresh);
     painted.current = out.scene;
     placed.current = { view: view.current, follows: out.follows || !!typing.current, occupied: out.occupied };
     tags.current.set(out.tags);
@@ -823,6 +825,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   const all = live?.objects ?? NONE.objects, allLinks = live?.links ?? NONE.links;
   const shape = useMemo(() => (!all.length ? "" : [...all.map((o) => `${o.id}<${o.group ?? ""}:${o.kind}:${hubSize(o).w}`).sort(), ...allLinks.map((l) => `${l.from}>${l.to}`).sort()].join(" ")), [all, allLinks]);
   const shown = useRef<GraphLayout | undefined>(kept?.laid);
+  const cardSide = useRef(new Map<string, 1 | -1>()); // map-shared.ts cardSides
   const [sent, setSent_] = useState(0), placesV = sharedPlaces?.v ?? -1, laidV = useRef(placesV);
   const laid = useMemo(() => {
     if (!shape) return { hubs: new Map(), at: new Map() } as GraphLayout;
@@ -836,7 +839,9 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     mine = withShared(mine, sharedPlaces, all);
     const out = layoutGraph(clustersFor(all, allLinks, pins), LAYOUT_ASPECT, mine, settled.current);
     try { localStorage.setItem(PLACES, savePlaces(out, stored)); } catch (e) { console.error("[chatmap] places not kept:", e); }
-    if (sharedPlaces) void sendPlaces(unsent(out, sharedPlaces, all, new Set(pins.keys())), () => setSent_((n) => n + 1));
+    const beside = cardSides(out.hubs, sharedPlaces, all.filter((o) => o.card));
+    cardSide.current = beside.sides;
+    if (sharedPlaces) void sendPlaces({ ...unsent(out, sharedPlaces, all, new Set(pins.keys())), ...beside.unsent }, () => setSent_((n) => n + 1));
     if (shown.current) tween.current = { from: last.current, began: performance.now() };
     return (shown.current = out);
   }, [shape, pinned, placesV, sent]);
@@ -1220,7 +1225,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
       if (!look || !c) return [];
       const window_ = look.shape === "window", r = roleOf.get(o.id)!, full = slotOf(o)!;
       return [{ o, look, id: o.id, hub: o.group!, chars: o.label.length, kindChars: subOf(o).length, role: r.role, from: r.from, live: inUse(o) || ((!!o.open || !!o.inner) && o.kind === "chat" && !o.dim && (o.status === "busy" || o.status === "waiting" || o.status === "ready")), dot: inUse(o) ? DEVICE_DOT : undefined, x: c.x, y: c.y, w: full.w, h: full.h, window: window_, morph: full.shape === "window",
-        ring: o.load !== undefined, circle: look.circle ? look.w / 2 : undefined, disc: (kind.node?.disc ?? 0) * (o.inner ? INNER : 1) || look.disc || 44, grow: look.grow[0] + (look.grow[1] - look.grow[0]) * o.weight, weight: o.weight, ...(o.card ? { card: o.card.importance } : {}), dim: !!o.dim, status: o.status, noticed: o.noticed, ...(look.circle ? { held: stackCount(o) } : {}) }];
+        ring: o.load !== undefined, circle: look.circle ? look.w / 2 : undefined, disc: (kind.node?.disc ?? 0) * (o.inner ? INNER : 1) || look.disc || 44, grow: look.grow[0] + (look.grow[1] - look.grow[0]) * o.weight, weight: o.weight, ...(o.card ? { card: o.card.importance, side: cardSide.current.get(o.id) } : {}), dim: !!o.dim, status: o.status, noticed: o.noticed, ...(look.circle ? { held: stackCount(o) } : {}) }];
     });
     const piles = new Set(items.filter((i) => i.from && (i.role === "worker" || i.role === "deep")).map((i) => i.from!));
     // a branch just merged: how far it is from the branch that took it
