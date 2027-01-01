@@ -6,7 +6,7 @@
 // Objects, links and events only (map-model.ts); what a kind looks like and does is map-kinds.ts's to say.
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
-  hubSize, stackCount, awake, between, boundsOf, neighbours, carryKeys, causeOf, clustersFor, fitRect, keepIn, layoutGraph, lookAt, readPlaces, savePlaces, slotOf, K_MIN, mostUrgent, newEvents,
+  hubSize, stackCount, awake, between, fitScene, boundsOf, neighbours, carryKeys, causeOf, clustersFor, fitRect, keepIn, layoutGraph, lookAt, readPlaces, savePlaces, slotOf, K_MIN, mostUrgent, newEvents,
   statusOf, topLinks, wires, zoomAt, slide, discRect, farRadius, INNER, PAD,
   type Disc, type GraphLayout, type Point, type Rect, type Settled, type Size, type TailLine, type View,
 } from "./chatmap-layout";
@@ -27,13 +27,16 @@ import { EASE_MS, createEase } from "./map-ease";
 import { Say, SayContext, canSay, Expand, type SayApi, type SayHere } from "./map-say";
 import { loadDraft, pastedImages, saveDraft } from "./composer-store";
 import { panToSee } from "./map-composer";
+import type { PanelAt } from "./map-composer";
+import { placeBox, titleSpot } from "./map-place";
+import { tailSub, type Box } from "./map-labels";
 import { WatchBell } from "./notices.tsx";
 import { useNoticed } from "./notices.ts";
-import { holdsKind, hubUnder, itemObject, matching, noteRows, tapAction, TAP_MS, titleOpens, chatOf, askOf, onlyNoticed } from "./map-tap";
+import { holdsKind, hubUnder, itemObject, matching, noteRows, tapAction, TAP_MS, TAP_PX, HOLD_MS, isTap, tapStep, titleOpens, chatOf, askOf, onlyNoticed } from "./map-tap";
 import { inUse, LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
 import { WEIGHTS, type MapData, type MapEvent, type MapItem, type MapObject, type MapStatus } from "./map-model";
 
-const SENT_MS = 120_000, NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 450, FLY_LEAST = 0.3, FLY_MOST = 2.4, SETTLE_MS = 450, ROW_K = 0.5, DEVICE_DOT = 22, FAR_K = 0.09, NARROW_FAR_K = 0.07, FAILS = 3, READABLE_K = 0.055, PLACES = "ct-map-places-3", PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000, AGE_MS = 60_000, FADE_MS = 2000;
+const SENT_MS = 120_000, NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, DOUBLE_MS = 350, DOUBLE_PX = 30, FLY_MS = 450, FLY_LEAST = 0.3, FLY_MOST = 2.4, SETTLE_MS = 450, ROW_K = 0.5, DEVICE_DOT = 22, FAR_K = 0.09, NARROW_FAR_K = 0.07, FAILS = 3, PLACES = "ct-map-places-3", PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000, AGE_MS = 60_000, FADE_MS = 2000;
 
 // the map as it is at a zoom, worked out once for each that is asked for
 const arrangements = new WeakMap<PaintInput, Map<number, ReturnType<typeof arrange>>>();
@@ -126,7 +129,8 @@ function Lines({ lines, ops }: { lines: string[]; ops?: string[] }) {
     const up = els.reduce((sum, el, i) => sum + (added[i] ? el.offsetHeight : 0), 0);
     els.forEach((el, i) => el.animate([{ translate: `0 ${up}px`, ...(added[i] ? { opacity: 0 } : {}), offset: 0 }], { duration: EASE_MS, easing: "ease-out" }));
   }, [keyed]);
-  return <div ref={box} className="cm-lines">{keyed.map((l, i) => <div key={l.key} className={ops?.[i] ? `cm-line ${ops[i]}` : typed ? "cm-line reply" : "cm-line"}>{l.text}</div>)}</div>;
+  // the outer box takes the room, the inner one as many whole rows of it as there are (styles.css)
+  return <div className="cm-lines"><div ref={box} className="cm-rows">{keyed.map((l, i) => <div key={l.key} className={ops?.[i] ? `cm-line ${ops[i]}` : typed ? "cm-line reply" : "cm-line"}>{l.text}</div>)}</div></div>;
 }
 
 const tint = (hub: string) => ({ "--tint": `var(--cm-p${tintOf(hub)})` });
@@ -205,7 +209,7 @@ function useParts(id: string, _again?: number) {
 const lists = new Map<string, MapItem[]>(); // the whole list of each stack that is open (map-stack.ts)
 // A stack: a ring in its project with its name and how many on it; zoomed into, its members are in it, the
 // newest in the middle and first to show. A server that lists no members has their titles only.
-function Stack({ object, status, found, picked, onTap }: NodeProps) {
+function Stack({ object, status, found, picked, onTap, member }: NodeProps) {
   const { built } = React.useContext(Stage), id = object.id, key = id + "#n";
   const shown = useSyncExternalStore(useCallback((changed: () => void) => built.watch(key, changed), [built, key]), () => built.get(key));
   const slot = useParts(id, shown), R = stackRadius(stackCount(object)), of = holdsKind(object) ?? "note";
@@ -220,7 +224,7 @@ function Stack({ object, status, found, picked, onTap }: NodeProps) {
         {members.slice(0, shown).map((m, i) => {
           const p = stackPlace(i);
           return (
-            <span key={m.id ?? i} className="cm-member" style={{ left: `calc(${p.x.toFixed(1)}px * var(--sp, 1))`, top: `calc(${p.y.toFixed(1)}px * var(--sp, 1))` }} title={m.label} {...(m.id ? { "data-tap": `item:${id}\t${m.id}`, role: "button", tabIndex: 0 } : {})}>
+            <span key={m.id ?? i} className={"cm-member" + (member !== undefined && m.id === member ? " picked" : "")} data-chat={m.open && !m.open.artifact ? m.open.chat : undefined} style={{ left: `calc(${p.x.toFixed(1)}px * var(--sp, 1))`, top: `calc(${p.y.toFixed(1)}px * var(--sp, 1))` }} title={m.label} {...(m.id ? { "data-tap": `item:${id}\t${m.id}`, role: "button", tabIndex: 0 } : {})}>
               <span className="cm-member-dot"><Glyph name={kindOf(of).icon} /></span>
               <span className="cm-member-name">{m.label}</span>
             </span>
@@ -236,7 +240,7 @@ type Shown = MapObject & { under?: MapStatus; noticed?: boolean };
 // The finish bell of a chat on the map: a button of its own, neither the window's tap nor its Enter.
 const Bell = ({ chat }: { chat: string }) => <span className="cm-bell" onKeyDown={(e) => e.stopPropagation()}><WatchBell id={chat} /></span>;
 
-type NodeProps = { object: Shown; sig: string; status: MapStatus; label: string; pile: boolean; lit: boolean; onTap: (id: string) => void; into?: Point; found: boolean; picked: boolean }; // into: the branch it was just merged into, from here
+type NodeProps = { object: Shown; sig: string; status: MapStatus; label: string; pile: boolean; lit: boolean; onTap: (id: string) => void; into?: Point; found: boolean; picked: boolean; member?: string }; // member: the row picked in a stack. into: the branch it was just merged into, from here
 // One object. A node and, where its kind opens into one, a window round it: the painter (map-paint.ts) places
 // both and shows as much of each as the zoom says. Only the parts the view needs are there (map-built.ts).
 const Item = React.memo(ItemShell, (a, b) => a.sig === b.sig && a.object.id === b.object.id);
@@ -292,11 +296,9 @@ function ItemView({ object, status, label, pile, onTap, lit, into, found, picked
 }
 
 // #region a machine's dials
-// Processor and memory round its glyph, disk and network small beside them. A rate's dial is full at the most
-// that machine has done since the page opened.
-const peaks = new Map<string, number>();
+// Processor and memory round its glyph, disk and network small beside them, on a fixed log scale.
 function Dials({ object }: { object: MapObject }) {
-  const { off, cpu, mem, io } = dialsOf(object, peaks);
+  const { off, cpu, mem, io } = dialsOf(object);
   return (
     <span className={"cm-dials" + (off ? " off" : "")}>
       <svg viewBox="-200 -200 400 400" aria-hidden>
@@ -304,21 +306,17 @@ function Dials({ object }: { object: MapObject }) {
         <Dial value={cpu} r={136} width={26} />
         <Dial value={mem} r={102} width={26} />
         <g data-el="nums">
-          {cpu !== undefined && <text className={"cm-num " + loadLevel(cpu)} x={-14} y={16}>{percent(cpu)}</text>}
-          {mem !== undefined && <text className={"cm-num second " + loadLevel(mem)} x={-14} y={58}>{percent(mem)}</text>}
-        </g>
-        <g data-el="caps">
-          {cpu !== undefined && <text className="cm-cap" x={-22} y={15} textAnchor="end">CPU</text>}
-          {mem !== undefined && <text className="cm-cap" x={-22} y={57} textAnchor="end">MEM</text>}
+          {cpu !== undefined && <text className={"cm-num " + loadLevel(cpu)} x={0} y={20} textAnchor="middle"><tspan className="cm-cap">CPU </tspan>{percent(cpu)}</text>}
+          {mem !== undefined && <text className={"cm-num second " + loadLevel(mem)} x={0} y={66} textAnchor="middle"><tspan className="cm-cap">MEM </tspan>{percent(mem)}</text>}
         </g>
         <g data-el="io">
           {io.map((d) => (
             <g key={d.name} transform={`translate(${d.side * IO_X} ${IO_Y})`}>
               <circle className="cm-dials-back" r={IO_R + 4} />
               <Dial value={d.fill} r={IO_R - 5} width={9} plain />
-              {d.text && <text className="cm-io-n" y={4} textAnchor="middle">{d.text.n}</text>}
-              {d.text && <text className="cm-io-u" y={19} textAnchor="middle">{d.text.unit}</text>}
-              <text className="cm-cap" y={IO_R + 19} textAnchor="middle">{d.name}</text>
+              {d.text && <text className="cm-io-n" y={5} textAnchor="middle">{d.text.n}</text>}
+              {d.text && <text className="cm-io-u" y={24} textAnchor="middle">{d.text.unit}</text>}
+              <text className="cm-cap" y={IO_R + 24} textAnchor="middle">{d.name}</text>
             </g>
           ))}
         </g>
@@ -406,7 +404,24 @@ function Composer({ circle, name, now, start, onStarted, onClose, onExpand }: { 
   const [text, setText] = useState(() => loadDraft("circle:" + circle));
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const box = useRef<HTMLTextAreaElement>(null);
+  const box = useRef<HTMLTextAreaElement>(null), form = useRef<HTMLFormElement>(null);
+  // it opens on no machine's dials: where it stands by itself if that is clear, else where it is
+  useLayoutEffect(() => {
+    const el = form.current, root = el?.closest(".cm-root");
+    if (!el || !root) return;
+    const place = () => {
+      el.removeAttribute("style");
+      const r0 = root.getBoundingClientRect(), dials = [...root.querySelectorAll(".cm-dials-back")].map((d) => d.getBoundingClientRect()).filter((r) => r.width);
+      const avoid = dials.map((r) => ({ left: r.left - r0.left, top: r.top - r0.top, right: r.right - r0.left, bottom: r.bottom - r0.top }));
+      const b = el.getBoundingClientRect(), own = { left: b.left - r0.left, top: b.top - r0.top, right: b.right - r0.left, bottom: b.bottom - r0.top };
+      if (!avoid.some((a) => a.left < own.right && own.left < a.right && a.top < own.bottom && own.top < a.bottom)) return;
+      const at = placeBox({ w: r0.width, h: r0.height }, { w: b.width, h: b.height }, avoid);
+      Object.assign(el.style, { width: `${b.width}px`, left: `${at.left}px`, top: `${at.top}px`, right: "auto", bottom: "auto", borderRadius: "14px" });
+    };
+    place();
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  }, [circle]);
   useEffect(() => { box.current?.focus(); }, [circle]);
   const write = (value: string) => { setText(value); saveDraft("circle:" + circle, value, "map"); };
   const send = async () => {
@@ -417,7 +432,7 @@ function Composer({ circle, name, now, start, onStarted, onClose, onExpand }: { 
     if ("id" in why) { write(""); onStarted(why.id); } else setError(why.error);
   };
   return (
-    <form className="cm-composer" aria-label="New chat" onSubmit={(e) => { e.preventDefault(); void send(); }}>
+    <form ref={form} className="cm-composer" aria-label="New chat" onSubmit={(e) => { e.preventDefault(); void send(); }}>
       <div className="cm-composer-head">
         <span>New chat · {name}</span>
         <button type="button" className="cm-expand" onClick={() => onExpand()} aria-label="Composer" title="Composer"><Expand /></button>
@@ -433,6 +448,9 @@ function Composer({ circle, name, now, start, onStarted, onClose, onExpand }: { 
   );
 }
 // #endregion
+
+// The small label under an object's name.
+const subOf = (o: Pick<MapObject, "kind" | "sub">): string => (o.kind === "process" && o.sub ? tailSub(o.sub) : o.sub ?? kindOf(o.kind).title ?? "");
 
 // A queue for a device is a wire only while the device is looked at.
 export const drawnLink = (l: { from: string; to: string; kind: string }, selected: string | null): boolean => l.kind !== "waits" || selected === l.from || selected === l.to;
@@ -453,7 +471,8 @@ export function borderAt(regions: readonly { id: string; x: number; y: number; r
 // What the pointers are doing: one drags the scene or an object, two pinch.
 type Gesture = { at: Map<number, Point>; node: string | null; start: Point; origin: Point; moved: boolean; pinched: boolean };
 type Props = {
-  onMenu: () => void; onOpen: (id: string, at?: number) => void; onStart: StartInCircle;
+  onMenu: () => void; onStart: StartInCircle;
+  onPanel: (chat: string, at: number | undefined, name: string) => void; // its composer over the map
   unread: (id: string, at: number) => boolean; // the sidebar's definition
   onView: (chat: string, artifact: string) => Promise<string | null>; // null: shown, else why not
   markOf: MarkOf;
@@ -465,7 +484,7 @@ type Props = {
   say: SayApi;                            // the chat view's send and stop
   goTo: { id: string; n: number } | null; // a chat picked outside the map: fly to it
   query: string; enter: number;           // the search text; enter: fly to its first match
-  panel: string | null;                   // the chat open in the composer beside the map
+  panel: PanelAt | null;                  // what the composer beside the map has open
   onCompose: (circle: string, name: string, files?: File[]) => void; // a new chat's box, opened in full
 };
 const NONE: Pick<MapData, "objects" | "links"> = { objects: [], links: [] };
@@ -476,7 +495,7 @@ const idOf = (o: MapObject): number => { let n = ids.get(o); if (n === undefined
 const lastAwake = new Map<string, number>(); // when each object last had reason for a window
 const pins = new Map<string, Point>(); // objects a person dragged, from their hub's centre: for the session
 
-export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpawned, unread, markOf, say, fit, goTo, panel, onCompose, query, enter, viewRef, at, onJump }: Props) {
+export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpawned, unread, markOf, say, fit, goTo, panel, onCompose, query, enter, viewRef, at, onJump }: Props) {
   const [tails, setTails] = useState(false); // a window is open enough to be read
   const [asked, setAsked] = useState<string | null>(null); // a chat the map does not hold until it is asked for
   const { data: live, error, pull } = useMapData(tails, asked);
@@ -514,14 +533,26 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
   const tags = useRef<Tags>(null!), painted = useRef<Scene | null>(null), hot = useRef<string | null>(null);
   tags.current ??= createTags();
   const [selected, setSelected] = useState<string | null>(null);
+  const [member, setMember] = useState<string | null>(null); // "stack\trow": the row picked in a stack
+  const pickedMember = useRef<string | null>(null);
   const picked = useRef<string | null>(null), side = useRef<ReadonlySet<string>>(new Set()); // the selection, for the painter and the handlers
   const typing = useRef<string | null>(null); // the window being written in: it is held open and in view
   const anchor = useRef<{ id: string; x: number; y: number } | null>(null); // where its place was at the last frame
   const flown = useRef<{ wire: string; from: View; to: View } | null>(null); // the last jump along a wire
   // its strength follows the view as everything else does, written straight onto it
+  // Where it would lie on a window, a node or a name, it moves to the foot of the map, else it is not shown.
+  const occupied = useRef<Box[]>([]), pill = useRef<{ key: string; w: number; h: number; top: number } | null>(null);
   const showTitle = useCallback(() => {
     const el = title.current, at = titled.current;
-    const alpha = el && at && at.id === el.dataset.hub ? at.alpha : 0;
+    let alpha = el && at && at.id === el.dataset.hub ? at.alpha : 0;
+    const screen = places.current?.size;
+    if (el && screen && alpha >= 0.02) {
+      const key = `${el.dataset.hub} ${el.textContent} ${screen.w}x${screen.h}`;
+      if (pill.current?.key !== key) { el.style.top = ""; pill.current = { key, w: el.offsetWidth, h: el.offsetHeight, top: el.offsetTop }; }
+      const own = pill.current, top = titleSpot(screen.w, own, [own.top, screen.h - own.h - 12], occupied.current);
+      if (top === null) alpha = 0;
+      el.style.top = top === null || top === own.top ? "" : `${top}px`;
+    }
     document.documentElement.toggleAttribute("data-cm-title", alpha >= 0.02); // for what must keep clear of it (styles.css)
     if (!el) return;
     el.style.opacity = alpha.toFixed(3);
@@ -594,6 +625,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
     fx.current.scene(out.scene);
     setTails(out.tails);
     titled.current = out.here;
+    occupied.current = out.occupied;
     showTitle();
     setHere(out.here?.id ?? null);
   }, []);
@@ -702,7 +734,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
 
   useLayoutEffect(showTitle, [here]);
 
-  const select = useCallback((id: string | null) => { picked.current = id; setSelected(id); dirty.current = true; }, []);
+  const select = useCallback((id: string | null, row: string | null = null) => { picked.current = id; pickedMember.current = row; setSelected(id); setMember(row); dirty.current = true; }, []);
   // #region what is on the map
   const raw = data?.objects ?? NONE.objects, links = data?.links ?? NONE.links;
   if (typing.current && data) lastAwake.set(typing.current, data.now);
@@ -735,7 +767,9 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
 
   // #region layout: one, everything at its open size. Zoom never re-runs it, nor does a layer toggle (what is
   // hidden keeps its place); only a change of what there is does, and what has a place keeps it
-  const tall = size.h > size.w;
+  // The screen's shape, not the stage's: the room the composer takes (also where the map is opened again
+  // beside it) is no new screen, and nothing is laid out or fitted again for it.
+  const tall = window.innerHeight > window.innerWidth;
   const all = live?.objects ?? NONE.objects, allLinks = live?.links ?? NONE.links;
   const shape = useMemo(() => (!all.length ? "" : [...all.map((o) => `${o.id}<${o.group ?? ""}:${o.kind}:${hubSize(o).w}`).sort(), ...allLinks.map((l) => `${l.from}>${l.to}`).sort()].join(" ")), [all, allLinks]);
   const shown = useRef<GraphLayout | undefined>(kept?.laid);
@@ -756,16 +790,25 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
   // the scene: every hub with at least the light round it
   const world = (k: number) => boundsOf(hubsAt(k).map(([id, h]) => discRect({ ...h, r: Math.max(h.r, farRadius(id)) })));
   // A fitted view keeps clear of the fixed controls on a narrow screen: menu and layers above, counts below.
+  const inset = () => (size.w <= NARROW ? { top: 56, h: size.h - 100 } : { top: 0, h: size.h });
   const fitClear = (rect: Rect, min: number, max: number): View => {
-    const narrow = size.w <= NARROW, top = narrow ? 56 : 0, v = fitRect(rect, { w: size.w, h: size.h - (narrow ? top + 44 : 0) }, min, max);
+    const { top, h } = inset(), v = fitRect(rect, { w: size.w, h }, min, max);
     return { ...v, y: v.y - top / v.k };
   };
   const farK = size.w <= NARROW ? NARROW_FAR_K : FAR_K; // on a narrow screen things come out sooner (narrowOpen)
-  const fitAll = () => fitClear(world(0), 0, farK); // the whole map, everything still inside its project
-  // the first sight: everything, or where that is too small to read, the projects something is going on in
-  const fitFirst = () => {
-    const whole = fitAll(), lively = farDiscs().filter(([id]) => ["waiting", "ready", "busy"].includes(hubState.get(id)?.urgent ?? "off")).map(([, h]) => h);
-    return whole.k >= READABLE_K || !lively.length ? whole : fitClear(boundsOf(lively.map((h) => ({ x: h.x - h.r / 2, y: h.y - h.r / 2, w: h.r, h: h.r }))), READABLE_K, farK);
+  // The whole map, everything still inside its project: what the first sight shows and what Fit goes back to.
+  // The map spreads as it is zoomed out (the dials keep their size), so the zoom is looked for with that.
+  const fits = useRef<{ laid: GraphLayout; w: number; h: number; view: View } | null>(null);
+  const drawnFrom = useRef<GraphLayout | null>(null); // the layout the painter's input was made from
+  const fitAll = (): View => {
+    const had = fits.current;
+    if (had && had.laid === laid && had.w === size.w && had.h === size.h) return had.view;
+    // While a new layout renders, the painter still has the one before (at first: nothing at all): the far
+    // places stand in, and nothing is kept.
+    const ready = drawnFrom.current === laid, { top, h } = inset();
+    const found = fitScene(ready ? world : () => world(0), { w: size.w, h }, farK), view_ = { ...found, y: found.y - top / found.k };
+    if (ready) fits.current = { laid, w: size.w, h: size.h, view: view_ };
+    return view_;
   };
   // no further out than the whole scene, and never so far off it that the screen is empty
   bounds.current = laid.hubs.size ? { scene: world, min: fitAll().k } : null;
@@ -808,15 +851,6 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
     const seen = k === v.k && sx > 60 && sx < size.w - 60 && sy > 80 && sy < size.h * 0.55;
     if (!seen) { moved.current = true; fly({ x: x - size.w / 2 / k, y: y - size.h / 2 / k, k }); }
   };
-  useLayoutEffect(() => {
-    places.current = { laid, size };
-    if (!laid.hubs.size) return;
-    const back = restore.current;
-    if (back) { restore.current = null; show(back.view); return; }
-    // a keyboard coming up is not a new screen
-    if (beside.current) fitted.current = tall; // room given to the composer is no new screen: the view stays
-    if (!typing.current && (fitted.current !== tall || !moved.current)) { fitted.current = tall; halt(); show(fitFirst()); }
-  }, [laid, size.w, size.h]);
   // the last of the map, for the way back
   const leave = useRef<() => void>(() => {});
   leave.current = () => {
@@ -844,6 +878,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
     if (e.button !== 0) return;
     tapped.current = null;
     const el = e.target as Element;
+    if (gesture.current) gesture.current.pinched = true; // a second finger, wherever it lands: no tap
     if (el.closest("button, .cm-say")) return; // the "+" and a window's input row take their own
     halt(); dismissed.current = !!note || !!typing.current; setNote(null); // the tap that leaves a row does nothing else
     clearTimeout(empty.current);
@@ -898,7 +933,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
       }
       setDrag(null);
     }
-    if (e.type !== "pointerup" || g.moved || g.pinched) { lastTap.current = null; tapped.current = null; return; }
+    if (e.type !== "pointerup" || !isTap(g, local(e), e.timeStamp - downAt.current, e.pointerType)) { lastTap.current = null; tapped.current = null; return; }
     if (tapped.current) { lastTap.current = null; return; }
     const p = local(e), last = lastTap.current, t = e.timeStamp;
     // a wire under the finger: after every object, before the empty space
@@ -909,7 +944,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
     if (last && t - last.t < DOUBLE_MS && Math.hypot(p.x - last.x, p.y - last.y) < DOUBLE_PX) { lastTap.current = null; moved.current = false; fly(fitAll()); return; }
     lastTap.current = { t, x: p.x, y: p.y };
     if (t - downAt.current >= TAP_MS || dismissed.current) return; // the tap that closes a note does nothing else
-    const nothing = tapEmpty(picked.current);
+    const nothing = tapEmpty(picked.current ?? pickedMember.current);
     select(nothing.selected);
     if (!nothing.act) { lastTap.current = null; return; } // it only let go
     const v = view.current, at = { x: v.x + p.x / v.k, y: v.y + p.y / v.k };
@@ -958,7 +993,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
   };
   // false: nothing to open or show, only to go to
   const act = (a: ReturnType<typeof tapAction>, at: Point): boolean => {
-    if (a.do === "open") onOpen(a.chat, a.at);
+    if (a.do === "panel") onPanel(a.chat, a.at, a.name);
     else if (a.do === "spawned") onSpawned(a.chat, a.key);
     else if (a.do === "view") void onView(a.chat, a.artifact).then((why) => { if (why) setNote({ rows: [{ label: a.label, value: why }], ...at }); });
     else if (a.do === "info") setNote({ rows: a.rows, ...at });
@@ -968,7 +1003,13 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
   const openItem = (key: string, at: Point) => {
     const [stack, item] = key.split("\t"), o = byId.get(stack), row = (lists.get(stack) ?? o?.items)?.find((i) => i.id === item);
     if (!o || !row) return;
-    if (view.current.k < ROW_K) openObject(stack, at); else act(tapAction(itemObject(o, row)), at);
+    if (view.current.k < ROW_K) { openObject(stack, at); return; }
+    const it = itemObject(o, row), a = tapAction(it);
+    if (a.do !== "panel") { act(a, at); return; }
+    // a past chat follows a window's rule: picked first, then its composer
+    const step = tapStep(pickedMember.current, key, "object", it);
+    select(null, key); setNote(null); // the row only: the stack is not looked at as one thing
+    if (step.act) act(step.act, at);
   };
   const tapRef = useRef<(id: string) => void>(() => {}), zoomRef = useRef<(id: string) => void>(() => {});
   tapRef.current = (id) => openObject(id, { x: 0, y: 0 });
@@ -980,17 +1021,23 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
     tapped.current = null;
     if (!hit) return;
     const cut = hit.tap.indexOf(":"), what = hit.tap.slice(0, cut), id = hit.tap.slice(cut + 1);
-    // a project opens, with what its mark is about picked out; the mark itself goes to that chat
-    // an object is selected first; a tap on the selected one does what it does
-    if (what === "object" || what === "hub") {
-      const next = tapObject(picked.current, id);
+    // a project opens, with what its mark is about picked out; the mark itself goes to that chat.
+    // an object is selected first; a tap on the selected one does what it does (map-tap.ts tapStep)
+    if (what === "object" || what === "title") {
+      const o = byId.get(id);
+      if (!o) return;
+      const step = tapStep(picked.current, id, what, o);
       // going into a circle is not looking at one thing: nothing stays selected
-      const goes = next.act && (what === "hub" || !!slotOf(byId.get(id) ?? { kind: "" })?.circle);
-      select(goes ? null : next.selected); setNote(null);
+      select(step.act && slotOf(o)?.circle ? null : step.selected); setNote(null);
+      if (step.act) openObject(id, hit.at);
+      return;
+    }
+    if (what === "hub") {
+      const next = tapObject(picked.current, id);
+      select(next.act ? null : next.selected); setNote(null);
       if (!next.act) return;
     }
-    if (what === "title") { select(id); setNote(null); openObject(id, hit.at); }
-    else if (what === "wire") along(id, hit.at);
+    if (what === "wire") along(id, hit.at);
     else if (what === "item") openItem(id, hit.at);
     else if (what === "hub") { zoomTo(id); setFound(hubState.get(id)?.cause?.id ?? null); }
     else if (what === "badge") { const cause = hubState.get(id)?.cause?.id; zoomTo(id, cause === id ? undefined : cause); setFound(cause ?? null); }
@@ -1010,7 +1057,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
   };
   // #region going to an object named from outside
   const hits = useMemo(() => matching(objects, query), [objects, query]);
-  const wanted = useRef<{ id: string; n: number; stay?: boolean; pick?: boolean } | null>(null) /* stay: the zoom is left, the view only moves to show it */, took = useRef({ go: 0, enter });
+  const wanted = useRef<{ id: string; n: number; stay?: boolean } | null>(null) /* stay: the zoom is left, the view only moves to show it */, took = useRef({ go: 0, enter });
   const [went, setWent] = useState(0);
   useEffect(() => {
     if (!goTo || goTo.n === took.current.go) return;
@@ -1029,7 +1076,6 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
     if (!o) { if (asked !== want.id) setAsked(want.id); return; }
     wanted.current = null;
     lastAwake.set(o.id, data.now); // shown as a window or card while looked at
-    if (want.pick) select(o.id);
     if (want.stay) reveal(o.id); else if (o.group) zoomTo(o.group, o.id); else zoomTo(o.id);
     setFound(o.id);
   }, [went, data, laid]);
@@ -1038,20 +1084,6 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
     const t = setTimeout(() => setFound(null), FOUND_MS);
     return () => clearTimeout(t);
   }, [found]);
-  // The chat written to beside the map is selected and stays where it can be seen.
-  useEffect(() => {
-    if (!panel) { const t = setTimeout(() => { beside.current = false; }, 500); return () => clearTimeout(t); }
-    moved.current = true; // the map keeps its zoom as its room changes
-    const show_ = setTimeout(() => { wanted.current = { id: panel, n: 0, stay: true, pick: true }; setWent((n) => n + 1); }, 60);
-    const clear = setTimeout(() => {
-      const root = stageRef.current, el = root?.querySelector(`[data-chat="${CSS.escape(panel)}"]`)?.closest(".cm-frame");
-      const sheet = document.querySelector<HTMLElement>(".mc-panel"), box = root?.getBoundingClientRect();
-      if (!el || !box || !sheet || getComputedStyle(sheet).position !== "fixed") return;
-      const d = panToSee(el.getBoundingClientRect(), { left: box.left + 8, right: box.right - 8, top: box.top + 56, bottom: sheet.getBoundingClientRect().top - 8 }), v = view.current;
-      if (d.x || d.y) fly({ ...v, x: v.x + d.x / v.k, y: v.y + d.y / v.k });
-    }, 800);
-    return () => { clearTimeout(show_); clearTimeout(clear); };
-  }, [panel]);
   const markedSig = [...hits, ...(found ? [found] : [])].join();
   // #endregion
 
@@ -1073,7 +1105,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
       const look = o.group ? lookAt(o) : null, c = o.group ? centre(o.id) : null, kind = kindOf(o.kind);
       if (!look || !c) return [];
       const window_ = look.shape === "window", r = roleOf.get(o.id)!, full = slotOf(o)!;
-      return [{ o, look, id: o.id, hub: o.group!, chars: o.label.length, role: r.role, from: r.from, live: inUse(o) || ((!!o.open || !!o.inner) && o.kind === "chat" && !o.dim && (o.status === "busy" || o.status === "waiting" || o.status === "ready")), dot: inUse(o) ? DEVICE_DOT : undefined, x: c.x, y: c.y, w: full.w, h: full.h, window: window_, morph: full.shape === "window",
+      return [{ o, look, id: o.id, hub: o.group!, chars: o.label.length, kindChars: subOf(o).length, role: r.role, from: r.from, live: inUse(o) || ((!!o.open || !!o.inner) && o.kind === "chat" && !o.dim && (o.status === "busy" || o.status === "waiting" || o.status === "ready")), dot: inUse(o) ? DEVICE_DOT : undefined, x: c.x, y: c.y, w: full.w, h: full.h, window: window_, morph: full.shape === "window",
         ring: o.load !== undefined, circle: look.circle ? look.w / 2 : undefined, disc: (kind.node?.disc ?? 0) * (o.inner ? INNER : 1) || look.disc || 44, grow: look.grow[0] + (look.grow[1] - look.grow[0]) * o.weight, weight: o.weight, dim: !!o.dim, status: o.status, noticed: o.noticed, ...(look.circle ? { held: stackCount(o) } : {}) }];
     });
     const piles = new Set(items.filter((i) => i.from && (i.role === "worker" || i.role === "deep")).map((i) => i.from!));
@@ -1109,20 +1141,75 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
     // the objects' own elements: the same ones while nothing of theirs changed, so a render stops at them
     const itemNodes = items.map(({ o }) => {
       const into = mergedInto.get(o.id), flags = [piles.has(o.id), !!lit?.has(o.id), marked.has(o.id), selected === o.id] as const;
-      return <Item key={o.id} object={o} status={o.status} label={o.sub ?? kindOf(o.kind).title ?? ""} pile={flags[0]} lit={flags[1]} found={flags[2]} picked={flags[3]} into={into} onTap={onTap}
-        sig={`${o.sig}|${flags.map(Number).join("")}|${into ? `${into.x},${into.y}` : ""}`} />;
+      const row = member?.startsWith(o.id + "\t") ? member.slice(o.id.length + 1) : undefined;
+      return <Item key={o.id} object={o} status={o.status} label={subOf(o)} member={row} pile={flags[0]} lit={flags[1]} found={flags[2]} picked={flags[3]} into={into} onTap={onTap}
+        sig={`${o.sig}|${flags.map(Number).join("")}|${row ?? ""}|${into ? `${into.x},${into.y}` : ""}`} />;
     });
     const calls: Record<MapStatus, number> = { waiting: 5, ready: 4, busy: 3, idle: 1, off: 1, held: 1, free: 1 };
     const names = new Map(objects.map((o): [string, EndName] => [o.id, { label: o.label, group: o.group ?? o.id, rank: active.has(o.id) ? Math.max(2, calls[o.status]) : calls[o.status] }]));
     const input: PaintInput = { names, items, hubs: paintHubs, links: paintLinks, sparks: paintSparks, marked, active, size, narrow: size.w <= NARROW, now: 0, held: HELD_MS, at: 0, rest: false, ease: ease.current };
     return { input, itemNodes };
-  }, [objects, links, laid, drag, focus, selected, markedSig, pulses, data?.events, size]);
+  }, [objects, links, laid, drag, focus, selected, member, markedSig, pulses, data?.events, size]);
   useLayoutEffect(() => {
     const first = !input.current;
     input.current = next;
+    drawnFrom.current = laid;
     dirty.current = true; // placed by the loop, before the next picture
     if (first) frame(performance.now());
   }, [next]);
+  // after the painter's input: the first sight is fitted to where things are drawn, as Fit is
+  useLayoutEffect(() => {
+    places.current = { laid, size };
+    if (!laid.hubs.size) return;
+    const back = restore.current;
+    if (back) { restore.current = null; show(back.view); return; }
+    // a keyboard coming up is not a new screen
+    if (beside.current) fitted.current = tall; // room given to the composer is no new screen: the view stays
+    if (!typing.current && (fitted.current !== tall || !moved.current)) { fitted.current = tall; halt(); show(fitAll()); }
+  }, [laid, size.w, size.h]);
+  // What is written to in the composer is selected and stays where it can be seen: the zoom is left, and the
+  // map moves only as far as shows it beside the panel (above the sheet, on a phone).
+  const panelKey = panel ? ("chat" in panel ? `chat ${panel.chat}` : `new ${panel.circle}`) : null, ready = !!laid.hubs.size;
+  useLayoutEffect(() => {
+    if (!panel) { const t = setTimeout(() => { beside.current = false; }, 500); return () => clearTimeout(t); }
+    const root = stageRef.current;
+    if (!ready || !root || !data) return;
+    moved.current = true; halt();
+    // what shows of an object: its window, else its node and the name under it
+    const shownOf = (id: string): Element[] => {
+      const of = (q: string) => [...root.querySelectorAll(`.cm-slot[data-id="${CSS.escape(id)}"] ${q}`)].filter((e) => e.getBoundingClientRect().width), frame = of(".cm-frame");
+      return frame.length ? frame : of(":is(.cm-face > *, .cm-label > .cm-name)");
+    };
+    let el: Element[] = [];
+    if ("chat" in panel) {
+      const mine = (o: MapObject["open"]) => o?.chat === panel.chat && !o.artifact && !o.spawned;
+      const o = objects.find((x) => mine(x.open)) ?? objects.find((x) => x.items?.some((m) => mine(m.open)));
+      if (o) {
+        lastAwake.set(o.id, data.now);
+        const row = mine(o.open) ? undefined : o.items?.find((m) => mine(m.open));
+        if (row) select(null, `${o.id}\t${row.id}`); else if (picked.current !== o.id) select(o.id);
+        const dot = row ? root.querySelector(`.cm-member[data-chat="${CSS.escape(panel.chat)}"]`) : null;
+        el = dot ? [dot] : shownOf(o.id);
+      }
+    } else {
+      const hub = hubs.find((h) => kindOf(h.kind).compose?.(h.id) === panel.circle);
+      if (hub) el = shownOf(hub.id);
+    }
+    const around = () => {
+      const all = el.map((e) => e.getBoundingClientRect()).filter((r) => r.width);
+      return all.length ? { left: Math.min(...all.map((r) => r.left)), top: Math.min(...all.map((r) => r.top)), right: Math.max(...all.map((r) => r.right)), bottom: Math.max(...all.map((r) => r.bottom)) } : null;
+    };
+    const before = around();
+    const t = setTimeout(() => {
+      const r = around() ?? before, sheet = document.querySelector<HTMLElement>(".mc-panel");
+      if (!r) return;
+      const box = root.getBoundingClientRect(), foot = sheet && getComputedStyle(sheet).position === "fixed" ? sheet.getBoundingClientRect().top : box.bottom;
+      if (r.right <= box.right - 8 && r.bottom <= foot - 8) return; // already clear of it
+      const d = panToSee(r, { left: box.left + 8, right: box.right - 8, top: box.top + 56, bottom: foot - 8 }), v = view.current;
+      if (d.x || d.y) fly({ ...v, x: v.x + d.x / v.k, y: v.y + d.y / v.k });
+    }, 80);
+    return () => clearTimeout(t);
+  }, [panelKey, ready]);
   // a message's wire fades with the clock, with nothing else to draw it again
   useEffect(() => {
     const t = setInterval(() => { if (input.current?.links.some((l) => l.until && l.until > serverNow() - FADE_MS)) dirty.current = true; }, FADE_MS);

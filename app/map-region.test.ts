@@ -62,7 +62,7 @@ test("a stack is a circle in its project that holds its members, a handful then 
 
 test("a member of a stack does what the single object does", () => {
   const chat = { id: "a", label: "Old war plan", at: 5, open: { chat: "c-1" } };
-  expect(tapAction(itemObject({ kind: "past-stack" }, chat))).toEqual({ do: "open", chat: "c-1", at: 5 });
+  expect(tapAction(itemObject({ kind: "past-stack" }, chat))).toEqual({ do: "panel", chat: "c-1", at: 5, name: "Old war plan" });
   for (const kind of ["branch-stack", "container-stack", "note-stack"]) expect(tapAction(itemObject({ kind }, { id: "x", label: "x" })).do).toBe("info");
   expect([ageOf(0, 5 * 60_000), ageOf(undefined, 1)]).toEqual(["5m", ""]);
 });

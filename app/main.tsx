@@ -4135,6 +4135,8 @@ function App() {
     setInput(loadDraft(activeIdRef.current));
   };
   const closePanel = () => { if (nav.current()?.panel) history.back(); else dropPanel(); };
+  // The panel's chat in the chat view; Back returns to the map with the panel as it was.
+  const fullView = (chat: string) => { nav.open(chat, null); setChatShown(true); };
   const composeRef = useRef<(p: PanelAt, files?: File[]) => void>(() => {});
   composeRef.current = (p, files) => {
     (document.activeElement as HTMLElement | null)?.blur(); // the row lets the map go
@@ -4146,7 +4148,7 @@ function App() {
   // A new chat that got its id is a chat like any other.
   useEffect(() => {
     if (!mapPanel || !("circle" in mapPanel) || !activeStore || activeStore.id.startsWith("new-")) return;
-    const p = { chat: activeStore.id };
+    const p = { chat: activeStore.id, name: "New chat" };
     newCircle.current = null;
     nav.panel(p); setMapPanel(p);
   }, [activeStore?.id]);
@@ -4490,7 +4492,7 @@ function App() {
             ))}
           </div>
         )}
-        <textarea ref={taRef} value={input} onChange={onInput} onKeyDown={onKey} onPaste={onPaste} rows={1} placeholder={pendingAsk && !pendingAsk.approval ? "Answer the question above…" : `Reply to ${roleLabel || "Claude"}...`} />
+        <textarea ref={taRef} value={input} onChange={onInput} onKeyDown={onKey} onPaste={onPaste} rows={1} placeholder={pendingAsk && !pendingAsk.approval ? "Answer the question above…" : panelOn && mapPanel && "circle" in mapPanel ? "Message" : `Reply to ${roleLabel || "Claude"}...`} />
         <div className="composer-actions">
           {/* Photo/gallery picker: accept=image/* makes Android/iOS open the photo library (with a
               camera option), not the file browser. The paperclip stays for any-file attachments. */}
@@ -4845,11 +4847,11 @@ function App() {
       <main className="main">
         {mapOpen && (
           <React.Suspense fallback={null}>
-            <ChatMapOverlay onSpawned={(chat, agent) => setMapSpawned({ chat, agent })} markOf={providerMark} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} panel={mapPanel && "chat" in mapPanel ? mapPanel.chat : null} onCompose={(circle, name, files) => composeRef.current({ circle, name }, files)} fit={mapFit} viewRef={mapView} at={mapAt} onJump={(from, to) => nav.jump(from, to)} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
-              onOpen={(id, mtime) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); nav.open(id, mapView.current); setChatShown(true); void loadConv(id); }} />
+            <ChatMapOverlay onSpawned={(chat, agent) => setMapSpawned({ chat, agent })} markOf={providerMark} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} panel={panelOn ? mapPanel : null} onCompose={(circle, name, files) => composeRef.current({ circle, name }, files)} fit={mapFit} viewRef={mapView} at={mapAt} onJump={(from, to) => nav.jump(from, to)} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
+              onPanel={(id, mtime, name) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); composeRef.current({ chat: id, name }); }} />
           </React.Suspense>
         )}
-        {mapSpawned && <MapSpawned chat={mapSpawned.chat} agent={mapSpawned.agent} onClose={closeSpawned} onOpenConversation={(id) => { nav.open(id, mapView.current); setChatShown(true); void loadConv(id); }} />}
+        {mapSpawned && <MapSpawned chat={mapSpawned.chat} agent={mapSpawned.agent} onClose={closeSpawned} onOpenConversation={(id) => { if (mapOpen) { closeSpawned(); composeRef.current({ chat: id }); return; } nav.open(id, mapView.current); setChatShown(true); void loadConv(id); }} />}
         {noPlan ? null : ownPlanLabel !== null ? <PlanLimitsBar name={ownPlanLabel} u={planUsage} /> : <><UsageNotesBar /><RationBar fableSelected={fableSelected} own={null} /></>}
         <div className="topbar">
           <button className="icon-btn" onClick={() => setDrawer((d) => !d)} aria-label="Menu">
@@ -4889,7 +4891,7 @@ function App() {
         {!panelOn && composer}
       </main>
       {panelOn && mapPanel && (
-        <MapComposer chat={"chat" in mapPanel ? mapPanel.chat : null} title={"chat" in mapPanel ? convs.find((c) => c.sessionId === mapPanel.chat)?.title || "Chat" : `New chat · ${mapPanel.name}`} model={modelBtnLabel} onClose={closePanel} onFiles={(files) => void addFiles(files)}>
+        <MapComposer chat={"chat" in mapPanel ? mapPanel.chat : null} title={"chat" in mapPanel ? convs.find((c) => c.sessionId === mapPanel.chat)?.title || mapPanel.name || "Chat" : `New chat · ${mapPanel.name}`} model={modelBtnLabel} onClose={closePanel} onFull={"chat" in mapPanel ? () => fullView(mapPanel.chat) : undefined} onFiles={(files) => void addFiles(files)}>
           {thread}
           {composer}
         </MapComposer>

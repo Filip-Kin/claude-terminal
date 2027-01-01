@@ -61,7 +61,7 @@ export function Say({ chat, id, status, onSent }: { chat: string; id: string; st
       onSent(out, false); write(out); setNote(`Send failed: ${(e as Error).message}`);
     } finally { sending.current = false; }
   };
-  // a question is answered in the chat view: a tap on the window goes there
+  // a question is answered in the composer: the window, tapped as any window, opens it
   if (waiting) return question ? <div className="cm-ask" data-chat={chat}>{question}</div> : null;
   return (
     <>

@@ -34,7 +34,7 @@ export const scrub = (s: string): string =>
   s.replace(/sk-ant-[A-Za-z0-9_-]+/g, "sk-ant-<x>").replace(/[A-Za-z0-9_-]{40,}/g, "<x>").replace(/\s+/g, " ").trim().slice(0, 400);
 
 /** One JSON line per renewal attempt, kept outside the journal so the history survives its rotation. */
-export function logRenew(rec: Record<string, unknown>, file = process.env.CT_RENEW_LOG || RENEW_LOG): void {
+export function logRenew(rec: Record<string, unknown>, file = process.env.CT_RENEW_LOG || (process.env.NODE_ENV === "test" ? "/nonexistent/login-renew.log" : RENEW_LOG)): void {
   const line = JSON.stringify({ at: new Date().toISOString(), ...rec });
   console.error("[renew]", line);
   try { mkdirSync(dirname(file), { recursive: true }); appendFileSync(file, line + "\n"); } catch { /* the journal line above still has it */ }

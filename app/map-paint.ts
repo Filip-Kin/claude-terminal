@@ -3,7 +3,7 @@
 // same places handed to the canvas for wires and light.
 import { BLOOM, DOT_PX, FORM, HUB_DISC, KIND, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, narrowOpen, restBy, smooth, unfold, type Drawn, type Item, type Role } from "./map-zoom";
 import { DIAL_R, stackDrawn, stackSpread, tintOf } from "./map-kinds";
-import { DIALS_R, SHOW, dialScale } from "./map-gauge";
+import { DIALS_R, IO_R, IO_X, IO_Y, SHOW, dialScale } from "./map-gauge";
 import { clearOf, nameSize, type Box } from "./map-labels";
 import { BODY, FRAME, LABEL, type Need } from "./map-built";
 import { createTrail, type Ease, type Trail } from "./map-ease";
@@ -15,18 +15,18 @@ import type { MapStatus } from "./map-model";
 // What there is to draw: fixed between two renders.
 // window: one now; morph: of a kind that can be
 export const WAITING = "#a78bfa", NOTICE = "#38bdf8"; // a question; a notice (styles.css has the same)
-export type PaintItem = Item & { chars: number; w: number; h: number; window: boolean; morph: boolean; disc: number; ring: boolean; dot?: number; circle?: number; held?: number; win?: number; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role; noticed?: boolean };
+export type PaintItem = Item & { chars: number; w: number; h: number; window: boolean; morph: boolean; disc: number; ring: boolean; dot?: number; circle?: number; held?: number; win?: number; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role; noticed?: boolean; kindChars?: number }; // kindChars: the length of the small label under its name
 export type PaintHub = Disc & { px?: number; g?: number; chars: number; id: string; top: number; count: number; weight: number; status: MapStatus; noticed?: boolean; lively: boolean; ring: boolean; dials: boolean; load?: number };
 export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean; until?: number }; // until: a message's wire, faded out by then
 export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string };
 export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; rest: boolean; ease: Ease; names?: ReadonlyMap<string, EndName>; hot?: string | null; selected?: ReadonlySet<string>; straight?: boolean; typing?: string | null }; // typing: the window written in, held open. // hot: the wire pointed at. now: the server's clock; at: the frame's; rest: the zoom stands
-export type Painted = { scene: Scene; tails: boolean; here: Here | null; need: Map<string, Need>; tags: Along[]; inside: Map<string, number> }; // inside: how many of each stack's members show. tags: names at the ends of wires
+export type Painted = { occupied: Box[]; scene: Scene; tails: boolean; here: Here | null; need: Map<string, Need>; tags: Along[]; inside: Map<string, number> }; // inside: how many of each stack's members show. tags: names at the ends of wires
 export type Here = { id: string; alpha: number }; // the project the screen is in, and how far its pinned name shows
 
 // How many of a stack's members there is room for at this zoom: a handful, then dozens.
 export const stackShown = (ke: number): number => (ke < 0.22 ? 0 : [24, 48, 96].filter((n) => ke >= 0.3 * Math.cbrt(n / 12)).pop() ?? 12);
 // #region elements
-type Parts = { slot: HTMLElement; face?: HTMLElement; disc?: HTMLElement; label?: HTMLElement; kind?: HTMLElement; frame?: HTMLElement; say?: HTMLElement; region?: HTMLElement; badge?: HTMLElement; hit?: HTMLElement; stk?: HTMLElement; lines: HTMLElement[]; nums?: HTMLElement; caps?: HTMLElement; io?: HTMLElement };
+type Parts = { slot: HTMLElement; face?: HTMLElement; disc?: HTMLElement; label?: HTMLElement; kind?: HTMLElement; frame?: HTMLElement; say?: HTMLElement; region?: HTMLElement; badge?: HTMLElement; hit?: HTMLElement; stk?: HTMLElement; lines: HTMLElement[]; nums?: HTMLElement; io?: HTMLElement };
 export type Elements = Map<string, Parts>;
 export function partsOf(slot: HTMLElement): Parts {
   const parts: Parts = { slot, lines: [...slot.querySelectorAll<HTMLElement>(".cm-line")] };
@@ -152,8 +152,8 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   // Names wait for all places. A project that asks or works is named first; then the other projects, where
   // there is room beside the discs and badges; a member's badge stays off all of those; then the names of the
   // members, off every window and every other dot, and last the small lines under them.
-  type Name = { el: HTMLElement; shows: number; box: Box; rank: string; key: string };
-  const urgent: Name[] = [], quiet: Name[] = [], badges: Name[] = [], names: Name[] = [], kinds: Name[] = [];
+  type Name = { el: HTMLElement; shows: number; box: Box; rank: string; key: string; place?: [string, string] }; // place: its transform at the box and at the box's second place
+  const machines: Name[] = [], urgent: Name[] = [], quiet: Name[] = [], badges: Name[] = [], names: Name[] = [], kinds: Name[] = [];
   const hubTaken: Box[] = [], taken: Box[] = [];
   // a badge keeps its size on screen
   const badgeAt = (x: number, foot: number, alpha: number, of: string): Box => { const s = badge * k, px = (x - v.x) * k, py = (foot - v.y) * k; return { x0: px - 32 * s, y0: py - 18 * s, x1: px + 32 * s, y1: py, alpha, of }; };
@@ -179,36 +179,47 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     // the name: under the mark from far out (over a machine's dials), on the circle's top once there is one;
     // once that is off the screen it is pinned there
     const far = h.dials ? y - markR - tall - 4 / k : y + markR * (h.ring ? 1.33 : 1) + 5 * ls;
-    const top = lerp(far, y - R - tall / 2, open);
+    const top = lerp(far, y - R - tall / 2, ease.toward(h.id + "\nt", open < 0.5 ? 0 : 1, now));
     const inside = 1 - smooth(0.85, 1.1, Math.hypot(h.x - v.x - size.w / 2 / k, y - v.y - size.h / 2 / k) / R);
     const alpha = open * inside * smooth(-15, 15, 20 - (y - R - v.y) * k);
     if (alpha > 0) pinned.push({ id: h.id, alpha });
     const p = els.get(h.id), shown = seen(h.x, y, Math.max(R, markR * 1.4) + 60 / k);
     put(p?.slot, "display", shown ? "" : "none");
+    // its name is moved in from an edge that would cut it, while the mark itself is on the screen
+    const sx = (h.x - v.x) * k, half = (Math.min(180, h.chars * 14 * 0.62 + 16) * ls * k) / 2 + 4; // of the bold letters, not less
+    const dx = sx > 0 && sx < size.w ? Math.min(Math.max(sx, half), size.w - half) - sx : 0;
     if (!p || !shown) continue;
     put(p.slot, "transform", at(h.x, y, 1));
     p.slot.classList.toggle("round", open > 0.5); // its name takes a border once it stands on one
     put(p.slot, "opacity", born > 0.995 ? "" : num(born));
-    put(p.label, "transform", at(0, top - y, ls));
+    if (open >= 0.5) put(p.label, "transform", at(dx * u, top - y, ls)); // else placed with the names, below
     const d = 2 * markR;
     if (h.dials) {
       put(p.face, "transform", at(0, 0, markR / DIAL_R));
       const across = d * k;
       fade(p.nums, smooth(...SHOW.numbers, across));
-      fade(p.caps, smooth(...SHOW.names, across));
+      p.slot.classList.toggle("named", across >= SHOW.names[0]); // each number takes its name in front of it, in the same line of text
       fade(p.io, smooth(...SHOW.io, across));
     } else {
       put(p.face, "transform", at(0, 0, d / HUB_DISC));
       fade(p.face, mark);
     }
-    if (h.dials || mark > 0.5) hubTaken.push({ ...boxAt(h.x, y - markR, d * k, d * k, born), of: h.id });
+    if (h.dials || mark > 0.5) hubTaken.push({ ...boxAt(h.x, y - markR, d * k, d * k, born), of: h.id, round: h.dials });
+    if (h.dials && smooth(...SHOW.io, d * k) > 0.5) for (const side of [-1, 1]) { // disk and network, which stand outside
+      const s = markR / DIAL_R, r = (IO_R + 30) * s;
+      hubTaken.push({ ...boxAt(h.x + side * IO_X * s, y + IO_Y * s - r, 2 * r * k, 2 * r * k, born), of: h.id, round: true });
+    }
     const over = h.dials ? top - y - 2 * badge : lerp(-markR - 4 * badge, top - y - 2 * badge, open);
     if (h.status === "waiting" || h.status === "ready") hubTaken.push(badgeAt(h.x, y + over, born, h.id));
     if (p.label) {
       const asks = h.status === "waiting" || h.status === "ready" || h.status === "busy";
-      const box = { ...boxAt(h.x, top, name.w * 1.08 * ls * k, tall * k, born), of: h.id };
+      const box = { ...boxAt(h.x + dx * u, top, name.w * 1.08 * ls * k, tall * k, born), of: h.id };
       // of two quiet ones the fuller wins
-      (asks ? urgent : quiet).push({ el: p.label, shows: 1 - alpha, box, key: h.id + "\nc", rank: `${h.status === "waiting" ? 0 : h.status === "ready" ? 1 : h.lively || h.dials ? 2 : 3}${String(1e6 - h.count).padStart(7, "0")}${h.id}` });
+      // its second place while it is a mark, for where the first is taken: under a machine's dials, over a
+      // project's mark and badge
+      const below = h.dials ? y + markR * 1.08 + 2 / k : y + Math.min(over, -markR * (h.ring ? 1.33 : 1)) - (h.status === "waiting" || h.status === "ready" ? 18 * badge : 0) - tall, second = open < 0.5;
+      if (second) box.alt = { ...boxAt(h.x + dx * u, below, name.w * 1.08 * ls * k, tall * k, born), of: h.id };
+      (h.dials ? machines : asks ? urgent : quiet).push({ el: p.label, shows: 1 - alpha, box, ...(second ? { place: [at(dx * u, top - y, ls), at(dx * u, below - y, ls)] as [string, string] } : {}), key: h.id + "\nc", rank: `${h.status === "waiting" ? 0 : h.status === "ready" ? 1 : h.lively ? 2 : 3}${String(1e6 - h.count).padStart(7, "0")}${h.id}` });
     }
     put(p.badge, "transform", at(0, over, badge));
     if (p.hit) { put(p.hit, "display", narrow ? "" : "none"); put(p.hit, "transform", at(0, top - y, u)); }
@@ -252,6 +263,8 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
       put(p.slot, "transform", at(d.x, y, Math.max(0.05, d.scale)));
       put(p.slot, "opacity", alpha > 0.995 ? "" : num(alpha));
       stretch(p, ringR, i.circle, Math.min(n, i.held ?? n));
+      // names from outside do not run into its ring
+      if (n) { const r = ringR * d.scale * k, px = (d.x - v.x) * k, py = (y - v.y) * k; taken.push({ x0: px - r, y0: py - r, x1: px + r, y1: py + r, alpha, of: i.id, round: true }); }
       const ls = counter(12, k, 11, 15);
       put(p.label, "transform", at(0, -ringR - 9 * ls, ls));
       taken.push({ ...boxAt(d.x, y - ringR - 18 * ls, 150 * ls * k, 20 * ls * k, alpha), of: i.id });
@@ -276,7 +289,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
       if (shows < 0.02) fade(p.label, 0);
       else names.push({ el: p.label, shows, key: i.id + "\nc", box: { ...boxAt(d.x, top, name.w * ls * k, deep, alpha * shows), of: i.id }, rank: `${ranks[i.role]}${i.id}` });
       if (kind < 0.02 || shows < 0.02) fade(p.kind, 0);
-      else if (p.kind) kinds.push({ el: p.kind, shows: kind, key: i.id + "\nk", box: { ...boxAt(d.x, top + deep / k, 48 * ls * k, deep, alpha * shows * kind), of: i.id }, rank: `${ranks[i.role]}${i.id}` });
+      else if (p.kind) kinds.push({ el: p.kind, shows: kind, key: i.id + "\nk", box: { ...boxAt(d.x, top + deep / k, nameSize(i.kindChars ?? 8, 12).w * ls * k, deep, alpha * shows * kind), of: i.id }, rank: `${ranks[i.role]}${i.id}` });
     }
     put(p.badge, "transform", at(0, -lerp(R0, H / 2, f) - 3 * badge, badge));
     const says = smooth(0.45, 0.8, d.bloom); // a dot says it with its ring
@@ -301,16 +314,20 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
 
   const byRank = (a: Name, b: Name) => (a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : 0);
   // what gives way does so as far as it is covered; a change of who wins takes a moment, not a frame
-  const settle = (list: Name[], fixed: Box[]): Box[] => {
+  const settle = (list: Name[], fixed: Box[], always = false): Box[] => { // always: where neither place is free it stays in the first
     list.sort(byRank);
     const clear = clearOf(list.map((n) => n.box), fixed);
     return list.map((n, j) => {
-      const share = ease.toward(n.key, clear[j], now);
+      const share = ease.toward(n.key, always && clear[j] < 0.85 ? 1 : smooth(0.4, 0.85, clear[j]), now); // shown to be read, or not at all
+      if (always && clear[j] < 0.85) n.box.moved = false;
       fade(n.el, n.shows * share);
-      return { ...n.box, alpha: n.box.alpha * share };
+      if (n.place) put(n.el, "transform", n.place[Number(n.box.moved)]);
+      return { ...(n.box.moved ? n.box.alt! : n.box), alpha: n.box.alpha * share };
     });
   };
-  const first = settle(urgent, []), hubs = [...first, ...hubTaken];
+  // a machine is always named: over or under its dials, whichever is free of marks and dials
+  const named_ = settle(machines, hubTaken, true);
+  const first = settle(urgent, [...hubTaken.filter((b) => b.round), ...named_]), hubs = [...named_, ...first, ...hubTaken]; // no name lies on a dial
   hubs.push(...settle(quiet, hubs));
   const pills = settle(badges, hubs);
   const named = settle([...names.sort(byRank), ...kinds.sort(byRank).map((n) => ({ ...n, rank: "9" + n.rank }))], [...hubs, ...pills, ...taken]);
@@ -354,5 +371,6 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   const tags = alongNames(wires, covers, v, size, (id) => !!input.selected?.has(id), (id) => input.names?.get(id), input.hot, input.straight);
   if (hot) wires[wires.indexOf(hot)] = { ...hot, alphaA: 0.9, alphaB: 0.9, width: hot.width * 2, stub: 0 };
   ease.keep((key) => { const cut = key.indexOf("\n"), id = key.slice(0, cut); return SORTS.includes(id) ? true : need.has(id) || discs.has(id); });
-  return { inside, scene: { regions, lights: shownLights, wires, halos: shownHalos, sparks, covers, spots }, tails, here, tags, need };
+  const occupied = [...hubs, ...pills, ...taken, ...named].filter((b) => b.alpha > 0.2);
+  return { occupied, inside, scene: { regions, lights: shownLights, wires, halos: shownHalos, sparks, covers, spots }, tails, here, tags, need };
 }

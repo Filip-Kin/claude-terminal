@@ -1078,7 +1078,7 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-label .cm-name { font-size: 12px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* wires run behind the text, never through it */
 .cm-label .cm-name, .cm-kind { padding: 0 4px; border-radius: 5px; background: color-mix(in srgb, var(--bg) 88%, transparent); }
-.cm-kind { font-size: 12px; line-height: 1.2; color: var(--text-2); white-space: nowrap; }
+.cm-kind { font-size: 12px; line-height: 1.2; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cm-item.off .cm-disc { border-color: color-mix(in srgb, var(--tint) 50%, var(--bg)); color: color-mix(in srgb, var(--tint) 65%, var(--bg)); }
 .cm-item.off .cm-label .cm-name { color: var(--text-2); }
 .cm-item.dim { opacity: .78; }
@@ -1111,8 +1111,10 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-head[data-tap] { cursor: pointer; }
 .cm-head .cm-name { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cm-model { font-size: 10px; color: var(--text-3); white-space: nowrap; }
-.cm-lines { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden; padding: 0 8px; font: 11px/14px var(--mono); }
-.cm-line { flex: none; overflow-wrap: anywhere; color: var(--text-2); padding-top: 2px; }
+/* every row is 14px and the box a whole number of them: no line is cut through */
+.cm-lines { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: flex-end; container-type: size; padding: 0 8px; font: 11px/14px var(--mono); }
+.cm-rows { flex: none; display: flex; flex-direction: column; justify-content: flex-end; max-height: round(down, 100cqh, 14px); overflow: hidden; }
+.cm-line { flex: none; overflow-wrap: anywhere; color: var(--text-2); }
 .cm-line:last-child { color: var(--text); }
 /* a stack lists one name a line */
 .cm-item[data-kind$="-stack"] .cm-line { flex: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -1142,7 +1144,7 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-slot.found .cm-frame { border-color: var(--accent); }
 .cm-line.think, .cm-line.think:last-child { color: color-mix(in srgb, var(--text) 80%, var(--text-2)); }
 .cm-line.reply { color: var(--text); }
-.cm-line.tool, .cm-line.tool:last-child { color: var(--text-3); font-size: 9px; line-height: 11px; }
+.cm-line.tool, .cm-line.tool:last-child { color: var(--text-3); font-size: 9px; line-height: 14px; }
 .cm-line.write { color: var(--accent); }
 .cm-line.read { color: var(--cm-p4); }
 .cm-bell { display: inline-flex; pointer-events: auto; }
@@ -1152,7 +1154,7 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-head .cm-bell .nt-bell { position: relative; }
 .cm-head .cm-bell .nt-bell::after { content: ""; position: absolute; left: 50%; top: -3px; width: max(100%, 40px * var(--u)); height: max(100%, 40px * var(--u)); translate: -50% 0; }
 .cm-dot-bell { position: absolute; translate: -30% -60%; display: inline-flex; border-radius: 999px; background: var(--bg-2); border: 1px solid var(--line); }
-.cm-line.quote, .cm-line.quote:last-child { color: var(--accent); border-left: 2px solid var(--accent); padding-left: 5px; margin-top: 2px; }
+.cm-line.quote, .cm-line.quote:last-child { color: var(--accent); border-left: 2px solid var(--accent); padding-left: 5px; }
 .cm-phase { flex: none; height: 17px; padding: 0 8px; font: 11px/16px var(--mono); color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cm-phase.waiting { color: #a78bfa; }
 /* attention, at every zoom: an accent ring for a result nobody read, a violet pulse for what needs an answer */
@@ -1201,7 +1203,7 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-composer-err { color: var(--danger); font-size: 12px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cm-send { border: 0; border-radius: 999px; padding: 7px 18px; background: var(--accent); color: #fff; font-size: 14px; cursor: pointer; }
 .cm-send:disabled { opacity: .45; cursor: default; }
-@media (max-width: 480px) { .cm-composer textarea { flex: 1; min-height: 44px; height: 76px; } .cm-composer { max-height: 40%; left: 0; right: 0; bottom: 0; width: auto; border-radius: 16px 16px 0 0; padding-bottom: calc(10px + env(safe-area-inset-bottom)); } }
+@media (max-width: 480px) { .cm-composer textarea { height: 44px; } .cm-composer { max-height: 40%; left: 0; right: 0; bottom: 0; width: auto; border-radius: 16px 16px 0 0; padding-bottom: calc(10px + env(safe-area-inset-bottom)); } }
 @media (prefers-reduced-motion: reduce) { .cm-pill, .cm-item.waiting .cm-face > .cm-disc::before, .cm-item.waiting .cm-frame::before, .cm-item.busy .cm-face > .cm-disc::after { animation: none; } }
 .cm-menu { position: absolute; top: calc(8px + env(safe-area-inset-top)); left: calc(10px + env(safe-area-inset-left)); z-index: 2; background: var(--bg-2); border: 1px solid var(--line); }
 .cm-state { position: absolute; top: 45%; left: 0; right: 0; text-align: center; color: var(--text-3); pointer-events: none; }
@@ -1254,13 +1256,18 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-dials-icon { position: absolute; left: 171px; top: 125px; width: 58px; height: 58px; display: flex; align-items: center; justify-content: center; color: var(--tint); }
 .cm-dials-icon > * { width: 100%; height: 100%; }
 .cm-dials text { fill: var(--text); font-weight: 700; font-variant-numeric: tabular-nums; }
-.cm-dials .cm-num { font-size: 44px; }
-.cm-dials .cm-num.second { font-size: 36px; }
+.cm-dials .cm-num { font-size: 52px; transition: translate .2s; }
+.cm-dials .cm-num.second { font-size: 44px; }
+.cm-slot.named .cm-dials .cm-num { font-size: 40px; translate: 0 -4px; }
+.cm-slot.named .cm-dials .cm-num.second { font-size: 33px; translate: 0 -8px; }
 .cm-dials .cm-num.warm { fill: #e3a33c; }
 .cm-dials .cm-num.hot { fill: #ec5a4f; }
 .cm-dials .cm-cap { font-size: 17px; font-weight: 600; fill: var(--text-2); }
-.cm-dials .cm-io-n { font-size: 23px; }
-.cm-dials .cm-io-u { font-size: 12px; font-weight: 600; fill: var(--text-2); }
+.cm-dials .cm-num .cm-cap { display: none; }
+.cm-slot.named .cm-dials .cm-num .cm-cap { display: inline; }
+.cm-dials .cm-io-n { font-size: 29px; }
+.cm-dials .cm-io-u { font-size: 18px; font-weight: 600; fill: var(--text); }
+.cm-dials [data-el="io"] .cm-cap { font-size: 22px; fill: var(--text); }
 .cm-dials.off { opacity: .45; }
 .cm-queue { position: absolute; right: -8px; top: -8px; min-width: 16px; height: 16px; box-sizing: border-box; padding: 0 4px; border-radius: 999px; background: var(--accent); color: #17120f; font: 700 11px/16px var(--mono); text-align: center; }
 
@@ -1325,7 +1332,7 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
   .mc-panel { position: fixed; z-index: 30; left: 0; right: 0; bottom: auto; border-left: 0; border-top: 1px solid var(--line); border-radius: 16px 16px 0 0; box-shadow: 0 -10px 30px rgba(0, 0, 0, .35); overflow: hidden; }
   .mc-head { padding-top: 6px; }
   .mc-panel .as-strip, .mc-panel .td-panel { display: none; } /* the sheet's height is the messages' */
-  .mc-close { width: 44px; height: 44px; }
+  .mc-close, .mc-full { width: 44px; height: 44px; }
   :root[data-mc="full"] .mc-panel { border-radius: 0; }
   :root[data-mc="full"] .mc-head { padding-top: calc(6px + env(safe-area-inset-top)); }
 }
@@ -1339,6 +1346,11 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-say.busy button:not(.cm-expand) { right: 28px; }
 .cm-say .cm-expand { width: 24px; display: flex; align-items: center; justify-content: center; }
 .cm-say .cm-expand.has-dot::after { content: ""; position: absolute; top: -3px; right: -3px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+/* a finger needs 40px: the expand icon's target, to the right of it (Stop is to its left) and above and below */
+@media (pointer: coarse) { .cm-say .cm-expand::before { content: ""; position: absolute; left: -2px; top: 50%; translate: 0 -50%; width: calc(48px * var(--u)); height: calc(48px * var(--u)); } }
+.cm-member.picked .cm-member-dot { box-shadow: 0 0 0 2px var(--text), 0 0 12px 3px color-mix(in srgb, var(--tint) 80%, transparent); }
+.mc-full { flex: none; width: 36px; height: 36px; display: flex; align-items: center; justify-content: center; border: 0; border-radius: 8px; background: none; color: var(--text-2); cursor: pointer; }
+.mc-full:hover { background: var(--bg-3); color: var(--text); }
 .cm-slot.mc-over .cm-frame { outline: 2px dashed var(--accent); outline-offset: 3px; }
 .cm-composer-head .cm-expand { margin-left: auto; display: flex; align-items: center; justify-content: center; }
 .cm-composer-head span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

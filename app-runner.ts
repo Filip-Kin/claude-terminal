@@ -808,6 +808,12 @@ export class Conversation {
   private pendingModel?: string; // a model change waiting for an idle boundary to be pushed to the live query
   private titleScan = false;   // true during a new chat's first turn: withhold a leading <title> from the stream
   private running = false;     // the run() query loop is alive; a send while false means the subprocess died and must be re-run
+  // A run() is between its call and its query. Set before the first await, so what arrives meanwhile
+  // joins that run: 8 sends in one tick started 8 processes on one session (2027-01-01 12:13).
+  private starting = 0;        // that run's number; 0: none
+  dropped = false;             // out of the registry (drop below): it starts no process again
+  private startSeq = 0;
+  get inFlight(): boolean { return this.running || this.starting > 0; }
   private titleBuf = "";
   private takeTitle = false;   // a provider chat that started here: the plug-in may name it
   // Hung-query watchdog. `running` true only means the for-await loop is parked; if the SDK
@@ -1094,7 +1100,7 @@ export class Conversation {
     if (this.closed) {
       this.closed = false;
       this.runGen++;
-      this.running = false;
+      this.running = false; this.starting = 0;
       if (!this.resume && this.inited) this.resume = this.id;
       tlog("reopen", { conv: this.id });
     }
@@ -1143,7 +1149,8 @@ export class Conversation {
     // If the query loop has ended (the subprocess crashed or was killed), inputGen already returned
     // and nothing will ever consume this queue -> the conversation accepts messages but never
     // answers. Restart the query, resuming this session, so the queued turn is actually processed.
-    if (!this.running) {
+    // A run that is starting takes the queue itself.
+    if (!this.inFlight) {
       if (!this.resume && this.inited) this.resume = this.id; // resume THIS session, not a fresh one
       tlog("requery", { conv: this.id });
       void this.run();
@@ -1199,7 +1206,7 @@ export class Conversation {
     this.runGen++;                 // supersede the hung run so its finally stays quiet
     try { this.q?.close(); } catch { /* */ }
     this.q = null;
-    this.running = false;
+    this.running = false; this.starting = 0;
     this.waiter = undefined;       // detach the orphaned inputGen's resolver
     // The hung query usually swallowed the turn into its dead waiter, leaving the queue empty; only
     // re-inject when nothing is queued, so a turn still sitting in the queue is never double-sent.
@@ -1496,7 +1503,7 @@ export class Conversation {
     this.setPhase("waiting");
     if (this.waiter) { const w = this.waiter; this.waiter = undefined; w(msg); return; }
     this.queue.push(msg);
-    if (!this.running) { if (!this.resume && this.inited) this.resume = this.id; void this.run(); }
+    if (!this.inFlight) { if (!this.resume && this.inited) this.resume = this.id; void this.run(); }
   }
   // #endregion
 
@@ -1600,6 +1607,7 @@ export class Conversation {
     if (forkAtUuid) { this.resume = this.id; this.forkAt = forkAtUuid; this.forkNext = true; }
     else { this.resume = undefined; this.forkAt = undefined; this.forkNext = false; setDelivered(this.id, false); this.carried = false; } // editing the first turn -> fresh session
     this.closed = false;
+    this.running = false; this.starting = 0;     // the one deliberate replacement of a live run
     void this.run(text, cid, true);              // the edit box is a person typing; bumps runGen, starts the forked query, emits the edited user turn
     try { oldQ?.close(); } catch { /* the old run's finally is superseded (older gen) -> stays silent */ }
     return rewind;
@@ -1728,6 +1736,7 @@ export class Conversation {
   close() {
     if (this.closed) return;
     this.closed = true;
+    this.starting = 0;
     this.endLimitsClock();
     this.queue = [];
     if (this.hungWatch) { clearTimeout(this.hungWatch); this.hungWatch = undefined; }
@@ -1780,7 +1789,28 @@ export class Conversation {
 
   // Start the SDK query. `first` is the opening user turn for a brand-new chat;
   // omit it when resuming (the client sends the next turn via send()).
-  async run(first?: string, cid?: string, human = false, fromChat = false) {
+  // Every start goes through here: a chat has one run at a time, and `first` joins the one there is.
+  async run(first?: string, cid?: string, human = false, fromChat = false): Promise<void> {
+    if (this.dropped) {
+      tlog("dropped-refused", { conv: this.id, path: first !== undefined ? "first" : "requery" });
+      this.queue = [];
+      this.emit({ t: "error", message: "Send failed: chat was reloaded" });
+      this.setPhase("idle");
+      return;
+    }
+    if (this.inFlight) {
+      if (first !== undefined) this.send(first, cid, human, undefined, fromChat);
+      return;
+    }
+    const start = this.starting = ++this.startSeq;
+    try { await this.launch(first, cid, human, fromChat); }
+    finally {
+      if (this.starting === start) this.starting = 0; // a refusal or a throw before the query
+      if (!this.inFlight) liveRuns.delete(this);
+    }
+  }
+
+  private async launch(first?: string, cid?: string, human = false, fromChat = false) {
     // One process per session id (session-lock.ts). A plain resume of an id that a terminal tab or
     // another process runs is refused here, whichever path asked: start, reopen, requery, recycle,
     // restart-wake, auto-resume. A fork is let through: it only reads the transcript and runs under a new id.
@@ -1805,13 +1835,23 @@ export class Conversation {
     this.askServer = this.makeAskServer(); // cache so a live setMcpServers can re-include it
     this.chatsServer = chatsServer(this);
     this.terminal = terminalReady() ? { terminal: terminalServer(this) } : {};
-    const pluginBind = { conversationId: this.id, cwd: this.cwd, requestWidget: (p: string, w: string, props: Record<string, unknown>, title?: string) => this.requestWidget(p, w, props, title) };
+    const run = this.provider ? undefined : crypto.randomUUID(); // names this process to the plug-ins: CT_RUN in its environment
+    const pluginBind = { conversationId: this.id, run, cwd: this.cwd, requestWidget: (p: string, w: string, props: Record<string, unknown>, title?: string) => this.requestWidget(p, w, props, title) };
     this.pluginServers = pluginMcpServers(pluginBind);
     const hooks = pluginHooks(pluginBind); // plug-in pre/post tool hooks (an approval gate shows a widget and waits)
     // Persisted MCP servers (managed from the Settings panel) connect alongside the always-present
     // in-process ask_user server. A missing/empty file just yields {}.
     let stored: Record<string, McpServerConfig> = {};
     if (this.mcpFile) { try { stored = await mcpServersForQuery(this.mcpFile); } catch {} }
+    if (myGen !== this.runGen || this.closed) return; // replaced or closed while it started
+    if ([...liveRuns].some((c) => c !== this && c.id === this.id && !c.isClosed())) {
+      tlog("dup-refused", { conv: this.id, path: first !== undefined ? "first" : this.resume ? "resume" : "new" });
+      this.queue = [];
+      this.emit({ t: "error", message: "Send failed: session already running" });
+      this.setPhase("idle");
+      return;
+    }
+    liveRuns.add(this);
     const spawn = spawnQueryOpts(this.spawnName, !!this.resume);
     // The child gets this chat's plan and that plan's current token (re-read from its credentials file).
     this.plan = this.usable(this.planChoice); this.runModel = this.model; this.tokenUsed = this.plan === "shared" ? undefined : planToken(this.plan) ?? undefined;
@@ -1836,6 +1876,7 @@ export class Conversation {
       this.memory = setupChatOf(this.id) === this.provider.spec.id ? { ...own.access, readOnly: [...own.access.readOnly, ...(digest ? [digest] : [])], writable: instructionFiles(this.provider.spec.id) } : own.access;
       const sys = APP_UI_SYSTEM_APPEND + memoryPrompt() + browserPrompt() + terminalPrompt() + pluginPrompt() + own.text;
       bridge = await bridgeMcp({ ...BUILTIN_MCP, ...browserTools(this, () => this.id), ...this.pluginServers, ...stored, "app-ui": this.askServer!, chats: this.chatsServer, ...this.terminal });
+      if (myGen !== this.runGen || this.closed) { bridge.close(); return; }
       const home = planHome(this.plan), known = !this.resume && !this.inited && UUID_RE.test(this.id);
       const env = { ...process.env, ...spawn.env, ...this.provider.spec.plans?.env?.(home), CT_PROVIDER_PLAN: this.plan, CT_CHAT: this.id, [CHAT_ENV]: this.id };
       this.claudeHooks?.close();
@@ -1870,7 +1911,7 @@ export class Conversation {
         cwd: this.cwd,
         // Replace Claude Code's bare "Continue from where you left off." with a prompt that says a
         // restart interrupted the turn and to pick the work back up (see RESUME_PROMPT).
-        env: { ...process.env, ...chatPlanEnv(this.plan), CLAUDE_CODE_RESUME_PROMPT: RESUME_PROMPT, ...spawn.env, [CHAT_ENV]: this.id },
+        env: { ...process.env, ...chatPlanEnv(this.plan), CLAUDE_CODE_RESUME_PROMPT: RESUME_PROMPT, ...spawn.env, [CHAT_ENV]: this.id, CT_RUN: run },
         ...(spawn.extraArgs ? { extraArgs: spawn.extraArgs } : {}),
         ...(this.model ? { model: this.model } : {}),
         ...(effort ? { effort } : {}),
@@ -1897,6 +1938,7 @@ export class Conversation {
     });
     if (first === undefined && !this.inited) this.setPhase("starting"); // a resume: the subprocess is coming up before any turn is queued
     this.running = true;
+    this.starting = 0;
     this.freshProcess = true;
     try {
       for await (const m of this.q) this.handle(m);
@@ -2248,6 +2290,9 @@ export class Conversation {
 
 // #region registry (one Conversation per session id / new-chat key)
 const conversations = new Map<string, Conversation>();
+// The objects with a query starting or live, kept apart from the registry: the last check that a session
+// id never gets a second process, whatever the registry lost.
+const liveRuns = new Set<Conversation>();
 
 // Open (or reattach to) a conversation. For a brand-new chat pass resume=undefined and
 // a `first` turn to run(); we return the temp key immediately and the real session id
@@ -2289,6 +2334,10 @@ export function discard(key: string): void {
   const c = conversations.get(key);
   if (!c) return;
   c.close();
+  drop(c);
+}
+function drop(c: Conversation): void {
+  c.dropped = true;
   for (const [k, v] of conversations) if (v === c) conversations.delete(k);
 }
 
@@ -2380,9 +2429,11 @@ export function liveActivity(): { id: string; busy: boolean; waiting: boolean; a
   return out;
 }
 
-function reapIfIdle(c: Conversation) {
-  if (c.hasSubscribers()) return;
-  for (const [k, v] of conversations) if (v === c) conversations.delete(k);
+export function reapIfIdle(c: Conversation) {
+  // One reopened since its "closed" stays, and so does one whose run only ended: dropped, it keeps its
+  // process and the next message makes a second object with a second one. The sweeper closes it later.
+  if (c.hasSubscribers() || !c.isClosed()) return;
+  drop(c);
 }
 
 // Idle sweeper: close conversations no client has watched for a while.
