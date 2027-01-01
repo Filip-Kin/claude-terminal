@@ -381,6 +381,18 @@ a { color: var(--accent-2); }
 .conv-star:hover { background: var(--bg-3); color: var(--accent); }
 @media (hover: none) { .conv-star { opacity: .5; } .conv-star.on { opacity: 1; } } /* touch: always tappable */
 .conv-item.active { background: var(--bg-3); color: var(--text); }
+/* Workers: the chats a chat started, folded under it. The pill keeps the star's height, so a row does not grow. */
+.conv-item.nested { padding-left: calc(10px + var(--depth) * 14px); }
+.conv-workers {
+  position: relative; flex: 0 0 auto; display: inline-flex; align-items: center; gap: 3px; height: 22px; padding: 0 6px; border: 1px solid var(--line);
+  border-radius: 999px; background: transparent; color: var(--text-3); font: inherit; font-size: 11.5px; line-height: 1; text-transform: none; cursor: pointer;
+}
+.conv-workers:hover { color: var(--text); background: var(--bg-3); }
+@media (hover: none) { .conv-workers::after { content: ""; position: absolute; inset: -8px -4px; } } /* touch: a near miss opens the workers, not the chat */
+.conv-workers .conv-status, .conv-item .conv-workers .conv-status { margin: 0 -1px 0 -3px; font-style: normal; }
+.conv-workers svg { transition: transform .12s; }
+.conv-workers.open svg { transform: rotate(90deg); }
+.conv-orphans { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 .sb-head { display: flex; align-items: center; gap: 8px; }
 .sb-gear { flex: 0 0 auto; background: none; border: 0; color: var(--text-3); cursor: pointer; padding: 4px; border-radius: 7px; display: inline-flex; }
 .sb-gear:hover { color: var(--text); background: var(--bg-2); }
@@ -1313,3 +1325,132 @@ body.theme-light .sc-deal-high { background: rgba(192, 57, 43, .12); color: var(
 .term-keys button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
 .term-card-command { font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .term-view .xterm .xterm-viewport, .term-view .xterm .xterm-scrollable-element { background-color: var(--panel) !important; }
+
+/* #region chat map (app/chatmap.tsx) */
+.topbar-map { flex: none; border: 1px solid var(--line); border-radius: 999px; background: var(--bg-2); color: var(--text); padding: 5px 14px; font-size: 13px; cursor: pointer; }
+.cm-root { --cm-disc: #241e1a; --cm-p0: #e08a6d; --cm-p1: #d8a94a; --cm-p2: #7fb77e; --cm-p3: #5fb3ad; --cm-p4: #7aa7d9; --cm-p5: #b79cf5; --cm-p6: #d98cb0; }
+body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a7014; --cm-p2: #3f7d46; --cm-p3: #22807a; --cm-p4: #3a6da8; --cm-p5: #7451c4; --cm-p6: #a84a78; }
+.cm-root { position: absolute; inset: 0; z-index: 8; overflow: hidden; background: var(--bg); color: var(--text); user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
+.cm-stage { position: absolute; inset: 0; overflow: hidden; touch-action: none; cursor: grab; }
+.cm-stage:active { cursor: grabbing; }
+.cm-fx { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+/* one element carries the pan and zoom; --u is the world length of one screen pixel */
+.cm-world { position: absolute; left: 0; top: 0; width: 0; height: 0; transform-origin: 0 0; --u: 1; }
+.cm-slot { position: absolute; left: 0; top: 0; }
+.cm-glyph { display: block; width: 56%; height: 56%; }
+/* a project's soft colour; tapping it starts a chat there */
+/* one anatomy: a disc with a glyph in a coloured ring, a load ring round it, the name under it. An object is a
+   point (cm-slot): map-paint.ts puts it there and places its parts round it as far as the zoom says */
+.cm-disc { position: relative; flex: none; display: flex; align-items: center; justify-content: center; box-sizing: border-box; border-radius: 50%; background: var(--cm-disc); border: 3.5px solid var(--tint); color: var(--tint); outline: 0 solid transparent; transition: border-color .3s, color .3s, outline-color .3s, outline-width .3s; }
+.cm-load { position: absolute; inset: -16%; border-radius: 50%; background: conic-gradient(var(--tint) calc(var(--load) * 360deg), var(--line) 0); -webkit-mask: radial-gradient(closest-side, transparent 84%, #000 85%); mask: radial-gradient(closest-side, transparent 84%, #000 85%); }
+.cm-slot { position: absolute; left: 0; top: 0; width: 0; height: 0; pointer-events: none; }
+.cm-item { position: absolute; left: 0; top: 0; width: 0; height: 0; cursor: pointer; outline: none; transition: opacity .25s; }
+.cm-face, .cm-badge { position: absolute; left: 0; top: 0; width: 0; height: 0; pointer-events: auto; }
+.cm-face > .cm-disc, .cm-stk, .cm-hit { position: absolute; left: 0; top: 0; translate: -50% -50%; }
+.cm-stk { border-radius: 50%; box-sizing: border-box; margin: 7px 0 0 7px; background: var(--cm-disc); border: 3.5px solid color-mix(in srgb, var(--tint) 55%, var(--bg)); }
+.cm-hit { display: none; width: 40px; height: 40px; border-radius: 50%; }
+.cm-label { position: absolute; left: -90px; top: 0; width: 180px; display: flex; flex-direction: column; align-items: center; gap: 3px; transform-origin: 50% 0; }
+.cm-label > * { pointer-events: auto; max-width: 100%; }
+.cm-label .cm-name { font-size: 12px; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* wires run behind the text, never through it */
+.cm-label .cm-name, .cm-kind { padding: 0 4px; border-radius: 5px; background: color-mix(in srgb, var(--bg) 88%, transparent); }
+.cm-kind { font-size: 12px; line-height: 1.2; color: var(--text-2); white-space: nowrap; }
+.cm-item.off .cm-disc { border-color: color-mix(in srgb, var(--tint) 50%, var(--bg)); color: color-mix(in srgb, var(--tint) 65%, var(--bg)); }
+.cm-item.off .cm-label .cm-name { color: var(--text-2); }
+.cm-item.dim { opacity: .78; }
+.cm-item.direct .cm-face > .cm-disc { outline: 1.5px solid color-mix(in srgb, var(--tint) 55%, transparent); outline-offset: 4px; }
+.cm-item:focus-visible .cm-disc { border-color: var(--text); }
+/* rings that come and go are always there on what can have them, so that they fade both ways; their motion
+   stands still while they are not shown */
+.cm-item[data-kind="chat"] .cm-face > .cm-disc::after, .cm-hub .cm-face > .cm-disc::after { content: ""; position: absolute; inset: -14%; border-radius: 50%; border: 3px solid transparent; border-top-color: var(--tint); border-right-color: var(--tint); animation: cm-spin 1.6s linear infinite paused; opacity: 0; visibility: hidden; transition: opacity .3s, visibility .3s; }
+.cm-item.busy .cm-face > .cm-disc::after { animation-play-state: running; opacity: 1; visibility: visible; }
+@keyframes cm-spin { to { rotate: 1turn; } }
+.cm-hub .cm-label .cm-name { font-size: 14px; font-weight: 700; }
+.cm-hub.off .cm-label .cm-name { color: var(--text-3); font-weight: 400; }
+.cm-rows { display: grid; grid-template-columns: auto auto; column-gap: 12px; row-gap: 2px; width: max-content; font-size: 11px; line-height: 1.35; white-space: nowrap; color: var(--text-3); padding: 6px 10px; border-radius: 10px; background: var(--cm-disc); border: 1px solid color-mix(in srgb, var(--tint) 45%, var(--line)); }
+.cm-label > .cm-rows { max-width: none; }
+.cm-rows b { font-weight: 600; color: var(--text-2); }
+.cm-pill { display: inline-block; padding: 2px 9px; border-radius: 999px; background: var(--accent); color: #17130f; font-size: 11px; font-weight: 600; white-space: nowrap; }
+.cm-pill.waiting { background: #a78bfa; }
+/* a state comes and goes over a moment, as everything on the map does */
+.cm-pill { animation: cm-fade .3s ease-out; transition: opacity .3s, visibility .3s, background-color .3s; }
+.cm-pill.gone { opacity: 0; visibility: hidden; pointer-events: none; }
+@keyframes cm-fade { from { opacity: 0; } }
+.cm-badge .cm-pill { position: absolute; left: 0; bottom: 0; translate: -50% 0; }
+/* a merged branch slides into the one that took it, then comes back to its own place */
+.cm-slot.merging .cm-item { animation: cm-merge 1.8s ease-in-out; }
+@keyframes cm-merge { 55% { translate: var(--mx) var(--my); scale: .45; opacity: .35; } 75% { translate: var(--mx) var(--my); scale: .45; opacity: 0; } 76% { translate: 0 0; } 100% { translate: 0 0; scale: 1; opacity: 1; } }
+.cm-frame { position: absolute; box-sizing: border-box; display: flex; flex-direction: column; pointer-events: auto; border-radius: 12px; background: var(--cm-disc); border: 1px solid color-mix(in srgb, var(--tint) 45%, var(--line)); outline: 0 solid transparent; transition: border-color .3s, outline-color .3s, outline-width .3s; }
+.cm-item.direct .cm-frame { border-width: 2px; }
+.cm-item:focus-visible .cm-frame { border-color: var(--text); }
+.cm-head { flex: none; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; column-gap: 7px; height: 28px; padding: 0 9px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--tint) 12%, transparent); border-radius: 11px 11px 0 0; }
+.cm-mini { display: flex; align-items: center; justify-content: center; width: 17px; height: 17px; border-radius: 50%; border: 1px solid var(--tint); color: var(--tint); }
+.cm-mini .cm-glyph { width: 70%; height: 70%; }
+.cm-head .cm-name { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cm-model { font-size: 10px; color: var(--text-3); white-space: nowrap; }
+.cm-lines { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden; padding: 0 8px; font: 11px/14px var(--mono); }
+.cm-line { flex: none; overflow-wrap: anywhere; color: var(--text-2); padding-top: 2px; }
+.cm-line:last-child { color: var(--text); }
+/* a stack lists one name a line */
+.cm-item[data-kind$="-stack"] .cm-line { flex: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* what a search or the sidebar points at */
+.cm-slot.found .cm-name { color: var(--accent); }
+.cm-slot.found .cm-frame { border-color: var(--accent); }
+.cm-line.write { color: var(--accent); }
+.cm-line.read { color: var(--cm-p4); }
+.cm-phase { flex: none; height: 17px; padding: 0 8px; font: 11px/16px var(--mono); color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cm-phase.waiting { color: #a78bfa; }
+/* attention, at every zoom: an accent ring for a result nobody read, a violet pulse for what needs an answer */
+.cm-item.ready .cm-face > .cm-disc { outline: 6px solid var(--accent); outline-offset: 6px; }
+.cm-item.ready .cm-frame { outline: 4px solid var(--accent); outline-offset: 2px; }
+.cm-item.waiting .cm-disc { --tint: #a78bfa; }
+.cm-item[data-kind="chat"] .cm-face > .cm-disc::before, .cm-item[data-kind="chat"] .cm-frame::before, .cm-hub .cm-face > .cm-disc::before { content: ""; position: absolute; inset: -10px; border: 5px solid transparent; border-radius: 50%; pointer-events: none; animation: cm-need 2.4s ease-in-out infinite paused; visibility: hidden; transition: border-color .3s, visibility .3s; }
+.cm-item[data-kind="chat"] .cm-frame::before { inset: -7px; border-radius: 17px; }
+.cm-item.waiting .cm-face > .cm-disc::before, .cm-item.waiting .cm-frame::before { border-color: #a78bfa; animation-play-state: running; visibility: visible; }
+@keyframes cm-need { 50% { opacity: .2; scale: 1.08; } }
+.cm-title { position: absolute; z-index: 20; display: flex; align-items: center; gap: 6px; padding: 9px 14px; white-space: nowrap; background: var(--bg-2); border: 1px solid var(--tint); border-radius: 999px; font-size: 13px; font-weight: 600; }
+.cm-title.here { opacity: 0; pointer-events: none; left: 50%; top: calc(10px + env(safe-area-inset-top)); transform: translateX(-50%); max-width: calc(100% - 120px); }
+.cm-title.here span { overflow: hidden; text-overflow: ellipsis; }
+/* quiet by default: a wire is at full strength when something runs on it, or its object is pointed at */
+.cm-root.focusing .cm-slot:not(.lit) .cm-item:not(.cm-hub) { opacity: .34; }
+#cm-arrow path { fill: var(--accent); }
+.cm-mark { display: flex; width: 56%; height: 56%; }
+.cm-mark .model-icon { flex: 1; width: 100%; height: 100%; }
+.cm-mini .cm-mark { width: 70%; height: 70%; }
+@keyframes cm-flash { 0%, 70% { opacity: 1; } 100% { opacity: 0; } }
+.cm-note { position: absolute; width: 280px; max-height: 172px; overflow: auto; box-sizing: border-box; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg-2); font-size: 13px; box-shadow: 0 8px 24px rgba(0, 0, 0, .3); }
+.cm-note p { margin: 6px 0 0; color: var(--text-2); }
+.cm-composer { position: absolute; right: calc(12px + env(safe-area-inset-right)); bottom: calc(12px + env(safe-area-inset-bottom)); width: 360px; box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; padding: 10px; border-radius: 14px; border: 1px solid var(--line); background: var(--bg-2); box-shadow: 0 12px 32px rgba(0, 0, 0, .35); }
+.cm-composer-head { display: flex; align-items: center; justify-content: space-between; font-size: 14px; font-weight: 600; }
+.cm-composer-head button { width: 30px; height: 30px; border: 0; background: none; color: var(--text-2); font-size: 20px; line-height: 1; cursor: pointer; }
+.cm-composer textarea { resize: none; box-sizing: border-box; width: 100%; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--text); padding: 8px 10px; font: inherit; font-size: 16px; outline: none; user-select: text; -webkit-user-select: text; }
+.cm-composer textarea:focus { border-color: var(--accent); }
+.cm-composer-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.cm-composer-err { color: var(--danger); font-size: 12px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cm-send { border: 0; border-radius: 999px; padding: 7px 18px; background: var(--accent); color: #fff; font-size: 14px; cursor: pointer; }
+.cm-send:disabled { opacity: .45; cursor: default; }
+@media (max-width: 480px) { .cm-composer textarea { flex: 1; min-height: 44px; height: 76px; } .cm-composer { max-height: 40%; left: 0; right: 0; bottom: 0; width: auto; border-radius: 16px 16px 0 0; padding-bottom: calc(10px + env(safe-area-inset-bottom)); } }
+@media (prefers-reduced-motion: reduce) { .cm-pill, .cm-item.waiting .cm-face > .cm-disc::before, .cm-item.waiting .cm-frame::before, .cm-item.busy .cm-face > .cm-disc::after { animation: none; } }
+.cm-menu { position: absolute; top: calc(8px + env(safe-area-inset-top)); left: calc(10px + env(safe-area-inset-left)); z-index: 2; background: var(--bg-2); border: 1px solid var(--line); }
+.cm-state { position: absolute; top: 45%; left: 0; right: 0; text-align: center; color: var(--text-3); pointer-events: none; }
+.cm-state.err { top: calc(60px + env(safe-area-inset-top)); left: 16px; right: 16px; color: var(--danger); }
+.cm-layers { position: absolute; top: calc(10px + env(safe-area-inset-top)); right: calc(10px + env(safe-area-inset-right)); z-index: 21; display: flex; gap: 6px; }
+.cm-layers button { padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--bg-2); color: var(--text-3); font: 12px/1.3 inherit; cursor: pointer; }
+.cm-layers .cm-fit { display: flex; align-items: center; justify-content: center; min-width: 30px; padding: 4px 8px; color: var(--text); }
+.cm-layers button.on { color: var(--text); border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
+/* the pinned project name sits under the layer pills on a narrow screen */
+@media (max-width: 640px) { .cm-root .cm-title.here { top: calc(52px + env(safe-area-inset-top)); } }
+/* a phone: every control a finger wide (map-paint.ts gives a small node a 40 px target and every name 11 px) */
+/* what an object leaves behind as it fades out (chatmap.tsx): still */
+.cm-ghost, .cm-ghost * { animation: none !important; transition: none !important; }
+/* a phone's top bar lies over the map: it fades out under the pills, so that nothing runs between them */
+@media (max-width: 640px) { .cm-root::before { content: ""; position: absolute; left: 0; right: 0; top: 0; z-index: 1; height: calc(84px + env(safe-area-inset-top)); pointer-events: none; background: linear-gradient(var(--bg) calc(50px + env(safe-area-inset-top)), transparent); } }
+@media (max-width: 640px) {
+  .cm-root .cm-menu { width: 40px; height: 40px; }
+  .cm-root .cm-layers button { min-height: 40px; padding: 0 12px; }
+  .cm-root .cm-layers .cm-fit { min-width: 40px; }
+  .cm-root .cm-composer-head button { width: 40px; height: 40px; }
+  .cm-root .cm-send { min-height: 40px; min-width: 64px; }
+  .topbar-map { min-height: 40px; min-width: 64px; }
+}
+/* #endregion */
