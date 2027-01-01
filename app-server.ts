@@ -5,6 +5,7 @@
 // to this sidecar, and /_ct/app* strips to the same). Returns a Response for an app route,
 // or null to let server.ts keep matching its own routes.
 
+import { addMapPlaces, readMapPlaces, seenOnMap } from "./map-places.ts";
 import { browserRoute } from "./browser.ts";
 import { terminalRoute } from "./terminal.ts";
 import { compareVersions } from "./app/updates.ts";
@@ -737,6 +738,15 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   return { objects, links, events: [...sent, ...thin([...spoke, ...writes, ...git.events].filter((w) => w.ts >= now - MAP_WINDOW_MS))], now };
 }
 // Every open page polls: those that ask alike within MAP_TTL_MS, or while one is being built, get one answer.
+// the map's places are kept beside the read marks: one file per user (map-places.ts)
+const placesFile = (ctx: AppCtx): string => join(dirname(ctx.readsFile), "claude-app-map-places.json");
+// The shared places ride on the poll when the page has another version of them.
+export function withPlaces(file: string, body: string, have: number): string {
+  try {
+    const p = readMapPlaces(file);
+    return p.v === have ? body : `${body.slice(0, -1)},"shared":${JSON.stringify(p)}}`;
+  } catch (e) { console.error("[map-places]", e); return body; }
+}
 const MAP_TTL_MS = 1000, MAP_KEYS = 8;
 type Poll = { at: number; body: string; busy: Promise<string> | null };
 const polls = new WeakMap<AppCtx, Map<string, Poll>>();
@@ -749,7 +759,9 @@ export function chatMapBody(ctx: AppCtx, tails: boolean, focus: string, build: (
   mine.delete(key);
   mine.set(key, k);
   for (const [old, p] of mine) { if (mine.size <= MAP_KEYS) break; if (!p.busy) mine.delete(old); }
-  return (k.busy = build().then((map) => { ok("chat-map", "poll"); k.at = Date.now(); return (k.body = JSON.stringify(map)); })
+  return (k.busy = build().then((map) => { ok("chat-map", "poll"); k.at = Date.now();
+    try { seenOnMap(placesFile(ctx), map.objects.map((o) => (o.group ? `${o.group}/${o.id}` : o.id))); } catch (e) { console.error("[map-places]", e); }
+    return (k.body = JSON.stringify(map)); })
     .catch((e) => { // the page keeps the last picture, else an empty one
       failed("chat-map", "poll", (e as Error).stack ?? (e as Error).message);
       return k.body || JSON.stringify({ objects: [], links: [], events: [], now: Date.now() } satisfies MapData);
@@ -1905,9 +1917,17 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const id = new URL(req.url).searchParams.get("id") ?? "", items = await chatMapStack(ctx, id);
     return jsonRes(items ? { id, items } : { error: "Not found" }, ctx, req, items ? 200 : 404);
   }
+  if (path === "/app/api/chat-map/places" && (req.method === "GET" || req.method === "POST")) {
+    try {
+      if (req.method === "GET") return jsonRes(readMapPlaces(placesFile(ctx)), ctx, req);
+      let b: any = {}; try { b = await req.json(); } catch {}
+      return jsonRes(addMapPlaces(placesFile(ctx), b.places), ctx, req);
+    } catch (e) { console.error("[map-places]", e); return jsonRes({ error: "Places not saved" }, ctx, req, 500); }
+  }
   if (req.method === "GET" && path === "/app/api/chat-map") {
     const q = new URL(req.url).searchParams, focus = q.get("focus") ?? "";
-    const body = await chatMapBody(ctx, q.get("tails") === "1", /^[A-Za-z0-9-]{6,80}$/.test(focus) ? focus : "");
+    let body = await chatMapBody(ctx, q.get("tails") === "1", /^[A-Za-z0-9-]{6,80}$/.test(focus) ? focus : "");
+    if (q.has("pv")) body = withPlaces(placesFile(ctx), body, Number(q.get("pv")));
     return new Response(body, { headers: { ...ctx.cors(req), "Content-Type": "application/json", "Cache-Control": "no-store" } });
   }
   if (req.method === "GET" && path === "/app/api/statuses") {
