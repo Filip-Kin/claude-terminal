@@ -40,8 +40,15 @@ import { buildConvTree, leadWorker, workersOf, type TreeNode } from "./conv-tree
 import { stripLeadingTitle, thoughtText } from "./thought-text";
 import { initPlugins, WidgetCard, PluginToolCard, isPluginTool, cachedPluginThemes, usePluginThemes, setHostBridge, PluginPanelButtons, PluginComposerButtons, PluginSettings, PluginManager, PluginFrame, transformPrompt } from "./pluginhost";
 import { isUnread } from "./unread";
+import { NoticeToasts, NoticeTray, PushKinds, WatchBell, WatchMenuItem } from "./notices.tsx";
+import { pullNotices, useHiddenUnseen } from "./notices.ts";
 const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
 const ChatMapOverlay = React.lazy(() => import("./chatmap"));
+import { sendOutcome, type SayApi } from "./map-say";
+import { opensChat } from "./landing";
+import { createNav } from "./nav";
+import { SpawnSheet, useSpawnedList, type SpawnedEntry } from "./spawnview";
+import type { View } from "./chatmap-layout";
 
 marked.setOptions({ gfm: true, breaks: true });
 
@@ -231,7 +238,7 @@ type AppEvent =
   | { t: "user"; text: string; cid?: string; midTurn?: boolean; uuid?: string; held?: boolean; wait?: "compact"; ranOn?: { model: string; plan: string }; released?: boolean; _seq?: number }
   | { t: "convs" }                                                     // the chat list changed (a chat was created): refresh the sidebar
   | { t: "result"; subtype: string; sessionId: string; costUsd: number; usage?: TurnUsage; _seq?: number }
-  | { t: "notice"; kind: "task" | "peer" | "info" | "skill" | "error"; text: string; full?: string; from?: string; status?: string; _seq?: number } // full: the whole text, when text is a cut line
+  | { t: "notice"; kind: "task" | "peer" | "info" | "skill" | "error"; text: string; full?: string; from?: string; status?: string; quotes?: UserQuote[]; _seq?: number } // full: the whole text, when text is a cut line
   | { t: "busy"; busy: boolean; _seq?: number }
   | { t: "error"; message: string; _seq?: number }
   | { t: "plan_reauth"; plan: string; name: string; provider?: string; _seq?: number } // this chat's plan needs a sign-in
@@ -261,7 +268,7 @@ type Item =
   | { kind: "tool"; id: string; name: string; input: unknown; result?: unknown; isError?: boolean; progress?: { tokens?: number; toolUses?: number; durationMs?: number; lastTool?: string }; done?: "completed" | "failed" | "stopped" }
   | { kind: "ask"; askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean; code?: string; approval?: boolean; answered?: string }
   | { kind: "widget"; widgetId: string; plugin: string; widget: string; props: Record<string, unknown>; title?: string; result?: { data: unknown } | { cancelled: true } }
-  | { kind: "notice"; noticeKind: "task" | "peer" | "info" | "skill" | "error"; text: string; full?: string; from?: string; status?: string }
+  | { kind: "notice"; noticeKind: "task" | "peer" | "info" | "skill" | "error"; text: string; full?: string; from?: string; status?: string; quotes?: UserQuote[] }
   | { kind: "reauth"; plan: string; name: string; provider?: string } // sign-in card for a plan whose token died
   | { kind: "ration"; text: string; provider: string; model: string; body: SendBody } // a message the ration refused: the owner's Bypass card
   | { kind: "compact"; savedTokens?: number; durationMs?: number; pctBefore?: number; pctAfter?: number };
@@ -441,7 +448,7 @@ const api = {
     return d;
   })),
   answerAsk: (id: string, askId: string, answer: string) =>
-    fetch("/app/api/ask-answer", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id, askId, answer }) }).then(J),
+    fetch("/app/api/ask-answer", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id, askId, answer, human: true }) }).then(J),
 };
 // #endregion
 
@@ -608,7 +615,7 @@ function foldEvent(items: Item[], e: AppEvent): Item[] {
       const pctAfter = max && e.postTokens != null ? (e.postTokens / max) * 100 : undefined;
       return [...items, { kind: "compact", savedTokens: saved || undefined, durationMs: e.durationMs, pctBefore, pctAfter }];
     }
-    case "notice": return [...items, { kind: "notice", noticeKind: e.kind, text: e.text, ...(e.full ? { full: e.full } : {}), from: e.from, status: e.status }];
+    case "notice": return [...items, { kind: "notice", noticeKind: e.kind, text: e.text, ...(e.full ? { full: e.full } : {}), ...(e.quotes ? { quotes: e.quotes } : {}), from: e.from, status: e.status }];
     case "plan_reauth": return [...items, { kind: "reauth", plan: e.plan, name: e.name, ...(e.provider ? { provider: e.provider } : {}) }];
     case "result": {
       // Stamp the turn's real token usage onto the most recent assistant block so the summary can
@@ -1091,6 +1098,13 @@ class ConvManager {
     for (const [id, s] of this.stores) { if (id !== activeId && s.connected && !want.has(id)) s.disconnect(); }
     this.evict(activeId);
   }
+  // What a chat holds already, before something is added to a store nobody opened: else the cache would keep only that.
+  async fill(s: ConvStore) {
+    if (s.hydrated || s.items.length) return;
+    const cached = await offline.getConv(s.id).catch(() => null);
+    if (cached && !s.hydrated && !s.items.length) s.hydrate(cached.items, { busy: cached.busy, cwd: cached.cwd, cur: cached.cur });
+    else await this.seed(s);
+  }
   private async seed(s: ConvStore) {
     if (s.hydrated || s.items.length) return;
     try { const d = await api.conversation(s.id); s.adoptModel(d); if (!s.hydrated && !s.items.length) s.hydrate((d.events || []).reduce((a: Item[], e: AppEvent) => applyEvent(a, e), [] as Item[]), { busy: d.busy, cwd: d.cwd }); } catch { /* live events still build it */ }
@@ -1104,9 +1118,16 @@ class ConvManager {
   closeAll() { for (const s of this.stores.values()) s.teardown(); }
 }
 const manager = new ConvManager();
+const nav = createNav(history);
 // #endregion
 
 // #region small components
+// A subagent tapped on the map: its transcript, in the chat view's spawned-work sheet.
+const NO_LOCAL: SpawnedEntry[] = [];
+function MapSpawned({ chat, agent, onClose, onOpenConversation }: { chat: string; agent: string; onClose: () => void; onOpenConversation: (id: string) => void }) {
+  const { list, loading, err, reload } = useSpawnedList(chat, NO_LOCAL, true);
+  return <SpawnSheet sessionId={chat} list={list} loading={loading} err={err} onReload={reload} openKey={agent} onClose={onClose} onOpenConversation={onOpenConversation} />;
+}
 // Rough token estimate for a tool (its call args + returned result). The SDK doesn't attribute
 // tokens per tool, but tool RESULTS are what fill the context, so ~chars/4 gives a useful sense of
 // which tools are expensive. Clearly labelled "~".
@@ -1798,6 +1819,21 @@ function thinkingRun(items: Item[], i: number, liveIdx: number): { merged: Think
   };
 }
 
+// #region user quote: the person's own words that came with another chat's message (user-quotes.ts)
+type UserQuote = { user: string; words: string; context?: string; asked?: boolean; at: number; chat: string; via?: string[] };
+function QuoteBlock({ q }: { q: UserQuote }) {
+  const at = new Date(q.at), today = at.toDateString() === new Date().toDateString();
+  const time = at.toLocaleString("en-GB", { ...(today ? {} : { day: "numeric", month: "short" }), hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  return (
+    <figure className="user-quote">
+      <figcaption>{[`${q.user} quote`, time, q.chat, ...(q.via ? [`Via ${q.via.join(", ")}`] : [])].join(" · ")}</figcaption>
+      {q.context && <div className="user-quote-context"><span>{q.asked ? "Question" : "Chat before"}</span>{q.context}</div>}
+      <blockquote>{q.words}</blockquote>
+    </figure>
+  );
+}
+// #endregion
+
 // #region notice row (automated and system text): two lines, opens to the whole text
 function NoticeRow({ it }: { it: Extract<Item, { kind: "notice" }> }) {
   const [open, setOpen] = useState(false);
@@ -2072,7 +2108,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
         </div>
       );
     }
-    return <NoticeRow it={it} />;
+    return it.quotes ? <>{it.quotes.map((q, n) => <QuoteBlock key={n} q={q} />)}<NoticeRow it={it} /></> : <NoticeRow it={it} />;
   }
   // assistant — show a role label only when it opens an assistant run
   const prev = items[i - 1];
@@ -2261,10 +2297,16 @@ function App() {
   const heldHere = [...uploadSnap.helds.values()].filter((h) => h.convKey === (activeStore?.id ?? null)).length;
   const [drawer, setDrawer] = useState(false);
   const [wrappedOpen, setWrappedOpen] = useState<boolean>(() => new URLSearchParams(location.search).get("wrapped") === "1");
-  // The map is a mode of the main area, kept per device. In it a chat can be on screen ("peek"), with the map one button away.
-  const [mapMode, setMapMode] = useState<boolean>(() => new URLSearchParams(location.search).get("map") === "1" || localStorage.getItem("ct-app-map") === "1");
-  const [mapPeek, setMapPeek] = useState<boolean>(() => { const q = new URLSearchParams(location.search); return q.get("map") !== "1" && q.has("c"); });
-  const mapOpen = mapMode && !mapPeek;
+  // The map is what the app opens on; a chat is shown over it (landing.ts says which at the start).
+  const [chatShown, setChatShown] = useState<boolean>(() => opensChat(location.search, navigator.onLine));
+  const chatShownRef = useRef(chatShown);
+  chatShownRef.current = chatShown;
+  const mapOpen = !chatShown;
+  const [mapFit, setMapFit] = useState(0); // Map pressed on the map: everything in view
+  const mapView = useRef<View | null>(null); // where the map stands now
+  const [mapSpawned, setMapSpawned] = useState<{ chat: string; agent: string } | null>(null);
+  const closeSpawned = useCallback(() => setMapSpawned(null), []);
+  const [mapAt, setMapAt] = useState<{ view: View; n: number } | null>(null); // where Back or Forward puts it
   // Over the map a chat row in the sidebar shows the chat there first; the same row again opens it.
   const [mapGo, setMapGo] = useState<{ id: string; n: number } | null>(null);
   const [mapEnter, setMapEnter] = useState(0);
@@ -2755,6 +2797,7 @@ function App() {
         })
         .catch(() => { netMiss.current += 1; if (netMiss.current >= 2) setReachable(false); });        // TWO misses in a row before crying unstable: one dropped 4s poll is not a down link, and flipping the banner on every single miss made a fine connection look flaky
       void refreshQueue();
+      if (navigator.onLine) void pullNotices();
     };
     pull(); const t = setInterval(pull, 4000); return () => clearInterval(t);
   }, [refreshQueue, refreshConvs]);
@@ -2787,12 +2830,13 @@ function App() {
   // App-icon badge: how many agents are WAITING on you. Deliberately not "how many are busy" — the
   // badge answers "does anything need me", and a working agent does not. The service worker sets the
   // same badge from a status push while the app is closed, so the two agree.
+  const hiddenUnseen = useHiddenUnseen(); // notices that came while the page is hidden
   useEffect(() => {
     const nav = navigator as Navigator & { setAppBadge?: (n?: number) => Promise<void>; clearAppBadge?: () => Promise<void> };
     if (typeof nav.setAppBadge !== "function") return;
-    const waiting = Object.values(statuses).filter((v) => v?.waiting).length;
+    const waiting = Math.max(Object.values(statuses).filter((v) => v?.waiting).length, hiddenUnseen);
     try { void (waiting > 0 ? nav.setAppBadge(waiting) : nav.clearAppBadge?.()); } catch { /* unsupported */ }
-  }, [statuses]);
+  }, [statuses, hiddenUnseen]);
 
   // Tell the server this device can take the coalesced status pushes. Only Android updates a same-tag
   // notification silently; on iOS the 15s cadence would alert every cycle, so it stays off there. Re-sent
@@ -2939,7 +2983,7 @@ function App() {
       const navType = (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined)?.type || "";
       const cold = sp.get("home") === "1" || (standalone && !document.referrer && navType !== "reload");
       if (cold && localStorage.getItem("ct-last-surface") === "/terminal") { location.replace("/terminal"); return; }
-      if (sp.get("home") === "1") history.replaceState(null, "", location.pathname);
+      if (sp.get("home") === "1") history.replaceState(history.state, "", location.pathname);
       localStorage.setItem("ct-last-surface", "/app");
     } catch { /* */ }
   }, []);
@@ -3127,7 +3171,7 @@ function App() {
   useEffect(() => {
     manager.hooks = {
       onInit: (store, sid) => {
-        if (store === activeStoreRef.current) { activeIdRef.current = sid; history.replaceState(null, "", `/app?c=${sid}`); } // an edit forks to a new id
+        if (store === activeStoreRef.current) { activeIdRef.current = sid; nav.swap(sid); } // an edit forks to a new id
         setTimeout(refreshConvs, 400);
       },
       onList: refreshConvs,
@@ -3199,7 +3243,7 @@ function App() {
       if (editChipsRef.current) { editChipsRef.current = false; clearChips(); }
     }
     const switching = activeIdRef.current !== id; // a real switch (not a same-conv reconnect/reload)
-    if (switching) setMapPeek(true); // from wherever a chat is opened, the chat shows
+    if (switching) setChatShown(true); // from wherever a chat is opened, the chat shows
     const s = manager.ensure(id);
     setActiveStore(s); activeStoreRef.current = s;
     activeIdRef.current = id;
@@ -3208,7 +3252,7 @@ function App() {
       setSearch(""); setSearchHits([]); setSearchTitles([]); // opening a result clears the search so the full list is back
       stopReadAloud(); setReading(null); // don't keep reading a message from the conversation you just left
       setDrawer(false);
-      history.replaceState(null, "", `/app?c=${id}`);
+      if (switching) nav.open(id, mapView.current);
     }
     // Jump to the end only when actually OPENING a different conversation. A same-conversation reload
     // (stall-watchdog resync, stream reconnect, offline-queue drain) must not force-scroll, or it yanks
@@ -3310,7 +3354,7 @@ function App() {
 
   loadConvRef.current = loadConv;
   useEffect(() => { setOpenConversation((id) => { void loadConv(id); }); return () => setOpenConversation(null); }, [loadConv]);
-  const newChat = () => { setMapPeek(true); setActiveStore(null); activeStoreRef.current = null; activeIdRef.current = null; clearChips(); setEditing(null); setEditError(null); setInput(loadDraft(null)); cwdRef.current = defaultCwd; history.replaceState(null, "", "/app"); setDrawer(false); taRef.current?.focus(); };
+  const newChat = () => { setChatShown(true); setActiveStore(null); activeStoreRef.current = null; activeIdRef.current = null; clearChips(); setEditing(null); setEditError(null); setInput(loadDraft(null)); cwdRef.current = defaultCwd; nav.open("", mapView.current); setDrawer(false); taRef.current?.focus(); };
   newChatRef.current = newChat;
   // View a queued (offline) new chat immediately — show its message + a note, without waiting for it
   // to drain into a real conversation. A pending- store never caches or connects.
@@ -3318,7 +3362,7 @@ function App() {
     const s = manager.ensure(c.sessionId);
     setActiveStore(s); activeStoreRef.current = s; activeIdRef.current = c.sessionId;
     s.showItems([{ kind: "user", text: c.queuedText || c.title }, { kind: "notice", noticeKind: "info", text: "Queued — this sends and starts the conversation as soon as you're back online." }]);
-    setDrawer(false); history.replaceState(null, "", "/app");
+    setChatShown(true); setDrawer(false); nav.open("", mapView.current);
   }, []);
 
   // #region offline: online/offline detection + queued-message drain
@@ -3446,7 +3490,7 @@ function App() {
     const cid = newId();
     s!.addOptimisticUser(text, cid); // renders the turn, flips busy, sets sendState "sending"
     if (s!.id.startsWith("new-")) s!.effort = effortRef.current; // shown until the chat's own effort event
-    const body = { text, cid, resume: s!.id.startsWith("new-") ? undefined : s!.id, model: (s!.id.startsWith("new-") ? modelRef.current : s!.model) || undefined, effort: (s!.id.startsWith("new-") ? effortRef.current : s!.effort) || undefined, plan: s!.plan || undefined, cwd: cwdRef.current || undefined, voice: opts?.voice || undefined };
+    const body = { text, cid, resume: s!.id.startsWith("new-") ? undefined : s!.id, model: (s!.id.startsWith("new-") ? modelRef.current : s!.model) || undefined, effort: (s!.id.startsWith("new-") ? effortRef.current : s!.effort) || undefined, plan: s!.plan || undefined, cwd: (target && target !== activeStoreRef.current ? target.cwd : cwdRef.current) || undefined, voice: opts?.voice || undefined };
     const queue = async () => {
       await offline.enqueueSend(body); offline.requestBackgroundSync(); offline.queueCount().then(setQueued);
       // A chat STARTED offline has no server id yet, so it wouldn't show anywhere. Drop a local
@@ -3471,7 +3515,7 @@ function App() {
       if (r?.id) {
         // The chat exists from this answer on: its address and its sidebar row do not wait for the process to start.
         manager.rebind(s!, r.id);
-        if (s === activeStoreRef.current) { activeIdRef.current = r.id; history.replaceState(null, "", `/app?c=${r.id}`); }
+        if (s === activeStoreRef.current) { activeIdRef.current = r.id; nav.swap(r.id); }
         refreshConvs();
         s!.connect(false); if (s!.sendState === "sending") s!.setSendState("delivered"); return r.id;
       }
@@ -3717,7 +3761,7 @@ function App() {
     if (!("serviceWorker" in navigator)) return;
     const onMsg = (ev: MessageEvent) => {
       const d: any = ev.data;
-      if (d?.type === "ct-notification-click" && d.sessionId) void loadConv(String(d.sessionId));
+      if (d?.type === "ct-notification-click" && d.sessionId) { setChatShown(true); nav.open(String(d.sessionId), mapView.current); void loadConv(String(d.sessionId)); }
     };
     navigator.serviceWorker.addEventListener("message", onMsg);
     return () => navigator.serviceWorker.removeEventListener("message", onMsg);
@@ -3741,7 +3785,7 @@ function App() {
       if (d.convId && s.id !== d.convId) {
         const old = s.id;
         manager.rebind(s, d.convId);
-        if (activeStoreRef.current === s) { activeIdRef.current = d.convId; history.replaceState(null, "", `/app?c=${d.convId}`); }
+        if (activeStoreRef.current === s) { activeIdRef.current = d.convId; nav.swap(d.convId); }
         else if (activeIdRef.current === old) activeIdRef.current = d.convId;
       }
       refreshConvs();
@@ -3757,7 +3801,7 @@ function App() {
       if (!rows.length) return;
       uploads.restore(rows);
       const fresh = rows.find((r) => r.convKey.startsWith("new-"));
-      if (fresh && !activeStoreRef.current && !new URLSearchParams(location.search).get("c")) { const s = manager.ensure(fresh.convKey); setActiveStore(s); activeStoreRef.current = s; }
+      if (fresh && !activeStoreRef.current && !new URLSearchParams(location.search).get("c")) { const s = manager.ensure(fresh.convKey); setActiveStore(s); activeStoreRef.current = s; setChatShown(true); }
     });
   }, []);
   // #endregion
@@ -3835,7 +3879,7 @@ function App() {
       activeStoreRef.current?.flushCache();
       setActiveStore(s); activeStoreRef.current = s; activeIdRef.current = r.id;
       setEditing(null); setEditError(null); clearChips(); setInput(loadDraft(r.id)); setDrawer(false);
-      history.replaceState(null, "", `/app?c=${r.id}`);
+      nav.swap(r.id);
       trail.resume(); setAtBottom(true);
       refreshConvs();
     } catch (e) { console.error("[setup]", e); setSetup(null); setModelError((e as Error).message); }
@@ -3940,7 +3984,7 @@ function App() {
           const r = await withTimeout(api.start(body));
           if (!r?.id) { s.refused(r ?? { error: "Not sent" }, body); return; }
           manager.rebind(s, r.id);
-          if (s === activeStoreRef.current) { activeIdRef.current = r.id; history.replaceState(null, "", `/app?c=${r.id}`); }
+          if (s === activeStoreRef.current) { activeIdRef.current = r.id; nav.swap(r.id); }
           refreshConvs();
           s.connect(false); if (s.sendState === "sending") s.setSendState("delivered");
         } catch (e) { console.error("[ration] resend", e); s.refused({ error: "Not sent" }, body); }
@@ -4009,11 +4053,10 @@ function App() {
   const onKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => { if (e.key === "Enter" && !e.shiftKey && !IS_TOUCH) { e.preventDefault(); void doSend(); } };
   const onInput = (e: React.ChangeEvent<HTMLTextAreaElement>) => { setInput(e.target.value); const ta = e.target; ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 220) + "px"; };
 
-  const switchMap = useCallback((on: boolean) => {
-    setMapMode(on); setMapPeek(false);
-    localStorage.setItem("ct-app-map", on ? "1" : "");
-    const u = new URL(location.href);
-    if (!on && u.searchParams.has("map")) { u.searchParams.delete("map"); history.replaceState(null, "", u); }
+  const showMap = useCallback(() => {
+    if (!chatShownRef.current) { setMapFit((n) => n + 1); return; }
+    setChatShown(false);
+    nav.open(null);
   }, []);
   // A chat started on the map: the new-chat page's picks, in a circle. The cid stays with a text that failed,
   // so a retry of a send that did arrive is not a second chat. null: started; else why not.
@@ -4031,6 +4074,21 @@ function App() {
       return { id: String(r.id) };
     } catch (e) { console.error("[chatmap] not started:", e); return { error: (e as Error).message || "not sent" }; }
   }, []);
+  // A window on the map writes into its chat by the composer's own path (submitText), and stops it as Stop does.
+  const mapSay = useMemo<SayApi>(() => ({
+    send: async (chat, text) => {
+      const s = manager.ensure(chat);
+      await manager.fill(s);
+      const id = await submitText(text, { store: s });
+      markRead(chat, [{ sessionId: chat, title: "", cwd: null, mtime: Date.now() }]); // written here, so its result counts as unread
+      return sendOutcome(id, s.sendState, s.items[s.items.length - 1]);
+    },
+    stop: async (chat) => { manager.get(chat)?.setBusy(false); await api.interrupt(chat); },
+    ask: async (chat) => {
+      const meta = await api.convMeta(chat), d = await api.conversation(chat, meta.cur || undefined, true);
+      return d.pendingAsks?.[0]?.question ?? d.pendingWidgets?.[0]?.title ?? null;
+    },
+  }), [submitText]);
   const modelLabel = modelEntry?.label || prettyModel(model);
   // A built-in Claude model keeps the mark even when no list carries its row (a retired version).
   const modelIcon = modelEntry ? iconOf(modelEntry) : model.startsWith("claude-") ? CLAUDE_ICON : undefined;
@@ -4132,6 +4190,27 @@ function App() {
       </button>
     );
   };
+  const popRef = useRef<() => void>(() => {});
+  popRef.current = () => {
+    const e = nav.current() ?? { chat: new URLSearchParams(location.search).get("c") };
+    const shown = e.chat === null ? !chatShownRef.current : chatShownRef.current && (e.chat || null) === activeIdRef.current;
+    if (shown && !e.view) return;
+    setDrawer(false);
+    if (e.chat === null) {
+      setChatShown(false);
+      if (e.view) { const view = e.view; setMapAt((a) => ({ view, n: (a?.n ?? 0) + 1 })); }
+      return;
+    }
+    setChatShown(true);
+    if (e.chat) void loadConv(e.chat); else newChat();
+  };
+  useEffect(() => {
+    const c = new URLSearchParams(location.search).get("c");
+    nav.start(chatShownRef.current ? c ?? "" : null, location.pathname + location.search);
+    const onPop = () => popRef.current();
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
   const pickChat = (id: string, find?: string) => {
     if (mapOpen && mapPicked.current !== id) {
       mapPicked.current = id;
@@ -4140,9 +4219,11 @@ function App() {
       return;
     }
     mapPicked.current = null;
-    setMapPeek(true);
+    nav.open(id, mapView.current);
+    setChatShown(true);
     void loadConv(id, find);
   };
+  const openNotice = (id: string) => { mapPicked.current = id; setMapSpawned(null); pickChat(id); setDrawer(false); }; // the chat itself, also from the map
   const renderConv = (c: Conv, depth = 0, pill: React.ReactNode = null) => {
     const nest = depth ? " nested" : "";
     const indent = depth ? ({ "--depth": Math.min(depth, 3) } as React.CSSProperties) : undefined;
@@ -4165,6 +4246,7 @@ function App() {
           : <svg className="conv-ic" width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M21 11.5a8.5 8.5 0 0 1-9 8.32 8.5 8.5 0 0 1-3.6-.8L3 20l1.3-3.9A8.5 8.5 0 1 1 21 11.5z" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>}
         <span className={"conv-title" + (status === "unread" ? " unread" : "")}>{c.title}</span>
         {pill}
+        <WatchBell id={c.sessionId} />
         <button className={"conv-star" + (fav ? " on" : "")} onClick={(e) => { e.stopPropagation(); toggleFav(c.sessionId); }} aria-label={fav ? "Unfavorite" : "Favorite"} title={fav ? "Unfavorite" : "Favorite"}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill={fav ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26" /></svg>
         </button>
@@ -4285,6 +4367,7 @@ function App() {
 
   const ui = (
     <div className={"app" + (drawer ? " drawer-open" : "")} onTouchStart={onAppTouchStart} onTouchMove={onAppTouchMove} onTouchEnd={onAppTouchEnd}>
+      <NoticeToasts open={mapOpen ? null : activeId} onOpen={openNotice} />
       {updateAvail && (
         <div className="update-toast" role="status">
           <span>A new version is available.</span>
@@ -4366,7 +4449,7 @@ function App() {
                   <span className="settings-row-title">Push notifications</span>
                   <span className="settings-row-desc">
                     {pushSupported()
-                      ? "Get told when a turn finishes or an agent needs you, even with the app closed. On Android this also keeps conversations cached in the background, so reopening shows everything straight away with no loading."
+                      ? ""
                       : isIOSDevice()
                         ? "Install this to your Home Screen first, then come back and turn this on."
                         : "This browser cannot do push notifications."}
@@ -4381,6 +4464,7 @@ function App() {
                   onClick={() => void togglePush()}
                 ><span className="knob" /></button>
               </label>
+              <PushKinds />
               <div className="settings-section">Voice</div>
               <label className="settings-row">
                 <span className="settings-row-main">
@@ -4422,12 +4506,13 @@ function App() {
       <ConnectionsModal open={connOpen} onClose={() => setConnOpen(false)} activeId={activeId} />
       {wrappedOpen && (
         <React.Suspense fallback={null}>
-          <WrappedOverlay year={wrappedYear ?? undefined} onClose={() => { setWrappedOpen(false); if (new URLSearchParams(location.search).get("wrapped")) { const u = new URL(location.href); u.searchParams.delete("wrapped"); history.replaceState(null, "", u); } }} />
+          <WrappedOverlay year={wrappedYear ?? undefined} onClose={() => { setWrappedOpen(false); if (new URLSearchParams(location.search).get("wrapped")) { const u = new URL(location.href); u.searchParams.delete("wrapped"); history.replaceState(history.state, "", u); } }} />
         </React.Suspense>
       )}
       <aside className="sidebar">
         <div className="sb-head">
           <span className="brand">Claude</span>
+          <NoticeTray onOpen={openNotice} />
           <button className="sb-gear" onClick={() => setSettingsOpen(true)} aria-label="Settings" title="Settings">
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg>
           </button>
@@ -4495,9 +4580,9 @@ function App() {
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M12 3l2.6 5.6 6.1.7-4.5 4.2 1.2 6L12 16.5 6.6 19.5l1.2-6L3.300 9.300l6.100-.7z" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" /></svg>
             Wrapped{wrappedYear ? " " + wrappedYear : ""}
           </button>
-          <button className="term-link" onClick={() => { switchMap(!mapMode); setDrawer(false); }}>
+          <button className={"term-link map-link" + (mapOpen ? " on" : "")} aria-current={mapOpen ? "page" : undefined} onClick={() => { showMap(); setDrawer(false); }}>
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"><circle cx="12" cy="5" r="2.5" /><circle cx="5" cy="19" r="2.5" /><circle cx="19" cy="19" r="2.5" /><path d="M10.8 7.2 6.2 16.8M13.2 7.2l4.6 9.6" /></svg>
-            {mapMode ? "Chats" : "Map"}
+            Map
           </button>
           <PluginPanelButtons onOpen={() => setDrawer(false)} />
           <a className="term-link" href="/_phone/">
@@ -4510,10 +4595,11 @@ function App() {
       <main className="main">
         {mapOpen && (
           <React.Suspense fallback={null}>
-            <ChatMapOverlay markOf={providerMark} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
-              onOpen={(id, mtime) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); setMapPeek(true); void loadConv(id); }} />
+            <ChatMapOverlay onSpawned={(chat, agent) => setMapSpawned({ chat, agent })} markOf={providerMark} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} fit={mapFit} viewRef={mapView} at={mapAt} onJump={(from, to) => nav.jump(from, to)} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
+              onOpen={(id, mtime) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); nav.open(id, mapView.current); setChatShown(true); void loadConv(id); }} />
           </React.Suspense>
         )}
+        {mapSpawned && <MapSpawned chat={mapSpawned.chat} agent={mapSpawned.agent} onClose={closeSpawned} onOpenConversation={(id) => { nav.open(id, mapView.current); setChatShown(true); void loadConv(id); }} />}
         {noPlan ? null : ownPlanLabel !== null ? <PlanLimitsBar name={ownPlanLabel} u={planUsage} /> : <><UsageNotesBar /><RationBar fableSelected={fableSelected} own={null} /></>}
         <div className="topbar">
           <button className="icon-btn" onClick={() => setDrawer((d) => !d)} aria-label="Menu">
@@ -4534,7 +4620,7 @@ function App() {
               )}
             </div>
           )}
-          {mapMode && mapPeek && <button className="topbar-map" onClick={() => setMapPeek(false)}>Map</button>}
+          {isRealConv && <WatchBell id={activeId!} place="top" />}
           {browserReady && <button className="icon-btn browser-btn" aria-label="Browser" title="Browser" aria-pressed={!!browserView} onClick={() => setSide(browserView ? null : { browser: { chat: activeId } })}><GlobeIcon size={20} /></button>}
           {terminalReady && <button className={"icon-btn terminal-btn" + (browserReady ? "" : " first")} aria-label="Terminal" title="Terminal" aria-pressed={!!terminalView} onClick={() => setSide(terminalView ? null : { terminal: { chat: activeId } })}><TerminalIcon size={20} /></button>}
         </div>
@@ -4764,6 +4850,7 @@ function App() {
             {msgMenu.link && <button onClick={() => { window.open(msgMenu.link!, "_blank", "noopener"); setMsgMenu(null); }}>Open link</button>}
             {msgMenu.code !== undefined && <button onClick={() => { copyText(msgMenu.code!); setMsgMenu(null); }}>Copy code</button>}
             <button onClick={() => { copyText(msgMenu.text); setMsgMenu(null); }}>Copy text</button>
+            {msgMenu.kind === "user" && !isCopied(msgMenu.i) && (activeStore?.items[msgMenu.i] as { uuid?: string } | undefined)?.uuid && <button onClick={() => { copyText(`ct-msg:${activeId}/${(activeStore!.items[msgMenu.i] as { uuid: string }).uuid}`); setMsgMenu(null); }}>Copy reference</button>}
             {canRewind && msgMenu.kind === "user" && !isCopied(msgMenu.i) && !(activeStore?.items[msgMenu.i] as { midTurn?: boolean } | undefined)?.midTurn && <button onClick={() => startEdit(msgMenu.i, msgMenu.text)}>Edit &amp; rerun</button>}
             {canRewind && msgMenu.kind === "user" && !isCopied(msgMenu.i) && activeStore && !(activeStore.items[msgMenu.i] as { midTurn?: boolean } | undefined)?.midTurn && !isFirstTurn(activeStore.items, msgMenu.i) && !busy && <button className="ctx-danger" onClick={() => void deleteFrom(msgMenu.i)}>Delete from here</button>}
           </div>
@@ -4772,9 +4859,10 @@ function App() {
       {convMenu && (
         <>
           <div className="ctx-scrim" onClick={() => setConvMenu(null)} onContextMenu={(e) => { e.preventDefault(); setConvMenu(null); }} />
-          <div className="ctx-menu" style={{ top: Math.min(convMenu.y, window.innerHeight - 160), left: Math.min(convMenu.x, window.innerWidth - 180) }}>
+          <div className="ctx-menu" style={{ top: Math.min(convMenu.y, window.innerHeight - 200), left: Math.min(convMenu.x, window.innerWidth - 180) }}>
             <button onClick={() => renameConv(convMenu.id, convMenu.title)}>Rename</button>
             <button onClick={() => { toggleFav(convMenu.id); setConvMenu(null); }}>{convMenu.fav ? "Unfavorite" : "Favorite"}</button>
+            <WatchMenuItem id={convMenu.id} onDone={() => setConvMenu(null)} />
             <button className="ctx-danger" onClick={() => deleteConv(convMenu.id)}>Delete</button>
           </div>
         </>

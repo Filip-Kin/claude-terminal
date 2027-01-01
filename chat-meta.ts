@@ -1,6 +1,6 @@
 // What one transcript line says about its chat: title and folder. Read by the chat list (app-server.ts) and by the
 // search index's worker thread (search-worker.ts), so it imports nothing that does work when loaded.
-import { HIDDEN_STRIP, shortTitle } from "./user-rows.ts";
+import { HIDDEN_STRIP, shortTitle, stripQuotes } from "./user-rows.ts";
 
 export interface ChatMeta { title: string | null; cwd: string | null; first?: string | null; aiTitle?: string | null; entry?: string | null; short?: string | null }
 
@@ -32,7 +32,7 @@ export function metaLine(m: Required<ChatMeta>, line: string): void {
   if (!m.first && o.type === "user" && o.message) {
     const c = o.message.content;
     let txt = typeof c === "string" ? c : Array.isArray(c) ? c.map((b: any) => (b?.type === "text" ? b.text : "")).join("") : "";
-    txt = txt.replace(HIDDEN_STRIP, "").trim(); // drop the appended <turn-context>/<voice-mode> block
+    txt = stripQuotes(txt.replace(HIDDEN_STRIP, "").trim()); // drop the appended <turn-context>/<voice-mode> block
     if (txt && !txt.startsWith("<")) { m.first = txt.replace(/\s+/g, " ").slice(0, 400); m.short = shortTitle(txt); }
   }
   // A first message a hook blocked has no user row: its text is in the block record.

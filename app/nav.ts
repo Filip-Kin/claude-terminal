@@ -1,0 +1,32 @@
+// Back and Forward. Every view is a history entry: a chat, or the map as it was when it was left. Opening
+// something pushes one; a map that is only moved about pushes none. The address stays shareable: a chat's
+// names the chat, /app is the map.
+import type { View } from "./chatmap-layout";
+
+export type Entry = { chat: string | null; view?: View }; // chat: null the map, "" a chat not started yet
+type Log = Pick<History, "state" | "pushState" | "replaceState">;
+const urlOf = (chat: string | null): string => (chat ? `/app?c=${chat}` : "/app");
+
+export function createNav(log: Log) {
+  const current = (): Entry | null => (log.state as { ct?: Entry } | null)?.ct ?? null;
+  const replace = (e: Entry, url = urlOf(e.chat)) => log.replaceState({ ct: e }, "", url);
+  const push = (e: Entry) => log.pushState({ ct: e }, "", urlOf(e.chat));
+  return {
+    current,
+    // the entry the page opened on says what it shows; one kept over a reload stays
+    start(chat: string | null, url: string): void { if (!current()) replace({ chat }, url); },
+    // a move a person made; `view`: where the map stands, kept in its entry on the way out of it
+    open(chat: string | null, view?: View | null): void {
+      const at = current();
+      if (!at) { replace({ chat }); return; } // the page is still opening: no move
+      if (at.chat === chat) return;
+      if (at.chat === null && view) replace({ chat: null, view });
+      push({ chat });
+    },
+    // the chat on screen changed its id (a new one got one, an edit forked): no move, and never over the map
+    swap(chat: string): void { if (current()?.chat !== null) replace({ chat }); },
+    // a jump across the map (along a wire): Back returns
+    jump(from: View, to: View): void { replace({ chat: null, view: from }); push({ chat: null, view: to }); },
+  };
+}
+export type Nav = ReturnType<typeof createNav>;

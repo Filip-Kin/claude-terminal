@@ -380,6 +380,16 @@ async function clearReadNotifications(readIds) {
   }
 }
 
+// Is the chat page focused on this device? Only where the browser lets a push show nothing in that case
+// (Chrome, Edge, Firefox): Safari drops a subscription whose push shows no notification.
+async function appFocused() {
+  if (!/Chrome\/|Firefox\//.test(self.navigator.userAgent || "")) return false;
+  try {
+    const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    return all.some((c) => c.focused && c.visibilityState === "visible" && ["/", "/app", "/app/"].includes(new URL(c.url).pathname));
+  } catch { return false; }
+}
+
 // A push arrived from the server (VAPID). Payload is JSON:
 // { title, body?, url?, tag?, icon?, requireInteraction?, sessionId? }
 self.addEventListener("push", (event) => {
@@ -411,7 +421,10 @@ self.addEventListener("push", (event) => {
   if (data.icon) opts.icon = data.icon; // only when explicitly provided (avoids the duplicate app icon)
   // Show first, then do the background work. showNotification is what satisfies userVisibleOnly, so it
   // must not be able to lose a race with a slow delta fetch.
+  if (data.vibrate) opts.vibrate = data.vibrate;
   event.waitUntil((async () => {
+    // A notice is already a toast in a focused app window on this device.
+    if (data.notice && await appFocused()) return;
     await self.registration.showNotification(title, opts);
     const status = data.status;
     if (!status) return;

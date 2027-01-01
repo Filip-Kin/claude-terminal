@@ -38,6 +38,7 @@ let hostUser: string | null = null;
 // The host's own user name (the key its mirror and usage rows go by). Set once at boot on the host.
 export function setHostUser(name: string): void { hostUser = /^[a-z0-9_-]+$/i.test(name) ? name : null; }
 // Where this process writes its plan mirror: /plan in a guest, the host user's directory on the host.
+export function hostUserName(): string | null { return hostUser; }
 export function mirrorDirOf(): string | null { return IN_GUEST ? GUEST_MIRROR_DIR : hostUser ? join(HOST_PLAN_DIR, hostUser) : null; }
 
 const SHARED_TOKEN = process.env.CLAUDE_CODE_OAUTH_TOKEN; // the injected shared token, captured at load

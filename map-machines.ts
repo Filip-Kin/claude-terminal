@@ -2,20 +2,28 @@
 // others as config.json `machines` says, devices as `devices` says. Nothing here names a machine or a
 // device. Each source has its own period (EVERY) and is read behind the polls, only while someone asks:
 // a slow or hung one holds back neither a poll nor the other sources.
-import { existsSync, readFileSync } from "fs";
+import { existsSync, readFileSync, readlinkSync } from "fs";
 import { readdir, readFile } from "fs/promises";
 import { hostname, networkInterfaces } from "os";
-import { basename, sep } from "path";
-import { stackLines, type MapLink, type MapObject } from "./app/map-model.ts";
-import { behind, failed, limiter, ok, runCommand, type Ran } from "./map-run.ts";
+import { basename, resolve, sep } from "path";
+import type { MapLink } from "./app/map-model.ts";
+import { behind, failed, limiter, ok, runCommand, stackOf, type Ran, type Stacked } from "./map-run.ts";
 
 // A number in a JSON answer: the path to a share of 1, or [path, path or number] for a part of a whole.
 export type JsonValue = string | [string, string | number];
 export type JsonLoad = { load?: JsonValue; cpu?: JsonValue; mem?: JsonValue };
 export type MachineDef = { id: string; label?: string; icon?: string; probe?: { ssh?: string; url?: string; json?: JsonLoad } }; // no probe: this host
-export type DeviceDef = { id: string; label?: string; icon?: string; holder: string }; // holder prints a chat id, or nothing
+// Where a device's state is in a JSON file: the file, and a dot path for each value. `queue` is a list of the
+// chats waiting for it; `waiter` the path of the chat id in one of its entries (none: the entry is the id).
+export type DeviceFile = { file: string; holder: string; until?: string; note?: string; connected?: string; changed?: string; queue?: string; waiter?: string };
+// holder: a command that prints a chat id, or nothing; state: a file instead of a command. on: the machine it hangs off.
+export type DeviceDef = { id: string; label?: string; icon?: string; on?: string; holder?: string; state?: DeviceFile };
+// until, since: ms. holder "": free. changed: when `connected` last changed.
+export type DeviceState = { holder: string; until?: number; note?: string; connected?: boolean; changed?: number; queue: string[] };
+export type LockEvent = { ts: number; from: string; to: string; kind: "write" | "read" };
 export type MapHosts = { machines?: MachineDef[]; devices?: DeviceDef[] };
 
+const LOCKS_MS = 60 * 60_000, LOCKS_MAX = 50, DEVICE_WEIGHT = 0.9; // a device in use shows far out
 const TOP_STAYS_MS = 120_000, TOP_MAX = 8, TOP_PROCS = 5, PER_CHAT = 5, CONTAINERS_SHOWN = 8;
 // Period and deadline of each source, ms.
 export const EVERY = { local: 5000, containers: 15_000, ssh: 30_000, url: 15_000, holder: 5000, tailscale: 60_000 };
@@ -45,11 +53,29 @@ export function parseProc(text: string, at: number): Sample | null {
   return { at, busy, total, memUsed: memTotal - kb("MemAvailable"), memTotal, disk, net };
 }
 // The load a JSON answer states, each value 0..1; a path that leads to no number gives nothing.
+// The value at a dot path of parsed JSON; undefined: no such value.
+const pick = (body: unknown, path: string): unknown => {
+  let v = body;
+  for (const key of path.split(".")) v = v && typeof v === "object" && Object.hasOwn(v, key) ? (v as Record<string, unknown>)[key] : undefined;
+  return v;
+};
+// A device's state as its file says it at `now`: a lock past its time holds nothing.
+export function deviceState(body: unknown, spec: DeviceFile, now: number): DeviceState {
+  const value = (path: string | undefined) => (path ? pick(body, path) : undefined);
+  const text = (v: unknown) => (typeof v === "string" ? v.replace(/\s+/g, " ").trim().slice(0, 200) : "");
+  const time = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined);
+  const until = time(value(spec.until)), holder = until !== undefined && until <= now ? "" : text(value(spec.holder));
+  const note = text(value(spec.note)), connected = value(spec.connected), changed = time(value(spec.changed)), queue = value(spec.queue);
+  return {
+    holder, ...(holder && until !== undefined ? { until } : {}), ...(holder && note ? { note } : {}),
+    ...(typeof connected === "boolean" ? { connected } : {}), ...(changed === undefined ? {} : { changed }),
+    queue: Array.isArray(queue) ? queue.map((q) => text(spec.waiter ? pick(q, spec.waiter) : q)).filter(Boolean) : [],
+  };
+}
 export function jsonUsage(body: unknown, spec: JsonLoad): Usage {
   const at = (path: string | number): number | undefined => {
     if (typeof path === "number") return path;
-    let v = body;
-    for (const key of path.split(".")) v = v && typeof v === "object" && Object.hasOwn(v, key) ? (v as Record<string, unknown>)[key] : undefined;
+    const v = pick(body, path);
     return typeof v === "number" && Number.isFinite(v) ? v : undefined;
   };
   const out: Usage = {};
@@ -85,14 +111,67 @@ export function parseStat(pid: number, stat: string, cmdline: string): Proc {
   return { pid, ppid: Number(f[1]), ticks: Number(f[11]) + Number(f[12]), start: f[19] ?? "", args: cmdline.split("\0").filter(Boolean) };
 }
 const SCRIPT = /\.([cm]?[jt]sx?|py|rb|sh|jar|so|pl)$/;
-// The program and the file it runs, never the whole command line: an argument can be a secret.
-export function procName(args: readonly string[]): string {
-  if (!args.length) return "";
-  const head = basename(args[0].split(" ")[0]);
-  const file = /^(bun|node|python3?|uv|deno|ruby|bash|sh|zsh|linker(64)?)$/.test(head) ? args.slice(1).find((a) => !a.startsWith("-") && !a.includes("=") && !a.includes(" ")) : undefined;
-  // only a script's name or a bun/uv verb: the value of an option (`--token x.y`) looks like the first argument
-  return (file && SCRIPT.test(file) ? `${head} ${basename(file)}` : file && /^(run|test|build)$/.test(file) ? `${head} ${file}` : head).slice(0, 40);
+const INTERPRETER = /^(bun|node|python[\d.]*|uv|deno|ruby|bash|sh|zsh|linker(64)?)$/;
+const headOf = (args: readonly string[]) => basename((args[0] ?? "").split(" ")[0]);
+// The script, module or verb an interpreter was started with, and its place in the command line. Only a
+// script's name or a verb: the value of an option (`--token x.y`) looks like the first argument.
+function scriptOf(args: readonly string[]): { name: string; path?: string } | null {
+  const head = headOf(args);
+  if (!INTERPRETER.test(head)) return null;
+  const python = head.startsWith("python"), runner = /^(bun|node|uv|deno)$/.test(head);
+  let verb = "";
+  for (let i = 1; i < args.length; i++) {
+    const a = args[i];
+    if (python && a === "-m") return /^[\w.]+$/.test(args[i + 1] ?? "") ? { name: args[i + 1] } : null;
+    if (a === "-" || a === "-c" || (runner && (a === "-e" || a === "-p"))) break;
+    if (python && (a === "-W" || a === "-X")) { i++; continue; }
+    if (a.startsWith("-")) continue;
+    if (runner && !verb && /^(run|test|build|x)$/.test(a)) { verb = a; if (a === "test" || a === "build") break; continue; }
+    if (a.includes("=") || a.includes(" ")) break;
+    if (SCRIPT.test(a) || a.startsWith("/") || a.startsWith("./") || head.startsWith("linker")) return { name: basename(a), path: a };
+    if (verb === "run" && /^[a-z][\w:-]{0,20}$/.test(a)) return { name: `${head} run ${a}` };
+    break;
+  }
+  return verb ? { name: `${head} ${verb}` } : null;
 }
+// What a process is called: the script or program that matters. A bare interpreter goes by the module its
+// -c code loads, else by what its parents run.
+export function programOf(args: readonly string[], parents: readonly (readonly string[])[] = []): { name: string; path?: string } {
+  if (!args.length) return { name: "" };
+  const head = headOf(args), c = args.indexOf("-c");
+  const loaded = head.startsWith("python") && c > 0 ? /^\s*(?:from|import)\s+([\w.]+)/.exec(args[c + 1] ?? "")?.[1] : undefined;
+  const own = scriptOf(args) ?? (loaded && !loaded.startsWith("multiprocessing") ? { name: loaded } : null);
+  const above = own || !INTERPRETER.test(head) ? null : parents.map(scriptOf).find(Boolean);
+  const found = own ?? above ?? { name: head };
+  return { name: found.name.slice(0, 40), ...(found.path ? { path: found.path } : {}) };
+}
+
+// #region the command line as it is shown: no secrets
+const SECRET_NAME = /token|pass(?:word|wd)?|secret|api[-_]?key|auth|cookie|credential/i;
+const SECRET_FLAG = /^(?:-p|-H|--key|--?[\w-]*(?:token|pass(?:word|wd)?|secret|api[-_]?key|auth|cookie|header|credential)[\w-]*)$/i;
+const CMD_MAX = 300;
+const mixed = (s: string) => /\d/.test(s) && /[A-Za-z]/.test(s);
+export function scrubbed(args: readonly string[]): string {
+  const out: string[] = [];
+  let hide = false, user = false;
+  for (const word of args.flatMap((a) => a.split(/\s+/)).filter(Boolean)) {
+    const bare = word.replace(/^["']+|["']+$/g, "");
+    if (/^(?:bearer|authorization:?)$/i.test(bare) || /authorization[:=]/i.test(bare)) { out.push("…"); break; } // what follows is the key
+    if ((hide && !bare.startsWith("-")) || (user && bare.includes(":"))) { out.push("…"); hide = user = false; continue; }
+    hide = SECRET_FLAG.test(bare);
+    user = bare === "-u" || bare === "--user";
+    const set = /^([^=/?]+)=(.+)$/.exec(bare);
+    if (set && (SECRET_NAME.test(set[1]) || /^[A-Z_][A-Z0-9_]*$/.test(set[1]))) { out.push(`${set[1]}=…`); continue; }
+    if (/^-p[^-\s]/.test(bare)) { out.push("-p…"); continue; }
+    if (bare.length >= 32 && !/^[-/.~]/.test(bare) && /^[A-Za-z0-9+/=_-]+$/.test(bare) && mixed(bare) && /[a-z]/.test(bare) && /[A-Z]/.test(bare)) { out.push("…"); continue; }
+    out.push(word.replace(/\/\/[^/\s@]+@/g, "//…@").replace(/\?[^\s"']+/, "?…")
+      .replace(/[0-9a-fA-F]{24,}/g, "…").replace(/[A-Za-z0-9+_-]{32,}={0,2}/g, (m) => (mixed(m) ? "…" : m)));
+  }
+  const line = out.join(" ");
+  return line.length > CMD_MAX ? `${line.slice(0, CMD_MAX)}…` : line;
+}
+// #endregion
+
 // Children every session has (MCP servers, the CLI's helpers, the shell around a command): not what it runs.
 const NOISE = /mcp|modelcontextprotocol|claude-agent-sdk|node_modules\/\.bin|shell-snapshots|(^|\/)(rg|sleep|ps)( |$)|claude-agents/i;
 const SHELL = /(^|\/)((ba|z|da)?sh|sudo|timeout|env|nice|flock|setsid)( |$)/; // wraps a command
@@ -159,7 +238,8 @@ export function containerUsage(before: Counters | undefined, now: Counters, memT
 // The project whose root holds the folder; the deepest root.
 export function hubOfDir(dir: string, roots: readonly { hub: string; root: string }[]): string | null {
   let best: { hub: string; root: string } | null = null;
-  for (const r of roots) if (dir && (dir === r.root || dir.startsWith(r.root + sep)) && (!best || r.root.length > best.root.length)) best = r;
+  // no string is built here: asked for every mount of every container against every root, at every poll
+  for (const r of roots) if (dir && (!best || r.root.length > best.root.length) && (dir.length === r.root.length || dir[r.root.length] === sep) && dir.startsWith(r.root)) best = r;
   return best?.hub ?? null;
 }
 // Where its compose file is, else the first folder mounted into it that lies in a project.
@@ -190,7 +270,7 @@ export function hostsOf(raw: MapHosts | undefined): Required<MapHosts> {
   const list = <T extends { id: string }>(v: unknown, ok: (x: T) => boolean): T[] => (Array.isArray(v) ? (v as T[]).filter((x) => x && typeof x.id === "string" && x.id && ok(x)) : []);
   return {
     machines: list<MachineDef>(raw?.machines, (m) => !m.probe?.ssh?.startsWith("-") && (!m.probe?.url || /^https?:\/\//i.test(m.probe.url))), // else ssh reads it as an option, or fetch a file
-    devices: list<DeviceDef>(raw?.devices, (d) => typeof d.holder === "string" && !!d.holder.trim()),
+    devices: list<DeviceDef>(raw?.devices, (d) => (typeof d.holder === "string" && !!d.holder.trim()) || (typeof d.state?.file === "string" && !!d.state.file && typeof d.state.holder === "string")),
   };
 }
 // #endregion
@@ -210,6 +290,22 @@ async function readProcs(): Promise<Proc[]> {
   }
   return out;
 }
+function bootedAt(): number | null {
+  try { const t = /^btime (\d+)/m.exec(readFileSync("/proc/stat", "utf8"))?.[1]; return t ? Number(t) * 1000 : null; }
+  catch (e) { failed("map-machines", "/proc/stat", (e as Error).message); return null; }
+}
+const cwdOf = (pid: number): string | null => {
+  try { return readlinkSync(`/proc/${pid}/cwd`).replace(/ \(deleted\)$/, ""); }
+  catch (e) { if (!["ENOENT", "ESRCH", "EACCES", "EPERM"].includes((e as NodeJS.ErrnoException).code ?? "")) failed("map-machines", "folder of a process", (e as Error).message); return null; }
+};
+// What a shown process is: its name, its command line without secrets, its folder and start.
+export function described(p: Proc, all: ReadonlyMap<number, Proc>, cwd: string | null, booted: number | null): { name: string; cmd: string; cwd?: string; script?: string; started?: number } {
+  const parents: string[][] = [];
+  for (let at = all.get(p.ppid); at && parents.length < 2; at = all.get(at.ppid)) parents.push(at.args);
+  const { name, path } = programOf(p.args, parents);
+  const script = path && (path.startsWith("/") ? path : cwd ? resolve(cwd, path) : null);
+  return { name, cmd: scrubbed(p.args), ...(cwd ? { cwd } : {}), ...(script ? { script } : {}), ...(booted && p.start ? { started: booted + Number(p.start) * 10 } : {}) };
+}
 // pid -> chat, of the sessions whose process still is the one that wrote the file (as claude-agents does).
 async function readSessions(dir: string, procs: readonly Proc[]): Promise<Map<number, string>> {
   const start = new Map(procs.map((p) => [p.pid, p.start])), out = new Map<number, string>();
@@ -228,13 +324,16 @@ const cgroupOf = (pid: number | "self"): string => {
   catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") failed("map-machines", "cgroup", (e as Error).message); return ""; }
 };
 
-type Running = { pid: number; name: string; cpu: number; chat?: string };
+// cmd is scrubbed; cwd and script: absolute, only where /proc lets this user read them; started: ms.
+type Running = { pid: number; name: string; cpu: number; chat?: string; cmd?: string; cwd?: string; script?: string; started?: number };
 type Machine = { def: MachineDef; up: boolean | null; use: Usage };
 export type Snapshot = {
   machines: Machine[]; // this host first
   containers: Container[];
   procs: Running[];
   held: Map<string, string>; // device -> chat
+  states?: Map<string, DeviceState>; // device -> what else is known of it
+  locks?: LockEvent[]; // holders that changed, the last hour
   tailscale: boolean;
   lan: { address: string; netmask: string } | null;
 };
@@ -289,7 +388,7 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
     const span = (now - ticksAt) / 1000;
     // Linux counts 100 ticks a second
     const cpu = (p: Proc) => (ticksAt && span > 0 && ticks.has(p.pid) ? Math.max(0, p.ticks - ticks.get(p.pid)!) / 100 / span : 0);
-    const all = procs.filter((p) => p.args.length).map((p) => ({ pid: p.pid, name: procName(p.args), cpu: cpu(p), ...(owned.has(p.pid) ? { chat: owned.get(p.pid)! } : {}) }));
+    const all = procs.filter((p) => p.args.length).map((p) => ({ pid: p.pid, cpu: cpu(p), ...(owned.has(p.pid) ? { chat: owned.get(p.pid)! } : {}) }));
     ticks = new Map(procs.map((p) => [p.pid, p.ticks])); ticksAt = now;
     let taken = 0;
     for (const p of all.filter((p) => !p.chat && p.cpu > 0.01).sort((a, b) => b.cpu - a.cpu)) {
@@ -300,7 +399,8 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
     }
     for (const [pid, last] of seenTop) if (now - last > TOP_STAYS_MS || !ticks.has(pid)) seenTop.delete(pid);
     const top = all.filter((p) => !p.chat && seenTop.has(p.pid)).sort((a, b) => b.cpu - a.cpu).slice(0, TOP_MAX);
-    return [...all.filter((p) => p.chat), ...top];
+    const byPid = new Map(procs.map((p) => [p.pid, p])), booted = bootedAt();
+    return [...all.filter((p) => p.chat), ...top].map((p) => ({ ...p, ...described(byPid.get(p.pid)!, byPid, cwdOf(p.pid), booted) }));
   };
 
   const local = behind(EVERY.local, async () => {
@@ -322,9 +422,31 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
     counted = next;
     return boxes;
   }, clock, "map-machines containers");
+  const locks: LockEvent[] = [], last = new Map<string, string>();
+  // taken, released, handed on: a pulse between the device and the chat
+  const noted = (device: string, holder: string) => {
+    const before = last.get(device), to = `device:${device}`, ts = clock();
+    last.set(device, holder);
+    if (before === undefined || before === holder) return;
+    if (before) locks.push({ ts, from: to, to: before, kind: "read" });
+    if (holder) locks.push({ ts, from: holder, to, kind: "write" });
+    while (locks.length && (ts - locks[0].ts > LOCKS_MS || locks.length > LOCKS_MAX)) locks.shift();
+  };
+  const readDevice = async (d: DeviceDef): Promise<DeviceState> => {
+    if (d.state) {
+      const path = d.state.file.replace(/^(~|\$HOME)(?=\/)/, process.env.HOME ?? "");
+      let text = "{}";
+      // a file not there yet: nobody holds it. Anything else throws, and the last state stays.
+      try { text = await readFile(path, "utf8"); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+      return deviceState(JSON.parse(text), d.state, clock());
+    }
+    const r = await ask(`holder of ${d.id}`, ["sh", "-c", d.holder ?? ""], DEADLINE.holder); // the owner's own command from config.json
+    return { holder: r?.out.trim().split("\n")[0].slice(0, 80) ?? "", queue: [] };
+  };
   const holders = devices.map((d) => behind(EVERY.holder, async () => {
-    const r = await ask(`holder of ${d.id}`, ["sh", "-c", d.holder], DEADLINE.holder); // the owner's own command from config.json
-    return [d.id, r?.out.trim().split("\n")[0].slice(0, 80) ?? ""] as const;
+    const state = await readDevice(d);
+    noted(d.id, state.holder);
+    return [d.id, state] as const;
   }, clock, `map-machines holder ${d.id}`));
   const tailscale = behind(EVERY.tailscale, async () => {
     if (!Bun.which("tailscale")) return false;
@@ -341,7 +463,8 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
       machines: [{ def: here, up: true, use: host.use }, ...remote.map((def, i) => remotes[i].get() ?? { def, up: null, use: {} })],
       containers: list.get() ?? [],
       procs: host.procs, lan: host.lan, tailscale: tailscale.get() ?? false,
-      held: new Map(holders.flatMap((h) => { const v = h.get(); return v?.[1] ? [[v[0], v[1]] as [string, string]] : []; })),
+      held: new Map(holders.flatMap((h) => { const v = h.get(); return v?.[1].holder ? [[v[0], v[1].holder] as [string, string]] : []; })),
+      states: new Map(holders.flatMap((h) => { const v = h.get(); return v ? [v] : []; })), locks: [...locks],
     };
   };
   // Starts the reads that are due. `done`: only on the first ask and shortly after, for a first picture.
@@ -356,8 +479,23 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
 // #endregion
 
 // #region objects
-type Out = { objects: Omit<MapObject, "weight">[]; links: MapLink[] };
-export function machineMap(snap: Snapshot, devices: readonly DeviceDef[], roots: readonly { hub: string; root: string }[], chats: ReadonlySet<string>): Out {
+type Out = { objects: Stacked[]; links: MapLink[] };
+const two = (n: number) => String(n).padStart(2, "0");
+const clockTime = (ms: number) => { const d = new Date(ms); return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`; };
+const hubName = (hub: string) => { const id = hub.slice(hub.indexOf(":") + 1); return id.startsWith("dir:") ? basename(id) : id; };
+// A device's holder and queue, as the phone plug-in writes them: a chat's id (its tools) or a name (the
+// `phone` command, `--as`). `idOf` gives the chat a name means; anything it does not know stays as written.
+export function resolveChats(snap: Snapshot, idOf: (ref: string) => string): Snapshot {
+  const end = (x: string) => (x.startsWith("device:") ? x : idOf(x));
+  return {
+    ...snap,
+    held: new Map([...snap.held].map(([d, who]) => [d, idOf(who)])),
+    ...(snap.states ? { states: new Map([...snap.states].map(([d, s]) => [d, { ...s, holder: s.holder && idOf(s.holder), queue: s.queue.map(idOf) }])) } : {}),
+    ...(snap.locks ? { locks: snap.locks.map((e) => ({ ...e, from: end(e.from), to: end(e.to) })) } : {}),
+  };
+}
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+export function machineMap(snap: Snapshot, devices: readonly DeviceDef[], roots: readonly { hub: string; root: string }[], chats: ReadonlySet<string>, chatName: (id: string) => string | undefined = () => undefined): Out {
   const out: Out = { objects: [], links: [] };
   const local = `machine:${snap.machines[0].def.id}`;
   for (const { def, up, use } of snap.machines) {
@@ -374,17 +512,34 @@ export function machineMap(snap: Snapshot, devices: readonly DeviceDef[], roots:
   for (const { c, hub } of boxes.slice(0, own)) {
     out.objects.push({ id: `container:${c.name}`, kind: "container", label: c.name, group: hub ?? local, ...(c.cpu === undefined && c.mem === undefined ? {} : { load: Math.round(Math.min(1, Math.max(c.cpu ?? 0, c.mem ?? 0)) * 100) / 100 }), ...(c.cpu === undefined ? {} : { sub: `CPU ${Math.round(c.cpu * 100)}%` }) });
   }
-  const rest = boxes.slice(own).map((b) => b.c.name);
-  if (rest.length) out.objects.push({ id: "containers:rest", kind: "container-stack", label: "Containers", sub: String(rest.length), group: local, detail: { lines: stackLines(rest) } });
+  const rest = boxes.slice(own).map(({ c }) => ({ id: `container:${c.name}`, label: c.name, ...(c.cpu === undefined ? {} : { sub: `CPU ${Math.round(c.cpu * 100)}%` }) }));
+  if (rest.length) out.objects.push({ id: "containers:rest", kind: "container-stack", label: "Containers", group: local, ...stackOf(rest) });
   for (const p of snap.procs) {
     const chat = p.chat && chats.has(p.chat) ? p.chat : undefined;
-    out.objects.push({ id: `process:${p.pid}`, kind: "process", label: p.name, sub: `CPU ${Math.round(p.cpu * 100)}%`, group: local });
+    // the script's project, else the folder's
+    const hub = hubOfDir(p.script ?? "", roots) ?? hubOfDir(p.cwd ?? "", roots);
+    const where = hub ? hubName(hub) : p.cwd?.split("/").filter(Boolean).slice(-2).join("/");
+    const pct = `CPU ${Math.round(p.cpu * 100)}%`, ran = chat ? chatName(chat) : undefined;
+    const rows = ([["Command", p.cmd], ["Folder", p.cwd], ["Project", hub && hubName(hub)], ["PID", String(p.pid)], ["Started", p.started && clockTime(p.started)], ["Chat", ran]] as const)
+      .flatMap(([label, value]) => (value ? [{ label, value }] : []));
+    out.objects.push({ id: `process:${p.pid}`, kind: "process", label: p.name, sub: where ? `${where} · ${pct}` : pct, group: local, detail: { rows } });
+    if (hub) out.links.push({ from: hub, to: `process:${p.pid}`, kind: "on" });
     if (chat) out.links.push({ from: chat, to: `process:${p.pid}`, kind: "runs" });
   }
   for (const d of devices) {
-    const chat = snap.held.get(d.id);
-    out.objects.push({ id: `device:${d.id}`, kind: "device", label: d.label || d.id, icon: d.icon, group: local });
-    if (chat && chats.has(chat)) out.links.push({ from: chat, to: `device:${d.id}`, kind: "holds" });
+    const state = snap.states?.get(d.id), holder = snap.held.get(d.id), queue = state?.queue ?? [], off = state?.connected === false, id = `device:${d.id}`;
+    const nameOf = (chat: string) => chatName(chat) ?? (UUID.test(chat) ? chat.slice(0, 8) : chat);
+    const rows = ([["Holder", holder && nameOf(holder)], ["Note", holder && state?.note], ["Until", holder && state?.until && clockTime(state.until).slice(11)],
+      ["Queue", queue.map(nameOf).join(", ")], ["Connected since", state?.connected && state.changed && clockTime(state.changed).slice(11)]] as const)
+      .flatMap(([label, value]) => (value ? [{ label, value }] : []));
+    out.objects.push({
+      id, kind: "device", label: d.label || d.id, icon: d.icon, group: d.on && snap.machines.some((m) => m.def.id === d.on) ? `machine:${d.on}` : local,
+      status: off ? "off" : holder ? "held" : "free", ...(off ? { dim: true } : {}), ...(holder ? { sub: nameOf(holder) } : {}),
+      ...(holder && state?.until ? { until: state.until } : {}), waiting: queue.length, ...(holder || queue.length ? { weight: DEVICE_WEIGHT } : {}),
+      ...(rows.length ? { detail: { rows } } : {}),
+    });
+    if (holder && chats.has(holder)) out.links.push({ from: holder, to: id, kind: "holds" });
+    for (const chat of queue) if (chats.has(chat)) out.links.push({ from: chat, to: id, kind: "waits" });
   }
   const wire = (id: string, label: string, icon: string, members: Machine[]) => {
     out.objects.push({ id, kind: "network", label, icon });
