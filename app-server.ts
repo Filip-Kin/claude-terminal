@@ -376,17 +376,23 @@ const planHomes = (id: string): (string | null)[] => {
   return [...new Set([first, "shared", ...plansOf(id).map((p) => p.id)])].filter((p) => shared || p !== "shared").map((p) => planHome(p));
 };
 async function chatTitle(ctx: AppCtx, c: Conversation): Promise<string> {
-  const found = findTranscript(ctx, c.id);
+  const id = c.id;
+  const found = findTranscript(ctx, id);
   const meta: ConvMeta = found ? await convMeta(found.path) : { title: null, cwd: null };
-  if (c.providerId() !== "claude" && !meta.first) meta.first = c.firstText ?? c.brief; // its transcript has no user row yet
-  const title = pickTitle(c.id, meta, await loadTitles(ctx.titlesFile), await loadAutoTitles(ctx.autoTitlesFile)) ?? c.firstText ?? c.brief ?? c.spawnName ?? "Chat";
+  const [titles, autoTitles] = await Promise.all([loadTitles(ctx.titlesFile), loadAutoTitles(ctx.autoTitlesFile)]);
+  const cur = get(id) ?? c;
+  if (cur.providerId() !== "claude" && !meta.first) meta.first = cur.firstText ?? cur.brief; // its transcript has no user row yet
+  const title = pickTitle(id, meta, titles, autoTitles) ?? cur.firstText ?? cur.brief ?? cur.spawnName ?? "Chat";
   return cleanTitle(title);
 }
 const cleanTitle = (title: string): string => title.replace(HIDDEN_TAG, "").replace(/\s+/g, " ").replace(/^(?:From chat "[^"]*": )+/, "").trim().slice(0, 120);
 export async function chatRows(ctx: AppCtx): Promise<ChatRow[]> {
   return Promise.all(openChats().reverse().map(async (c) => {
-    const s = c.statusInfo();
-    return { id: c.id, title: await chatTitle(ctx, c), provider: c.providerId(), model: c.model ?? "", busy: s.busy, waiting: s.waiting, cwd: c.cwd, name: chatName(c) };
+    const id = c.id;
+    const title = await chatTitle(ctx, c);
+    const cur = get(id) ?? c;
+    const s = cur.statusInfo();
+    return { id: cur.id, title, provider: cur.providerId(), model: cur.model ?? "", busy: s.busy, waiting: s.waiting, cwd: cur.cwd, name: chatName(cur) };
   }));
 }
 // #region chat index (app/chat-links.ts): what a link to a chat shows, and the titles a chat's name is found by
@@ -949,8 +955,13 @@ export async function tellChat(ctx: AppCtx, id: string, text: string): Promise<s
 }
 // A message a person sent from the page: the messages its references point at go with it (chats.ts).
 async function attachRefs(ctx: AppCtx, c: Conversation, text: string): Promise<void> {
+  const id = c.id;
   registerChats(ctx);
-  try { c.attachRefs(text, await refQuotes(c, text)); }
+  try {
+    const block = await refQuotes(c, text);
+    const cur = get(id) ?? (c.dropped ? undefined : c);
+    if (cur && !cur.dropped) cur.attachRefs(text, block);
+  }
   catch (e) { console.error("[quotes] references not resolved:", e); } // the message still goes
 }
 function registerChats(ctx: AppCtx) {
@@ -958,6 +969,7 @@ function registerChats(ctx: AppCtx) {
   setChatsHost({
     list: () => chatRows(ctx),
     open: openChats,
+    chat: get,
     names: () => chosenNames(ctx),
     setName: (id, name) => {
       chosenNames(ctx)[id] = name;
@@ -1072,7 +1084,11 @@ const enc = (s: string) => encodeURIComponent(s);
 // until it reconnects, so the status and the red dot stayed stale. Reconnect it everywhere.
 async function reconnectEverywhere(name: string): Promise<string[]> {
   const errors: string[] = [];
-  for (const c of runningConversations()) { try { await c.mcpReconnect(name); } catch (e: any) { errors.push(String(e?.message || e)); } }
+  for (const id of runningConversations().map((c) => c.id)) {
+    const c = get(id);
+    if (!c || c.dropped) continue;
+    try { await c.mcpReconnect(name); } catch (e: any) { errors.push(String(e?.message || e)); }
+  }
   return errors;
 }
 
@@ -1647,16 +1663,19 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     if (digest.cut.length) console.warn(`[setup] digest cut: ${digest.cut.join("; ")}`);
     loadAppSessions(ctx); // lists the chat
     const conv = getOrCreate(null, { cwd: ctx.defaultCwd, model: model.id, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile });
-    setups.addChat(conv.id, id, digest.file); // before the run: it reads this to open the two files for writing
+    const convId = conv.id;
+    setups.addChat(convId, id, digest.file); // before the run: it reads this to open the two files for writing
     setups.answer(id, "start");
     const titles = await loadTitles(ctx.titlesFile);
-    titles[conv.id] = `${p.spec.label} setup`;
+    titles[convId] = `${p.spec.label} setup`;
     await saveTitles(ctx.titlesFile);
-    tlog("accept", { route: "setup", conv: conv.id, provider: id });
-    conv.setClientTz(b.tz);
-    void conv.run(setupMessage(id, p.spec.label, digest.file, p.spec.setupLines), undefined, false); // not typed by the person: a notice
+    const cur = get(convId);
+    if (!cur || cur.dropped) return jsonRes({ error: "chat closed" }, ctx, req, 409);
+    tlog("accept", { route: "setup", conv: cur.id, provider: id });
+    cur.setClientTz(b.tz);
+    void cur.run(setupMessage(id, p.spec.label, digest.file, p.spec.setupLines), undefined, false); // not typed by the person: a notice
     notifyListChanged();
-    return jsonRes({ id: conv.id, model: model.id }, ctx, req);
+    return jsonRes({ id: cur.id, model: model.id }, ctx, req);
   }
 
   if (req.method === "GET" && path === "/app/api/models") {
@@ -1701,7 +1720,11 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   // Servers waiting on a sign-in, across every running chat (the dot on the Connections button).
   if (req.method === "GET" && path === "/app/api/mcp/attention") {
     const names = new Set<string>();
-    for (const c of runningConversations()) for (const st of await c.mcpStatus()) if (st.status === "needs-auth") names.add(st.name);
+    for (const id of runningConversations().map((c) => c.id)) {
+      const c = get(id);
+      if (!c) continue;
+      for (const st of await c.mcpStatus()) if (st.status === "needs-auth") names.add(st.name);
+    }
     return jsonRes({ needsAuth: [...names] }, ctx, req);
   }
   // Start a server's sign-in: { name, id? }. Answers with the URL to open. The redirect comes back
@@ -1773,7 +1796,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const res = await upsertServer(ctx.mcpFile, String(b.name || ""), b.config);
     if (!res.ok) return jsonRes({ error: res.error }, ctx, req, 400);
     let applied: unknown = null;
-    if (b.applyTo) { const live = get(String(b.applyTo)); if (live) applied = await live.applyMcpServers(await mcpServersForQuery(ctx.mcpFile)); }
+    if (b.applyTo) { const servers = await mcpServersForQuery(ctx.mcpFile); const live = get(String(b.applyTo)); if (live) applied = await live.applyMcpServers(servers); }
     return jsonRes({ ok: true, servers: res.servers, applied }, ctx, req);
   }
   // Remove a server by name: { name, applyTo? }.
@@ -1783,15 +1806,18 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     if (!name) return jsonRes({ error: "name required" }, ctx, req, 400);
     const servers = await removeServer(ctx.mcpFile, name);
     let applied: unknown = null;
-    if (b.applyTo) { const live = get(String(b.applyTo)); if (live) applied = await live.applyMcpServers(await mcpServersForQuery(ctx.mcpFile)); }
+    if (b.applyTo) { const stored = await mcpServersForQuery(ctx.mcpFile); const live = get(String(b.applyTo)); if (live) applied = await live.applyMcpServers(stored); }
     return jsonRes({ ok: true, servers, applied }, ctx, req);
   }
   // Push the current persisted set live into a running conversation without restarting it.
   if (req.method === "POST" && path === "/app/api/mcp/apply") {
     let b: any = {}; try { b = await req.json(); } catch {}
-    const live = b.id ? get(String(b.id)) : undefined;
+    const targetId = b.id ? String(b.id) : "";
+    if (!targetId || !get(targetId)) return jsonRes({ error: "no live conversation for id" }, ctx, req, 409);
+    const stored = await mcpServersForQuery(ctx.mcpFile);
+    const live = get(targetId);
     if (!live) return jsonRes({ error: "no live conversation for id" }, ctx, req, 409);
-    const applied = await live.applyMcpServers(await mcpServersForQuery(ctx.mcpFile));
+    const applied = await live.applyMcpServers(stored);
     return jsonRes({ ok: true, applied }, ctx, req);
   }
 
@@ -2156,7 +2182,8 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const meta: ConvMeta = found ? await convMeta(found.path) : { title: null, cwd: live?.cwd ?? copied!.cwd, first: live?.firstText ?? null };
     if (copied) meta.title = (await loadTitles(ctx.titlesFile))[id] ?? copied.title;
     const chosen = (await loadModelChoices(modelChoicesFile))[id];
-    if (chosen && !live) {
+    const cur = get(id);
+    if (chosen && !cur) {
       // Swap the trailing concrete-model event for the user's choice (same index, so delta cursors hold).
       let i = events.length - 1;
       while (i >= 0 && events[i].t !== "model") i--;
@@ -2172,7 +2199,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     // the whole transcript would cost hundreds of KB on exactly the link we are trying to protect.
     // This costs about 20 bytes instead.
     if (new URL(req.url).searchParams.get("meta") === "1") {
-      return jsonRes({ sessionId: id, cwd: meta.cwd, title: meta.aiTitle || meta.title || meta.first, cur: found ? cursorOf(events) : "", live: !!live, busy: !!live?.busy, epoch: live?.epoch ?? null, seq: live?.seq ?? -1 }, ctx, req);
+      return jsonRes({ sessionId: id, cwd: meta.cwd, title: meta.aiTitle || meta.title || meta.first, cur: found ? cursorOf(events) : "", live: !!cur, busy: !!cur?.busy, epoch: cur?.epoch ?? null, seq: cur?.seq ?? -1 }, ctx, req);
     }
     const params = new URL(req.url).searchParams;
     const tail = found ? eventsAfter(events, params.get("since")) : null;
@@ -2182,19 +2209,19 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     // the transcript already holds word for word is skipped. `partial` tells the client its cursor is
     // not a transcript cursor. The service worker and the prewarm store a cursor, so they ask without it.
     let partial: AppEvent[] = [];
-    if (live?.busy && params.get("src") !== "sw") {
+    if (cur?.busy && params.get("src") !== "sw") {
       const done = new Set(events.filter((e) => e.t === "text" || e.t === "thinking").slice(-20).map((e) => (e as { text: string }).text));
-      partial = [...live.openBlocks().filter((e) => !done.has((e as { text: string }).text)), ...live.heldEvents()];
+      partial = [...cur.openBlocks().filter((e) => !done.has((e as { text: string }).text)), ...cur.heldEvents()];
     }
     return bigJsonRes({
       sessionId: id, cwd: meta.cwd, title: meta.aiTitle || meta.title || meta.first,
       events: [...(tail ?? events), ...partial],
       delta, cur: found ? cursorOf(events) : "", partial: partial.length > 0 || !found, // no transcript: not a transcript cursor either
-      live: !!live, busy: !!live?.busy, pendingAsks: live?.listPendingAsks() || [], pendingWidgets: live?.listPendingWidgets() || [],
-      epoch: live?.epoch ?? null, seq: live?.seq ?? -1, phase: live?.phase ?? "idle", model: live?.turnModel ?? chosen ?? lastModelEvent(events),
-      modelChoice: live?.model ?? chosen ?? null, plan: live?.plan ?? null,
-      planChoice: chatPlan(chatProvider(id), live?.planChoice ?? planChoices[id]),
-      effort: (live ? live.effort : effortChoice(id)) ?? "auto",
+      live: !!cur, busy: !!cur?.busy, pendingAsks: cur?.listPendingAsks() || [], pendingWidgets: cur?.listPendingWidgets() || [],
+      epoch: cur?.epoch ?? null, seq: cur?.seq ?? -1, phase: cur?.phase ?? "idle", model: cur?.turnModel ?? chosen ?? lastModelEvent(events),
+      modelChoice: cur?.model ?? chosen ?? null, plan: cur?.plan ?? null,
+      planChoice: chatPlan(chatProvider(id), cur?.planChoice ?? planChoices[id]),
+      effort: (cur ? cur.effort : effortChoice(id)) ?? "auto",
     }, ctx, req);
   }
 
@@ -2245,19 +2272,35 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       if (connect) return jsonRes({ error: connect, code: "plan", provider: other }, ctx, req, 409);
     }
     const effort = typeof b.effort === "string" ? asEffort(b.effort) : resume ? effortChoice(resume) : undefined;
-    if (existing) { tlog("accept", { route: "start", conv: existing.id, cid: shortCid(b.cid), chars: text.length, mode: "resumed-live" }); existing.setClientTz(b.tz); if (typeof b.effort === "string") await existing.setEffort(effort); if (human) await attachRefs(ctx, existing, text); existing.send(text, typeof b.cid === "string" ? b.cid : undefined, human); if (human) typedChats(ctx).add(existing.id); dedupRecord(b.cid, existing.id); return jsonRes({ id: existing.id, resumed: true }, ctx, req); }
+    if (existing) {
+      const existingId = existing.id;
+      tlog("accept", { route: "start", conv: existingId, cid: shortCid(b.cid), chars: text.length, mode: "resumed-live" });
+      existing.setClientTz(b.tz);
+      if (typeof b.effort === "string") await existing.setEffort(effort);
+      if (human) await attachRefs(ctx, get(existingId) ?? existing, text);
+      const cur = get(existingId);
+      if (cur && !cur.dropped) {
+        cur.send(text, typeof b.cid === "string" ? b.cid : undefined, human);
+        if (human) typedChats(ctx).add(cur.id);
+        dedupRecord(b.cid, cur.id);
+        return jsonRes({ id: cur.id, resumed: true }, ctx, req);
+      }
+    }
     // The chat's plan: the sender's pick, else the plan this chat was last set to, else the selection.
     const plan: string | undefined = typeof b.plan === "string" ? b.plan : resume ? planChoices[resume] : undefined;
     const conv = getOrCreate(resume || unstarted?.id || null, { cwd, model, plan, effort, resume, spawnName: resume ? loadSpawned(ctx)[resume] : undefined, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile });
-    tlog("accept", { route: "start", conv: conv.id, cid: shortCid(b.cid), chars: text.length, mode: resume ? "resume" : "new" });
+    const convId = conv.id;
+    tlog("accept", { route: "start", conv: convId, cid: shortCid(b.cid), chars: text.length, mode: resume ? "resume" : "new" });
     conv.setClientTz(b.tz);
-    if (circle) { circlesOfChats(ctx).set(conv.id, circle.id); setCircleContext(conv.id, circle.block); }
+    if (circle) { circlesOfChats(ctx).set(convId, circle.id); setCircleContext(convId, circle.block); }
     if (human) await attachRefs(ctx, conv, text);
-    void conv.run(text, typeof b.cid === "string" ? b.cid : undefined, human);
-    if (human) typedChats(ctx).add(conv.id);
-    dedupRecord(b.cid, conv.id);
+    const cur = get(convId);
+    if (!cur || cur.dropped) return jsonRes({ error: "chat closed" }, ctx, req, 409);
+    void cur.run(text, typeof b.cid === "string" ? b.cid : undefined, human);
+    if (human) typedChats(ctx).add(cur.id);
+    dedupRecord(b.cid, cur.id);
     if (!resume && !unstarted) notifyListChanged(); // a new chat exists from this moment, on every screen
-    return jsonRes({ id: conv.id, cwd, model: model || null, epoch: conv.epoch }, ctx, req);
+    return jsonRes({ id: cur.id, cwd, model: model || null, epoch: cur.epoch }, ctx, req);
   }
 
   // Follow-up turn into an already-open conversation.
@@ -2265,19 +2308,22 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     let b: any = {}; try { b = await req.json(); } catch {}
     const conv = b.id ? get(String(b.id)) : undefined;
     if (!conv) return jsonRes({ error: "no live conversation for id (start or resume it first)" }, ctx, req, 409);
+    const convId = conv.id;
     const rawText = String(b.text ?? "").trim();
     if (!rawText) return jsonRes({ error: "empty message" }, ctx, req, 400);
     const refused = messageRefusal(conv.providerId(), conv.model ?? "", conv.planChoice);
     if (refused) return jsonRes(refused.body, ctx, req, refused.status);
-    if (dedupSeen(b.cid)) { tlog("dedup", { route: "send", conv: conv.id, cid: shortCid(b.cid) }); return jsonRes({ ok: true, id: conv.id, deduped: true }, ctx, req); } // redelivery -> ack, don't re-send
-    tlog("accept", { route: "send", conv: conv.id, cid: shortCid(b.cid), chars: rawText.length });
+    if (dedupSeen(b.cid)) { tlog("dedup", { route: "send", conv: convId, cid: shortCid(b.cid) }); return jsonRes({ ok: true, id: convId, deduped: true }, ctx, req); } // redelivery -> ack, don't re-send
+    tlog("accept", { route: "send", conv: convId, cid: shortCid(b.cid), chars: rawText.length });
     conv.setClientTz(b.tz);
     const sent = b.voice ? decorateVoiceTurn(rawText, b.voice) : rawText;
     if (b.human === true) await attachRefs(ctx, conv, sent);
-    conv.send(sent, typeof b.cid === "string" ? b.cid : undefined, b.human === true); // voice mode -> append the brief/TTS directive
-    if (b.human === true) typedChats(ctx).add(conv.id);
-    dedupRecord(b.cid, conv.id);
-    return jsonRes({ ok: true, id: conv.id }, ctx, req);
+    const cur = get(convId);
+    if (!cur || cur.dropped) return jsonRes({ error: "no live conversation for id (start or resume it first)" }, ctx, req, 409);
+    cur.send(sent, typeof b.cid === "string" ? b.cid : undefined, b.human === true); // voice mode -> append the brief/TTS directive
+    if (b.human === true) typedChats(ctx).add(cur.id);
+    dedupRecord(b.cid, cur.id);
+    return jsonRes({ ok: true, id: cur.id }, ctx, req);
   }
 
   // Edit an earlier user turn and re-run from there (full rollback): roll files back to that turn's
@@ -2303,14 +2349,17 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       const held = sessionHolders(id);
       if (held.length) { tlog("reject", { route: "edit", conv: id, why: "held", pid: held[0].pid, entrypoint: held[0].entrypoint }); return jsonRes({ error: heldMessage(held[0]), code: "held", pid: held[0].pid }, ctx, req, 409); }
     }
-    if (!conv) { conv = getOrCreate(id, { cwd: meta.cwd || ctx.defaultCwd, model: b.model || undefined, effort: effortChoice(id), resume: id, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile }); await conv.bootForRewind(); }
+    if (!conv) { conv = getOrCreate(id, { cwd: meta.cwd || ctx.defaultCwd, model: b.model || undefined, effort: effortChoice(id), resume: id, notifier: ctx.notifyAsk, mcpFile: ctx.mcpFile }); await conv.bootForRewind(); conv = get(id); }
+    if (!conv || conv.dropped) return jsonRes({ error: "chat closed" }, ctx, req, 409);
     const text = b.voice ? decorateVoiceTurn(rawText, b.voice) : rawText;
     tlog("accept", { route: "edit", conv: conv.id, cid: shortCid(b.cid), chars: text.length, uuid });
     conv.setClientTz(b.tz);
     await attachRefs(ctx, conv, text); // the edit box is a person typing
-    const rewind = await conv.editTurn(points.forkAtUuid, points.rewindToUuid, text, typeof b.cid === "string" ? b.cid : undefined, points.dropped);
-    dedupRecord(b.cid, conv.id);
-    return jsonRes({ ok: true, id: conv.id, rewind }, ctx, req);
+    const cur = get(id);
+    if (!cur || cur.dropped) return jsonRes({ error: "chat closed" }, ctx, req, 409);
+    const rewind = await cur.editTurn(points.forkAtUuid, points.rewindToUuid, text, typeof b.cid === "string" ? b.cid : undefined, points.dropped);
+    dedupRecord(b.cid, cur.id);
+    return jsonRes({ ok: true, id: cur.id, rewind }, ctx, req);
   }
 
   // Delete a user turn and everything after it: the conversation goes back to how it was before
@@ -2383,21 +2432,23 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
 
   if (req.method === "POST" && path === "/app/api/model") {
     let b: any = {}; try { b = await req.json(); } catch {}
-    const conv = b.id ? get(String(b.id)) : undefined;
+    const id = b.id ? String(b.id) : "";
+    const conv = id ? get(id) : undefined;
     // `effort` alone, or with a model: stored also for a chat that is not live, so a reload keeps it.
     if (typeof b.effort === "string") {
       const effort = asEffort(b.effort);
-      if ((!effort && b.effort !== "auto") || !/^[A-Za-z0-9-]{6,}$/.test(String(b.id ?? ""))) return jsonRes({ error: "Bad effort" }, ctx, req, 400);
-      if (chatProvider(String(b.id)) !== "claude") return jsonRes({ error: "Effort not supported for this model" }, ctx, req, 400);
-      saveEffortChoice(String(b.id), effort);
+      if ((!effort && b.effort !== "auto") || !/^[A-Za-z0-9-]{6,}$/.test(id)) return jsonRes({ error: "Bad effort" }, ctx, req, 400);
+      if (chatProvider(id) !== "claude") return jsonRes({ error: "Effort not supported for this model" }, ctx, req, 400);
+      saveEffortChoice(id, effort);
       await conv?.setEffort(effort);
       if (b.model === undefined) return jsonRes({ ok: true, effort: b.effort }, ctx, req);
     }
     if (typeof b.model !== "string" || !b.model) return jsonRes({ error: "model required" }, ctx, req, 400);
     // Refused for a chat that is not live too: its next send would only fail then.
-    if (b.id && (providerForModel(b.model)?.spec.id ?? "claude") !== chatProvider(String(b.id))) return jsonRes({ error: "Model from another provider: new chat needed", code: "provider" }, ctx, req, 409);
-    if (!conv) return jsonRes({ error: "no live conversation" }, ctx, req, 409);
-    await conv.setModel(b.model);
+    if (id && (providerForModel(b.model)?.spec.id ?? "claude") !== chatProvider(id)) return jsonRes({ error: "Model from another provider: new chat needed", code: "provider" }, ctx, req, 409);
+    const cur = id ? get(id) : undefined;
+    if (!cur || cur.dropped) return jsonRes({ error: "no live conversation" }, ctx, req, 409);
+    await cur.setModel(b.model);
     return jsonRes({ ok: true, model: b.model }, ctx, req);
   }
 
@@ -2499,6 +2550,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const id = u.searchParams.get("id") || "";
     const rel = u.searchParams.get("path") || "";
     const conv = id ? get(id) : undefined;
+    const convId = conv?.id || id;
     let base = conv?.cwd || undefined;
     // Not live in memory (a historical conversation)? Recover its cwd from the transcript so
     // image previews in the chat log still resolve.
@@ -2522,7 +2574,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     if (!(await f.exists())) {
       const tries: string[] = [];
       try { const dec = decodeURIComponent(relPath); if (dec !== relPath) tries.push(resolve(dec.startsWith("/") ? dec : join(base, dec))); } catch { /* malformed escape */ }
-      const t = !relPath.startsWith("/") && findTranscript(ctx, conv?.id || id);
+      const t = !relPath.startsWith("/") && findTranscript(ctx, convId);
       if (t) {
         const dirs = new Set<string>();
         for (const line of (await Bun.file(t.path).text()).split("\n").reverse()) { const m = /"cwd":"([^"]+)"/.exec(line); if (m) dirs.add(m[1]); }

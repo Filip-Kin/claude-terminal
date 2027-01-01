@@ -1059,6 +1059,7 @@ export class Conversation {
   private async releaseHeld() {
     await this.applyPendingModel();
     await this.applyEffort();
+    if (this.dropped) return;
     const held = this.held; this.held = [];
     for (const m of held) this.send(m.text, m.cid, true, m.uuid, false, !!m.wait);
   }
@@ -1067,6 +1068,7 @@ export class Conversation {
   // stay held for that, until the turn ends.
   private endCompaction() {
     this.compacting = false;
+    if (this.dropped) return;
     if (this.pickWaiting()) {
       for (const m of this.held) if (m.wait) { m.wait = undefined; this.emit(this.heldEvent(m)); }
       return;
@@ -1085,6 +1087,10 @@ export class Conversation {
   // `fromChat`: another chat's message (chats.ts).
   // `afterCompact`: the release is a compaction's end, so no pick changed and the bubble names no model.
   send(text: string, cid?: string, human = false, release?: string, fromChat = false, afterCompact = false) {
+    if (this.dropped) {
+      tlog("dropped-refused", { conv: this.id, op: "send" });
+      return;
+    }
     if (human && !release && !this.closed && this.running && (this.compacting || this.phase !== "idle" && this.pickWaiting())) {
       const m = { text, cid, uuid: messageId(cid), at: Date.now(), ...(this.compacting ? { wait: "compact" as const } : {}) };
       this.held.push(m);
@@ -1146,6 +1152,10 @@ export class Conversation {
   // A trigger's text for the running turn (self-usage.ts): the model reads it before its next step. True
   // when the turn took it; false when there was no turn to take it, or the chat was closed first.
   async inject(text: string): Promise<boolean> {
+    if (this.dropped) {
+      tlog("dropped-refused", { conv: this.id, op: "inject" });
+      return false;
+    }
     if (this.closed || !this.running || !this.midTurn) return false;
     const ended = new Promise<boolean>((resolve) => {
       const off = this.onEvent((e) => { if (e.t === "closed" || (e.t === "status" && e.phase === "idle")) { off(); resolve(e.t === "status"); } });
@@ -1179,6 +1189,7 @@ export class Conversation {
   // session, re-injecting the pending turn. Rate-limited so a session that simply cannot resume can't
   // spin in a recycle loop; after that it surfaces an error the user can act on.
   private recycleHungQuery() {
+    if (this.dropped || this.closed) return;
     const now = Date.now();
     if (now - this.lastRecycleAt < 30_000) {
       this.emit({ t: "error", message: "The session stopped responding and couldn't be revived automatically. Reload to retry." });
@@ -1249,9 +1260,14 @@ export class Conversation {
   // What keeps a plan pick waiting after the turn: running tasks by name, else scheduled jobs.
   heldBy(): string[] { return !this.planHeld() ? [] : this.liveTaskInfo.length ? this.liveTaskInfo.map((t) => t.description || t.type) : ["scheduled jobs"]; }
   async switchTo(o: { plan?: PlanId; model?: string; effort?: EffortChoice; next?: string }): Promise<void> {
+    if (this.dropped) {
+      tlog("dropped-refused", { conv: this.id, op: "switchTo" });
+      return;
+    }
     if (o.plan) { this.setPlanChoice(o.plan); this.planWaits = true; }
     if (o.effort) await this.setEffort(asEffort(o.effort));
     if (o.model) await this.setModel(o.model);
+    if (this.dropped) return;
     this.emit({ t: "pick", ...(o.plan ? { plan: this.planChoice } : {}), ...(o.model ? { model: o.model } : {}), ...(o.effort ? { effort: o.effort } : {}) });
     tlog("switch", { conv: this.id, plan: o.plan, model: o.model, effort: o.effort, next: !!o.next });
     if (!o.next) return;
@@ -1259,7 +1275,7 @@ export class Conversation {
     let quiet = 0; // two checks in a row: a task that just ended starts a turn of its own first
     clearInterval(this.switchTimer);
     this.switchTimer = setInterval(() => {
-      if (this.closed || this.switchNext === undefined) { this.dropSwitchNext(); return; }
+      if (this.closed || this.dropped || this.switchNext === undefined) { this.dropSwitchNext(); return; }
       quiet = this.phase === "idle" && !this.planHeld() ? quiet + 1 : 0;
       if (quiet < 2) return;
       const text = this.switchNext;
@@ -1308,6 +1324,7 @@ export class Conversation {
       try { renewed = !repeat && isLoginPlan(plan) && await renewLogin(loginDir(homedir(), plan), undefined, "chat-auth-failed"); }
       catch (e) { tlog("plan-auth-error", { conv: this.id, plan, msg: JSON.stringify(String((e as Error)?.message ?? e).slice(0, 200)) }); }
       tlog("plan-auth", { conv: this.id, plan, renewed, repeat, login: isLoginPlan(plan), tokenLeftMin: Math.round(((planTokenExpiry(plan) ?? 0) - Date.now()) / 60_000), detail: JSON.stringify(detail.slice(0, 160)) });
+      if (this.dropped) return;
       if (renewed && this.currentTurnText && this.id) {
         this.lastAuthRetry = Date.now();
         armResume({ convId: this.id, text: this.currentTurnText, resumeAt: Date.now() + 2000, createdAt: Date.now() });
@@ -1319,6 +1336,10 @@ export class Conversation {
   }
 
   async interrupt() {
+    if (this.dropped) {
+      tlog("dropped-refused", { conv: this.id, op: "interrupt" });
+      return;
+    }
     this.dropSwitchNext(); // stopped by the person: nothing starts by itself after it
     this.halted = this.midTurn;
     for (const askId of [...this.approvals]) this.answerAsk(askId, "Deny");
@@ -1478,6 +1499,10 @@ export class Conversation {
   private transcript(): string { return join(this.provider!.transcriptDir, this.cwd.replace(/[^A-Za-z0-9]/g, "-"), `${this.id}.jsonl`); }
   // Something the app or a hook sends by itself; nothing shows it as a message.
   private wakeByHook(text: string): void {
+    if (this.dropped) {
+      tlog("dropped-refused", { conv: this.id, op: "wakeByHook" });
+      return;
+    }
     if (this.closed) return;
     const msg = { ...userMsg(guardQuotes(text, this.id), false), origin: { kind: "task-notification" } } as unknown as SDKUserMessage;
     this.setPhase("waiting");
@@ -1543,6 +1568,10 @@ export class Conversation {
   // Boot the SDK query for a conversation that isn't live yet (resume, no turn), so an edit-and-rerun
   // has a query to call rewindFiles on. Waits until the session reports init.
   async bootForRewind(): Promise<void> {
+    if (this.dropped) {
+      tlog("dropped-refused", { conv: this.id, op: "bootForRewind" });
+      return;
+    }
     if (this.q) return;
     void this.startRun({ reopen: true, reason: "boot-rewind" });
     if (this.inFlight) await this.waitForInit();
@@ -1567,6 +1596,10 @@ export class Conversation {
   // the map and rebinds the client automatically.
   // dropped: the ids of the turns the edit removes, for a provider chat (provider-checkpoints.ts).
   async editTurn(forkAtUuid: string | null, rewindToUuid: string | null, text: string, cid?: string, dropped: string[] = []): Promise<RewindInfo> {
+    if (this.dropped) {
+      tlog("dropped-refused", { conv: this.id, op: "editTurn" });
+      return { canRewind: false, error: "chat was reloaded" };
+    }
     let rewind: RewindInfo = {};
     if (this.provider) {
       // the running turn must not write after its files went back
@@ -1579,6 +1612,10 @@ export class Conversation {
         const r = await (this.q as any).rewindFiles?.(rewindToUuid);
         if (r) rewind = { canRewind: r.canRewind, error: r.error, filesChanged: r.filesChanged, insertions: r.insertions, deletions: r.deletions };
       } catch (e: any) { rewind = { canRewind: false, error: String(e?.message || e) }; }
+    }
+    if (this.dropped) {
+      tlog("dropped-refused", { conv: this.id, op: "editTurn" });
+      return { canRewind: false, error: "chat was reloaded" };
     }
     this.queue = [];
     if (forkAtUuid) { this.resume = this.id; this.forkAt = forkAtUuid; this.forkNext = true; }
@@ -1698,6 +1735,10 @@ export class Conversation {
   // Trigger a manual compaction. The CLI treats a "/compact" prompt as the compact command; the
   // resulting compact_boundary streams back as a normal compact event.
   compact() {
+    if (this.dropped) {
+      tlog("dropped-refused", { conv: this.id, op: "compact" });
+      return;
+    }
     if (this.closed) return;
     const msg: SDKUserMessage = { type: "user", message: { role: "user", content: "/compact" }, parent_tool_use_id: null } as any;
     if (this.waiter) { const w = this.waiter; this.waiter = undefined; w(msg); } else this.queue.push(msg);

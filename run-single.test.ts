@@ -224,4 +224,28 @@ if (!process.env.CT_SINGLE_CHILD) {
     expect(of(c.id).length).toBe(1);
     expect(errors).toEqual(["Send failed: session already running"]);
   });
+
+  test("a dropped object refuses send, inject, compact and interrupt with a logged reason", async () => {
+    const c = await opened();
+    runner.discard(c.id);
+    expect(c.dropped).toBe(true);
+    const logs: string[] = [];
+    const orig = console.log;
+    console.log = (...a: unknown[]) => { logs.push(a.map(String).join(" ")); orig(...a); };
+    try {
+      send(c, "late-send");
+      expect(await c.inject("late-inject")).toBe(false);
+      c.compact();
+      await c.interrupt();
+    } finally {
+      console.log = orig;
+    }
+    await settle();
+    expect(of(c.id).length).toBe(1);
+    expect(c.isClosed()).toBe(true);
+    expect(c.inFlight).toBe(false);
+    for (const op of ["send", "inject", "compact", "interrupt"]) {
+      expect(logs.some((l) => l.includes("dropped-refused") && l.includes(`op=${op}`))).toBe(true);
+    }
+  });
 }

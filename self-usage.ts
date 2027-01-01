@@ -214,14 +214,15 @@ export const armedNote = (chat: string): string => {
 // #region the tools
 export async function myUsage(c: Conversation): Promise<Answer> {
   if (!host) return refuse("Usage unavailable");
+  const id = c.id, cur = () => host?.chat(id) ?? c;
   const b = c.turnBudget; // as the call came in
-  const now = Date.now(), tz = zoneOf(c), m = await measure(c.id), turnAt = c.turnStartedAt ?? now, started = m.startedAt ?? c.startedAt;
+  const now = Date.now(), tz = zoneOf(c), m = await measure(id), live = cur(), turnAt = live.turnStartedAt ?? now, started = m.startedAt ?? live.startedAt;
   const all = m.between(0), turn = m.between(turnAt), out: string[] = [];
   out.push(`Time ${clock(now, tz)} ${tz}. Chat started ${clock(started, tz, now)}, ${span(now - started)} ago. This turn started ${clock(turnAt, tz, now)}, ${span(now - turnAt)} ago.`);
   out.push(`Tokens, subagents included: chat ${tokenText(sum(all))}; this turn ${tokenText(sum(turn))}.`);
   if (m.ids.length > 1) out.push(`Of that, ${m.ids.length - 1} chat(s) started from here: ${tokenText(sum(m.between(0, Infinity, m.ids.slice(1))))}.`);
-  const next = c.usable(c.planChoice);
-  out.push(`This chat runs on ${labelOf(c.providerId())} plan ${planLabel(c.plan)}${next !== c.plan ? ` (${planLabel(next)} from its next turn)` : ""}, model ${c.model ?? "not named"}${c.provider ? "" : `, effort ${c.effort ?? "auto"}`}.`);
+  const next = live.usable(live.planChoice);
+  out.push(`This chat runs on ${labelOf(live.providerId())} plan ${planLabel(live.plan)}${next !== live.plan ? ` (${planLabel(next)} from its next turn)` : ""}, model ${live.model ?? "not named"}${live.provider ? "" : `, effort ${live.effort ?? "auto"}`}.`);
   const seen = new Set(Object.keys(all).map((k) => k.split("\t").slice(0, 2).join("\t")));
   // every plan a chat here can run on, the ones this chat never used too
   for (const p of [CLAUDE, ...providerList().map((x) => x.spec.id)]) {
@@ -229,9 +230,10 @@ export async function myUsage(c: Conversation): Promise<Answer> {
     if (p !== CLAUDE && !x?.spec.plans?.limits) continue;
     for (const plan of [...(p === CLAUDE || sharedPlan(x!) ? ["shared"] : []), ...plansOf(p).map((q) => q.id)]) seen.add(`${p}\t${plan}`);
   }
-  const own = `${c.providerId()}\t${c.plan}`;
+  const own = `${live.providerId()}\t${live.plan}`;
   for (const key of [...seen].sort((a, b) => Number(b === own) - Number(a === own))) {
-    const [provider, plan] = key.split("\t"), l = await limitsOf(provider, plan, provider === c.providerId() ? c.model : ""), head = `${labelOf(provider)} (plan ${planLabel(plan)})`;
+    const snap = cur();
+    const [provider, plan] = key.split("\t"), l = await limitsOf(provider, plan, provider === snap.providerId() ? snap.model : ""), head = `${labelOf(provider)} (plan ${planLabel(plan)})`;
     const mine = Object.keys(all).some((k) => k.startsWith(`${key}\t`));
     if (!l) { if (mine || key === own || plan !== "shared") out.push(`${head}: limits not available.`); continue; }
     const parts: string[] = [];
@@ -245,9 +247,9 @@ export async function myUsage(c: Conversation): Promise<Answer> {
     out.push(`${head}, read ${span(now - l.at)} ago. ${parts.join(". ")}.`);
   }
   if (b) out.push(`Setup chat: this turn is stopped after ${b.maxCalls} tool calls (${b.calls} used) or at ${clock(b.endsAt, tz, now)}, in ${span(b.endsAt - now)}.`);
-  const memory = memoryLine(c.id);
+  const memory = memoryLine(id);
   if (memory) out.push(memory);
-  const armed = triggerLines(c.id, tz);
+  const armed = triggerLines(id, tz);
   out.push(armed.length ? `Triggers: ${armed.join("; ")}.` : "Triggers: none.");
   return say(out.join("\n"));
 }
@@ -255,10 +257,11 @@ export async function myUsage(c: Conversation): Promise<Answer> {
 export type TriggerArgs = { when: Kind; value: number | string; since?: (typeof SINCE)[number]; provider?: string; note?: string };
 export async function setTrigger(c: Conversation, a: TriggerArgs): Promise<Answer> {
   if (!host) return refuse("Triggers unavailable");
-  if (state.triggers.filter((t) => t.chat === c.id).length >= PER_CHAT) return refuse(`${PER_CHAT} triggers already set`);
+  const chatId = c.id, cur = () => host?.chat(chatId) ?? c;
+  if (state.triggers.filter((t) => t.chat === chatId).length >= PER_CHAT) return refuse(`${PER_CHAT} triggers already set`);
   const now = Date.now(), tz = zoneOf(c), since = a.since ?? "turn", kind = a.when;
   const ids = state.triggers.map((t) => Number(t.id.slice(1)) || 0), id = `t${Math.max(0, ...ids) + 1}`;
-  const t: Trigger = { id, chat: c.id, kind, label: "", setAt: now, ...(a.note?.trim() ? { note: a.note.trim().slice(0, 500) } : {}) };
+  const t: Trigger = { id, chat: chatId, kind, label: "", setAt: now, ...(a.note?.trim() ? { note: a.note.trim().slice(0, 500) } : {}) };
   const keep = (text: string): Answer => { state.triggers.push(t); save(); return say(text); };
   if (kind === "clock") {
     const at = clockTime(String(a.value), tz, now);
@@ -268,7 +271,7 @@ export async function setTrigger(c: Conversation, a: TriggerArgs): Promise<Answe
   }
   const value = Number(a.value);
   if (!(value > 0)) return refuse(`Not a positive number: ${a.value}`);
-  const m = await measure(c.id), turnAt = c.turnStartedAt ?? now, started = m.startedAt ?? c.startedAt;
+  const m = await measure(chatId), live = cur(), turnAt = live.turnStartedAt ?? now, started = m.startedAt ?? live.startedAt;
   const from = since === "chat" ? started : since === "turn" ? turnAt : now, word = since === "chat" ? "the chat started" : since === "turn" ? "this turn started" : "it was set";
   if (kind === "minutes") {
     const at = from + value * 60_000;
@@ -276,14 +279,14 @@ export async function setTrigger(c: Conversation, a: TriggerArgs): Promise<Answe
     Object.assign(t, { at, label: `${value} min since ${word}` });
     return keep(`${id} set for ${clock(at, tz, now)} ${tz}, in ${span(at - now)}.`);
   }
-  const provider = (a.provider ?? c.providerId()).toLowerCase(), plan = planFor(c, provider);
+  const provider = (a.provider ?? live.providerId()).toLowerCase(), plan = planFor(live, provider);
   if (kind === "tokens") {
     Object.assign(t, { value, base: since === "now" ? m.between(0) : m.between(0, from), label: `${num(value)} tokens since ${word}` });
   } else {
     if (!plan) return refuse(`No plan for ${provider}`);
     if (value > 100) return refuse(`Not a percentage: ${a.value}`);
     const week = kind === "week" || kind === "plan_week", name = week ? "week" : "5 hours", total = kind.startsWith("plan_");
-    const l = await limitsOf(provider, plan, provider === c.providerId() ? c.model : ""), w = week ? l?.week : l?.fiveHour;
+    const l = await limitsOf(provider, plan, provider === live.providerId() ? live.model : ""), w = week ? l?.week : l?.fiveHour;
     if (total && (!w || w.utilization === null)) return refuse(`${labelOf(provider)} reports no ${name} limit on plan ${planLabel(plan)}`);
     if (!total) {
       if (l && (!w || w.utilization === null)) return refuse(`${labelOf(provider)} reports no ${name} limit on plan ${planLabel(plan)}`);
