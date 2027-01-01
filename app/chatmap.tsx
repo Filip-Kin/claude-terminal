@@ -10,9 +10,11 @@ import {
   statusOf, topLinks, wires, zoomAt, slide, discRect, farRadius, INNER, PAD,
   type Disc, type GraphLayout, type Point, type Rect, type Settled, type Size, type TailLine, type View,
 } from "./chatmap-layout";
-import { kindOf, linkOf, stackPlace, stackRadius, tintOf, type Look } from "./map-kinds";
+import { DIAL_R, kindOf, linkOf, stackPlace, stackRadius, tintOf, type Look } from "./map-kinds";
 import { Glyph, hasGlyph } from "./map-icons";
 import { createFx, type Scene } from "./map-fx";
+import { Dial } from "./map-dial";
+import { IO_R, IO_X, IO_Y, dialsOf, levelOf as loadLevel, percent, useOf } from "./map-gauge";
 import { flyEnd, hitWire, wireKey, HIT_MOUSE, HIT_TOUCH, type Along, type EndName } from "./map-wires";
 import { watchStack } from "./map-stack";
 import { sideOf, tapEmpty, tapObject } from "./map-select";
@@ -141,9 +143,10 @@ function Icon({ object }: { object: MapObject }) {
 }
 // The round node every object is: its glyph in a status ring, and a load ring round that.
 function Disc_({ object, size, load }: { object: MapObject; size: number; load?: number }) {
+  const cpu = object.kind === "container" || object.kind === "process" ? useOf(object).cpu : undefined;
   return (
     <span className="cm-disc" style={{ width: size, height: size }}>
-      {load !== undefined && <span className="cm-load" style={{ "--load": load } as React.CSSProperties} />}
+      {cpu !== undefined ? <svg className="cm-cpu" viewBox="-20 -20 40 40" aria-hidden><Dial value={cpu} r={18} width={3} /></svg> : load !== undefined && <span className="cm-load" style={{ "--load": load } as React.CSSProperties} />}
       <Icon object={object} />
       {object.kind === "device" && object.status === "held" && object.until !== undefined && <Countdown key={object.until} id={object.id} until={object.until} />}
       {!!object.waiting && <span className="cm-queue">{object.waiting}</span>}
@@ -159,8 +162,8 @@ export function Countdown({ id, until }: { id: string; until: number }) {
   if (!had || had.until !== until) holds.set(id, (had = { until, whole: Math.max(left, 1) }));
   const share = Math.min(1, left / had.whole);
   return (
-    <svg className="cm-count" viewBox="0 0 36 36" aria-hidden>
-      <circle cx="18" cy="18" r="16" pathLength="100" style={{ strokeDashoffset: 100 * (1 - share), animationDuration: `${(left / 1000).toFixed(0)}s` }} />
+    <svg className="cm-count" viewBox="-18 -18 36 36" aria-hidden>
+      <Dial value={share} r={16} width={2.5} start={0} sweep={360} drain={Math.round(left / 1000)} plain />
     </svg>
   );
 }
@@ -285,6 +288,44 @@ function ItemView({ object, status, label, pile, onTap, lit, into, found, picked
   );
 }
 
+// #region a machine's dials
+// Processor and memory round its glyph, disk and network small beside them. A rate's dial is full at the most
+// that machine has done since the page opened.
+const peaks = new Map<string, number>();
+function Dials({ object }: { object: MapObject }) {
+  const { off, cpu, mem, io } = dialsOf(object, peaks);
+  return (
+    <span className={"cm-dials" + (off ? " off" : "")}>
+      <svg viewBox="-200 -200 400 400" aria-hidden>
+        <circle className="cm-dials-back" r={DIAL_R + 8} />
+        <Dial value={cpu} r={136} width={26} />
+        <Dial value={mem} r={102} width={26} />
+        <g data-el="nums">
+          {cpu !== undefined && <text className={"cm-num " + loadLevel(cpu)} x={-14} y={16}>{percent(cpu)}</text>}
+          {mem !== undefined && <text className={"cm-num second " + loadLevel(mem)} x={-14} y={58}>{percent(mem)}</text>}
+        </g>
+        <g data-el="caps">
+          {cpu !== undefined && <text className="cm-cap" x={-22} y={15} textAnchor="end">CPU</text>}
+          {mem !== undefined && <text className="cm-cap" x={-22} y={57} textAnchor="end">MEM</text>}
+        </g>
+        <g data-el="io">
+          {io.map((d) => (
+            <g key={d.name} transform={`translate(${d.side * IO_X} ${IO_Y})`}>
+              <circle className="cm-dials-back" r={IO_R + 4} />
+              <Dial value={d.fill} r={IO_R - 5} width={9} plain />
+              {d.text && <text className="cm-io-n" y={4} textAnchor="middle">{d.text.n}</text>}
+              {d.text && <text className="cm-io-u" y={19} textAnchor="middle">{d.text.unit}</text>}
+              <text className="cm-cap" y={IO_R + 19} textAnchor="middle">{d.name}</text>
+            </g>
+          ))}
+        </g>
+      </svg>
+      <span className="cm-dials-icon"><Icon object={object} /></span>
+    </span>
+  );
+}
+// #endregion
+
 // A project's own node, at every zoom.
 type HubProps = { object: MapObject; state: MapStatus; noticed: boolean; found: boolean; picked: boolean; onZoom: (id: string) => void };
 const Hub = React.memo(function Hub({ object: h, state, noticed, found, picked, onZoom }: HubProps) {
@@ -293,18 +334,17 @@ const Hub = React.memo(function Hub({ object: h, state, noticed, found, picked, 
     <div ref={slot} data-id={h.id} className={"cm-slot" + (picked ? " picked" : "") + (found ? " found" : "")} style={{ zIndex: 15, ...tint(h.id) } as React.CSSProperties}>
       <div className={`cm-item cm-hub ${state}${noticed ? " noticed" : ""}`}>
         <span className="cm-face" data-el="face" data-tap={"hub:" + h.id}>
-          <Disc_ object={h} size={HUB_DISC} load={h.load} />
+          {kindOf(h.kind).rows && h.detail?.rows?.length ? <Dials object={h} /> : <Disc_ object={h} size={HUB_DISC} load={h.load} />}
         </span>
         <span className="cm-hit" data-el="hit" data-tap={"hub:" + h.id} />
         <span className="cm-label" data-el="label" data-tap={"hub:" + h.id} role="button" tabIndex={0} aria-label={h.label} onKeyDown={(e) => { if (e.key === "Enter") onZoom(h.id); }}>
           <span className="cm-name">{h.label}</span>
-          {kindOf(h.kind).rows && !!h.detail?.rows?.length && <span className="cm-rows">{h.detail.rows.map((r) => <span key={r.label}>{r.label} <b>{r.value}</b></span>)}</span>}
         </span>
         <span className="cm-badge" data-el="badge" data-tap={"badge:" + h.id}><Pill status={state} noticed={noticed} /></span>
       </div>
     </div>
   );
-}, (a, b) => a.state === b.state && a.noticed === b.noticed && a.found === b.found && a.picked === b.picked && a.object.label === b.object.label && a.object.sub === b.object.sub && a.object.icon === b.object.icon && a.object.kind === b.object.kind && a.object.load === b.object.load && a.object.detail === b.object.detail);
+}, (a, b) => a.state === b.state && a.noticed === b.noticed && a.found === b.found && a.picked === b.picked && a.object.label === b.object.label && a.object.sub === b.object.sub && a.object.icon === b.object.icon && a.object.kind === b.object.kind && a.object.load === b.object.load && a.object.detail === b.object.detail && a.object.dim === b.object.dim);
 // #endregion
 
 // What a tap on a thing with nothing to open says about it. All of it is on the screen: the card is moved
@@ -1020,7 +1060,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
     const paintHubs = hubs.flatMap((h): PaintHub[] => {
       const at = laid.hubs.get(h.id);
       return at ? [{ id: h.id, chars: h.label.length, x: at.x, y: at.y, r: at.r, top: at.y, count: (members.get(h.id) ?? []).filter((o) => !o.dim).length, weight: h.weight,
-        ring: h.load !== undefined, load: h.load, status: hubState.get(h.id)!.urgent, noticed: hubState.get(h.id)!.noticed, lively: active.has(h.id) || (members.get(h.id) ?? []).some((o) => active.has(o.id)), dials: false }] : [];
+        ring: h.load !== undefined, load: h.load, status: hubState.get(h.id)!.urgent, noticed: hubState.get(h.id)!.noticed, lively: active.has(h.id) || (members.get(h.id) ?? []).some((o) => active.has(o.id)), dials: !!kindOf(h.kind).rows && !!h.detail?.rows?.length }] : [];
     });
     const groupOf = (id: string) => byId.get(id)?.group ?? id;
     const link = (a: string, b: string, alpha: number, tint: string, tie: boolean, back = false): PaintLink => {

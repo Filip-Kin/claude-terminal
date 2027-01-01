@@ -1091,9 +1091,6 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 @keyframes cm-spin { to { rotate: 1turn; } }
 .cm-hub .cm-label .cm-name { font-size: 14px; font-weight: 700; }
 .cm-hub.off .cm-label .cm-name { color: var(--text-3); font-weight: 400; }
-.cm-rows { display: grid; grid-template-columns: auto auto; column-gap: 12px; row-gap: 2px; width: max-content; font-size: 11px; line-height: 1.35; white-space: nowrap; color: var(--text-3); padding: 6px 10px; border-radius: 10px; background: var(--cm-disc); border: 1px solid color-mix(in srgb, var(--tint) 45%, var(--line)); }
-.cm-label > .cm-rows { max-width: none; }
-.cm-rows b { font-weight: 600; color: var(--text-2); }
 .cm-pill { display: inline-block; padding: 2px 9px; border-radius: 999px; background: var(--accent); color: #17130f; font-size: 11px; font-weight: 600; white-space: nowrap; }
 .cm-pill.waiting { background: #a78bfa; }
 .cm-pill.noticed { background: #38bdf8; }
@@ -1237,9 +1234,34 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 /* a device: a bright ring while it is held, how long is left round it, how many are queued on it */
 .cm-item.held .cm-disc { outline: 3px solid var(--accent); outline-offset: 2px; box-shadow: 0 0 14px 4px color-mix(in srgb, var(--accent) 60%, transparent); }
 .cm-item[data-kind="device"].off { opacity: .45; }
-.cm-count { position: absolute; inset: -9px; width: calc(100% + 18px); height: calc(100% + 18px); transform: rotate(-90deg); pointer-events: none; }
-.cm-count circle { fill: none; stroke: var(--text); stroke-width: 2.5; stroke-linecap: round; stroke-dasharray: 100; animation: cm-count linear forwards; }
+.cm-count, .cm-cpu { position: absolute; inset: -9px; width: calc(100% + 18px); height: calc(100% + 18px); pointer-events: none; }
+/* dials: one drawing (map-dial.tsx); the fill eases to its value, and a held device's runs down */
+.cm-dial path { fill: none; stroke-linecap: round; }
+.cm-dial-track { stroke: color-mix(in srgb, var(--text) 13%, transparent); }
+.cm-dial.calm { --fill: var(--cm-p3); }
+.cm-dial.warm { --fill: #e3a33c; }
+.cm-dial.hot { --fill: #ec5a4f; }
+.cm-dial.plain { --fill: var(--tint); }
+.cm-dial-fill { stroke: var(--fill); transition: stroke-dasharray .6s ease, stroke .6s ease, opacity .6s; }
+.cm-count .cm-dial-track { stroke: none; }
+.cm-count .cm-dial-fill { stroke: var(--text); animation: cm-count linear forwards; }
 @keyframes cm-count { to { stroke-dashoffset: 100; } }
+.cm-disc > .cm-cpu + .cm-glyph { position: relative; }
+/* a machine: 400 by 400 of the scene at the size the painter gives it */
+.cm-dials { position: absolute; left: -200px; top: -200px; width: 400px; height: 400px; pointer-events: none; }
+.cm-dials > svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.cm-dials-back { fill: var(--cm-disc); pointer-events: visiblePainted; cursor: pointer; }
+.cm-dials-icon { position: absolute; left: 171px; top: 125px; width: 58px; height: 58px; display: flex; align-items: center; justify-content: center; color: var(--tint); }
+.cm-dials-icon > * { width: 100%; height: 100%; }
+.cm-dials text { fill: var(--text); font-weight: 700; font-variant-numeric: tabular-nums; }
+.cm-dials .cm-num { font-size: 44px; }
+.cm-dials .cm-num.second { font-size: 36px; }
+.cm-dials .cm-num.warm { fill: #e3a33c; }
+.cm-dials .cm-num.hot { fill: #ec5a4f; }
+.cm-dials .cm-cap { font-size: 17px; font-weight: 600; fill: var(--text-2); }
+.cm-dials .cm-io-n { font-size: 23px; }
+.cm-dials .cm-io-u { font-size: 12px; font-weight: 600; fill: var(--text-2); }
+.cm-dials.off { opacity: .45; }
 .cm-queue { position: absolute; right: -8px; top: -8px; min-width: 16px; height: 16px; box-sizing: border-box; padding: 0 4px; border-radius: 999px; background: var(--accent); color: #17120f; font: 700 11px/16px var(--mono); text-align: center; }
 
 /* #region notices (app/notices.tsx) */
