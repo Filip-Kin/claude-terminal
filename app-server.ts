@@ -33,8 +33,8 @@ import { configDir } from "./provider-instructions";
 import { lastRanModel } from "./tab-model";
 import { accountModel, onUnnamedModel, getOrCreate, get, discard, liveStatuses, replayTranscript, decorateVoiceTurn, cleanDictation, warmDictation, getSubscriptionUsage, getPlanUsage, planUsageRefreshing, refreshLoginPlans, dropPlanUsage, getSupportedModels, resolveEditPoints, runningConversations, onModelChoice, setStartupStore, setSetupChats, setSetupDigests, onPlanChoice, onEffortChoice, asEffort, probedModel, startedChats, onAppSession, onProviderTitle, openChats, BUILTIN_MCP_NAMES, type AppEvent, type AskNotifier, type Conversation } from "./app-runner";
 import { chatName, familyOf, recentTraffic, setChatsHost, type ChatModel, type ChatPlan, type ChatRow, type SpawnRequest, type SwitchPicks, type SwitchTarget, type Traffic } from "./chats";
-import { saidIn, typedIn, type Said } from "./user-asks";
-import { useQuoteFile } from "./user-quotes";
+import { chatRecord, emptyRecord, saidIn, type Said } from "./user-asks";
+import { noteTap, useQuoteFile } from "./user-quotes";
 import { sessionHolders, heldMessage } from "./session-lock";
 import { folded, typedStore, type TypedStore } from "./app-typed";
 import { family, parentOf } from "./self-usage.ts";
@@ -799,7 +799,7 @@ function registerChats(ctx: AppCtx) {
     spawn: (o) => spawnForChat(ctx, o),
     wake: (ref, text) => wakeForChat(ctx, ref, text),
     saidOf: (id) => saidOf(ctx, id),
-    typed: async (c) => { const found = findTranscript(ctx, c.id); return found ? typedIn(found.path) : []; },
+    record: async (id) => { const found = findTranscript(ctx, id); return found ? chatRecord(found.path) : emptyRecord(); },
     title: (c) => chatTitle(ctx, c),
     userName: () => { const n = hostUserName() ?? "The user"; return n[0].toUpperCase() + n.slice(1); },
     model: (id) => knownModel(ctx, id),
@@ -2187,7 +2187,10 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const askId = String(b.askId || "");
     const answer = String(b.answer ?? "");
     if (!conv || !askId) return jsonRes({ error: "id + askId required" }, ctx, req, 400);
+    const card = conv.listPendingAsks().find((a) => a.askId === askId);
     const ok = conv.answerAsk(askId, answer);
+    // a person's answer from the page can be quoted to another chat (user-quotes.ts); an approval card is not a question
+    if (ok && b.human === true && card && !card.approval) noteTap(conv.id, card.question, answer);
     return jsonRes({ ok }, ctx, req);
   }
 

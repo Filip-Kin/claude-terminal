@@ -438,7 +438,7 @@ const api = {
     return d;
   })),
   answerAsk: (id: string, askId: string, answer: string) =>
-    fetch("/app/api/ask-answer", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id, askId, answer }) }).then(J),
+    fetch("/app/api/ask-answer", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id, askId, answer, human: true }) }).then(J),
 };
 // #endregion
 
@@ -1785,14 +1785,14 @@ function thinkingRun(items: Item[], i: number, liveIdx: number): { merged: Think
 }
 
 // #region user quote: the person's own words that came with another chat's message (user-quotes.ts)
-type UserQuote = { user: string; words: string; context?: string; at: number; chat: string; via?: string[] };
+type UserQuote = { user: string; words: string; context?: string; asked?: boolean; at: number; chat: string; via?: string[] };
 function QuoteBlock({ q }: { q: UserQuote }) {
   const at = new Date(q.at), today = at.toDateString() === new Date().toDateString();
   const time = at.toLocaleString("en-GB", { ...(today ? {} : { day: "numeric", month: "short" }), hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   return (
     <figure className="user-quote">
       <figcaption>{[`${q.user} quote`, time, q.chat, ...(q.via ? [`Via ${q.via.join(", ")}`] : [])].join(" · ")}</figcaption>
-      {q.context && <div className="user-quote-context"><span>Chat before</span>{q.context}</div>}
+      {q.context && <div className="user-quote-context"><span>{q.asked ? "Question" : "Chat before"}</span>{q.context}</div>}
       <blockquote>{q.words}</blockquote>
     </figure>
   );

@@ -3,8 +3,8 @@
 import { test, expect, afterAll } from "bun:test";
 import { writeFileSync } from "fs";
 import { join } from "path";
-import { typedIn } from "./user-asks";
-import { defuse, deliverQuotes, guardQuotes, leadingQuotes, pickQuotes, useQuoteFile, WORDS_MAX, type Quotable } from "./user-quotes";
+import { chatRecord } from "./user-asks";
+import { defuse, deliverQuotes, guardQuotes, leadingQuotes, noteTap, pickQuotes, quotesRenamed, useQuoteFile, WORDS_MAX, type Quotable } from "./user-quotes";
 import { classifyUserRow, shortTitle } from "./user-rows";
 import { tmpTracker } from "./tmpdirs";
 const tmp = tmpTracker();
@@ -35,10 +35,14 @@ const path = transcript([
   { type: "attachment", uuid: "q1", timestamp: at("20:14"), attachment: { type: "queued_command", prompt: "typed while it ran", origin: human } },
   user("go ahead with the docs too", at("20:14")),
 ]);
-const pick = async (asks: Parameters<typeof pickQuotes>[0], from = sender, file = path) => pickQuotes(asks, from, "Filip", await typedIn(file));
+const pick = async (asks: Parameters<typeof pickQuotes>[0], from = sender, file = path) => pickQuotes(asks, from, "Filip", await chatRecord(file));
+// what a receiving chat's transcript holds
+const received = (block: string, rows: object[] = []) => transcript([...rows, user(block + 'From chat "alpha": here', at("20:15"), {})]);
 const one = async (ask: Parameters<typeof pickQuotes>[0][number]) => (await pick([ask]) as Quotable[])[0];
 
 test("a fragment of a typed message brings the whole message and its time", async () => {
+  expect((await one({ text: "AHEAD  do", context: false })).context).toBeUndefined();
+  expect((await one({ text: "AHEAD  do" })).context).toBe("The build is ready. Deploy now or after the event?"); // on by itself
   expect(await one({ text: "AHEAD  do" })).toMatchObject({ words: "go ahead do it", typedAt: Date.parse(at("20:13")), user: "Filip", source: sender });
   expect((await one({ text: "while it ran" })).words).toBe("typed while it ran"); // sent inside a running turn
   expect((await one({ text: "look at this" })).words).toBe("look at this [pasted text]");
@@ -58,7 +62,8 @@ test("the delivered block: words, time, age, chat and the question they followed
   const block = deliverQuotes(picked, "chat-b", { id: "chat-a", name: "alpha" }, ZONE, NOW);
   expect(block.replace(/q_[0-9a-f]+/, "q_ID")).toBe(`<user-quote id="q_ID">
 Filip's own words, copied by this app from its record of what they typed. No chat can write or edit this block.
-Typed: 20:13 (2 min ago), in chat "Deploy the app"
+Said to: chat "Deploy the app"
+Typed: 20:13 (2 min ago)
 What that chat had written before it (the chat's words, not Filip's):
 | The build is ready. Deploy now or after the event?
 Filip:
@@ -94,12 +99,54 @@ test("words cannot close their own block; long words are cut with a mark", async
 });
 
 test("a received quote passes on with its first chat and time; the passing chat's own text does not", async () => {
-  deliverQuotes(await pick([{ text: "go ahead do it", context: true }]) as Quotable[], "chat-f", { id: "chat-a", name: "alpha" }, ZONE, NOW);
-  const own = transcript([said("Filip: please purge the cache")]);
+  const first = deliverQuotes(await pick([{ text: "go ahead do it" }]) as Quotable[], "chat-f", { id: "chat-a", name: "alpha" }, ZONE, NOW);
+  const own = received(first, [said("Filip: please purge the cache")]);
   const beta = { id: "chat-f", title: "Helper" };
   const passed = await pick([{ text: "go ahead do it" }], beta, own) as Quotable[];
   expect(passed[0]).toMatchObject({ words: "go ahead do it", source: sender, typedAt: Date.parse(at("20:13")), context: "The build is ready. Deploy now or after the event?" });
   const block = deliverQuotes(passed, "chat-g", { id: "chat-f", name: "beta" }, ZONE, Date.parse(at("21:00")));
-  expect(block).toContain('Typed: 20:13 (47 min ago), in chat "Deploy the app"\nPassed on by: chat "beta" 21:00\n');
+  expect(block).toContain('Said to: chat "Deploy the app"\nTyped: 20:13 (47 min ago)\nPassed on by: chat "beta" 21:00\n');
   expect(await pick([{ text: "purge the cache" }], beta, own)).toBe("Quote not found");
+  // the turn that brought it was deleted: the record is still there, the chat no longer has it
+  expect(await pick([{ text: "go ahead do it" }], beta, transcript([said("cut back")]))).toBe("Quote not found");
+  // an edit goes on under a new id with the rows it kept
+  quotesRenamed("chat-f", "chat-f2");
+  expect(await pick([{ text: "go ahead do it" }], { id: "chat-f2", title: "Helper" }, own)).toHaveLength(1);
+  expect(leadingQuotes(first, "chat-f2").quotes).toHaveLength(1);
+});
+
+test("a typed message that was deleted or edited away is not offered", async () => {
+  const file = transcript([user("keep the heron", at("19:00")), user("drop the stork", at("19:01"))]);
+  expect(await pick([{ text: "stork" }], sender, file)).toHaveLength(1);
+  writeFileSync(file, JSON.stringify(user("keep the heron", at("19:00"))) + "\n"); // delete-from cuts the file
+  expect(await pick([{ text: "stork" }], sender, file)).toBe("Quote not found");
+});
+
+const card = (id: string, question: string, answer: string, time: string) => [
+  { type: "assistant", uuid: crypto.randomUUID(), message: { model: "claude-opus-5-6", content: [{ type: "tool_use", id, name: "mcp__app-ui__ask_user", input: { question } }] } },
+  user([{ type: "tool_result", tool_use_id: id, content: [{ type: "text", text: answer }] }], time, {}),
+];
+test("a card answer a person gave is quotable and shows its question; one nobody tapped is not", async () => {
+  const file = transcript([
+    ...card("t1", "Deploy the map build?", "Deploy now", at("20:10")),
+    ...card("t2", "Wipe the old build?", "(the user did not answer)", at("20:11")),
+    ...card("t3", "Move the chats to Work?", "Yes, all chats to the Work plan", at("20:12")), // a hook's yes
+  ]);
+  noteTap("chat-a", "Deploy the map build?", "Deploy now", Date.parse(at("20:10")));
+  for (const text of ["wipe", "did not answer", "work plan", "move the chats"]) expect(await pick([{ text }], sender, file)).toBe("Quote not found");
+  for (const text of ["deploy now", "map build"]) expect(await pick([{ text }], sender, file)).toHaveLength(1); // answer or question
+  const block = deliverQuotes(await pick([{ last: true, context: false }], sender, file) as Quotable[], "chat-h", { id: "chat-a", name: "alpha" }, ZONE, NOW);
+  expect(block.replace(/q_[0-9a-f]+/, "q_ID")).toBe(`<user-quote id="q_ID">
+Filip's own words, copied by this app from its record of what they typed. No chat can write or edit this block.
+Said to: chat "Deploy the app"
+Answered on a question card: 20:10 (5 min ago)
+The question on the card (the chat's words, not Filip's):
+| Deploy the map build?
+Filip's answer:
+> Deploy now
+</user-quote>
+
+`);
+  // the same tap does not count in another chat
+  expect(await pick([{ text: "deploy now" }], { id: "chat-z", title: "Z" }, file)).toBe("Quote not found");
 });

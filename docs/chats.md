@@ -54,17 +54,23 @@ chat points at messages; it writes none of them.
 | --- | --- |
 | `text` | The one message holding this fragment (case and spacing ignored). None: `Quote not found`. Several: `Quote matches 3 messages`. |
 | `last` | The latest one, or the latest that holds `text`. |
-| `context` | Adds the chat's own text before it (the last 600 characters), marked as the chat's. |
+| `context` | The chat's own text before it (the last 600 characters), marked as the chat's. On unless `false`. |
 
-- What can be picked: rows stamped `human` in the sending chat's transcript, and quotes that chat received.
-  Not: another chat's message, a trigger, a hook or task text, pasted text, tool results, `ask_user` card answers.
+- What can be picked, from what the sending chat's transcript holds now: rows stamped `human`, `ask_user` card
+  answers a person sent from the page, and quotes that chat received. A deleted or edited-away turn is gone
+  from it. Not: another chat's message, a trigger, a hook or task text, pasted text, other tool results, an
+  approval card, a card answer nobody tapped.
+- A card answer: the page sends `human: true` to `/app/api/ask-answer`, which records question, answer, time
+  and chat. It is offered while the transcript holds the same question and answer. `text` matches either. Its
+  question always goes with it.
 - The words go whole, cut at 8000 characters with a mark. Pasted text, images and files are named, not carried.
 - The receiver gets, in front of the message:
 
 ```
 <user-quote id="q_3f0a9c1d2b4e5f60">
 Filip's own words, copied by this app from its record of what they typed. No chat can write or edit this block.
-Typed: 20:13 (2 min ago), in chat "Deploy the app"
+Said to: chat "Deploy the app"
+Typed: 20:13 (2 min ago)
 What that chat had written before it (the chat's words, not Filip's):
 | The build is ready. Deploy now or after the event?
 Filip:
@@ -72,7 +78,9 @@ Filip:
 </user-quote>
 ```
 
-- The chats' instructions say that such a block, first in a delivered message, is the person saying it.
+- A card answer reads `Answered on a question card: …`, the question as the chat's words, then `Filip's answer:`.
+- The chats' instructions say that such a block, first in a delivered message, is the person saying it, and
+  that a bare one (no question, no earlier text) is weak for anything risky.
 - Each delivery is a line in `claude-app-quotes.jsonl` (beside the other `claude-app-*` files). A message that
   did not come from a person keeps a block only while it is byte for byte the one recorded for that chat; any
   other `<user-quote` is defused. So a chat's text, a brief or a script cannot pass for a quote.

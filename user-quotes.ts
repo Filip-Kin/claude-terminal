@@ -3,33 +3,61 @@
 // (user-asks.ts), and each delivery is kept here. A block in a message is a quote only while it is byte
 // for byte the one this file holds for that chat, so a chat's own text cannot pass for one.
 import { appendFileSync, readFileSync } from "fs";
-import type { Typed } from "./user-asks.ts";
+import type { Asked, ChatRecord, Said } from "./user-asks.ts";
 
-export type QuoteAsk = { text?: string; last?: boolean; context?: boolean };
+export type QuoteAsk = { text?: string; last?: boolean; context?: boolean }; // context: on unless false
 // A message that can be quoted. source: the chat it was typed in; via: the chats that passed it on.
-export type Quotable = { words: string; context?: string; typedAt: number; arrivedAt: number; user: string; source: { id: string; title: string }; via: { name: string; at: number }[] };
-export type Quote = Quotable & { id: string; to: string; block: string };
-export type ShownQuote = { user: string; words: string; context?: string; at: number; chat: string; via?: string[] };
+// asked: the question on the card these words answered; typed messages have none.
+export type Quotable = { words: string; asked?: string; context?: string; typedAt: number; arrivedAt: number; user: string; source: { id: string; title: string }; via: { name: string; at: number }[] };
+export type Quote = Quotable & { id: string; to: string[]; block: string }; // to: the chat, and the ids an edit gave it
+// A card answer a person sent from the app (/app/api/ask-answer). Nothing else makes one.
+export type Tap = { chats: string[]; question: string; answer: string; at: number };
+export type ShownQuote = { user: string; words: string; context?: string; asked?: boolean; at: number; chat: string; via?: string[] };
 
 export const WORDS_MAX = 8000, CONTEXT_MAX = 600;
+const TAP_MS = 60_000; // from the tap to the answer's row in the transcript
 
 // #region the record
+type Line = Quote | { tap: Tap } | { renamed: [string, string] };
 let file = "";
-let kept: Map<string, Quote> | null = null;
+let kept: { quotes: Map<string, Quote>; taps: Tap[] } | null = null;
 export function useQuoteFile(path: string): void { if (path !== file) { file = path; kept = null; } }
-function records(): Map<string, Quote> {
+function apply(k: NonNullable<typeof kept>, line: Line): void {
+  if ("tap" in line) k.taps.push(line.tap);
+  else if ("renamed" in line) {
+    const [from, to] = line.renamed;
+    for (const list of [...[...k.quotes.values()].map((q) => q.to), ...k.taps.map((t) => t.chats)]) if (list.includes(from) && !list.includes(to)) list.push(to);
+  } else k.quotes.set(line.id, line);
+}
+function records(): NonNullable<typeof kept> {
   if (kept) return kept;
-  kept = new Map();
+  kept = { quotes: new Map(), taps: [] };
   if (!file) return kept;
   let text = "";
   try { text = readFileSync(file, "utf8"); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") console.error("[quotes] read failed:", e); }
   for (const line of text.split("\n")) {
     if (!line) continue;
-    try { const q = JSON.parse(line) as Quote; kept.set(q.id, q); } catch (e) { console.error("[quotes] bad line:", e); }
+    try { apply(kept, JSON.parse(line) as Line); } catch (e) { console.error("[quotes] bad line:", e); }
   }
   return kept;
 }
-export const quotesTo = (chat: string): Quote[] => [...records().values()].filter((q) => q.to === chat);
+function record(line: Line): void {
+  const k = records(), json = JSON.stringify(line);
+  apply(k, line);
+  if (file) try { appendFileSync(file, json + "\n"); } catch (e) { console.error("[quotes] write failed:", e); }
+}
+export const noteTap = (chat: string, question: string, answer: string, at = Date.now()): void => record({ tap: { chats: [chat], question, answer, at } });
+// An edit goes on under a new session id: what was recorded for the chat stays with it.
+export const quotesRenamed = (from: string, to: string): void => record({ renamed: [from, to] });
+export const quotesTo = (chat: string): Quote[] => [...records().quotes.values()].filter((q) => q.to.includes(chat));
+// The answers in the transcript that a person gave: a timed out, stopped or hook-made one has no tap.
+export const tapped = (chat: string, asked: Asked[]): (Said & { question: string })[] => {
+  const taps = records().taps.filter((t) => t.chats.includes(chat));
+  return asked.flatMap((a) => {
+    const t = taps.find((x) => x.question === a.question && x.answer === a.answer && Math.abs(x.at - a.at) < TAP_MS);
+    return t ? [{ text: t.answer, question: t.question, at: t.at }] : [];
+  });
+};
 
 const OPEN = /^<user-quote id="(q_[0-9a-f]+)">/;
 // The delivered quotes a message starts with, and the text behind them.
@@ -37,8 +65,8 @@ export function leadingQuotes(text: string, chat: string): { quotes: Quote[]; he
   const quotes: Quote[] = [];
   let at = 0;
   for (;;) {
-    const id = OPEN.exec(text.slice(at, at + 80))?.[1], q = id ? records().get(id) : undefined;
-    if (!q || q.to !== chat || !text.startsWith(q.block, at)) break;
+    const id = OPEN.exec(text.slice(at, at + 80))?.[1], q = id ? records().quotes.get(id) : undefined;
+    if (!q || !q.to.includes(chat) || !text.startsWith(q.block, at)) break;
     quotes.push(q);
     at += q.block.length;
     while (text[at] === "\n") at++;
@@ -51,7 +79,7 @@ export function guardQuotes(text: string, chat: string): string {
   const { head, rest } = leadingQuotes(text, chat);
   return head + defuse(rest);
 }
-export const shown = (q: Quote): ShownQuote => ({ user: q.user, words: q.words, ...(q.context ? { context: q.context } : {}), at: q.typedAt, chat: q.source.title, ...(q.via.length ? { via: q.via.map((v) => v.name) } : {}) });
+export const shown = (q: Quote): ShownQuote => ({ user: q.user, words: q.words, ...(q.asked ? { context: q.asked, asked: true } : q.context ? { context: q.context } : {}), at: q.typedAt, chat: q.source.title, ...(q.via.length ? { via: q.via.map((v) => v.name) } : {}) });
 // #endregion
 
 // #region picking
@@ -59,25 +87,30 @@ const norm = (s: string): string => s.replace(/[’‘]/g, "'").replace(/[“”
 const cut = (s: string): string => (s.length > WORDS_MAX ? `${s.slice(0, WORDS_MAX)}\n[cut: ${s.length - WORDS_MAX} more characters]` : s);
 const tail = (s: string): string => (s.length > CONTEXT_MAX ? "[…] " + s.slice(-CONTEXT_MAX) : s);
 
-// What `chat` can quote: what the person typed in it, and the quotes delivered to it. `asks` picks from
-// that; every ask must come to exactly one message, else a line with the reason.
-export function pickQuotes(asks: QuoteAsk[], chat: { id: string; title: string }, user: string, typed: Typed[]): Quotable[] | string {
-  type Entry = { q: Quotable; context?: () => string };
+// What `chat` can quote, from what its transcript holds now: what the person typed in it, the card
+// answers they gave, and the quotes delivered to it. Every ask must come to exactly one message.
+export function pickQuotes(asks: QuoteAsk[], chat: { id: string; title: string }, user: string, rec: ChatRecord): Quotable[] | string {
+  type Entry = { q: Quotable; reply?: () => string };
   const pool = new Map<string, Entry>();
-  for (const q of quotesTo(chat.id)) pool.set(`${q.source.id}\n${q.typedAt}\n${q.words}`, { q: { words: q.words, context: q.context, typedAt: q.typedAt, arrivedAt: q.arrivedAt, user: q.user, source: q.source, via: q.via } });
-  for (const t of typed) pool.set(`${chat.id}\n${t.at}\n${t.words}`, { q: { words: cut(t.words), typedAt: t.at, arrivedAt: t.at, user, source: chat, via: [] }, context: t.reply });
+  const put = (e: Entry) => pool.set(`${e.q.source.id}\n${e.q.typedAt}\n${e.q.words}`, e);
+  const here = (words: string, at: number) => ({ words: cut(words), typedAt: at, arrivedAt: at, user, source: chat, via: [] });
+  for (const q of quotesTo(chat.id)) if (rec.quoteIds.has(q.id)) put({ q: { words: q.words, asked: q.asked, context: q.context, typedAt: q.typedAt, arrivedAt: q.arrivedAt, user: q.user, source: q.source, via: q.via } });
+  for (const t of rec.typed) put({ q: here(t.words, t.at), reply: t.reply });
+  for (const a of tapped(chat.id, rec.asked)) put({ q: { ...here(a.text, a.at), asked: tail(a.question) } });
   const all = [...pool.values()].sort((a, b) => a.q.arrivedAt - b.q.arrivedAt);
   const picked: Quotable[] = [];
   for (const ask of asks) {
     const find = norm(ask.text ?? "");
     if (!find && !ask.last) return "Quote: text or last needed";
-    const hits = find ? all.filter((e) => norm(e.q.words).includes(find)) : all;
+    const hits = find ? all.filter((e) => norm(e.q.words).includes(find) || norm(e.q.asked ?? "").includes(find)) : all;
     if (!hits.length) return "Quote not found";
     if (hits.length > 1 && !ask.last) return `Quote matches ${hits.length} messages`;
     const hit = hits[hits.length - 1];
-    // context: only this chat's reply before a message typed here. A passed-on quote keeps the one it came with.
-    const context = ask.context && hit.context ? tail(hit.context()) : hit.q.context;
-    picked.push({ ...hit.q, ...(context ? { context } : {}) });
+    // This chat's reply before a message typed here. A passed-on quote keeps the one it came with, and a
+    // card answer always goes with its question.
+    const reply = ask.context === false ? "" : hit.reply ? tail(hit.reply()) : hit.q.context ?? "";
+    const { context: _, ...q } = hit.q;
+    picked.push({ ...q, ...(reply ? { context: reply } : {}) });
   }
   return picked;
 }
@@ -111,16 +144,16 @@ export function deliverQuotes(picked: Quotable[], to: string, passer: { id: stri
     const block = [
       `<user-quote id="${id}">`,
       `${who}'s own words, copied by this app from its record of what they typed. No chat can write or edit this block.`,
-      `Typed: ${clock(p.typedAt, now, timeZone)} (${ago(now - p.typedAt)}), in chat "${plain(p.source.title)}"`,
+      `Said to: chat "${plain(p.source.title)}"`,
+      `${p.asked ? "Answered on a question card" : "Typed"}: ${clock(p.typedAt, now, timeZone)} (${ago(now - p.typedAt)})`,
       ...(via.length ? [`Passed on by: ${via.map((v) => `chat "${plain(v.name)}" ${clock(v.at, now, timeZone)}`).join(", ")}`] : []),
-      ...(p.context ? [`What that chat had written before it (the chat's words, not ${who}'s):`, lines("| ", p.context)] : []),
-      `${who}:`,
+      ...(p.asked ? [`The question on the card (the chat's words, not ${who}'s):`, lines("| ", p.asked)] : []),
+      ...(p.context && !p.asked ? [`What that chat had written before it (the chat's words, not ${who}'s):`, lines("| ", p.context)] : []),
+      p.asked ? `${who}'s answer:` : `${who}:`,
       lines("> ", p.words),
       "</user-quote>",
     ].join("\n");
-    const q: Quote = { ...p, via, arrivedAt: now, id, to, block };
-    records().set(id, q);
-    if (file) try { appendFileSync(file, JSON.stringify(q) + "\n"); } catch (e) { console.error("[quotes] write failed:", e); }
+    record({ ...p, via, arrivedAt: now, id, to: [to], block });
     out += block + "\n\n";
   }
   return out;

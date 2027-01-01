@@ -28,7 +28,7 @@ import { hookBlockNotice, hookBlockedPrompt } from "./chat-meta.ts";
 export { hookBlockNotice, hookBlockedPrompt };
 import { tailRows, type ChatTail } from "./chat-tail.ts";
 import { classifyUserRow, HIDDEN_STRIP, noticeBody, noticeOf, RESUME_PROMPT_RE, skillLoadName, textOfContent, type RowState } from "./user-rows.ts";
-import { guardQuotes, leadingQuotes, shown, type ShownQuote } from "./user-quotes.ts";
+import { guardQuotes, leadingQuotes, quotesRenamed, shown, type ShownQuote } from "./user-quotes.ts";
 import { sessionHolders, heldMessage } from "./session-lock.ts";
 import { transcriptLines } from "./transcript-lines.ts";
 import { typedText, type Said } from "./user-asks.ts";
@@ -1913,7 +1913,7 @@ export class Conversation {
     // The query is alive: any message clears the hung-query watchdog until the next send arms it.
     this.lastMsgAt = Date.now();
     if (this.hungWatch) { clearTimeout(this.hungWatch); this.hungWatch = undefined; }
-    if (anyM.session_id && anyM.session_id !== this.id) { copyHandoff(this.id, anyM.session_id); copyCheckpoints(this.id, anyM.session_id); chatRenamed(this.id, anyM.session_id); browserRenamed(this.id, anyM.session_id); void terminalRenamed(this.id, anyM.session_id).catch((e) => console.error("[terminal] rename:", e)); this.id = anyM.session_id; }
+    if (anyM.session_id && anyM.session_id !== this.id) { copyHandoff(this.id, anyM.session_id); copyCheckpoints(this.id, anyM.session_id); chatRenamed(this.id, anyM.session_id); quotesRenamed(this.id, anyM.session_id); browserRenamed(this.id, anyM.session_id); void terminalRenamed(this.id, anyM.session_id).catch((e) => console.error("[terminal] rename:", e)); this.id = anyM.session_id; }
     switch (m.type) {
       case "system":
         if (anyM.subtype === "title" && this.takeTitle) {

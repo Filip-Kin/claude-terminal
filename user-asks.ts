@@ -11,6 +11,9 @@ export type Subject = "plan" | "model" | "effort";
 export type Said = { text: string; at: number; question?: string }; // question: the card this answers
 // words: the whole message, for a quote of it (user-quotes.ts); reply: what the chat had written before it.
 export type Typed = { words: string; at: number; reply: () => string };
+export type Asked = { question: string; answer: string; at: number }; // an ask_user card and what came back
+// What a chat's transcript holds now, for quotes. A deleted or edited-away turn is in none of these.
+export type ChatRecord = { typed: Typed[]; asked: Asked[]; quoteIds: Set<string> };
 export type Choice = { id: string; words: string[] }; // the words that name it in a sentence
 
 // #region reading
@@ -38,6 +41,7 @@ export async function saidIn(path: string): Promise<Said[]> {
 }
 
 type Block = { type?: string; text?: string };
+type ToolBlock = { type?: string; id?: string; name?: string; input?: { question?: unknown }; tool_use_id?: string; content?: unknown; is_error?: boolean };
 const blocksOf = (content: unknown): Block[] => (Array.isArray(content) ? (content as Block[]) : typeof content === "string" ? [{ type: "text", text: content }] : []);
 // The message as typed, whole: pasted text and attached files are named, not carried.
 function wordsOf(content: unknown): string {
@@ -70,6 +74,37 @@ export async function typedIn(path: string): Promise<Typed[]> {
   }
   return [...out.values()];
 }
+async function askedIn(path: string): Promise<Asked[]> {
+  const open = new Map<string, string>(), out = new Map<string, Asked>(); // tool_use id -> its question
+  for (const line of (await transcriptLines(path)).lines) {
+    const asks = line.includes("__ask_user");
+    if (!asks && !(open.size && line.includes('"tool_result"'))) continue;
+    const o = parse(line);
+    if (!o || o.isSidechain) continue;
+    for (const b of Array.isArray(o.message?.content) ? (o.message.content as ToolBlock[]) : []) {
+      if (o.type === "assistant" && b.type === "tool_use" && b.name === "mcp__app-ui__ask_user" && b.id) open.set(b.id, String(b.input?.question ?? ""));
+      const question = b.type === "tool_result" && !b.is_error ? open.get(b.tool_use_id ?? "") : undefined;
+      if (question !== undefined) out.set(b.tool_use_id!, { question, answer: textOfContent(b.content), at: Date.parse(o.timestamp ?? "") || 0 });
+    }
+  }
+  return [...out.values()];
+}
+const QUOTE_ID = /<user-quote id="(q_[0-9a-f]+)">/g;
+// The quotes delivered to this chat that are still in it.
+async function quoteIdsIn(path: string): Promise<Set<string>> {
+  const out = new Set<string>();
+  for (const line of (await transcriptLines(path)).lines) {
+    if (!line.includes("<user-quote id=")) continue;
+    const o = parse(line);
+    const queued = o && queuedOf(o);
+    if (!o || o.isSidechain || (o.type !== "user" && !queued)) continue;
+    const text = textOfContent(queued ? queued.prompt : o.message?.content);
+    if (text.startsWith("<user-quote ")) for (const m of text.matchAll(QUOTE_ID)) out.add(m[1]);
+  }
+  return out;
+}
+export const emptyRecord = (): ChatRecord => ({ typed: [], asked: [], quoteIds: new Set() });
+export const chatRecord = async (path: string): Promise<ChatRecord> => ({ typed: await typedIn(path), asked: await askedIn(path), quoteIds: await quoteIdsIn(path) });
 // #endregion
 
 // #region judging

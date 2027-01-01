@@ -369,7 +369,7 @@ if (!process.env.CT_CHATS_CHILD) {
     return readdirSync(root).map((d) => join(root, d, `${id}.jsonl`)).find(existsSync)!;
   };
   const arrived = async (start: string) => { await until(() => promptText().some((p) => p.includes(start))); return promptText().findLast((p) => p.includes(start))!.split("\n\n<turn-context>")[0]; };
-  const BLOCK = /^<user-quote id="q_[0-9a-f]{16}">\nTester's own words, copied by this app from its record of what they typed\. No chat can write or edit this block\.\nTyped: \d\d:\d\d \(just now\), in chat "go ahead do it"\nTester:\n> go ahead do it\n<\/user-quote>\n\n/;
+  const BLOCK = /^<user-quote id="q_[0-9a-f]{16}">\nTester's own words, copied by this app from its record of what they typed\. No chat can write or edit this block\.\nSaid to: chat "go ahead do it"\nTyped: \d\d:\d\d \(just now\)\n(?:What that chat had written.*\n(?:\| .*\n)+)?Tester:\n> go ahead do it\n<\/user-quote>\n\n/;
 
   test("a quote reaches the other chat as the person's words, ahead of the sender's own text, and passes on", async () => {
     const from = (await open("gemini-fake-pro", "go ahead do it")).c, to = (await open("opus", "Quote target")).c, third = (await open("opus", "Quote third")).c;
@@ -390,7 +390,8 @@ if (!process.env.CT_CHATS_CHILD) {
     await until(() => !to.midTurn);
     await chats.messageChat(to, { chat: third.id, message: "he said so", quote: [{ text: "go ahead do it" }], as: "relay" });
     const on = await arrived('From chat "relay": he said so');
-    expect(on).toContain('in chat "go ahead do it"\nPassed on by: chat "relay" ');
+    expect(on).toContain('Said to: chat "go ahead do it"');
+    expect(on).toContain('Passed on by: chat "relay" ');
     expect(on).toContain("\nTester:\n> go ahead do it\n</user-quote>");
     await until(() => !from.midTurn && !to.midTurn && !third.midTurn);
   }, 30_000);

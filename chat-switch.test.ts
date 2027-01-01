@@ -206,6 +206,27 @@ if (!process.env.CT_SWITCH_CHILD) {
       expect(text(await chats.switchChatTool(late, { plan: "Work" }))).toContain("do not ask for or allow plan Work");
     }, 30_000);
 
+    test("a tapped card answer is quotable; one sent without a person is not", async () => {
+      const from = await open("card asker"), to = await open("card target"); await idle(from); await idle(to);
+      const ask = (from as unknown as { askServer: { instance: { _registeredTools: Record<string, { handler: (a: object, x: object) => Promise<unknown> }> } } }).askServer.instance._registeredTools.ask_user;
+      const answer = async (question: string, reply: string, human: boolean) => {
+        const asked = ask.handler({ question, options: [{ label: reply }] }, {});
+        await until(() => from.listPendingAsks().length === 1);
+        await call("/app/api/ask-answer", { id: from.id, askId: from.listPendingAsks()[0].askId, answer: reply, ...(human ? { human: true } : {}) });
+        await asked;
+        const id = crypto.randomUUID(), row = (o: object) => JSON.stringify({ timestamp: new Date().toISOString(), uuid: crypto.randomUUID(), ...o }) + "\n";
+        appendFileSync(join(PROJECTS, "p", `${from.id}.jsonl`), row({ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id, name: "mcp__app-ui__ask_user", input: { question } }] } })
+          + row({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: reply }] } }));
+      };
+      await answer("Wipe it?", "Wipe now", false);
+      expect(text(await chats.messageChat(from, { chat: to.id, message: "x", quote: [{ text: "wipe" }] }))).toBe("Quote not found");
+      await answer("Switch all chats to the Work plan?", "Yes, all chats to the Work plan", true);
+      expect(text(await chats.messageChat(from, { chat: to.id, message: "switch", quote: [{ text: "switch all chats" }] }))).toStartWith("Delivered");
+      await idle(to);
+      expect(got.findLast((g) => g.sid === to.id)!.text).toContain("| Switch all chats to the Work plan?\nTester's answer:\n> Yes, all chats to the Work plan\n</user-quote>");
+      expect(text(await chats.switchChatTool(to, { plan: "Work" }))).toStartWith("Switched: plan Work.");
+    }, 30_000);
+
     test("no chat runs on \"default\": an old one goes on with the model it ran on, on either plan; a new one has a named model", async () => {
       const models = async () => (await (await call("/app/api/models"))!.json()) as { models: { id: string }[]; defaultModel: string };
       expect((await models()).models.map((m) => m.id)).toEqual(["opus", "sonnet", "fable"]);
