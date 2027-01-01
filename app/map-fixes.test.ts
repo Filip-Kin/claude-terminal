@@ -121,3 +121,7 @@ test("a new chat's box says what it is", () => {
   expect(main).toContain('"circle" in mapPanel ? "Message"');
   expect(main).toContain('name: "New chat"');
 });
+
+test("the panel's pan is set up after the first fit, so a reload with the composer open still fits the map", () => {
+  expect(map.indexOf("show(fitAll())")).toBeLessThan(map.indexOf("const panelKey"));
+});

@@ -940,7 +940,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     if (last && t - last.t < DOUBLE_MS && Math.hypot(p.x - last.x, p.y - last.y) < DOUBLE_PX) { lastTap.current = null; moved.current = false; fly(fitAll()); return; }
     lastTap.current = { t, x: p.x, y: p.y };
     if (t - downAt.current >= TAP_MS || dismissed.current) return; // the tap that closes a note does nothing else
-    const nothing = tapEmpty(picked.current);
+    const nothing = tapEmpty(picked.current ?? pickedMember.current);
     select(nothing.selected);
     if (!nothing.act) { lastTap.current = null; return; } // it only let go
     const v = view.current, at = { x: v.x + p.x / v.k, y: v.y + p.y / v.k };
@@ -1004,7 +1004,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     if (a.do !== "panel") { act(a, at); return; }
     // a past chat follows a window's rule: picked first, then its composer
     const step = tapStep(pickedMember.current, key, "object", it);
-    select(stack, key); setNote(null);
+    select(null, key); setNote(null); // the row only: the stack is not looked at as one thing
     if (step.act) act(step.act, at);
   };
   const tapRef = useRef<(id: string) => void>(() => {}), zoomRef = useRef<(id: string) => void>(() => {});
@@ -1080,39 +1080,6 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     const t = setTimeout(() => setFound(null), FOUND_MS);
     return () => clearTimeout(t);
   }, [found]);
-  // What is written to in the composer is selected and stays where it can be seen: the zoom is left, and the
-  // map moves only as far as shows it beside the panel (above the sheet, on a phone).
-  const panelKey = panel ? ("chat" in panel ? `chat ${panel.chat}` : `new ${panel.circle}`) : null, ready = !!laid.hubs.size;
-  useLayoutEffect(() => {
-    if (!panel) { const t = setTimeout(() => { beside.current = false; }, 500); return () => clearTimeout(t); }
-    const root = stageRef.current;
-    if (!ready || !root || !data) return;
-    moved.current = true; halt();
-    const shownOf = (id: string): Element | undefined => [".cm-frame", ".cm-face > *"].map((q) => root.querySelector(`.cm-slot[data-id="${CSS.escape(id)}"] ${q}`)).find((e): e is Element => !!e?.getBoundingClientRect().width);
-    let el: Element | null | undefined;
-    if ("chat" in panel) {
-      const mine = (o: MapObject["open"]) => o?.chat === panel.chat && !o.artifact && !o.spawned;
-      const o = objects.find((x) => mine(x.open)) ?? objects.find((x) => x.items?.some((m) => mine(m.open)));
-      if (o) {
-        lastAwake.set(o.id, data.now);
-        if (picked.current !== o.id) select(o.id);
-        el = (mine(o.open) ? null : root.querySelector(`.cm-member[data-chat="${CSS.escape(panel.chat)}"]`)) ?? shownOf(o.id);
-      }
-    } else {
-      const hub = hubs.find((h) => kindOf(h.kind).compose?.(h.id) === panel.circle);
-      if (hub) el = shownOf(hub.id);
-    }
-    const before = el?.getBoundingClientRect();
-    const t = setTimeout(() => {
-      const now = el?.getBoundingClientRect(), r = now?.width ? now : before, sheet = document.querySelector<HTMLElement>(".mc-panel");
-      if (!r?.width) return;
-      const box = root.getBoundingClientRect(), foot = sheet && getComputedStyle(sheet).position === "fixed" ? sheet.getBoundingClientRect().top : box.bottom;
-      if (r.right <= box.right - 8 && r.bottom <= foot - 8) return; // already clear of it
-      const d = panToSee(r, { left: box.left + 8, right: box.right - 8, top: box.top + 56, bottom: foot - 8 }), v = view.current;
-      if (d.x || d.y) fly({ ...v, x: v.x + d.x / v.k, y: v.y + d.y / v.k });
-    }, 80);
-    return () => clearTimeout(t);
-  }, [panelKey, ready]);
   const markedSig = [...hits, ...(found ? [found] : [])].join();
   // #endregion
 
@@ -1170,7 +1137,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     // the objects' own elements: the same ones while nothing of theirs changed, so a render stops at them
     const itemNodes = items.map(({ o }) => {
       const into = mergedInto.get(o.id), flags = [piles.has(o.id), !!lit?.has(o.id), marked.has(o.id), selected === o.id] as const;
-      const row = selected === o.id && member?.startsWith(o.id + "\t") ? member.slice(o.id.length + 1) : undefined;
+      const row = member?.startsWith(o.id + "\t") ? member.slice(o.id.length + 1) : undefined;
       return <Item key={o.id} object={o} status={o.status} label={subOf(o)} member={row} pile={flags[0]} lit={flags[1]} found={flags[2]} picked={flags[3]} into={into} onTap={onTap}
         sig={`${o.sig}|${flags.map(Number).join("")}|${row ?? ""}|${into ? `${into.x},${into.y}` : ""}`} />;
     });
@@ -1195,6 +1162,40 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     if (beside.current) fitted.current = tall; // room given to the composer is no new screen: the view stays
     if (!typing.current && (fitted.current !== tall || !moved.current)) { fitted.current = tall; halt(); show(fitAll()); }
   }, [laid, size.w, size.h]);
+  // What is written to in the composer is selected and stays where it can be seen: the zoom is left, and the
+  // map moves only as far as shows it beside the panel (above the sheet, on a phone).
+  const panelKey = panel ? ("chat" in panel ? `chat ${panel.chat}` : `new ${panel.circle}`) : null, ready = !!laid.hubs.size;
+  useLayoutEffect(() => {
+    if (!panel) { const t = setTimeout(() => { beside.current = false; }, 500); return () => clearTimeout(t); }
+    const root = stageRef.current;
+    if (!ready || !root || !data) return;
+    moved.current = true; halt();
+    const shownOf = (id: string): Element | undefined => [".cm-frame", ".cm-face > *"].map((q) => root.querySelector(`.cm-slot[data-id="${CSS.escape(id)}"] ${q}`)).find((e): e is Element => !!e?.getBoundingClientRect().width);
+    let el: Element | null | undefined;
+    if ("chat" in panel) {
+      const mine = (o: MapObject["open"]) => o?.chat === panel.chat && !o.artifact && !o.spawned;
+      const o = objects.find((x) => mine(x.open)) ?? objects.find((x) => x.items?.some((m) => mine(m.open)));
+      if (o) {
+        lastAwake.set(o.id, data.now);
+        const row = mine(o.open) ? undefined : o.items?.find((m) => mine(m.open));
+        if (row) select(null, `${o.id}\t${row.id}`); else if (picked.current !== o.id) select(o.id);
+        el = (row ? root.querySelector(`.cm-member[data-chat="${CSS.escape(panel.chat)}"]`) : null) ?? shownOf(o.id);
+      }
+    } else {
+      const hub = hubs.find((h) => kindOf(h.kind).compose?.(h.id) === panel.circle);
+      if (hub) el = shownOf(hub.id);
+    }
+    const before = el?.getBoundingClientRect();
+    const t = setTimeout(() => {
+      const now = el?.getBoundingClientRect(), r = now?.width ? now : before, sheet = document.querySelector<HTMLElement>(".mc-panel");
+      if (!r?.width) return;
+      const box = root.getBoundingClientRect(), foot = sheet && getComputedStyle(sheet).position === "fixed" ? sheet.getBoundingClientRect().top : box.bottom;
+      if (r.right <= box.right - 8 && r.bottom <= foot - 8) return; // already clear of it
+      const d = panToSee(r, { left: box.left + 8, right: box.right - 8, top: box.top + 56, bottom: foot - 8 }), v = view.current;
+      if (d.x || d.y) fly({ ...v, x: v.x + d.x / v.k, y: v.y + d.y / v.k });
+    }, 80);
+    return () => clearTimeout(t);
+  }, [panelKey, ready]);
   // a message's wire fades with the clock, with nothing else to draw it again
   useEffect(() => {
     const t = setInterval(() => { if (input.current?.links.some((l) => l.until && l.until > serverNow() - FADE_MS)) dirty.current = true; }, FADE_MS);
