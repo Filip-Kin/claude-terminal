@@ -20,6 +20,7 @@ export type SpawnRequest = { prompt: string; head?: (id: string) => string; mode
 export interface ChatsHost {
   list(): Promise<ChatRow[]>;
   open(): Conversation[]; // the running chats, oldest first
+  chat?(id: string): Conversation | undefined; // current registry entry for an id (may be closed)
   names(): Record<string, string>; // chat id -> the name it chose, kept over restarts
   setName(id: string, name: string): void;
   models(): Promise<ChatModel[]>;
@@ -42,6 +43,8 @@ export interface ChatsHost {
 }
 let host: ChatsHost | null = null;
 export function setChatsHost(h: ChatsHost): void { host = h; }
+// Look up the current registered Conversation for an id after an await so a dropped instance is never used.
+const currentOf = (c: Conversation): Conversation => host?.chat?.(c.id) ?? host?.open().find((x) => x.id === c.id) ?? c;
 
 // #region names
 // A chat's address: its uuid, or its name. The name never changes and no two chats share one: a started
@@ -155,28 +158,34 @@ export async function refQuotes(caller: Conversation, text: string): Promise<str
   if (!host || !refs.length) return "";
   let blocks = "";
   for (const ref of refs) {
-    const picked = await quoted(caller, [{ ref }], true);
+    const picked = await quoted(currentOf(caller), [{ ref }], true);
     if (typeof picked === "string") { console.log(`[quotes] ${ref} in a typed message of ${caller.id}: ${picked}`); continue; }
+    const cur = currentOf(caller);
     // no chat passed it on
-    for (const p of picked) blocks += deliverQuotes([p], caller.id, { id: p.source.id, name: "" }, caller.timeZone());
+    for (const p of picked) blocks += deliverQuotes([p], cur.id, { id: p.source.id, name: "" }, cur.timeZone());
   }
   return refBlock(blocks);
 }
 async function quoted(caller: Conversation, asks: QuoteAsk[] | undefined, typedHere = false): Promise<Quotable[] | string> {
   if (!asks?.length) return [];
+  const callerId = caller.id;
   const others = new Map<string, RefChat>();
   for (const a of asks) {
     const id = a.ref ? parseRef(a.ref)?.chat : undefined;
-    if (!id || id === caller.id || others.has(id)) continue;
+    if (!id || id === callerId || others.has(id)) continue;
     const title = await host!.titleOf(id);
     if (title !== null) others.set(id, { title, record: await host!.record(id) });
   }
-  const own = await host!.record(caller.id);
+  const own = await host!.record(callerId);
   // typedHere: the person sent these references themself, in the message being delivered
   const rec = typedHere ? { ...own, refs: new Set([...own.refs, ...asks.flatMap((a) => a.ref ?? [])]) } : own;
-  return pickQuotes(asks, { id: caller.id, title: await host!.title(caller) }, host!.userName(), rec, others);
+  const cur = currentOf(caller);
+  return pickQuotes(asks, { id: cur.id, title: await host!.title(cur) }, host!.userName(), rec, others);
 }
-const headFor = (picked: Quotable[], caller: Conversation) => (to: string): string => deliverQuotes(picked, to, { id: caller.id, name: chatName(caller) }, caller.timeZone());
+const headFor = (picked: Quotable[], caller: Conversation) => (to: string): string => {
+  const cur = currentOf(caller);
+  return deliverQuotes(picked, to, { id: cur.id, name: chatName(cur) }, cur.timeZone());
+};
 const quotedNote = (picked: Quotable[]): string => (picked.length ? ` Quoted: ${picked.map((p) => JSON.stringify(p.words.length > 80 ? p.words.slice(0, 79) + "…" : p.words)).join(", ")}.` : "");
 // #endregion
 
@@ -188,9 +197,10 @@ function running(ref: string): Conversation | undefined {
 const asArg = z.string().optional().describe("With your first message: a short name for yourself that says what you do, such as field-poet. It stays. Leave it out if list_chats shows you a name already");
 export async function listChats(caller: Conversation): Promise<Answer> {
   if (!host) return refuse("Chats unavailable");
+  const callerId = caller.id;
   const rows = await host.list();
   const models = await host.models(), plans = Object.fromEntries([...new Set(["claude", ...models.map((m) => m.provider)])].map((p) => [p, host!.plans(p).map((x) => x.name)]));
-  return say(JSON.stringify({ chats: rows.map((r) => ({ ...r, link: chatLink(r.title, r.id), ...(r.id === caller.id ? { you: true } : {}) })), models, plans }));
+  return say(JSON.stringify({ chats: rows.map((r) => ({ ...r, link: chatLink(r.title, r.id), ...(r.id === callerId ? { you: true } : {}) })), models, plans }));
 }
 
 // #region switching: plan, model and effort, only on the person's own words (user-asks.ts)
@@ -207,35 +217,39 @@ const notAsked = (what: string, other?: string): string => `Not done: the user's
 // act on this one: they name it or reach past their own chat, and nothing newer there took them back.
 async function quotedSaid(caller: Conversation, kind: Subject, target: string, choices: Choice[]): Promise<Said[]> {
   const out: Said[] = [];
-  const theirs = quotesTo(caller.id).filter((q) => q.source.id !== caller.id);
+  const callerId = caller.id;
+  const theirs = quotesTo(callerId).filter((q) => q.source.id !== callerId);
   if (!theirs.length) return out;
-  const here = await host!.record(caller.id);
+  const here = await host!.record(callerId);
   for (const q of theirs) {
+    const cur = currentOf(caller);
     const s: Said = { text: typedText(q.words), at: q.typedAt, ...(q.asked === undefined ? {} : { question: q.asked }) };
-    if (!here.quoteIds.has(q.id) || !coversChat(s, chatName(caller)) || !permission([s], kind, target, choices)) continue;
+    if (!here.quoteIds.has(q.id) || !coversChat(s, chatName(cur)) || !permission([s], kind, target, choices)) continue;
     const there = [...(await host!.saidOf(q.source.id)), ...tapped(q.source.id, (await host!.record(q.source.id)).asked)];
     if (permission(there, kind, target, choices)) out.push(s);
   }
   return out;
 }
 async function mayUse(caller: Conversation, kind: Subject, target: string, choices: Choice[], other?: string): Promise<boolean> {
-  const words = permission([...(await host!.said(caller)), ...(await quotedSaid(caller, kind, target, choices))], kind, target, choices);
+  const own = await host!.said(currentOf(caller));
+  const words = permission([...own, ...(await quotedSaid(currentOf(caller), kind, target, choices))], kind, target, choices);
   return !!words && (other === undefined || coversChat(words, other));
 }
 
 export type SwitchArgs = { chat?: string; plan?: string; model?: string; effort?: EffortChoice; next?: string };
 export async function switchChatTool(caller: Conversation, a: SwitchArgs): Promise<Answer> {
   if (!host) return refuse("Chats unavailable");
-  const ref = a.chat?.trim() || caller.id, t = await host.target(running(ref)?.id ?? ref);
+  const callerId = caller.id;
+  const ref = a.chat?.trim() || callerId, t = await host.target(running(ref)?.id ?? ref);
   if (!t) return refuse(`No chat "${ref}"`);
-  const self = t.id === caller.id, other = family(caller.id).includes(t.id) ? undefined : t.name;
+  const self = t.id === callerId, other = family(callerId).includes(t.id) ? undefined : t.name;
   if (!a.plan && !a.model && !a.effort) return refuse("Nothing to switch: plan, model or effort");
   const picks: SwitchPicks = {}, done: string[] = [];
   if (a.plan) {
     const plan = planNamed(t.provider, a.plan);
     if (!plan) return refuse(noPlanNamed(t.provider, a.plan));
     if (plan.id !== t.plan) {
-      if (!(await mayUse(caller, "plan", plan.id, planChoices(host.plans(t.provider)), other))) return refuse(notAsked(`plan ${plan.name}`, other));
+      if (!(await mayUse(currentOf(caller), "plan", plan.id, planChoices(host.plans(t.provider)), other))) return refuse(notAsked(`plan ${plan.name}`, other));
       picks.plan = plan.id; done.push(`plan ${plan.name}`);
     }
   }
@@ -245,12 +259,12 @@ export async function switchChatTool(caller: Conversation, a: SwitchArgs): Promi
     if (host.providerOf(model) !== t.provider) return refuse("Model from another provider: use spawn_chat");
     if (model !== t.model) {
       const families = [...new Set([...(await host.models()).filter((m) => m.provider === t.provider).map((m) => familyOf(m.id)), familyOf(model)])];
-      if (!(await mayUse(caller, "model", familyOf(model), families.map((f) => ({ id: f, words: f.split(" ") })), other))) return refuse(notAsked(`model ${model}`, other));
+      if (!(await mayUse(currentOf(caller), "model", familyOf(model), families.map((f) => ({ id: f, words: f.split(" ") })), other))) return refuse(notAsked(`model ${model}`, other));
       picks.model = model; done.push(`model ${model}`);
     }
   }
   if (a.effort && a.effort !== t.effort) {
-    if (!(await mayUse(caller, "effort", a.effort, effortChoices, other))) return refuse(notAsked(`effort ${a.effort}`, other));
+    if (!(await mayUse(currentOf(caller), "effort", a.effort, effortChoices, other))) return refuse(notAsked(`effort ${a.effort}`, other));
     picks.effort = a.effort; done.push(`effort ${a.effort}`);
   }
   if (!done.length) return say(`Already there: plan ${host.plans(t.provider).find((p) => p.id === t.plan)?.name ?? t.plan}, model ${t.model}, effort ${t.effort}.`);
@@ -277,16 +291,20 @@ export async function spawnChatTool(caller: Conversation, a: { model: string; pr
     if (!plan) return refuse(noPlanNamed(provider, a.plan));
     // the plan it would start on anyway, and this chat's own, are no switch
     const free = plan.id === host.startPlan(provider) || (provider === caller.providerId() && plan.id === caller.plan);
-    if (!free && !(await mayUse(caller, "plan", plan.id, planChoices(host.plans(provider))))) return refuse(notAsked(`plan ${plan.name}`));
+    if (!free && !(await mayUse(currentOf(caller), "plan", plan.id, planChoices(host.plans(provider))))) return refuse(notAsked(`plan ${plan.name}`));
   }
-  const picked = await quoted(caller, a.quote);
+  const picked = await quoted(currentOf(caller), a.quote);
   if (typeof picked === "string") return refuse(picked);
-  const made = await host.spawn({ prompt: fromChat(chatName(caller), prompt) + toSender(caller.id, await host.title(caller)), ...(picked.length ? { head: headFor(picked, caller) } : {}), model: a.model, plan: plan?.id, effort: a.effort, name, cwd: a.cwd || caller.cwd });
+  const curBeforeSpawn = currentOf(caller);
+  const title = await host.title(curBeforeSpawn);
+  const cur = currentOf(caller);
+  const made = await host.spawn({ prompt: fromChat(chatName(cur), prompt) + toSender(cur.id, title), ...(picked.length ? { head: headFor(picked, cur) } : {}), model: a.model, plan: plan?.id, effort: a.effort, name, cwd: a.cwd || cur.cwd });
   if ("error" in made) return refuse(made.error);
-  noteStarted(caller.id, made.id);
-  logTraffic({ ts: Date.now(), from: caller.id, to: made.id, kind: "spawn", chars: prompt.length });
+  const after = currentOf(caller);
+  noteStarted(after.id, made.id);
+  logTraffic({ ts: Date.now(), from: after.id, to: made.id, kind: "spawn", chars: prompt.length });
   const conv = running(made.id);
-  if (conv) reportFailure(caller, conv);
+  if (conv) reportFailure(after, conv);
   return say(`Started "${made.name}" (${made.id})${plan ? ` on plan ${plan.name}` : ""}. ${LATER}${quotedNote(picked)}`);
 }
 
@@ -299,27 +317,34 @@ export async function messageChat(caller: Conversation, a: { chat: string; messa
   const badName = takeName(caller, a.as);
   if (badName) return refuse(badName);
   if (!message) return refuse("Empty message");
-  const text = fromChat(chatName(caller), message) + toSender(caller.id, await host.title(caller)), target = running(ref);
-  if (target === caller) return refuse("A chat cannot message itself");
-  const picked = await quoted(caller, a.quote);
+  const callerTitle = await host.title(currentOf(caller));
+  const curMid = currentOf(caller);
+  if (running(ref)?.id === curMid.id) return refuse("A chat cannot message itself");
+  const picked = await quoted(curMid, a.quote);
   if (typeof picked === "string") return refuse(picked);
+  // Look up both caller and target fresh after awaits so a dropped object is never messaged.
+  const cur = currentOf(caller);
+  const target = running(ref);
+  if (target && target.id === cur.id) return refuse("A chat cannot message itself");
+  const text = fromChat(chatName(cur), message) + toSender(cur.id, callerTitle);
   // made only when the message is about to be delivered: a quote is on record from then
-  const head = headFor(picked, caller), body = (to: string) => head(to) + text;
+  const head = headFor(picked, cur), body = (to: string) => head(to) + text;
   if (!target) {
     const woken = await host.wake(ref, body);
     if (!woken) return refuse(`No chat "${ref}"`);
     if ("error" in woken) return refuse(woken.error);
-    logTraffic({ ts: Date.now(), from: caller.id, to: woken.conv.id, kind: "message", chars: message.length });
-    reportFailure(caller, woken.conv);
+    const after = currentOf(caller);
+    logTraffic({ ts: Date.now(), from: after.id, to: woken.conv.id, kind: "message", chars: message.length });
+    reportFailure(after, woken.conv);
     return say(`Delivered to "${chatName(woken.conv)}". It was closed and starts on it now. ${LATER}${quotedNote(picked)}`);
   }
   const refusal = host.refusal(target);
   if (refusal) return refuse(refusal);
-  if (pairFull(caller.id, target.id)) return refuse(`Refused: ${PAIR_MAX} messages between these chats in an hour`);
+  if (pairFull(cur.id, target.id)) return refuse(`Refused: ${PAIR_MAX} messages between these chats in an hour`);
   const busy = target.midTurn, folds = target.providerId() === "claude";
-  reportFailure(caller, target, busy && !folds ? 2 : 1);
+  reportFailure(cur, target, busy && !folds ? 2 : 1);
   target.send(body(target.id), undefined, false, undefined, true);
-  logTraffic({ ts: Date.now(), from: caller.id, to: target.id, kind: "message", chars: message.length });
+  logTraffic({ ts: Date.now(), from: cur.id, to: target.id, kind: "message", chars: message.length });
   const when = !busy ? "It starts on it now" : folds ? "It is busy and reads it during its turn" : "It is busy and reads it after its turn";
   return say(`Delivered to "${chatName(target)}". ${when}. ${LATER}${quotedNote(picked)}`);
 }
@@ -332,7 +357,7 @@ export function chatsServer(caller: Conversation) {
         "list_chats",
         "List the running chats of this app (every model provider; yours is marked `you`; `name` or `id` is the address, `title` is for the user, `link` is what to write when you name a chat to the user), the model ids spawn_chat accepts, and each provider's plans.",
         {},
-        async () => listChats(caller),
+        async () => listChats(currentOf(caller)),
       ),
       tool(
         "spawn_chat",
@@ -347,7 +372,7 @@ export function chatsServer(caller: Conversation) {
           quote: quoteArg,
           as: asArg,
         },
-        async (a) => spawnChatTool(caller, a),
+        async (a) => spawnChatTool(currentOf(caller), a),
       ),
       tool(
         "message_chat",
@@ -358,7 +383,7 @@ export function chatsServer(caller: Conversation) {
           quote: quoteArg,
           as: asArg,
         },
-        async (a) => messageChat(caller, a),
+        async (a) => messageChat(currentOf(caller), a),
       ),
       tool(
         "switch_chat",
@@ -370,13 +395,13 @@ export function chatsServer(caller: Conversation) {
           chat: z.string().optional().describe("Name or id from list_chats (default: this chat)"),
           next: z.string().optional().describe("What to go on with: the chat is woken with it once switched, a closed one too. Without it the switch waits for the next message"),
         },
-        async (a) => switchChatTool(caller, a),
+        async (a) => switchChatTool(currentOf(caller), a),
       ),
       tool(
         "my_usage",
         "What this conversation has used: the time, when it and the current turn started, its tokens (subagents and chats it started included), its share of the 5-hour and weekly limits, how much of the 5-hour and weekly limit of every plan is used and when it resets, the plan, model and effort you run on, your armed triggers, and the memory in use against the limit all chats share. The share is an estimate, given with its range.",
         {},
-        async () => myUsage(caller),
+        async () => myUsage(currentOf(caller)),
       ),
       tool(
         "set_trigger",
@@ -388,9 +413,9 @@ export function chatsServer(caller: Conversation) {
           provider: z.string().optional().describe("Whose limit, e.g. claude or gemini (default: yours)"),
           note: z.string().optional().describe("Given back to you when it fires: what to do then"),
         },
-        async (a) => setTrigger(caller, a),
+        async (a) => setTrigger(currentOf(caller), a),
       ),
-      tool("cancel_trigger", "Cancel one of your triggers (my_usage lists them).", { id: z.string() }, async (a) => cancelTrigger(caller, a.id)),
+      tool("cancel_trigger", "Cancel one of your triggers (my_usage lists them).", { id: z.string() }, async (a) => cancelTrigger(currentOf(caller), a.id)),
     ],
   });
 }

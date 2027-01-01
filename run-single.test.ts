@@ -22,7 +22,9 @@ if (!process.env.CT_SINGLE_CHILD) {
   }, 120_000);
 } else {
   const HOME = process.env.HOME!;
-  type Proc = { sid: string; got: string[]; step: (how: "ok" | "fail" | "crash") => void; die: () => void };
+  type Tool = { handler: (args: unknown, extra: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }> };
+  type Server = { instance: { _registeredTools: Record<string, Tool> } };
+  type Proc = { sid: string; got: string[]; step: (how: "ok" | "fail" | "crash") => void; die: () => void; askTool?: Tool };
   const procs: Proc[] = [];
   const of = (id: string) => procs.filter((p) => p.sid === id);
   const got = (p: Proc) => p.got.map((t) => t.split("\n")[0]);
@@ -30,14 +32,15 @@ if (!process.env.CT_SINGLE_CHILD) {
   const sdk = { ...(await import("@anthropic-ai/claude-agent-sdk")) };
   mock.module("@anthropic-ai/claude-agent-sdk", () => ({
     ...sdk,
-    query: ({ prompt, options }: { prompt: AsyncIterable<{ message: { content: string } }>; options: { cwd?: string; sessionId?: string; resume?: string } }) => {
+    query: ({ prompt, options }: { prompt: AsyncIterable<{ message: { content: string } }>; options: { cwd?: string; sessionId?: string; resume?: string; mcpServers?: Record<string, Server> } }) => {
       const control = { close: () => {}, interrupt: async () => {}, setModel: async () => {}, applyFlagSettings: async () => {}, supportedModels: async () => [] };
       if (!options.cwd) return control;
       const sid = (options.resume ?? options.sessionId)!;
       const steps: string[] = [];
       let wake: () => void = () => {};
       let dead = false, came: () => void = () => {};
-      const proc: Proc = { sid, got: [], step: (how) => { steps.push(how); wake(); }, die: () => { dead = true; came(); } };
+      const askTool = options.mcpServers?.["app-ui"]?.instance?._registeredTools?.ask_user;
+      const proc: Proc = { sid, got: [], step: (how) => { steps.push(how); wake(); }, die: () => { dead = true; came(); }, askTool };
       procs.push(proc);
       async function* run() {
         yield { type: "system", subtype: "init", session_id: sid, cwd: HOME, mcp_servers: [] };
@@ -223,5 +226,54 @@ if (!process.env.CT_SINGLE_CHILD) {
     await twin.run("second");
     expect(of(c.id).length).toBe(1);
     expect(errors).toEqual(["Send failed: session already running"]);
+  });
+
+  test("a dropped object refuses send, inject, compact and interrupt with a logged reason", async () => {
+    const c = await opened();
+    runner.discard(c.id);
+    expect(c.dropped).toBe(true);
+    const logs: string[] = [];
+    const orig = console.log;
+    console.log = (...a: unknown[]) => { logs.push(a.map(String).join(" ")); orig(...a); };
+    try {
+      send(c, "late-send");
+      expect(await c.inject("late-inject")).toBe(false);
+      c.compact();
+      await c.interrupt();
+    } finally {
+      console.log = orig;
+    }
+    await settle();
+    expect(of(c.id).length).toBe(1);
+    expect(c.isClosed()).toBe(true);
+    expect(c.inFlight).toBe(false);
+    for (const op of ["send", "inject", "compact", "interrupt"]) {
+      expect(logs.some((l) => l.includes("dropped-refused") && l.includes(`op=${op}`))).toBe(true);
+    }
+  });
+
+  test("interrupt drops pending ask_user questions and pending widgets so waiting clears", async () => {
+    const c = await opened();
+    const events: import("./app-runner").AppEvent[] = [];
+    c.onEvent((e) => events.push(e));
+    const askTool = of(c.id)[0]!.askTool!;
+    expect(askTool).toBeDefined();
+
+    const askPromise = askTool.handler({ question: "Ship it?", options: [{ label: "Yes" }, { label: "No" }] }, {});
+    const widgetPromise = c.requestWidget("sign-pdf", "signature-pad", { page: 1 }, "Sign");
+    await until(() => c.listPendingAsks().length === 1 && c.listPendingWidgets().length === 1);
+    expect(c.statusInfo().waiting).toBe(true);
+
+    const askId = c.listPendingAsks()[0]!.askId;
+    const widgetId = c.listPendingWidgets()[0]!.widgetId;
+    await c.interrupt();
+
+    expect(c.statusInfo().waiting).toBe(false);
+    expect(c.listPendingAsks()).toEqual([]);
+    expect(c.listPendingWidgets()).toEqual([]);
+    expect(await askPromise).toEqual({ content: [{ type: "text", text: "(the user did not answer)" }] });
+    expect(await widgetPromise).toEqual({ cancelled: true });
+    expect(events).toContainEqual(expect.objectContaining({ t: "ask_done", askId, answer: "(the user did not answer)" }));
+    expect(events).toContainEqual(expect.objectContaining({ t: "widget_done", widgetId, result: { cancelled: true } }));
   });
 }

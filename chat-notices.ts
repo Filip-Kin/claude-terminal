@@ -95,8 +95,6 @@ export function createNotices(host: NoticeHost) {
       for (const n of state.list) if (n.chat === chat && n.kind === "question" && !n.seen) { n.seen = true; changed = true; }
       if (changed) save();
     },
-    // A turn's end raises nothing. app-runner.ts still calls this: it goes with that call.
-    async turnEnded(_chat: string, _end: { ok: boolean; line: string; holds: boolean }): Promise<null> { return null; },
     seen(ids: string[]): void {
       const s = new Set(ids);
       let changed = false;
