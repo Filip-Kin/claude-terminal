@@ -93,22 +93,47 @@ function pairFull(a: string, b: string, now = Date.now()): boolean {
   return full;
 }
 // The sender does not wait, so a turn that breaks on its message is reported to it: else it would
-// expect an answer that never comes. `turns`: 2 when the message runs after the turn in progress.
+// expect an answer that never comes. One watch per sender and target, so one report per broken turn
+// however many messages wait on it (2027-01-01: 8 messages, 8 identical reports in one instant).
+// now: a message is in the turn in progress; next: one runs after it (`turns` 2).
+type Watch = { now: boolean; next: boolean };
+const watches = new WeakMap<Conversation, Map<string, Watch>>();
 function reportFailure(caller: Conversation, target: Conversation, turns = 1): void {
-  let left = turns, note = "";
-  const end = (why: string) => {
-    off();
-    if (why) caller.send(fromChat(chatName(target), `no answer yet, its turn stopped: ${why}`), undefined, false, undefined, true);
+  const callers = watches.get(target) ?? new Map<string, Watch>();
+  watches.set(target, callers);
+  const from = caller.id;
+  const known = callers.get(from);
+  const watch = known ?? { now: false, next: false };
+  if (turns > 1) watch.next = true; else watch.now = true;
+  if (known) return;
+  callers.set(from, watch);
+  let note = "", turn = 0;
+  const done = () => { off(); callers.delete(from); };
+  const report = (why: string) => tell(from, fromChat(chatName(target), `no answer yet, its turn stopped: ${why}`));
+  const ended = (why: string) => {
+    const due = watch.now;
+    watch.now = watch.next; watch.next = false; note = ""; turn++;
+    if (!watch.now) done();
+    if (due && why) report(why);
   };
   const off = target.onEvent((e) => {
     if (e.t === "error") note = e.message;
     else if (e.t === "notice" && e.kind === "error") note = e.text;
-    else if (e.t === "plan_reauth") end(`${e.name}: sign-in needed`);
-    else if (e.t === "closed") end(note);
-    else if (e.t === "result") { if (--left > 0) note = ""; else end(e.subtype === "success" ? "" : e.error || note || "not finished"); }
+    else if (e.t === "plan_reauth") { done(); report(`${e.name}: sign-in needed`); }
+    else if (e.t === "closed") { done(); if (note) report(note); }
+    else if (e.t === "result") ended(e.subtype === "success" ? "" : e.error || note || "not finished");
     // refused before it ran (no plan, a terminal holds it): an error and idle, no result
-    else if (e.t === "status" && e.phase === "idle" && note && left === 1) { const why = note; setTimeout(() => { if (left === 1) { left = 0; end(why); } }, 0); }
+    else if (e.t === "status" && e.phase === "idle" && note && watch.now) { const why = note, at = turn; setTimeout(() => { if (turn === at && callers.get(from) === watch) ended(why); }, 0); }
   });
+}
+// To the chat as its id stands now, never the object that sent: that one may have been closed and
+// reaped since (a 9 h turn), and sending on it ran a second process on the session.
+function tell(id: string, text: string): void {
+  const open = host?.open().find((c) => c.id === id);
+  if (open) { open.send(text, undefined, false, undefined, true); return; }
+  void host?.wake(id, () => text).then((woken) => {
+    if (!woken || "error" in woken) console.error(`[chats] report to ${id} not delivered: ${woken ? woken.error : "no chat"}`);
+  }, (e) => console.error(`[chats] report to ${id} not delivered:`, e));
 }
 // #endregion
 
