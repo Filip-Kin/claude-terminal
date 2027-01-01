@@ -17,6 +17,7 @@ import { partsOf, paint, type Elements, type Here, type PaintHub, type PaintInpu
 import { BLOOM, FORM, HUB_DISC, boost, roles } from "./map-zoom";
 import { BODY, FRAME, LABEL, createBuilt, levelOf, type Built } from "./map-built";
 import { shared } from "./map-share";
+import { createEase } from "./map-ease";
 import { hubUnder, matching, TAP_MS } from "./map-tap";
 import { LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
 import { WEIGHTS, type MapData, type MapEvent, type MapObject, type MapStatus } from "./map-model";
@@ -96,7 +97,12 @@ function Lines({ lines, ops }: { lines: string[]; ops?: string[] }) {
 }
 
 const tint = (hub: string) => ({ "--tint": `var(--cm-p${tintOf(hub)})` });
-const Pill = ({ status }: { status: MapStatus }) => (status === "waiting" ? <span className="cm-pill waiting">Waiting</span> : status === "ready" ? <span className="cm-pill">✓ Ready</span> : null);
+// One that is over stays as it was, faded out.
+function Pill({ status }: { status: MapStatus }) {
+  const last = useRef<"waiting" | "ready" | null>(null), on = status === "waiting" || status === "ready";
+  if (status === "waiting" || status === "ready") last.current = status;
+  return last.current ? <span className={`cm-pill${last.current === "waiting" ? " waiting" : ""}${on ? "" : " gone"}`}>{last.current === "waiting" ? "Waiting" : "✓ Ready"}</span> : null;
+}
 // A provider's own mark (the one the model picker shows); null: no such provider.
 export type MarkOf = (provider: string) => React.ReactNode;
 const Marks = React.createContext<MarkOf>(() => null);
@@ -141,9 +147,9 @@ function ItemShell(props: NodeProps) {
   return level ? <ItemView {...props} level={level} /> : null;
 }
 function ItemView({ object, status, label, pile, onTap, lit, into, found, level }: NodeProps & { level: number }) {
-  const look = lookAt(object as MapObject & { awake?: boolean })!, full = slotOf(object)!, slot = useParts(object.id);
-  const window_ = look.shape === "window", rows = object.detail?.rows ?? [], drag = object.id;
-  const disc = (window_ ? kindOf(object.kind).node?.disc : look.disc) || 44;
+  const full = slotOf(object)!, slot = useParts(object.id);
+  const window_ = full.shape === "window", rows = object.detail?.rows ?? [], drag = object.id;
+  const disc = kindOf(object.kind).node?.disc || full.disc || 44;
   const style = { zIndex: 1 + Math.round(object.weight * 10), ...tint(object.group ?? object.id), ...(into ? { "--mx": `${into.x}px`, "--my": `${into.y}px` } : {}) } as React.CSSProperties;
   return (
     <div ref={slot} data-id={object.id} data-drift={object.id} className={`cm-slot${found ? " found" : ""}${lit ? " lit" : ""}${into ? " merging" : ""}`} style={style}>
@@ -270,7 +276,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const flight = useRef(0);
   const bounds = useRef<{ scene: Rect; min: number } | null>(null);
   const settled = useRef<Settled>(new Map());
-  const input = useRef<PaintInput | null>(null), dirty = useRef(true);
+  const input = useRef<PaintInput | null>(null), dirty = useRef(true), ease = useRef(createEase());
   const tween = useRef<{ from: Map<string, Point>; began: number } | null>(null), last = useRef(new Map<string, Point>()); // where each was last drawn settled
   const [composer, setComposer] = useState<string | null>(null); // the hub a new chat is being written for
   const [note, setNote] = useState<({ rows: { label: string; value: string }[] } & Point) | null>(null);
@@ -325,7 +331,8 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     last.current = new Map([...items, ...hubs].map((o) => [o.id, { x: o.x, y: o.y }]));
     if (done >= 1) tween.current = null; else dirty.current = true;
     const { built, els } = stage.current!;
-    const out = paint({ ...base, items, hubs, now: serverNow() }, view.current, els, fresh);
+    const out = paint({ ...base, items, hubs, now: serverNow(), at: now }, view.current, els, fresh);
+    if (base.ease.turn()) dirty.current = true;
     for (const [id, need] of out.need) built.set(id, levelOf(built.get(id), need)); // what renders for it paints again
     fx.current.scene(out.scene);
     setTails(out.tails);
@@ -620,9 +627,9 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const items = objects.flatMap((o): (PaintItem & { o: typeof o; look: Look })[] => {
     const look = o.group ? lookAt(o) : null, c = o.group ? centre(o.id) : null, kind = kindOf(o.kind);
     if (!look || !c) return [];
-    const window_ = look.shape === "window", r = roleOf.get(o.id)!;
-    return [{ o, look, id: o.id, hub: o.group!, role: r.role, from: r.from, live: !!o.open && o.kind === "chat" && o.status !== "off" && !o.dim, x: c.x, y: c.y - (window_ ? 0 : 10), w: look.w, h: look.h, window: window_,
-      ring: o.load !== undefined, disc: (window_ ? kind.node?.disc : look.disc) || 44, grow: look.grow[0] + (look.grow[1] - look.grow[0]) * o.weight, weight: o.weight, dim: !!o.dim, status: o.status }];
+    const window_ = look.shape === "window", r = roleOf.get(o.id)!, full = slotOf(o)!;
+    return [{ o, look, id: o.id, hub: o.group!, role: r.role, from: r.from, live: !!o.open && o.kind === "chat" && o.status !== "off" && !o.dim, x: c.x, y: c.y, w: full.w, h: full.h, window: window_, morph: full.shape === "window",
+      ring: o.load !== undefined, disc: kind.node?.disc || look.disc || 44, grow: look.grow[0] + (look.grow[1] - look.grow[0]) * o.weight, weight: o.weight, dim: !!o.dim, status: o.status }];
   });
   const piles = new Set(items.filter((i) => i.from && (i.role === "worker" || i.role === "deep")).map((i) => i.from!));
   // a branch just merged: how far it is from the branch that took it
@@ -696,7 +703,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const paintSparks = pulses.map((p): PaintSpark => ({ key: p.key, group: groupOf(p.event.from), from: p.event.from, to: p.event.to, born: p.born, tint: tintOfKind[p.event.kind] ?? "--accent" }));
   useLayoutEffect(() => {
     const first = !input.current;
-    input.current = { items, hubs: paintHubs, links: paintLinks, sparks: paintSparks, marked, active, size, narrow: size.w <= NARROW, now: 0, held: HELD_MS };
+    input.current = { items, hubs: paintHubs, links: paintLinks, sparks: paintSparks, marked, active, size, narrow: size.w <= NARROW, now: 0, held: HELD_MS, at: 0, ease: ease.current };
     dirty.current = true; // placed by the loop, before the next picture
     if (first) frame(performance.now());
   });

@@ -26,7 +26,7 @@ export const HUB_DISC = 84;
 
 // x, y: its settled centre; from: the item it comes out of, else its hub. live: an open chat, which is never
 // folded away: zoomed out it is a dot on a short spoke round its project.
-export type Item = { id: string; hub: string; from: string | null; role: Role; x: number; y: number; live?: boolean };
+export type Item = { id: string; hub: string; from: string | null; role: Role; x: number; y: number; live?: boolean | number; ramp?: Ramp }; // live, ramp: in between while the painter eases a change of them
 export type Drawn = { x: number; y: number; bloom: number; alpha: number; scale: number; form: number };
 export type Disc = { x: number; y: number; r: number; rim?: number }; // rim: the radius its disc is drawn at now
 export const SPOKE_PX = 14, DOT_PX = 10; // how far off its project a dot stands, and how big it is, on screen
@@ -57,15 +57,15 @@ export function unfold(items: readonly Item[], hubs: ReadonlyMap<string, Disc>, 
     const hub = hubs.get(i.hub) ?? { x: 0, y: 0, r: 0 }, up = i.from ? byId.get(i.from) : undefined;
     seen.add(i.id);
     const source = up && !seen.has(up.id) ? place(up, seen) : null;
-    const at = source ?? hub, ke = k * boost(hub.r), bloom = smooth(...BLOOM[i.role], ke);
+    const at = source ?? hub, ke = k * boost(hub.r), bloom = smooth(...(i.ramp ?? BLOOM[i.role]), ke), live = Number(i.live ?? 0);
     let start: { x: number; y: number } = at;
-    if (i.live) { // just outside the disc, on the side it will be: above and below are the badge and the name
+    if (live) { // just outside the disc, on the side it will be: above and below are the badge and the name
       const dx = i.x - hub.x, turn = Math.atan2(i.y - hub.y, Math.abs(dx)) * 0.3, out = (hub.rim ?? 0) + SPOKE_PX / k;
-      start = { x: hub.x + (dx < 0 ? -1 : 1) * Math.cos(turn) * out, y: hub.y + Math.sin(turn) * out };
+      start = { x: lerp(at.x, hub.x + (dx < 0 ? -1 : 1) * Math.cos(turn) * out, live), y: lerp(at.y, hub.y + Math.sin(turn) * out, live) };
     }
     const d: Drawn = {
       x: lerp(start.x, i.x, bloom), y: lerp(start.y, i.y, bloom), bloom,
-      alpha: i.live ? 1 : smooth(0.04, 0.5, bloom), scale: lerp(0.3, 1, bloom), form: smooth(...FORM, ke),
+      alpha: lerp(smooth(0.04, 0.5, bloom), 1, live), scale: lerp(0.3, 1, bloom), form: smooth(...FORM, ke),
     };
     out.set(i.id, d);
     return d;
