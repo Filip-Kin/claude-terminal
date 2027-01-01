@@ -384,6 +384,7 @@ export async function chatRows(ctx: AppCtx): Promise<ChatRow[]> {
 // #region chat map (app/chatmap.tsx): projects, their chats and notes, and the last hour of messages between them
 const MAP_WINDOW_MS = 60 * 60_000;
 const TAIL_LINES = 12;
+const NOTES_SHOWN = 8; // per project; the rest is one stack
 const ranModels = new Map<string, { mtimeMs: number; model: string }>(); // a closed chat's transcript is read once
 const MAP_PATHS_MAX = 2000;
 function closedModel(path: string): string {
@@ -621,8 +622,11 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   const git = repoMap(byHub, chats.map((c) => ({ id: c.object.id, cwd: rows.get(c.object.id)?.cwd, touches: scanned.touches(c.object.id) })), now, MAP_WINDOW_MS);
   objects.push(...git.objects.map(weigh));
   const notes = recentNotes(paths.memory, defs);
-  for (const circle of circles) for (const n of notes.get(circle) ?? []) {
-    objects.push(weigh({ id: `note:${n.file}`, kind: "note", label: n.name, group: hubId(circle), dim: true, ...(n.description ? { detail: { rows: [{ label: n.name, value: n.description }] } } : {}) }));
+  for (const circle of circles) {
+    const list = notes.get(circle) ?? [], rest = list.slice(NOTES_SHOWN);
+    for (const n of list.slice(0, NOTES_SHOWN)) objects.push(weigh({ id: `note:${n.file}`, kind: "note", label: n.label, group: hubId(circle), dim: true, ...(n.description ? { detail: { rows: [{ label: n.label, value: n.description }] } } : {}) }));
+    // drawn as the branch stack is: a window of names in the files layer
+    if (rest.length) objects.push(weigh({ id: `notes:${circle}`, kind: "branch-stack", label: "Notes", sub: String(rest.length), group: hubId(circle), dim: true, detail: { lines: stackLines(rest.map((n) => n.label)) } }));
   }
   const hosted: MapLink[] = [];
   // machines, containers and processes are the owner's to turn on (config.json `machines`/`devices`)
