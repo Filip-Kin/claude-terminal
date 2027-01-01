@@ -7,6 +7,7 @@
 
 import { addMapPlaces, readMapPlaces, seenOnMap } from "./map-places.ts";
 import { clearProjectLook, handleProjectIconRoute, projectIconFields, projectIconsFile, projectIconStore, setProjectColor, setProjectIconFromPath, setProjectIconSvg, setProjectIconsHost } from "./project-icons.ts";
+import { dismissCard, initCards, readCardsForMap, toMapCard, updateCard, type Card, type CardImportance, type MapCard, type StoredCard } from "./cards.ts";
 import { browserRoute } from "./browser.ts";
 import { terminalRoute } from "./terminal.ts";
 import { compareVersions } from "./app/updates.ts";
@@ -792,9 +793,30 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     for (const o of found.objects) if (o.group) inside.set(o.group, (inside.get(o.group) ?? 0) + 1);
     objects.push(...found.objects.map((o) => (o.group ? weigh(o) : { ...o, weight: weightOf({ status: o.status, members: inside.get(o.id) }) })));
   }
+  // live widget cards: placed under their project hub, linked from their chat when that chat is on the map
+  const liveCards = readCardsForMap(cardsFile(ctx), now);
+  if (liveCards.length) {
+    const mapTitles = new Map(objects.filter((o) => o.kind === "chat" || o.kind === "past-chat").map((o) => [o.id, o.label]));
+    const resolved = new Map<string, Promise<string>>();
+    const titleOf = (id: string) => {
+      const known = mapTitles.get(id);
+      if (known) return Promise.resolve(known);
+      let p = resolved.get(id);
+      if (!p) { p = cardChatTitle(ctx, id); resolved.set(id, p); }
+      return p;
+    };
+    for (const c of liveCards) {
+      const circle = c.project.startsWith("project:") ? c.project.slice(8) : c.project;
+      circles.add(circle);
+      const full: Card = { ...c, chatTitle: await titleOf(c.chat) };
+      objects.push(cardMapObject(full, hubId(circle)));
+    }
+  }
+  const chatNodes = new Set(objects.filter((o) => o.kind === "chat" || o.kind === "past-chat").map((o) => o.id));
   const links: MapLink[] = [...objects.filter((o) => o.group).map((o) => ({ from: o.group!, to: o.id, kind: "member" })), ...git.links, ...hosted, ...spawnLinks];
   for (const o of objects) {
     if (o.kind === "artifact") { links.push({ from: o.open!.chat, to: o.id, kind: "made" }); continue; }
+    if (o.kind === "card") { if (o.open?.chat && chatNodes.has(o.open.chat)) links.push({ from: o.open.chat, to: o.id, kind: "card" }); continue; }
     const p = o.open ? parentOf(o.id) : null;
     if (p && p !== o.id && ids.has(p)) links.push({ from: p, to: o.id, kind: "parent" });
   }
@@ -819,6 +841,77 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
 // the map's places are kept beside the read marks: one file per user (map-places.ts)
 const placesFile = (ctx: AppCtx): string => join(dirname(ctx.readsFile), "claude-app-map-places.json");
 const iconsFile = (ctx: AppCtx): string => (ctx.readsFile || ctx.mcpFile ? projectIconsFile(ctx.readsFile || ctx.mcpFile) : "");
+const cardsFile = (ctx: AppCtx): string => join(dirname(ctx.readsFile || ctx.mcpFile), "claude-app-cards.json");
+
+const CARD_WEIGHT: Record<CardImportance, number> = { 1: 0.25, 2: 0.6, 3: 1 };
+type CardMapObject = MapObject & { card: MapCard };
+
+function cardSummary(c: StoredCard): string | undefined {
+  const u = c.unit ? ` ${c.unit}` : "";
+  if (c.kind === "progress" && c.value !== undefined && c.max !== undefined) return `${c.value}/${c.max}${u}`;
+  if ((c.kind === "number" || c.kind === "series") && c.value !== undefined) return `${c.value}${u}`;
+  if (c.text) return c.text.slice(0, 80);
+  return undefined;
+}
+
+function cardMapObject(c: Card, group: string): CardMapObject {
+  const rows: { label: string; value: string }[] = [];
+  const sub = cardSummary(c);
+  if (c.text) rows.push({ label: "Status", value: c.text });
+  if (c.value !== undefined) {
+    const val = c.max !== undefined ? `${c.value}/${c.max}` : String(c.value);
+    rows.push({ label: "Value", value: c.unit ? `${val} ${c.unit}` : val });
+  }
+  if (c.tone) rows.push({ label: "Tone", value: c.tone });
+  const load = c.kind === "progress" && c.value !== undefined && c.max !== undefined && c.max > 0
+    ? Math.max(0, Math.min(1, c.value / c.max))
+    : undefined;
+  return {
+    id: `card:${c.id}`,
+    kind: "card",
+    label: c.title,
+    ...(sub ? { sub } : {}),
+    group,
+    weight: CARD_WEIGHT[c.importance],
+    ...(load !== undefined ? { load } : {}),
+    at: c.at,
+    until: c.until,
+    open: { chat: c.chat },
+    ...(rows.length ? { detail: { rows } } : {}),
+    card: toMapCard(c),
+  };
+}
+
+export async function cardProject(ctx: AppCtx, chatId: string): Promise<string> {
+  try {
+    const paths = circlePaths(ctx.circles);
+    const defs = readRoots(paths.roots);
+    const live = get(chatId);
+    const resolveCircle = circleResolver(ctx, defs, (id) => (id === chatId && live ? live.cwd : get(id)?.cwd));
+    return hubId(await resolveCircle(chatId));
+  } catch (e) {
+    console.error("[cards] project not resolved:", chatId, e);
+    return hubId(HOME_ID);
+  }
+}
+
+async function cardChatTitle(ctx: AppCtx, id: string): Promise<string> {
+  try {
+    const c = get(id);
+    if (c) return await chatTitle(ctx, c);
+    const found = findTranscript(ctx, id);
+    const meta: ConvMeta = found ? await convMeta(found.path) : { title: null, cwd: null };
+    const [titles, autoTitles] = await Promise.all([
+      ctx.titlesFile ? loadTitles(ctx.titlesFile) : Promise.resolve<Record<string, string>>({}),
+      ctx.autoTitlesFile ? loadAutoTitles(ctx.autoTitlesFile) : Promise.resolve<Record<string, string>>({}),
+    ]);
+    const title = pickTitle(id, meta, titles, autoTitles) ?? loadSpawned(ctx)[id] ?? chosenNames(ctx)[id] ?? "Chat";
+    return cleanTitle(title);
+  } catch (e) {
+    console.error("[cards] title not read:", id, e);
+    return loadSpawned(ctx)[id] ?? "Chat";
+  }
+}
 // The shared places ride on the poll when the page has another version of them.
 export function withPlaces(file: string, body: string, have: number): string {
   try {
@@ -1548,6 +1641,7 @@ const MIME: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js
 
 export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promise<Response | null> {
   useQuoteFile(join(dirname(ctx.mcpFile), "claude-app-quotes.jsonl")); // beside the other claude-app-* state
+  initCards(cardsFile(ctx), (id) => cardProject(ctx, id));
   ensureModelChoices(ctx);
   useSavedReads(ctx);
   loadAppSessions(ctx); // registers the init hook before any chat can start
@@ -2076,6 +2170,34 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       cors: ctx.cors(req),
     });
     if (res) return res;
+  }
+  // Card mutations for jobs and the map UI. Owner-gated with no chat-id check because background
+  // scripts have no chat identity; card ids are unguessable UUIDs. The map (/app/api/chat-map) is the reader.
+  if (req.method === "POST" && path === "/app/api/cards/update") {
+    try {
+      const b = await req.json().catch(() => null) as { id?: unknown; value?: unknown; max?: unknown; text?: unknown; eta?: unknown; eta_minutes?: unknown; tone?: unknown; minutes?: unknown } | null;
+      if (!b || typeof b !== "object") return jsonRes({ error: "Body required" }, ctx, req, 400);
+      const r = updateCard(cardsFile(ctx), {
+        id: typeof b.id === "string" ? b.id : "",
+        ...(b.value !== undefined ? { value: b.value as number | null } : {}),
+        ...(b.max !== undefined ? { max: b.max as number | null } : {}),
+        ...(b.text !== undefined ? { text: b.text as string | null } : {}),
+        ...(b.eta !== undefined ? { eta: b.eta as number | string | null } : {}),
+        ...(b.eta_minutes !== undefined ? { eta_minutes: b.eta_minutes as number | null } : {}),
+        ...(b.tone !== undefined ? { tone: b.tone as string | null } : {}),
+        ...(b.minutes !== undefined ? { minutes: b.minutes as number } : {}),
+      });
+      if ("error" in r) return jsonRes({ error: r.error }, ctx, req, r.status);
+      return jsonRes({ ok: true, card: r.card }, ctx, req);
+    } catch (e) { console.error("[cards]", e); return jsonRes({ error: "Card not updated" }, ctx, req, 500); }
+  }
+  if (req.method === "POST" && path === "/app/api/cards/dismiss") {
+    try {
+      const b = await req.json().catch(() => null) as { id?: unknown } | null;
+      const r = dismissCard(cardsFile(ctx), typeof b?.id === "string" ? b.id : "");
+      if ("error" in r) return jsonRes({ error: r.error }, ctx, req, r.status);
+      return jsonRes({ ok: true }, ctx, req);
+    } catch (e) { console.error("[cards]", e); return jsonRes({ error: "Card not dismissed" }, ctx, req, 500); }
   }
   if (req.method === "GET" && path === "/app/api/chat-map") {
     const q = new URL(req.url).searchParams, focus = q.get("focus") ?? "";

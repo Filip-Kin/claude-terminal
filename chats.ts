@@ -452,4 +452,7 @@ export const CHATS_PROMPT = [
   "- mcp__app-ui__notify_user: a notice to the user's phone, watch and open app. Only when they need to know",
   "  now: a result they wait on, something that needs them, a long job that ended or failed.",
   "- mcp__app-ui__set_project_look: sets the monochrome icon (from path or inline svg) and colour (named palette or hue 0-359) for a project on the user's map; use when asked or when a project you work in has none.",
+  "- mcp__app-ui__pin_card, mcp__app-ui__unpin_card: a live widget on the map for a job the user will come back",
+  "  to check (a transfer, export, long build: progress and ETA) or a metric watched for days. Never for a reply,",
+  "  a finished result or routine status.",
 ].join("\n");

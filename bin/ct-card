@@ -1,0 +1,134 @@
+#!/usr/bin/env bun
+// ct-card: update a live map card from a running job or script without a chat turn.
+// Usage:
+//   ct-card <id> [--value N] [--max N] [--text S] [--eta EPOCH|HH:MM|+MINUTES|clear] [--tone ok|warn|bad|info|clear] [--minutes N]
+// Env:
+//   CT_CARD_URL  full update endpoint (default http://127.0.0.1:7682/app/api/cards/update)
+//   CT_URL       base server URL (e.g. http://127.0.0.1:7682 -> appends /app/api/cards/update)
+//   CT_OWNER     Remote-User header (default $GUEST_USER or current OS user)
+// Exit codes: 0 = ok, 2 = invalid arguments, 1 = network or HTTP error.
+import { userInfo } from "node:os";
+
+const USAGE = "usage: ct-card <id> [--value N] [--max N] [--text S] [--eta EPOCH|HH:MM|+MINUTES|clear] [--tone ok|warn|bad|info|clear] [--minutes N]";
+const TONES = new Set(["ok", "warn", "bad", "info"]);
+const MIN_ETA_MS = Date.UTC(2026, 0, 1);
+const NUM_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+
+const dieUsage = (msg: string): never => { console.error(`ct-card: ${msg}`); process.exit(2); };
+const dieFail = (msg: string): never => { console.error(`ct-card: ${msg}`); process.exit(1); };
+
+function parseNum(raw: string, flag: string): number {
+  const s = raw.trim();
+  if (!s || !NUM_RE.test(s)) dieUsage(`invalid ${flag}: expected a number`);
+  const n = Number(s);
+  if (!Number.isFinite(n)) dieUsage(`invalid ${flag}: expected a finite number`);
+  return n;
+}
+
+function parseEtaArg(raw: string): number | null {
+  const s = raw.trim();
+  if (!s) dieUsage("invalid --eta: value is empty");
+  if (s === "clear" || s === "none") return null;
+  const now = Date.now();
+  let ms: number;
+  if (/^\+(?:\d+\.?\d*|\.\d+)$/.test(s)) {
+    const mins = Number(s.slice(1));
+    if (!Number.isFinite(mins) || mins < 0) dieUsage("invalid --eta +MINUTES");
+    ms = Math.round(now + mins * 60_000);
+  } else {
+    const hm = /^(\d{1,2}):(\d{2})$/.exec(s);
+    if (hm) {
+      const h = Number(hm[1]), min = Number(hm[2]);
+      if (h > 23 || min > 59) dieUsage("invalid --eta HH:MM");
+      const d = new Date(now);
+      d.setHours(h, min, 0, 0);
+      if (d.getTime() <= now) d.setDate(d.getDate() + 1);
+      ms = d.getTime();
+    } else if (/^(?:\d+\.?\d*|\.\d+)$/.test(s)) {
+      const n = Number(s);
+      if (!Number.isFinite(n) || n <= 0) dieUsage("invalid --eta epoch");
+      ms = n < 1e11 ? Math.round(n * 1000) : Math.round(n);
+    } else {
+      dieUsage("invalid --eta: use +MINUTES, HH:MM, epoch seconds/ms, or clear");
+    }
+  }
+  if (ms < MIN_ETA_MS) dieUsage("invalid --eta: must be in 2026 or later");
+  return ms;
+}
+
+const args = process.argv.slice(2);
+if (args.length === 0) dieUsage(USAGE);
+if (args.includes("-h") || args.includes("--help")) {
+  console.log(USAGE);
+  process.exit(0);
+}
+
+let id = "";
+const body: Record<string, unknown> = {};
+let fields = 0;
+
+for (let i = 0; i < args.length; i++) {
+  const a = args[i];
+  const next = () => {
+    if (i + 1 >= args.length) dieUsage(`missing value for ${a}`);
+    return args[++i];
+  };
+  if (a === "--value") {
+    body.value = parseNum(next(), "--value");
+    fields++;
+  } else if (a === "--max") {
+    body.max = parseNum(next(), "--max");
+    fields++;
+  } else if (a === "--text") {
+    body.text = next();
+    fields++;
+  } else if (a === "--eta") {
+    body.eta = parseEtaArg(next());
+    fields++;
+  } else if (a === "--tone") {
+    const t = next().trim();
+    if (!t) dieUsage("invalid --tone: value is empty");
+    if (t === "clear" || t === "none") body.tone = null;
+    else {
+      if (!TONES.has(t)) dieUsage("invalid --tone: expected ok, warn, bad, info, or clear");
+      body.tone = t;
+    }
+    fields++;
+  } else if (a === "--minutes") {
+    const m = parseNum(next(), "--minutes");
+    if (m <= 0) dieUsage("invalid --minutes: must be positive");
+    body.minutes = m;
+    fields++;
+  } else if (a.startsWith("-")) {
+    dieUsage(`unknown option: ${a}`);
+  } else if (!id) {
+    id = a.trim();
+  } else {
+    dieUsage(`unexpected argument: ${a}`);
+  }
+}
+
+if (!id) dieUsage("card id required");
+if (!fields) dieUsage("at least one update flag is required (--value, --max, --text, --eta, --tone, --minutes)");
+body.id = id;
+
+const url = process.env.CT_CARD_URL
+  || (process.env.CT_URL ? `${process.env.CT_URL.replace(/\/+$/, "")}/app/api/cards/update` : "http://127.0.0.1:7682/app/api/cards/update");
+const owner = process.env.CT_OWNER || process.env.GUEST_USER || userInfo().username;
+
+let res: Response;
+try {
+  res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Remote-User": owner },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15_000),
+  });
+} catch (e) {
+  dieFail(`request failed (${url}): ${e instanceof Error ? e.message : String(e)}`);
+}
+
+if (!res.ok) {
+  const err = (await res.text().catch(() => "")).slice(0, 300);
+  dieFail(`HTTP ${res.status}: ${err}`);
+}
