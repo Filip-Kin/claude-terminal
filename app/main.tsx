@@ -48,7 +48,7 @@ import { loadDraft, onDraft, pastedImages, saveDraft, setAttached } from "./comp
 import { MapComposer, useMapDrop, type PanelAt } from "./map-composer";
 import { ChatView, type ChatBox, type ChatViewProps } from "./chatview";
 import { rowPick } from "./map-row";
-import { choosePlan, needsSignIn } from "./pick";
+import { choosePlan, needsSignIn, renewedSignin } from "./pick";
 import { intoList, mayScrollList } from "./map-focus";
 import { askScroll, openAskAt, writing } from "./map-ask";
 import { sendOutcome, type SayApi } from "./map-say";
@@ -1349,17 +1349,18 @@ type ModelError = { provider: string; label: string; error: string; icon?: strin
 type PlanInfo = { plans: PlanEntry[]; plan: string; signin?: "flow" | "token"; providers?: ProviderPlanInfo[] };
 const SIGNIN_FAILED = "Sign-in failed";
 
-/** One connected plan: its name, editable in place (saved on Enter or leaving the field), and Disconnect. */
-function PlanRow({ plan, provider, busy, onRename, onDisconnect }: { plan: PlanEntry; provider?: string; busy: boolean; onRename: (id: string, name: string) => void; onDisconnect: (id: string) => void }) {
+/** One connected plan: its name, editable in place (saved on Enter or leaving the field), and Disconnect. One signed out also has Log in, for that same plan. */
+function PlanRow({ plan, provider, busy, onRename, onDisconnect, onSignIn }: { plan: PlanEntry; provider?: string; busy: boolean; onRename: (id: string, name: string) => void; onDisconnect: (id: string) => void; onSignIn?: () => void }) { // onSignIn: absent where a pasted token is the way in
   const [draft, setDraft] = useState(plan.label);
   useEffect(() => setDraft(plan.label), [plan.label]);
   const save = () => { const n = draft.trim(); if (n && n !== plan.label) onRename(plan.id, n); else setDraft(plan.label); };
   return (
-    <div className="settings-row">
+    <div className="settings-row settings-plan">
       <input className="settings-select settings-name" value={draft} maxLength={40} autoComplete="off" spellCheck={false} disabled={busy} aria-label="Plan name"
         onChange={(e) => setDraft(e.target.value)} onBlur={save} onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }} />
       {provider && <span className="settings-row-desc">{provider}</span>}
       {plan.login === false && <span className="settings-row-desc">Sign in again</span>}
+      {plan.login === false && onSignIn && <button className="settings-select" disabled={busy} onClick={onSignIn}>Log in</button>}
       <button className="settings-select" disabled={busy} onClick={() => onDisconnect(plan.id)}>Disconnect</button>
     </div>
   );
@@ -1368,7 +1369,7 @@ function PlanRow({ plan, provider, busy, onRename, onDisconnect }: { plan: PlanE
 /** The plans setting: each connected plan (rename, disconnect), and connecting another: sign-in link, then code, then a name. */
 type Device = { userCode?: string; wait?: boolean };
 /** Asks how a sign-in with no pasted code stands, until it is done or refused. */
-function useSigninPoll(on: boolean, done: (d: { added?: string; error?: string }) => void) {
+function useSigninPoll(on: boolean, done: (d: { added?: string; renewed?: boolean; error?: string }) => void) {
   const cb = useRef(done);
   cb.current = done;
   useEffect(() => {
@@ -1376,7 +1377,7 @@ function useSigninPoll(on: boolean, done: (d: { added?: string; error?: string }
     let stop = false;
     let timer: ReturnType<typeof setTimeout>;
     const ask = async () => {
-      let d: { pending?: boolean; added?: string; error?: string } = { pending: true };
+      let d: { pending?: boolean; added?: string; renewed?: boolean; error?: string } = { pending: true };
       try { d = await fetch("/app/api/plan/signin").then((r) => r.json()); }
       catch (e) { console.error("[signin]", e); } // a dropped request: ask again
       if (stop) return;
@@ -1412,7 +1413,8 @@ function ProviderSetup({ row, first, busy, onAnswer, onClose }: { row: SetupRow;
     </div>
   );
 }
-function PlanSettings({ info, setInfo, connect, onSetup }: { info: PlanInfo | null; setInfo: (p: PlanInfo) => void; connect?: string; onSetup: (row: SetupRow) => void }) { // connect: the provider a person was just sent here to connect
+type SigninTarget = { id: string; provider: string }; // the existing plan a sign-in is for
+function PlanSettings({ info, setInfo, connect, connectPlan, onSetup }: { info: PlanInfo | null; setInfo: (p: PlanInfo) => void; connect?: string; connectPlan?: string; onSetup: (row: SetupRow) => void }) { // connect: the provider a person was just sent here to connect; connectPlan: the plan of it that has no login
   const [setups, setSetups] = useState<SetupRow[]>([]);
   useEffect(() => { api.setups().then((d) => setSetups(d.providers ?? [])).catch((e) => console.error("[setup]", e)); }, []);
   const [tok, setTok] = useState("");
@@ -1423,18 +1425,20 @@ function PlanSettings({ info, setInfo, connect, onSetup }: { info: PlanInfo | nu
   const [added, setAdded] = useState<string | null>(null); // id of the plan just connected, while it is being named
   const [name, setName] = useState("");
   const [picked, setPicked] = useState(""); // the provider a new plan is for
+  const [target, setTarget] = useState<SigninTarget | null>(null); // set by a row's Log in, and kept so a refused try is repeated for the same plan
+  const had = useRef<PlanEntry[]>([]); // the plans from before the sign-in: the poll may already list its result
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   useSigninPoll(!!device?.wait, (d) => {
     setDevice(null);
-    if (d.added) connectedNow(d as PlanInfo & { added: string }); else { setLink(null); setErr(d.error ?? SIGNIN_FAILED); }
+    if (d.added) connectedNow(d as PlanInfo & { added: string; renewed?: boolean }); else { setLink(null); setErr(d.error ?? SIGNIN_FAILED); }
   });
   if (!info || !info.signin) return null;
   const others = (info.providers ?? []).filter((p) => p.signin);
   const choices = [{ id: "claude", label: "Claude" }, ...others];
   const provider = [picked, connect].find((id) => choices.some((p) => p.id === id)) || "claude";
   const named = others.length > 0; // rows say whose plan they are once there is more than one provider
-  const every: (PlanEntry & { provider?: string })[] = [...info.plans.map((p) => ({ ...p, provider: named ? "Claude" : undefined })), ...others.flatMap((o) => o.plans.map((p) => ({ ...p, provider: o.label })))];
+  const every: (PlanEntry & { provider?: string; providerId: string })[] = [...info.plans.map((p) => ({ ...p, provider: named ? "Claude" : undefined, providerId: "claude" })), ...others.flatMap((o) => o.plans.map((p) => ({ ...p, provider: o.label, providerId: o.id })))];
   const connected = every.filter((p) => p.id !== "shared" && p.id !== added);
   /** Runs one plan request; a body with `error` or a network failure leaves the plans unchanged and shows the message. */
   const run = async (req: () => Promise<any>, ok: (d: any) => void) => {
@@ -1445,12 +1449,17 @@ function PlanSettings({ info, setInfo, connect, onSetup }: { info: PlanInfo | nu
     } catch { setErr(SIGNIN_FAILED); }
     setBusy(false);
   };
-  const reset = () => { setTok(""); setCode(""); setLink(null); setDevice(null); setAdded(null); setName(""); setErr(null); setPicked(""); };
-  /** A plan was connected under a default name: show the name step for it. */
-  const connectedNow = (d: PlanInfo & { added: string }) => {
+  const reset = () => { setTok(""); setCode(""); setLink(null); setDevice(null); setAdded(null); setName(""); setErr(null); setPicked(""); setTarget(null); };
+  /** A sign-in worked. A new plan is under a default name: show the name step for it. A renewed one keeps its name. */
+  const connectedNow = (d: PlanInfo & { added: string; renewed?: boolean }) => {
     setInfo({ plans: d.plans, plan: d.plan, signin: d.signin, providers: d.providers });
-    setTok(""); setCode(""); setLink(null); setAdded(d.added); setName("");
+    if (renewedSignin(had.current, d)) { reset(); return; }
+    setTok(""); setCode(""); setLink(null); setDevice(null); setTarget(null); setAdded(d.added); setName("");
   };
+  // The plan the sign-in is for: the row's, else the one the person was sent here for, while its provider is the one picked.
+  const aim: SigninTarget | null = target ?? (connectPlan && provider === connect ? { id: connectPlan, provider } : null);
+  const aimed = aim ? every.find((p) => p.id === aim.id) : undefined;
+  const line = aimed ? (aimed.login === false ? aimed.label : null) : connect ? `Connect a ${choices.find((c) => c.id === connect)?.label} plan` : null;
   const addedLabel = every.find((x) => x.id === added)?.label;
   const saveName = () => {
     const n = name.trim();
@@ -1460,13 +1469,17 @@ function PlanSettings({ info, setInfo, connect, onSetup }: { info: PlanInfo | nu
   /** Sends the pasted code. A refusal ends that sign-in on the server, so the steps go back to the start. */
   const submitCode = () => void run(() => api.planPost("/signin/code", { code: code.trim() }).then((d) => { if (d?.error) { setLink(null); setCode(""); } return d; }), connectedNow);
   /** Opens the authorization page in a new tab. The tab is opened in the click itself so the browser allows it, then pointed at the link. */
-  const login = () => {
+  const login = (to: SigninTarget | null) => {
     const tab = window.open("", "_blank");
-    void run(() => api.planPost("/signin", provider === "claude" ? {} : { provider }).then((d) => { if (d?.error) tab?.close(); return d; }), (d) => {
+    const p = to?.provider ?? provider;
+    had.current = every;
+    void run(() => api.planPost("/signin", { ...(p === "claude" ? {} : { provider: p }), ...(to ? { plan: to.id } : {}) }).then((d) => { if (d?.error) tab?.close(); return d; }), (d) => {
       if (tab) { tab.opener = null; tab.location.href = d.url; }
       setBlocked(!tab); setLink(d.url); setDevice({ userCode: d.userCode, wait: d.wait });
     });
   };
+  /** A row's Log in: drops any sign-in under way and starts one for that plan. */
+  const loginPlan = (to: SigninTarget) => { reset(); setPicked(to.provider); setTarget(to); login(to); };
   let steps: React.ReactNode;
   if (added) {
     steps = (
@@ -1485,7 +1498,7 @@ function PlanSettings({ info, setInfo, connect, onSetup }: { info: PlanInfo | nu
         <span className="settings-row-main"><span className="settings-row-title">Token</span></span>
         <span className="settings-ctl">
           <input className="settings-select" type="password" autoComplete="off" spellCheck={false} value={tok} disabled={busy} onChange={(e) => setTok(e.target.value)} placeholder="sk-ant-oat01-…" aria-label="Token" />
-          <button className="settings-select" disabled={busy || !tok.trim()} onClick={() => void run(() => api.planPost("/token", { token: tok }), connectedNow)}>{busy ? "Checking" : "Save"}</button>
+          <button className="settings-select" disabled={busy || !tok.trim()} onClick={() => { had.current = every; void run(() => api.planPost("/token", { token: tok }), connectedNow); }}>{busy ? "Checking" : "Save"}</button>
         </span>
       </div>
     );
@@ -1493,7 +1506,7 @@ function PlanSettings({ info, setInfo, connect, onSetup }: { info: PlanInfo | nu
     steps = (
       <div className="settings-row">
         <span className="settings-row-main"><span className="settings-row-title">Sign in</span><span className="settings-row-desc">{provider === "claude" ? "Claude subscription" : `${choices.find((p) => p.id === provider)?.label} plan`}</span></span>
-        <button className="settings-select" disabled={busy} onClick={login}>{busy ? "Opening" : "Log in"}</button>
+        <button className="settings-select" disabled={busy} onClick={() => login(aimed ? aim : null)}>{busy ? "Opening" : "Log in"}</button>
       </div>
     );
   } else if (device?.wait) {
@@ -1524,7 +1537,8 @@ function PlanSettings({ info, setInfo, connect, onSetup }: { info: PlanInfo | nu
       {connected.map((p) => (
         <PlanRow key={p.id} plan={p} provider={p.provider} busy={busy}
           onRename={(id, n) => void run(() => api.planRename(id, n), (d) => setInfo(d))}
-          onDisconnect={(id) => void run(() => api.planDisconnect(id), (d) => setInfo(d))} />
+          onDisconnect={(id) => void run(() => api.planDisconnect(id), (d) => setInfo(d))}
+          onSignIn={p.providerId === "claude" && info.signin === "token" ? undefined : () => loginPlan({ id: p.id, provider: p.providerId })} />
       ))}
       {setups.map((o) => (
         <div className="settings-row" key={"setup-" + o.id}>
@@ -1533,11 +1547,11 @@ function PlanSettings({ info, setInfo, connect, onSetup }: { info: PlanInfo | nu
         </div>
       ))}
       <div className="settings-section">Connect a plan</div>
-      {connect && <div className="settings-row"><span className="settings-row-desc settings-row-err">Connect a {choices.find((c) => c.id === connect)?.label} plan</span></div>}
+      {line && <div className="settings-row"><span className="settings-row-desc settings-row-err">{line}</span></div>}
       {!added && !link && choices.length > 1 && (
         <div className="settings-row">
           <span className="settings-row-main"><span className="settings-row-title">Provider</span></span>
-          <select className="settings-select" value={provider} disabled={busy} aria-label="Provider" onChange={(e) => { setPicked(e.target.value); setErr(null); }}>
+          <select className="settings-select" value={provider} disabled={busy} aria-label="Provider" onChange={(e) => { setPicked(e.target.value); setTarget(null); setErr(null); }}>
             {choices.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
           </select>
         </div>
@@ -2438,6 +2452,7 @@ function App() {
   const [hasMore, setHasMore] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [connect, setConnect] = useState<string | undefined>(); // Settings opened to connect this provider's plan
+  const [connectPlan, setConnectPlan] = useState<string | undefined>(); // and, for a plan with no login, which one
   const [theme, setThemeState] = useState<ThemePref>(loadThemePref);
   const pluginThemes = usePluginThemes();
   const setTheme = useCallback((t: ThemePref) => { setThemeState(t); try { localStorage.setItem(THEME_LS, t); } catch { /* */ } applyTheme(t); }, []);
@@ -3884,8 +3899,8 @@ function App() {
       if (s && s.id === r.id) { s.model = h.model; s.signal(); }
     } catch (e) { console.error("[handoff]", e); setHandoff(null); setModelError((e as Error).message); }
   };
-  const openConnect = (provider: string) => { setConnect(provider); setChatSettings(false); setSettingsOpen(true); };
-  useEffect(() => { if (!settingsOpen) setConnect(undefined); }, [settingsOpen]);
+  const openConnect = (provider: string, plan?: string) => { setConnect(provider); setConnectPlan(plan); setChatSettings(false); setSettingsOpen(true); };
+  useEffect(() => { if (!settingsOpen) { setConnect(undefined); setConnectPlan(undefined); } }, [settingsOpen]);
   // The setup dialog; pick: the model that was picked, chosen once the dialog is answered.
   const [setup, setSetup] = useState<{ row: SetupRow; pick?: string; sending?: boolean } | null>(null);
   const closeSetup = useCallback(() => setSetup(null), []);
@@ -3975,7 +3990,7 @@ function App() {
     await choosePlan(plan, planFlow, () => api.planPost("", { plan: id, ...(modelProvider ? { provider: modelProvider } : {}), ...(real ? { id: s!.id } : {}) }), {
       done: (d) => { setPlanInfo(d as unknown as PlanInfo); if (real) { s!.plan = id; s!.signal(); } },
       refused: setModelError,
-      signIn: () => openConnect(modelProvider ?? "claude"),
+      signIn: () => openConnect(modelProvider ?? "claude", id),
     });
   };
 
@@ -4759,7 +4774,7 @@ function App() {
                   {pluginThemes.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
                 </select>
               </label>
-              <PlanSettings info={planInfo} setInfo={setPlanInfo} connect={connect} onSetup={(row) => { setSettingsOpen(false); setSetup({ row }); }} />
+              <PlanSettings info={planInfo} setInfo={setPlanInfo} connect={connect} connectPlan={connectPlan} onSetup={(row) => { setSettingsOpen(false); setSetup({ row }); }} />
               <PluginManager />
               <PluginSettings convId={activeId} />
               <div className="settings-section">Notifications</div>

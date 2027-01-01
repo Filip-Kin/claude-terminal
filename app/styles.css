@@ -619,6 +619,8 @@ body.theme-light .md pre { background: #f3eee7; }
 
 /* Settings: an error under a toggle (e.g. notifications blocked in browser settings) */
 .settings-name { flex: 1; max-width: none; min-width: 0; }
+.settings-plan { flex-wrap: wrap; } /* a signed-out row has two buttons: on a phone they go to a second line */
+.settings-plan .settings-name { min-width: 130px; }
 .settings-modal { max-width: 560px; }
 .settings-ctl { display: flex; align-items: center; gap: 8px; flex-shrink: 0; max-width: 62%; min-width: 0; }
 .settings-ctl input.settings-select { flex: 1; min-width: 0; max-width: none; width: 220px; }
