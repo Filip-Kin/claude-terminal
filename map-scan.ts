@@ -83,11 +83,21 @@ const NAMED = /(?:~\/|(?<![\w.~$}\/-])\/)[\w.@+\/-]+/g;
 const HEREDOC = /<<-?[ \t]*(["']?)(\w+)\1([^\n]*)\n[\s\S]*?\n[ \t]*\2(?=\n|$)/g;
 const LOOKS = /^(?:(?:sudo|timeout [\d.]+[smh]?|[A-Za-z_]\w*=\S*)\s+)*(?:cat|head|tail|grep|egrep|rg|ls|wc|stat|file|du|tree|jq|sort|uniq|cut|column|nl|diff|echo|printf|cd|pwd|sed -n|find(?![^\n]*\s-(?:delete|exec))|git(?:\s+-C\s+\S+)?\s+(?:log|show|diff|status|grep|blame|ls-files))(?=\s|$)/;
 const WRITES = /(?<![0-9&<>=-])>(?!&|\s*\/dev\/null)/; // output sent to a file
+// A quoted string, an escape, a separator, or anything else: a `|` inside quotes separates nothing.
+const PIECE = /"(?:[^"\\]|\\[\s\S])*"|'[^']*'|\\[\s\S]|&&|\|\||[;\n|]|[^"'\\;\n|&]+|[\s\S]/g;
+const SEPARATOR = /^(?:&&|\|\||[;\n|])$/, QUOTED = /"(?:[^"\\]|\\[\s\S])*"|'[^']*'/g;
+function split(command: string): string[] {
+  const parts = [""];
+  for (const piece of command.match(PIECE) ?? []) {
+    if (SEPARATOR.test(piece)) parts.push("");
+    else parts[parts.length - 1] += piece;
+  }
+  return parts.map((t) => t.trim()).filter(Boolean);
+}
 // The parts of a command and whether each only looks. In a command that also does something, a `cd` is
 // where it did it.
 export function segments(command: string): { text: string; looks: boolean }[] {
-  const parts = command.replace(HEREDOC, "$3").split(/&&|\|\||[;\n|]/).map((t) => t.trim()).filter(Boolean)
-    .map((text) => ({ text, looks: LOOKS.test(text) && !WRITES.test(text) }));
+  const parts = split(command.replace(HEREDOC, "$3")).map((text) => ({ text, looks: LOOKS.test(text) && !WRITES.test(text.replace(QUOTED, '""')) }));
   return parts.every((p) => p.looks) ? parts : parts.map((p) => (/^cd\s/.test(p.text) ? { ...p, looks: false } : p));
 }
 // The file a part runs is a tool it uses, not a place it works in.

@@ -243,6 +243,7 @@ test("a command that only looks is a read; one that writes or runs is not", () =
   const looks = (c: string) => segments(c).every((p) => p.looks);
   for (const c of ["cat /a/b", "cd /a && grep -rn x . | head -5", "ls /a 2>/dev/null", "git -C /a log --oneline 2>&1 | tail -3", "sed -n 1,5p /a", "find /a -name '*.ts'"]) expect(looks(c)).toBe(true);
   for (const c of ["cat > /a/b <<'EOF'\nls /c\nEOF", "echo x >> /a", "cd /a && bun test", "sed -i s/a/b/ /a", "find /a -delete", "git -C /a commit -m x", "python3 /a/x.py"]) expect(looks(c)).toBe(false);
+  for (const c of [`grep -rn "plaid|monarch|money" /a`, `grep -E 'a;b' /a | head`, `grep "x -> y" /a`]) expect(looks(c)).toBe(true); // quoted: no separator, no redirect
   expect(segments("cd /a && bun test").map((p) => p.looks)).toEqual([false, false]);
   expect(segments("cat > /a/b <<'EOF'\nsee /c/d\nEOF").map((p) => p.text).join(" ")).not.toContain("/c/d");
 });
