@@ -1,10 +1,10 @@
-// Notices: what a chat decided the person needs to know (the notify_user tool), the questions chats put to
-// them, and the one-shot finish bell on a chat. One list for the open page (toasts and tray) and one push
+// Notices: what a chat decided the person needs to know (the notify_user tool) and the questions chats put
+// to them: nothing else raises one. One list for the open page (toasts and tray) and one push
 // per notice. Also which kinds of Web Push this user takes. State: claude-app-notices.json.
 import { readFileSync, writeFileSync } from "fs";
 import type { StatusPayload } from "./status-push.ts";
 
-export type NoticeKind = "notice" | "question" | "finished" | "stopped";
+export type NoticeKind = "notice" | "question";
 export interface Notice {
   id: string; seq: number; chat: string; chatTitle: string; kind: NoticeKind;
   head: string; text: string; user: string; at: number; urgent?: boolean; seen?: boolean;
@@ -38,16 +38,15 @@ export function statusNotification(p: StatusPayload, convs: string[], prefs: Pus
   return { title: p.title, body: p.body, url: "/app", tag: "ct-status", renotify: false, silent: true, status: { ...p, convs } };
 }
 
-interface State { seq: number; list: Notice[]; watch: string[]; push: Partial<PushPrefs> }
+interface State { seq: number; list: Notice[]; push: Partial<PushPrefs> }
 
 export function createNotices(host: NoticeHost) {
   const now = host.now ?? Date.now;
-  const state: State = { seq: 0, list: [], watch: [], push: {} };
+  const state: State = { seq: 0, list: [], push: {} };
   try {
     const o = JSON.parse(readFileSync(host.file, "utf8")) as Partial<State>;
     if (typeof o.seq === "number") state.seq = o.seq;
-    if (Array.isArray(o.list)) state.list = o.list;
-    if (Array.isArray(o.watch)) state.watch = o.watch.map(String);
+    if (Array.isArray(o.list)) state.list = o.list.filter((n) => n.kind === "notice" || n.kind === "question");
     if (o.push && typeof o.push === "object") state.push = o.push;
   } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") console.error("[notices] read failed:", e); }
   const save = () => { try { writeFileSync(host.file, JSON.stringify(state)); } catch (e) { console.error("[notices] write failed:", e); } };
@@ -85,9 +84,9 @@ export function createNotices(host: NoticeHost) {
       b.left--;
       return { notice: await add(chat, "notice", a.title.trim(), a.body.trim(), !!a.urgent) };
     },
-    // A question card, a permission or plan ask, a widget. A worker chat's only with its bell on.
+    // A question card, a permission or plan ask, a widget. Not a worker chat's: it says so with notify_user.
     async question(chat: string, question: string): Promise<Notice | null> {
-      if (!state.watch.includes(chat) && (await host.worker(chat))) return null;
+      if (await host.worker(chat)) return null;
       return add(chat, "question", "Question", firstLine(question));
     },
     // Its questions are answered: no toast or count is left for them on any device.
@@ -96,19 +95,8 @@ export function createNotices(host: NoticeHost) {
       for (const n of state.list) if (n.chat === chat && n.kind === "question" && !n.seen) { n.seen = true; changed = true; }
       if (changed) save();
     },
-    // A turn ended. The bell fires once; a chat still holding background work has not finished.
-    async turnEnded(chat: string, end: { ok: boolean; line: string; holds: boolean }): Promise<Notice | null> {
-      if (!state.watch.includes(chat) || (end.ok && end.holds)) return null;
-      state.watch = state.watch.filter((id) => id !== chat);
-      save();
-      const kind = end.ok ? "finished" : "stopped";
-      return add(chat, kind, end.ok ? "Finished" : "Stopped", firstLine(end.line));
-    },
-    watch(chat: string, on: boolean): void {
-      if (on === state.watch.includes(chat)) return;
-      state.watch = on ? [...state.watch, chat] : state.watch.filter((id) => id !== chat);
-      save();
-    },
+    // A turn's end raises nothing. app-runner.ts still calls this: it goes with that call.
+    async turnEnded(_chat: string, _end: { ok: boolean; line: string; holds: boolean }): Promise<null> { return null; },
     seen(ids: string[]): void {
       const s = new Set(ids);
       let changed = false;
@@ -116,7 +104,7 @@ export function createNotices(host: NoticeHost) {
       if (changed) save();
     },
     since(seq: number) {
-      return { user: host.user, seq: state.seq, notices: state.list.filter((n) => n.seq > seq), seen: state.list.filter((n) => n.seen).map((n) => n.id), watched: [...state.watch], push: prefs() };
+      return { user: host.user, seq: state.seq, notices: state.list.filter((n) => n.seq > seq), seen: state.list.filter((n) => n.seen).map((n) => n.id), push: prefs() };
     },
     prefs,
     setPrefs(p: Partial<Record<string, unknown>>): void {

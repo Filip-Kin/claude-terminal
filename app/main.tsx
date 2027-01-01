@@ -40,15 +40,19 @@ import { buildConvTree, leadWorker, workersOf, type TreeNode } from "./conv-tree
 import { stripLeadingTitle, thoughtText } from "./thought-text";
 import { initPlugins, WidgetCard, PluginToolCard, isPluginTool, cachedPluginThemes, usePluginThemes, setHostBridge, PluginPanelButtons, PluginComposerButtons, PluginSettings, PluginManager, PluginFrame, transformPrompt } from "./pluginhost";
 import { isUnread } from "./unread";
-import { NoticeToasts, NoticeTray, PushKinds, WatchBell, WatchMenuItem } from "./notices.tsx";
+import { NoticeToasts, NoticeTray, PushKinds } from "./notices.tsx";
 import { pullNotices, useHiddenUnseen } from "./notices.ts";
 const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
 const ChatMapOverlay = React.lazy(() => import("./chatmap"));
 import { loadDraft, onDraft, pastedImages, saveDraft, setAttached } from "./composer-store";
 import { MapComposer, useMapDrop, type PanelAt } from "./map-composer";
+import { rowPick } from "./map-row";
+import { choosePlan, needsSignIn } from "./pick";
+import { intoList, mayScrollList } from "./map-focus";
+import { askScroll, openAskAt, writing } from "./map-ask";
 import { sendOutcome, type SayApi } from "./map-say";
 import { opensChat } from "./landing";
-import { createNav } from "./nav";
+import { createNav , type Entry } from "./nav";
 import { SpawnSheet, useSpawnedList, type SpawnedEntry } from "./spawnview";
 import type { View } from "./chatmap-layout";
 
@@ -86,6 +90,7 @@ function UploadChip({ u, onRemove, onRetry }: { u: Upload; onRemove?: () => void
   );
 }
 
+const ASK_LAND_MS = 10_000; // a card that comes later than this does not move the reader
 // A message sent while its files were still uploading: a pending bubble in its own chat.
 function HeldSends({ convKey }: { convKey: string | null }) {
   const snap = useUploads();
@@ -2274,6 +2279,7 @@ function App() {
   // The plan the open chat's next message runs on: its own pick, else the selection (new chat, or a chat from before per-chat plans).
   const chatPlanId = isRealConv ? activeStore!.plan : null;
   const activePlan = (chatPlanId && (!modelProvider || planList.some((p) => p.id === chatPlanId)) ? chatPlanId : null) || (modelProvider ? providerPlans?.plan : planInfo?.plan) || "shared";
+  const planFlow = modelProvider ? !!providerPlans?.signin : planInfo?.signin === "flow"; // plans are signed in to here (pick.ts)
   const planPending = busy && isRealConv && !!activeStore!.runPlan && activeStore!.runPlan !== activePlan;
   const fableSelected = /fable/i.test(rawModel) || /fable/i.test(model);
   // A provider chat always shows its plan's limits; a Claude chat only on a connected plan (shared has the ration bars).
@@ -2299,6 +2305,7 @@ function App() {
   const chatShownRef = useRef(chatShown);
   chatShownRef.current = chatShown;
   const mapOpen = !chatShown;
+  const [mapFocus, setMapFocus] = useState<string | null>(null); // what the map's selection is, as it reports it
   // #region map composer: the composer open over the map (map-composer.tsx)
   const [mapPanel, setMapPanel] = useState<PanelAt | null>(null);
   const mapPanelRef = useRef(mapPanel);
@@ -2321,11 +2328,9 @@ function App() {
   const [mapSpawned, setMapSpawned] = useState<{ chat: string; agent: string } | null>(null);
   const closeSpawned = useCallback(() => setMapSpawned(null), []);
   const [mapAt, setMapAt] = useState<{ view: View; n: number } | null>(null); // where Back or Forward puts it
-  // Over the map a chat row in the sidebar shows the chat there first; the same row again opens it.
-  const [mapGo, setMapGo] = useState<{ id: string; n: number } | null>(null);
+  // Over the map a chat row in the sidebar flies the map to it (map-row.ts).
+  const [mapGo, setMapGo] = useState<{ id: string; n: number; quiet?: boolean } | null>(null);
   const [mapEnter, setMapEnter] = useState(0);
-  const mapPicked = useRef<string | null>(null);
-  useEffect(() => { if (!mapOpen) mapPicked.current = null; }, [mapOpen]);
   // Wrapped: the season's year comes from the server (wrappedSeason in wrapped.ts), as does whether it was already opened or dismissed.
   const [wrappedYear, setWrappedYear] = useState<number | null>(null);
   const [wrapPrompt, setWrapPrompt] = useState(false);
@@ -2675,7 +2680,10 @@ function App() {
     if (!s || s.compacting) return;
     trail.resume(); forceBottom.current = true; // pin to the bottom so the banner (then the card) is in view
     s.beginCompact(); // optimistic banner; the backend "compacting"/"compact" events keep it honest
-    try { await api.compact(s.id); } catch { /* */ }
+    try {
+      const r = await api.compact(s.id);
+      if (r?.error) { console.error("[compact]", r.error); s.endCompactFallback(); setModelError(r.error === "no live conversation to compact" ? "Compact: chat not running" : r.error); return; }
+    } catch (e) { console.error("[compact]", e); setModelError("Compact: server not reached"); }
     // Safety net: if the compact events never arrive (e.g. dropped stream), clear the banner anyway.
     // A real compaction of a full context takes minutes, not seconds (measured: 122s on a 477k-token
     // conversation). At 45s this fired MID-compaction: the banner vanished, the ring refreshed against
@@ -3037,6 +3045,11 @@ function App() {
   // Before the effects below, which read the thread's height.
   useLayoutEffect(() => { if (unsized.size) { sizeChunks(unsized); unsized.clear(); } });
 
+  const landAsk = useRef(0); // until when the panel may still scroll to its open question
+  const [boxFocused, setBoxFocused] = useState(false);
+  const typingNow = writing(boxFocused, input);
+  const heldAsk = useRef<string | null>(null);
+  const [askTap, setAskTap] = useState(0); // a question that came while the box was written in
   // autoscroll: jump to the end when a conversation is opened, else follow while the trail is on.
   // useLayoutEffect (pre-paint) so a cache->network reconcile re-pins to the bottom BEFORE the browser
   // paints — otherwise the reconcile paints near the top and this yanks it down a second time (the
@@ -3044,25 +3057,39 @@ function App() {
   useLayoutEffect(() => {
     const el = scrollRef.current; if (!el) return;
     const list = panelOn ? mapPanel : null;
-    if (listIn.current !== list) { listIn.current = list; forceBottom.current = true; } // the list moved into or out of the panel
-    if (highlightRef.current) {
-      const blocks = Array.from(el.querySelectorAll(".thread > :not(.chunk), .chunk > *"));
-      const found: Element | null = blocks[findHitIndex(blocks.map((n) => n.textContent || ""), highlightRef.current)] ?? null;
-      // The chat is still on its way (nothing cached, or a cached copy without the hit): keep the jump pending.
-      if (!found && (!items.length || loadingConv)) return;
-      // A search hit can live above the mounted window. Mount the rest and let this effect run again
-      // (keeping the pending highlight) rather than silently falling through to the bottom.
-      if (!found && visible < items.length) { setVisible(items.length); return; }
-      highlightRef.current = "";
-      if (found) { trail.stop(); (found as HTMLElement).scrollIntoView({ block: "center" }); found.classList.add("hl-flash"); const f = found; setTimeout(() => f.classList.remove("hl-flash"), 2200); }
-      else { trail.resume(); trail.pin(el, items.length); }
-      return;
+    if (listIn.current !== list) { listIn.current = list; forceBottom.current = true; landAsk.current = list && "chat" in list ? Date.now() + ASK_LAND_MS : 0; } // the list moved into or out of the panel
+    // Written in: the view is left where it is, whatever arrives (a switch of chat still goes to its end).
+    const open = items[openAskAt(items)], ask = open?.kind === "ask" ? open.askId : open?.kind === "widget" ? open.widgetId : null;
+    if (typingNow && !forceBottom.current) { if (ask && !heldAsk.current) heldAsk.current = ask; return; }
+    if (heldAsk.current) { if (ask) landAsk.current = Date.now() + ASK_LAND_MS; heldAsk.current = null; } // sent or cleared
+    // The composer opens on the question its chat waits on. The card may come after the list does (the
+    // network, after the cache), be drawn again by it, and stand above the mounted tail: it is gone to until
+    // the reader does something, or the time is up.
+    if (landAsk.current > Date.now() && !highlightRef.current) {
+      const at = openAskAt(items);
+      if (at >= 0 && items.length - at >= visible) { setVisible(items.length - at + 2); return; }
+      if (at >= 0 && el.querySelector("[data-open-ask]")) {
+        forceBottom.current = false; trail.stop(); setAtBottom(false);
+        const go = () => {
+          const card = el.querySelector<HTMLElement>("[data-open-ask]");
+          if (card && landAsk.current) el.scrollTop = askScroll(el.scrollTop, card.getBoundingClientRect(), el.getBoundingClientRect());
+        };
+        go(); requestAnimationFrame(go); setTimeout(go, 300); // what is above is measured as it comes into view
+        return;
+      }
     }
     if (forceBottom.current) { forceBottom.current = false; trail.resume(); setAtBottom(true); trail.pin(el, items.length); requestAnimationFrame(() => trail.pin(el, items.length)); return; }
     // The first upward input turns the trail off (app/trail.ts) and this stops moving the view.
     trail.pin(el, items.length);
     syncJump(el);
-  }, [items, busy, compacting, visible, heldHere, loadingConv, mapPanel, panelOn]);
+  }, [items, busy, compacting, visible, heldHere, loadingConv, mapPanel, panelOn, typingNow, askTap]);
+  // whatever the reader does in the list or the box ends the going to the question
+  useEffect(() => {
+    const stop = (e: Event) => { if ((e.target as Element).closest?.(".scroll, textarea")) landAsk.current = 0; };
+    const kinds = ["wheel", "touchstart", "pointerdown", "keydown"];
+    for (const kind of kinds) document.addEventListener(kind, stop, { capture: true, passive: true });
+    return () => { for (const kind of kinds) document.removeEventListener(kind, stop, { capture: true }); };
+  }, []);
 
   // Every scroll: update the trail and the jump-to-latest button.
   const onThreadScroll = useCallback(() => {
@@ -3739,7 +3766,8 @@ function App() {
     if (next == null) return;
     const t = next.trim();
     setConvs((cs) => cs.map((c) => (c.sessionId === id ? { ...c, title: t || c.title } : c)));
-    try { await api.setTitle(id, t); } catch { /* */ }
+    try { const r = await api.setTitle(id, t); if (r?.error) { console.error("[title]", r.error); setModelError(r.error); } }
+    catch (e) { console.error("[title]", e); setModelError("Rename failed: server not reached"); }
   };
   // #endregion
 
@@ -3853,7 +3881,7 @@ function App() {
       },
     }];
     if (effortValue) list.push({ label: "Effort", value: effortValue, options: effortOptions, onPick: (id) => void onPickEffort(id) });
-    if (planList.length > 1) list.push({ label: "Plan", value: activePlan, options: planList, onPick: (id) => void onPickPlan(id) });
+    if (planList.length > 1) list.push({ label: "Plan", value: activePlan, options: planList.map((p) => (needsSignIn(p, planFlow) ? { ...p, label: `${p.label} · ${"Sign-in needed"}` } : p)), onPick: (id) => void onPickPlan(id) });
     return list;
   };
   const [handoff, setHandoff] = useState<{ id: string; model: string; label: string; to: string; from: string; sending?: boolean } | null>(null);
@@ -3933,8 +3961,8 @@ function App() {
       s.model = m; s.signal(); // this conversation only; the server's model event confirms it for every device
       try {
         const r = await api.setModel({ id: s.id, model: m });
-        // another provider's model: the chat stays as it was. Any other refusal is "not live": the next send resumes with s.model
-        if (r?.code === "provider") { s.model = before; s.signal(); setModelError(r.error); }
+        // "not live" is no refusal: the next send resumes with s.model. Any other leaves the chat as it was, and says why
+        if (r?.error && r.error !== "no live conversation") { console.error("[model] pick refused:", r.error); s.model = before; s.signal(); setModelError(r.error); }
       } catch (e) { console.error("[model]", e); /* offline: the next send resumes with s.model */ }
       return;
     }
@@ -3948,8 +3976,9 @@ function App() {
     if (id === claudeEffort) return;
     const s = activeStoreRef.current;
     if (s && !s.id.startsWith("new-") && !s.id.startsWith("pending-")) {
+      const before = s.effort;
       s.effort = id; s.signal();
-      try { const r = await api.setModel({ id: s.id, effort: id }); if (r?.error) setModelError(r.error); }
+      try { const r = await api.setModel({ id: s.id, effort: id }); if (r?.error) { console.error("[effort] pick refused:", r.error); s.effort = before; s.signal(); setModelError(r.error); } }
       catch (e) { console.error("[effort]", e); /* offline: the next send resumes with s.effort */ }
       return;
     }
@@ -3959,14 +3988,16 @@ function App() {
   /** Picks a plan: for the open chat from its next message, and as the plan new chats start on. An error leaves both as they were. */
   const onPickPlan = async (id: string) => {
     setPlanMenuOpen(false);
-    if (id === activePlan) return;
+    if (id === activePlan && !needsSignIn(planList.find((p) => p.id === id), planFlow)) return;
     const s = activeStoreRef.current, real = !!s && !s.id.startsWith("new-") && !s.id.startsWith("pending-");
-    try {
-      const d = await api.planPost("", { plan: id, ...(modelProvider ? { provider: modelProvider } : {}), ...(real ? { id: s!.id } : {}) });
-      if (!d?.plans) return;
-      setPlanInfo(d);
-      if (real) { s!.plan = id; s!.signal(); }
-    } catch { /* the next poll shows the real selection */ }
+    const plan = planList.find((p) => p.id === id);
+    if (!plan) return;
+    setModelError(null);
+    await choosePlan(plan, planFlow, () => api.planPost("", { plan: id, ...(modelProvider ? { provider: modelProvider } : {}), ...(real ? { id: s!.id } : {}) }), {
+      done: (d) => { setPlanInfo(d as unknown as PlanInfo); if (real) { s!.plan = id; s!.signal(); } },
+      refused: setModelError,
+      signIn: () => openConnect(modelProvider ?? "claude"),
+    });
   };
 
   const startRename = () => { if (!activeId) return; setTitleDraft(convs.find((c) => c.sessionId === activeId)?.title || ""); setEditingTitle(true); };
@@ -3975,7 +4006,8 @@ function App() {
     setEditingTitle(false);
     if (!activeId) return;
     if (t) setConvs((cs) => cs.map((c) => (c.sessionId === activeId ? { ...c, title: t } : c)));
-    try { await api.setTitle(activeId, t); } catch { /* */ }
+    try { const r = await api.setTitle(activeId, t); if (r?.error) { console.error("[title]", r.error); setModelError(r.error); } }
+    catch (e) { console.error("[title]", e); setModelError("Rename failed: server not reached"); }
     setTimeout(refreshConvs, 300);
   };
 
@@ -4128,7 +4160,8 @@ function App() {
     newCircle.current = null;
     setInput(loadDraft(activeIdRef.current));
   };
-  const closePanel = () => { if (nav.current()?.panel) history.back(); else dropPanel(); };
+  // the step that opened it is undone; a panel turned to other chats since is shut where it is
+  const closePanel = () => { const at = nav.current(); if (at?.panel && at.opened) history.back(); else { nav.unpanel(); dropPanel(); } };
   // The panel's chat in the chat view; Back returns to the map with the panel as it was.
   const fullView = (chat: string) => { nav.open(chat, null); setChatShown(true); };
   const composeRef = useRef<(p: PanelAt, files?: File[]) => void>(() => {});
@@ -4251,15 +4284,18 @@ function App() {
   };
   const popRef = useRef<() => void>(() => {});
   popRef.current = () => {
-    const e = nav.current() ?? { chat: new URLSearchParams(location.search).get("c") };
+    const e: Entry = nav.current() ?? { chat: new URLSearchParams(location.search).get("c") };
+    // Back and Forward step through what was picked on the map
+    const step = e.chat === null && (e.focus ?? null) !== mapFocus;
+    if (step) setMapGo((go) => ({ id: e.focus ?? "", n: (go?.n ?? 0) + 1, quiet: true }));
     if (e.chat === null && e.panel) { setChatShown(false); showPanel(e.panel); return; }
     if (e.chat === null && mapPanelRef.current && !chatShownRef.current) { setDrawer(false); dropPanel(); return; } // Back closes the composer: the map stays as it is
     const shown = e.chat === null ? !chatShownRef.current : chatShownRef.current && (e.chat || null) === activeIdRef.current;
-    if (shown && !e.view) return;
+    if (shown && (!e.view || step)) return;
     setDrawer(false);
     if (e.chat === null) {
       setChatShown(false);
-      if (e.view) { const view = e.view; setMapAt((a) => ({ view, n: (a?.n ?? 0) + 1 })); }
+      if (e.view && !step) { const view = e.view; setMapAt((a) => ({ view, n: (a?.n ?? 0) + 1 })); }
       return;
     }
     setChatShown(true);
@@ -4274,19 +4310,32 @@ function App() {
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
+  // The map's selection is the chat in focus: the sidebar row lights and an open panel turns to it.
+  const focusChat = (chat: string | null, byPerson: boolean) => {
+    setMapFocus(chat);
+    if (!byPerson) return;
+    nav.focus(chat, mapView.current);
+    const p = mapPanelRef.current;
+    if (chat && panelOn && p && !("chat" in p && p.chat === chat)) { const find = highlightRef.current; showPanel({ chat }); if (find) highlightRef.current = find; }
+  };
+  const focused = mapOpen ? mapFocus : activeId;
+  // its row is brought into the list if it is off it, once per change, and never while a box is written in
+  useEffect(() => {
+    const list = convListRef.current;
+    if (!mapOpen || !mapFocus || !list || !mayScrollList(document.activeElement?.tagName)) return;
+    const row = list.querySelector(`.conv-item[data-chat="${CSS.escape(mapFocus)}"]`);
+    if (row) list.scrollTop += intoList(row.getBoundingClientRect(), list.getBoundingClientRect());
+  }, [mapFocus, mapOpen]);
   const pickChat = (id: string, find?: string) => {
-    if (mapOpen && mapPicked.current !== id) {
-      mapPicked.current = id;
-      setMapGo((go) => ({ id, n: (go?.n ?? 0) + 1 }));
-      setDrawer(false);
-      return;
-    }
-    mapPicked.current = null;
+    const pick = rowPick(mapOpen, panelOn);
+    if (pick.fly) { setMapGo((go) => ({ id, n: (go?.n ?? 0) + 1 })); setDrawer(false); }
+    if (pick.panel && find) highlightRef.current = find; // the panel turns to it with the map's selection (focusChat)
+    if (!pick.view) return;
     nav.open(id, mapView.current);
     setChatShown(true);
     void loadConv(id, find);
   };
-  const openNotice = (id: string) => { mapPicked.current = id; setMapSpawned(null); pickChat(id); setDrawer(false); }; // the chat itself, also from the map
+  const openNotice = (id: string) => { setMapSpawned(null); pickChat(id); setDrawer(false); }; // over the map, as a sidebar row
   const renderConv = (c: Conv, depth = 0, pill: React.ReactNode = null) => {
     const nest = depth ? " nested" : "";
     const indent = depth ? ({ "--depth": Math.min(depth, 3) } as React.CSSProperties) : undefined;
@@ -4303,13 +4352,12 @@ function App() {
       );
     }
     return (
-      <div key={c.sessionId} className={"conv-item" + nest + (c.sessionId === activeId ? " active" : "")} style={indent} title={c.title} onClick={() => pickChat(c.sessionId, search.trim() || undefined)} {...longPressBind((x, y) => setConvMenu({ x, y, id: c.sessionId, title: c.title, fav }))}>
+      <div key={c.sessionId} data-chat={c.sessionId} className={"conv-item" + nest + (c.sessionId === focused ? " active" : "")} style={indent} title={c.title} onClick={() => pickChat(c.sessionId, search.trim() || undefined)} {...longPressBind((x, y) => setConvMenu({ x, y, id: c.sessionId, title: c.title, fav }))}>
         {status
           ? <span className={"conv-status " + status + (convIsTerminal(c) ? " terminal" : "")} title={STATUS_LABEL[status]} aria-label={STATUS_LABEL[status]} />
           : <svg className="conv-ic" width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M21 11.5a8.5 8.5 0 0 1-9 8.32 8.5 8.5 0 0 1-3.6-.8L3 20l1.3-3.9A8.5 8.5 0 1 1 21 11.5z" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>}
         <span className={"conv-title" + (status === "unread" ? " unread" : "")}>{c.title}</span>
         {pill}
-        <WatchBell id={c.sessionId} />
         <button className={"conv-star" + (fav ? " on" : "")} onClick={(e) => { e.stopPropagation(); toggleFav(c.sessionId); }} aria-label={fav ? "Unfavorite" : "Favorite"} title={fav ? "Unfavorite" : "Favorite"}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill={fav ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26" /></svg>
         </button>
@@ -4457,6 +4505,10 @@ function App() {
       )}
       <SpawnedWork items={items} sessionId={activeId} onJump={jumpToAgent} onOpenConversation={loadConv} />
       {todos && <TodoChecklist todos={todos} />}
+      {typingNow && pendingAsk && (
+        // the bar over the box: a press keeps the focus, the click goes to the card
+        <button type="button" className="ask-bar" onPointerDown={(e) => e.preventDefault()} onClick={() => { heldAsk.current = null; taRef.current?.blur(); setBoxFocused(false); landAsk.current = Date.now() + ASK_LAND_MS; setAskTap((n) => n + 1); }}>Question</button>
+      )}
       {modelError && (
         <div className="edit-banner error" role="alert">
           <span>{modelError}</span>
@@ -4486,7 +4538,7 @@ function App() {
             ))}
           </div>
         )}
-        <textarea ref={taRef} value={input} onChange={onInput} onKeyDown={onKey} onPaste={onPaste} rows={1} placeholder={pendingAsk && !pendingAsk.approval ? "Answer the question above…" : panelOn && mapPanel && "circle" in mapPanel ? "Message" : `Reply to ${roleLabel || "Claude"}...`} />
+        <textarea ref={taRef} value={input} onChange={onInput} onKeyDown={onKey} onFocus={() => setBoxFocused(true)} onBlur={() => setBoxFocused(false)} onPaste={onPaste} rows={1} placeholder={pendingAsk && !pendingAsk.approval ? "Answer the question above…" : panelOn && mapPanel && "circle" in mapPanel ? "Message" : `Reply to ${roleLabel || "Claude"}...`} />
         <div className="composer-actions">
           {/* Photo/gallery picker: accept=image/* makes Android/iOS open the photo library (with a
               camera option), not the file browser. The paperclip stays for any-file attachments. */}
@@ -4589,8 +4641,8 @@ function App() {
             {planMenuOpen && (
               <div className="model-menu" onMouseLeave={() => setPlanMenuOpen(false)}>
                 {planList.map((p) => (
-                  <button key={p.id} className="model-row" onClick={() => onPickPlan(p.id)}>
-                    <span className="model-line">{p.label}{p.id === activePlan && <span className="dot">●</span>}</span>
+                  <button key={p.id} className={"model-row" + (needsSignIn(p, planFlow) ? " signed-out" : "")} onClick={() => onPickPlan(p.id)}>
+                    <span className="model-line">{p.label}{needsSignIn(p, planFlow) && <span className="model-note">{"Sign-in needed"}</span>}{p.id === activePlan && <span className="dot">●</span>}</span>
                   </button>
                 ))}
               </div>
@@ -4786,7 +4838,7 @@ function App() {
               {titleMatches.length > 0 && (<><div className="conv-group-label">Conversations</div>{titleMatches.map((c) => renderConv(c))}</>)}
               {(contentMatches.length > 0 || searching) && <div className="conv-group-label">Messages{searching ? " …" : ""}</div>}
               {contentMatches.map((h) => (
-                <div key={h.sessionId} className={"conv-item search-hit" + (h.sessionId === activeId ? " active" : "")} title={h.title} onClick={() => pickChat(h.sessionId, q)}>
+                <div key={h.sessionId} className={"conv-item search-hit" + (h.sessionId === focused ? " active" : "")} title={h.title} onClick={() => pickChat(h.sessionId, q)}>
                   <div className="hit-title">{h.title}{h.count > 1 && <span className="hit-count">{h.count}</span>}</div>
                   <div className="hit-snippet">{h.snippet}</div>
                 </div>
@@ -4841,7 +4893,7 @@ function App() {
       <main className="main">
         {mapOpen && (
           <React.Suspense fallback={null}>
-            <ChatMapOverlay onSpawned={(chat, agent) => setMapSpawned({ chat, agent })} markOf={providerMark} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} panel={panelOn ? mapPanel : null} onCompose={(circle, name, files) => composeRef.current({ circle, name }, files)} fit={mapFit} viewRef={mapView} at={mapAt} onJump={(from, to) => nav.jump(from, to)} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
+            <ChatMapOverlay onSpawned={(chat, agent) => setMapSpawned({ chat, agent })} markOf={providerMark} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} onFocus={focusChat} panel={panelOn ? mapPanel : null} onCompose={(circle, name, files) => composeRef.current({ circle, name }, files)} fit={mapFit} viewRef={mapView} at={mapAt} onJump={(from, to, chat) => nav.jump(from, to, chat)} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)} onRead={(chats) => { for (const c of chats) markRead(c.chat, [{ sessionId: c.chat, title: "", cwd: null, mtime: c.at }]); }}
               onPanel={(id, mtime, name) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); composeRef.current({ chat: id, name }); }} />
           </React.Suspense>
         )}
@@ -4866,7 +4918,6 @@ function App() {
               )}
             </div>
           )}
-          {isRealConv && <WatchBell id={activeId!} place="top" />}
           {browserReady && <button className="icon-btn browser-btn" aria-label="Browser" title="Browser" aria-pressed={!!browserView} onClick={() => setSide(browserView ? null : { browser: { chat: activeId } })}><GlobeIcon size={20} /></button>}
           {terminalReady && <button className={"icon-btn terminal-btn" + (browserReady ? "" : " first")} aria-label="Terminal" title="Terminal" aria-pressed={!!terminalView} onClick={() => setSide(terminalView ? null : { terminal: { chat: activeId } })}><TerminalIcon size={20} /></button>}
         </div>
@@ -4938,7 +4989,6 @@ function App() {
           <div className="ctx-menu" style={{ top: Math.min(convMenu.y, window.innerHeight - 200), left: Math.min(convMenu.x, window.innerWidth - 180) }}>
             <button onClick={() => renameConv(convMenu.id, convMenu.title)}>Rename</button>
             <button onClick={() => { toggleFav(convMenu.id); setConvMenu(null); }}>{convMenu.fav ? "Unfavorite" : "Favorite"}</button>
-            <WatchMenuItem id={convMenu.id} onDone={() => setConvMenu(null)} />
             <button className="ctx-danger" onClick={() => deleteConv(convMenu.id)}>Delete</button>
           </div>
         </>

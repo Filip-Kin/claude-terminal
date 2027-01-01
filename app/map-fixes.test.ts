@@ -76,7 +76,7 @@ test("a machine with one device is a circle hardly larger than its dials, the de
 
 test("the first sight and Fit are one view, with all of a scene that spreads as it is zoomed out", () => {
   expect(map.match(/show\(fitAll\(\)\)/g)).toHaveLength(1);
-  expect(map.match(/fly\(fitAll\(\)\)/g)!.length).toBeGreaterThanOrEqual(2);
+  expect(map).toContain("useEffect(() => { if (tidied) fly(fitAll()); }, [tidied]);"); // the Fit press
   expect(map).not.toContain("fitFirst");
   const size = { w: 390, h: 744 }, discs = [{ x: -2000, y: 0, r: 600 }, { x: 2000, y: 3000, r: 600 }];
   const still = () => boundsOf(discs.map(discRect));

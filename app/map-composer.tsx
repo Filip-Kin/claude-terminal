@@ -1,8 +1,9 @@
 // The full composer over the chat map: a panel docked at the right, on a phone a sheet at the bottom. It
 // holds no message of its own. What is in it is the chat view's message list and box (main.tsx), so it
 // sends, attaches, queues and stops exactly as the chat view does.
-import React, { useEffect, useLayoutEffect, useRef } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Expand } from "./map-say";
+import { panelWidth, readWidth, WIDTH_KEY } from "./map-width";
 
 export type PanelAt = { chat: string; name?: string } | { circle: string; name: string }; // a chat (name: until the list has its title), or a new one in a project
 
@@ -24,6 +25,19 @@ export function panToSee(item: { left: number; top: number; right: number; botto
 type Props = { title: string; model: string; chat: string | null; onClose: () => void; onFull?: () => void; /* to the chat view */ onFiles: (files: File[]) => void; children: React.ReactNode };
 export function MapComposer({ title, model, chat, onClose, onFull, onFiles, children }: Props) {
   const root = useRef<HTMLElement>(null);
+  const [dragged, setDragged] = useState(() => readWidth(globalThis.localStorage?.getItem(WIDTH_KEY) ?? null));
+  const [screen, setScreen] = useState(() => globalThis.window?.innerWidth ?? 1440);
+  useEffect(() => {
+    const on = () => setScreen(window.innerWidth);
+    window.addEventListener("resize", on);
+    return () => window.removeEventListener("resize", on);
+  }, []);
+  const width = panelWidth(dragged, screen);
+  const grip = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+    setDragged(panelWidth(window.innerWidth - e.clientX, window.innerWidth));
+  };
+  useEffect(() => { if (dragged) localStorage.setItem(WIDTH_KEY, String(dragged)); }, [dragged]);
   // the toasts keep clear of it (styles.css), by where it stands
   useLayoutEffect(() => {
     const el = root.current, page = document.documentElement, seen = window.visualViewport, narrow = window.matchMedia(PHONE);
@@ -41,8 +55,11 @@ export function MapComposer({ title, model, chat, onClose, onFull, onFiles, chil
       page.style.setProperty("--mc-top", `${at.top}px`);
     };
     fit();
+    const sized = new ResizeObserver(fit); // dragged wider or narrower
+    sized.observe(el);
     seen?.addEventListener("resize", fit); seen?.addEventListener("scroll", fit); window.addEventListener("resize", fit);
     return () => {
+      sized.disconnect();
       seen?.removeEventListener("resize", fit); seen?.removeEventListener("scroll", fit); window.removeEventListener("resize", fit);
       page.removeAttribute("data-mc"); page.style.removeProperty("--mc-w"); page.style.removeProperty("--mc-top");
     };
@@ -50,6 +67,7 @@ export function MapComposer({ title, model, chat, onClose, onFull, onFiles, chil
   // a desktop types at once; a phone keeps its keyboard down until the box is tapped
   useEffect(() => {
     if (window.matchMedia("(pointer: coarse)").matches) return;
+    if (document.activeElement?.matches("input, textarea")) return; // one is written in: its caret stays
     const box = root.current?.querySelector("textarea");
     box?.focus();
     box?.setSelectionRange(box.value.length, box.value.length);
@@ -69,9 +87,11 @@ export function MapComposer({ title, model, chat, onClose, onFull, onFiles, chil
   }, []);
   const files = (e: React.DragEvent) => Array.from(e.dataTransfer?.types || []).includes("Files");
   return (
-    <aside ref={root} className="mc-panel" role="dialog" aria-label="Composer" onTouchStart={(e) => e.stopPropagation()}
+    <aside ref={root} className="mc-panel" role="dialog" aria-label="Composer" style={{ flexBasis: width }} onTouchStart={(e) => e.stopPropagation()}
       onDragOver={(e) => { if (files(e)) e.preventDefault(); }}
       onDrop={(e) => { if (e.defaultPrevented || !files(e)) return; e.preventDefault(); onFiles(Array.from(e.dataTransfer.files)); }}>
+      <div className="mc-grip" role="separator" aria-orientation="vertical" aria-label="Panel width"
+        onPointerDown={(e) => { e.preventDefault(); e.currentTarget.setPointerCapture(e.pointerId); }} onPointerMove={grip} />
       <div className="mc-head">
         <span className="mc-title">{title}</span>
         <span className="mc-model">{model}</span>

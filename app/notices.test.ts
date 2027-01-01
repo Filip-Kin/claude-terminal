@@ -4,7 +4,7 @@ import { intake, mark, toasts, unseen, type Notice, type Tray } from "./notices.
 
 const NOW = 10_000_000;
 let seq = 0;
-const notice = (chat: string, over: Partial<Notice> = {}): Notice => ({ id: `n${++seq}`, seq, chat, chatTitle: chat, kind: "finished", head: "Finished", text: "ok", user: "filip", at: NOW - 1000, ...over });
+const notice = (chat: string, over: Partial<Notice> = {}): Notice => ({ id: `n${++seq}`, seq, chat, chatTitle: chat, kind: "notice", head: "Done", text: "ok", user: "filip", at: NOW - 1000, ...over });
 const empty: Tray = { since: 0, list: [] };
 const res = (notices: Notice[], seen: string[] = []) => ({ seq: notices.at(-1)?.seq ?? seq, notices, seen });
 
@@ -17,7 +17,7 @@ test("a new notice is one toast, also after the same answer twice", () => {
   expect(two.tray.since).toBe(n.seq);
 });
 
-test("finished while the page slept: one toast on load, none once seen", () => {
+test("raised while the page slept: one toast on load, none once seen", () => {
   const n = notice("a", { at: NOW - 3600_000 });
   const load = intake(empty, res([n]), null, NOW);
   expect(toasts(load.tray)).toHaveLength(1);
@@ -39,7 +39,7 @@ test("a question answered elsewhere takes its toast with it", () => {
   expect(toasts(intake(one.tray, res([], [n.id]), null, NOW).tray)).toEqual([]);
 });
 
-test("a closed or timed-out toast stays unseen in the tray; a day-old one is tray only", () => {
+test("a closed toast stays unseen in the tray; a day-old one is tray only", () => {
   const n = notice("a");
   const closed = mark(intake(empty, res([n]), null, NOW).tray, [n.id], { gone: true });
   expect([toasts(closed).length, unseen(closed)]).toEqual([0, 1]);

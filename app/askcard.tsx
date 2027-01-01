@@ -36,7 +36,7 @@ export function AskCard({ it, onAnswer }: { it: AskItem; onAnswer: (askId: strin
   const showSubmit = !answered && (multi || allowText);
 
   return (
-    <div className="ask-card">
+    <div className="ask-card" data-open-ask={answered ? undefined : true}>
       <div className="ask-q">{it.question}</div>
       {it.code && <pre className="ask-code">{it.code}</pre>}
       {it.options.length > 0 && (

@@ -88,7 +88,8 @@ export const narrowOpen = (share: number): { early: number; spread: number } =>
   ({ early: 1 + 0.6 * smooth(0.2, 0.45, share), spread: 1 + 0.6 * smooth(0.2, 0.5, share) * (1 - smooth(0.7, 1.9, share)) });
 
 // The world width of a project's disc: `farPx` on screen while it stands for the whole project, then HUB_DISC.
-export const hubDisc = (farPx: number, grow: number, k: number, r: number): number => lerp(farPx / k, HUB_DISC * grow, smooth(...HUB, k * boost(r)));
+// `close`: the width it comes to (a machine's dials are wider than a project's node).
+export const hubDisc = (farPx: number, grow: number, k: number, r: number, close = HUB_DISC): number => lerp(farPx / k, close * grow, smooth(...HUB, k * boost(r)));
 export const farPx = (count: number): number => clamp(14 + 6 * Math.sqrt(count), 14, 56);
 
 // The scale that keeps a `font` px label between `min` and `max` px on screen.

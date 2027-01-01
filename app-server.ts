@@ -1935,16 +1935,15 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     return jsonRes({ ...(u ? { available: true, ...u } : { available: false }), subscription, activeUsers, warnPct }, ctx, req);
   }
 
-  // Notices newer than `since`, which of them were seen, the chats with a finish bell, and the push kinds.
+  // Notices newer than `since`, which of them were seen, and the push kinds.
   if (path === "/app/api/notices" && (req.method === "GET" || req.method === "POST")) {
     const n = appNotices();
     if (!n) return jsonRes({ error: "notices are off" }, ctx, req, 404);
     let since = Number(new URL(req.url).searchParams.get("since")) || 0;
     if (req.method === "POST") {
-      const b = await req.json().catch(() => null) as { seen?: unknown; watch?: { id?: unknown; on?: unknown }; push?: Record<string, unknown> } | null;
+      const b = await req.json().catch(() => null) as { seen?: unknown; push?: Record<string, unknown> } | null;
       if (!b) return jsonRes({ error: "body required" }, ctx, req, 400);
       if (Array.isArray(b.seen)) n.seen(b.seen.map(String));
-      if (typeof b.watch?.id === "string" && b.watch.id) n.watch(b.watch.id, !!b.watch.on);
       if (b.push && typeof b.push === "object") n.setPrefs(b.push);
       since = Number.MAX_SAFE_INTEGER; // a write answers with the state, not with the list again
     }
