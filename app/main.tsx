@@ -2,6 +2,7 @@
 // headless Agent SDK via the /app* routes in app-server.ts. The terminal stays one
 // click away (the "Terminal" link -> "/").
 import { CLAUDE_ICON } from "../model-icons.ts";
+import { HIDDEN_STRIP } from "../user-rows.ts";
 import "../bstats-client.js"; // first: patches EventSource/WebSocket/setInterval for battery diagnostics
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
@@ -460,7 +461,7 @@ type SearchResult = { results?: SearchHit[]; titles?: Conv[]; indexing?: boolean
 // for dedup, regardless of whether the server build already strips them.
 function sanitizeUserText(t: string): string {
   return (t || "")
-    .replace(/\s*<(voice-mode|turn-context)>[\s\S]*?<\/\1>\s*/g, "")
+    .replace(HIDDEN_STRIP, "")
     .replace(/\s*\[Image[^\]]*\]\s*/g, " ")
     .trim();
 }
