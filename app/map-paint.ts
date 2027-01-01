@@ -20,7 +20,11 @@ export type PaintItem = Item & { chars: number; w: number; h: number; window: bo
 export type PaintHub = Disc & { px?: number; g?: number; chars: number; id: string; top: number; count: number; weight: number; status: MapStatus; noticed?: boolean; lively: boolean; ring: boolean; dials: boolean; load?: number };
 export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean; until?: number }; // until: a message's wire, faded out by then
 export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string };
-export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; rest: boolean; ease: Ease; names?: ReadonlyMap<string, EndName>; hot?: string | null; selected?: ReadonlySet<string>; straight?: boolean; typing?: string | null; arrived?: ReadonlyMap<string, number> }; // arrived: when each began to ask, for its one ripple. // typing: the window written in, held open. // hot: the wire pointed at. now: the server's clock; at: the frame's; rest: the zoom stands
+// What the map was drawn with at the zoom it stands at. While the zoom stands, what arrives changes no spread and
+// makes no mark smaller; a project moves only out of a circle grown into it (push), and stays there.
+export type Keep = { k: number; s: number; rim: Map<string, number>; push: Map<string, Point>; shown: Map<string, Point>; fixed: Set<string> }; // fixed: projects that are not moved (picked, or read in view)
+export const createKeep = (): Keep => ({ k: 0, s: 1, rim: new Map(), push: new Map(), shown: new Map(), fixed: new Set() });
+export type PaintInput = { keep?: Keep; items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; rest: boolean; ease: Ease; names?: ReadonlyMap<string, EndName>; hot?: string | null; selected?: ReadonlySet<string>; straight?: boolean; typing?: string | null; arrived?: ReadonlyMap<string, number> }; // arrived: when each began to ask, for its one ripple. // typing: the window written in, held open. // hot: the wire pointed at. now: the server's clock; at: the frame's; rest: the zoom stands
 export type Painted = { occupied: Box[]; scene: Scene; tails: boolean; here: Here | null; need: Map<string, Need>; tags: Along[]; inside: Map<string, number> }; // inside: how many of each stack's members show. tags: names at the ends of wires
 export type Here = { id: string; alpha: number }; // the project the screen is in, and how far its pinned name shows
 
@@ -79,7 +83,24 @@ function stretch(p: Parts, r: number, full: number, n: number): void {
 // become one (0: only the mark, as from far out).
 // live: how far it is a project with chats at work or asking, which keeps an outline round them at every zoom.
 export type Circle = PaintHub & { markR: number; R: number; born: number; early: number; live: number };
-export type Arranged = { hubs: Circle[]; items: PaintItem[]; drawn: Map<string, Drawn>; spread: number };
+export type Arranged = { hubs: Circle[]; items: PaintItem[]; drawn: Map<string, Drawn>; spread: number; push: Map<string, Point> };
+// The least moves that take overlapping circles apart: of two, the smaller one goes, a fixed one never.
+export function pushApart(discs: readonly (Point & { id: string; r: number })[], push: ReadonlyMap<string, Point>, fixed: ReadonlySet<string>): Map<string, Point> {
+  const out = new Map(push), at = (d: Point & { id: string }) => ({ x: d.x + (out.get(d.id)?.x ?? 0), y: d.y + (out.get(d.id)?.y ?? 0) });
+  for (let turn = 0; turn < 6; turn++) {
+    let moved = false;
+    for (let i = 0; i < discs.length; i++) for (let j = i + 1; j < discs.length; j++) {
+      const a = discs[i], b = discs[j], p = at(a), q = at(b), d = Math.hypot(q.x - p.x, q.y - p.y), over = a.r + b.r - d;
+      if (over <= 0.5 || (fixed.has(a.id) && fixed.has(b.id))) continue;
+      const go = fixed.has(a.id) || (!fixed.has(b.id) && b.r <= a.r) ? b : a, from = go === b ? p : q, here = go === b ? q : p;
+      const ux = d ? (here.x - from.x) / d : 1, uy = d ? (here.y - from.y) / d : 0, was = out.get(go.id) ?? { x: 0, y: 0 };
+      out.set(go.id, { x: was.x + ux * over, y: was.y + uy * over });
+      moved = true;
+    }
+    if (!moved) break;
+  }
+  return out;
+}
 const MARK_MOST = 0.55; // of a hub's far room: no mark grows into its neighbour's
 // How big an item is drawn: its dot, its window or its ring, out to where it reaches.
 function extent(i: PaintItem, d: Drawn, k: number, ke: number): number {
@@ -90,11 +111,13 @@ function extent(i: PaintItem, d: Drawn, k: number, ke: number): number {
   return i.morph ? lerp(node, Math.hypot(i.w * g, i.h * g) / 2, smooth(0, 0.5, d.form) * Number(i.win ?? (i.window ? 1 : 0))) : node;
 }
 // Every hub's circle is the hug of what it shows at `k`; then the map is spread until no two meet.
-export function arrange(input: Pick<PaintInput, "items" | "hubs" | "size" | "narrow">, k: number): Arranged {
+export function arrange(input: Pick<PaintInput, "items" | "hubs" | "size" | "narrow" | "keep">, k: number): Arranged {
+  const held = input.keep && input.keep.k === k ? input.keep : null;
   const marks = new Map<string, Circle>(input.hubs.map((h) => {
     const calls = h.lively || h.status === "waiting" || h.status === "ready";
     // one rule for a project and a machine: size says how much is there. No least size on the screen
-    const markR = Math.min(hubDisc(h.px ?? farPx(h.count) * (0.7 + 0.3 * h.weight) * (calls ? 1.35 : 1), h.g ?? 0.85 + 0.15 * h.weight, k, h.r, h.dials ? 2 * DIAL_R : HUB_DISC) / 2, MARK_MOST * farRadius(h.id));
+    let markR = Math.min(hubDisc(h.px ?? farPx(h.count) * (0.7 + 0.3 * h.weight) * (calls ? 1.35 : 1), h.g ?? 0.85 + 0.15 * h.weight, k, h.r, h.dials ? 2 * DIAL_R : HUB_DISC) / 2, MARK_MOST * farRadius(h.id));
+    markR = Math.max(markR, held?.rim.get(h.id) ?? 0);
     const early = input.narrow ? narrowOpen((h.r * k) / input.size.w).early : 1;
     return [h.id, { ...h, markR, R: markR, born: 0, early, live: 0 }];
   }));
@@ -121,11 +144,15 @@ export function arrange(input: Pick<PaintInput, "items" | "hubs" | "size" | "nar
     }
     h.R = lerp(h.markR, hug, ringed);
   }
-  const s = spreadFactor([...marks.values()].map((h) => ({ x: h.x, y: h.y, r: h.R })));
-  const moved = <T extends Point>(o: T, h: Point): T => (s === 1 ? o : { ...o, x: o.x + h.x * (s - 1), y: o.y + h.y * (s - 1) });
+  const s = held ? held.s : spreadFactor([...marks.values()].map((h) => ({ x: h.x, y: h.y, r: h.R })));
+  const push = held ? pushApart([...marks.values()].map((h) => ({ id: h.id, x: h.x * s, y: h.y * s, r: h.R })), held.push, held.fixed) : new Map<string, Point>();
+  const moved = <T extends Point>(o: T, h: Point & { id: string }): T => {
+    const by = held?.shown.get(h.id) ?? push.get(h.id);
+    return s === 1 && !by ? o : { ...o, x: o.x + h.x * (s - 1) + (by?.x ?? 0), y: o.y + h.y * (s - 1) + (by?.y ?? 0) };
+  };
   const items = input.items.map((i) => { const h = marks.get(i.hub); return h ? moved(i, h) : i; });
   for (const i of input.items) { const h = marks.get(i.hub), d = drawn.get(i.id); if (h && d) drawn.set(i.id, moved(d, h)); }
-  return { hubs: [...marks.values()].map((h) => ({ ...moved(h, h), top: h.top + h.y * (s - 1) })), items, drawn, spread: s };
+  return { hubs: [...marks.values()].map((h) => { const to = moved(h, h); return { ...to, top: h.top + to.y - h.y }; }), items, drawn, spread: s, push };
 }
 // #endregion
 
@@ -144,7 +171,17 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const calls = h.lively || h.status === "waiting" || h.status === "ready";
     return { ...h, px: eased(h.id + "\nf", farPx(h.count) * (0.7 + 0.3 * h.weight) * (calls ? 1.35 : 1)), g: eased(h.id + "\ng", 0.85 + 0.15 * h.weight) };
   });
-  const laid = arrange({ hubs: sized, items: coming, size, narrow }, k);
+  const keep = input.keep;
+  // a push is gone to gently
+  if (keep && keep.k === k) keep.shown = new Map([...keep.push].map(([id, p]) => [id, { x: eased(id + "\nux", p.x), y: eased(id + "\nuy", p.y) }]));
+  else if (keep) { keep.push = new Map(); keep.shown = new Map(); keep.rim = new Map(); }
+  const laid = arrange({ hubs: sized, items: coming, size, narrow, keep }, k);
+  if (keep) {
+    const grew = [...laid.push].some(([id, p]) => { const was = keep.push.get(id); return !was || Math.hypot(was.x - p.x, was.y - p.y) > 0.5; });
+    keep.k = k; keep.s = laid.spread; keep.push = laid.push;
+    for (const h of laid.hubs) keep.rim.set(h.id, h.markR);
+    if (grew) ease.to("push\ngo", now, now); // a frame more, in which it starts to move
+  }
   const items = laid.items as typeof coming, drawn = laid.drawn, discs = new Map(laid.hubs.map((h) => [h.id, h]));
   const badge = counter(11, k, 10, 16); // a status badge stays readable at every zoom
   const regions: Region[] = [], spots = new Map<string, Point>(), lights: Light[] = [], halos: Halo[] = [], wires: Wire[] = [], sparks: Spark[] = [], covers: Cover[] = [];
@@ -236,6 +273,11 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   }
   // two projects at once: the one further in, fading through nothing where they are even
   pinned.sort((a, b) => b.alpha - a.alpha);
+  if (keep) {
+    const of = new Map(items.map((i) => [i.id, i.hub]));
+    keep.fixed = new Set([...(input.selected ?? [])].map((id) => of.get(id) ?? id));
+    for (const i of items) { const d = drawn.get(i.id), hub = discs.get(i.hub); if (d && hub && i.window && smooth(...FORM, k * boost(hub.r)) > 0.9 && seen(d.x, d.y, 0)) keep.fixed.add(i.hub); }
+  }
   const here = pinned.length ? { id: pinned[0].id, alpha: pinned[0].alpha - (pinned[1]?.alpha ?? 0) } : null;
 
   for (const i of items) {

@@ -18,7 +18,7 @@ import { IO_R, IO_X, IO_Y, dialsOf, levelOf as loadLevel, percent, useOf } from 
 import { flyEnd, hitWire, wireKey, HIT_MOUSE, HIT_TOUCH, type Along, type EndName } from "./map-wires";
 import { watchStack } from "./map-stack";
 import { sideOf, tapEmpty, tapObject } from "./map-select";
-import { partsOf, paint, arrange, type Elements, type Here, type PaintHub, type PaintInput, type PaintItem, type PaintLink, type PaintSpark } from "./map-paint";
+import { partsOf, paint, arrange, createKeep, type Elements, type Here, type PaintHub, type PaintInput, type PaintItem, type PaintLink, type PaintSpark } from "./map-paint";
 import { BLOOM, FORM, HUB_DISC, READ, REST_MS, boost, roles } from "./map-zoom";
 import { BODY, FRAME, LABEL, createBuilt, levelOf, type Built } from "./map-built";
 import { shared } from "./map-share";
@@ -506,6 +506,8 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   const settled = useRef<Settled>(new Map());
   const input = useRef<PaintInput | null>(null), dirty = useRef(true), ease = useRef(createEase());
   const zoomed = useRef(-Infinity), resting = useRef<ReturnType<typeof setTimeout> | undefined>(undefined); // when the zoom last changed
+  const keep = useRef(createKeep()); // what this zoom was drawn with: new data moves nothing by it
+  const [tidied, setTidied] = useState(0); // counts Fit presses: the only time places are given anew
   const tween = useRef<{ from: Map<string, Point>; began: number } | null>(null), last = useRef(new Map<string, Point>()); // where each was last drawn settled
   const [composer, setComposer] = useState<string | null>(null); // the hub a new chat is being written for
   const [note, setNote] = useState<({ rows: { label: string; value: string }[] } & Point) | null>(null);
@@ -768,13 +770,15 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     if (!shape) return { hubs: new Map(), at: new Map() } as GraphLayout;
     if (restore.current && shown.current) return shown.current; // back on the map: exactly as it was left
     let stored: GraphLayout | undefined;
-    try { stored = readPlaces(localStorage.getItem(PLACES)); } catch (e) { console.error("[chatmap] places not read:", e); }
+    // a fresh page keeps where the projects stand and packs what is in them anew, without the gaps
+    try { const read = readPlaces(localStorage.getItem(PLACES)); stored = read && { hubs: read.hubs, at: new Map() }; } catch (e) { console.error("[chatmap] places not read:", e); }
     const out = layoutGraph(clustersFor(all, allLinks, pins), size.w / Math.max(1, size.h), shown.current ?? stored, settled.current);
     try { localStorage.setItem(PLACES, savePlaces(out, stored)); } catch (e) { console.error("[chatmap] places not kept:", e); }
     if (shown.current) tween.current = { from: last.current, began: performance.now() };
     return (shown.current = out);
-  }, [shape, tall, pinned]);
+  }, [shape, tall, pinned, tidied]);
   const fitted = useRef<boolean | null>(kept?.fitted ?? null); // the screen's shape the view was last fitted to
+  const sizeFitted = useRef("");
   // where the hubs and their circles are at `k`; 0: as the far marks they are, each with its room round it
   const farDiscs = (): [string, Disc][] => [...laid.hubs].map(([id, h]) => [id, { x: h.x, y: h.y, r: farRadius(id) }]);
   const hubsAt = (k: number): [string, Disc][] => (k && input.current ? arranged(input.current, k).hubs.map((h) => [h.id, { x: h.x, y: h.y, r: h.R }]) : farDiscs());
@@ -871,11 +875,18 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     if (places.current?.laid.hubs.size) { restore.current = null; show(at.view); }
     else if (restore.current) restore.current = { ...restore.current, view: at.view };
   }, [at]);
+  // Fit: what has gone leaves no gap any more, and the view has all of it
+  const tidy = () => {
+    moved.current = false; restore.current = null;
+    if (shown.current) shown.current = { hubs: shown.current.hubs, at: new Map() };
+    settled.current.clear(); keep.current.k = 0;
+    setTidied((n) => n + 1);
+  };
   const fitted_ = useRef(fit);
   useEffect(() => {
     if (fit === fitted_.current) return;
     fitted_.current = fit;
-    if (laid.hubs.size) { moved.current = false; fly(fitAll()); }
+    if (laid.hubs.size) tidy();
   }, [fit]);
 
   // #region pointers
@@ -946,7 +957,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     // from far out, inside the outline round a project's live chats is the project
     const far = !dismissed.current && t - downAt.current < TAP_MS ? painted.current?.regions?.find((o) => o.mark && Math.hypot(p.x / view.current.k + view.current.x - o.x, p.y / view.current.k + view.current.y - o.y) <= o.r) : undefined;
     if (far) { lastTap.current = null; tapped.current = { tap: "hub:" + far.id, at: p }; return; }
-    if (last && t - last.t < DOUBLE_MS && Math.hypot(p.x - last.x, p.y - last.y) < DOUBLE_PX) { lastTap.current = null; moved.current = false; fly(fitAll()); return; }
+    if (last && t - last.t < DOUBLE_MS && Math.hypot(p.x - last.x, p.y - last.y) < DOUBLE_PX) { lastTap.current = null; moved.current = false; tidy(); return; }
     lastTap.current = { t, x: p.x, y: p.y };
     if (t - downAt.current >= TAP_MS || dismissed.current) return; // the tap that closes a note does nothing else
     const nothing = tapEmpty(picked.current ?? pickedMember.current);
@@ -1155,7 +1166,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     const calls: Record<MapStatus, number> = { waiting: 5, ready: 4, busy: 3, idle: 1, off: 1, held: 1, free: 1 };
     const names = new Map(objects.map((o): [string, EndName] => [o.id, { label: o.label, group: o.group ?? o.id, rank: active.has(o.id) ? Math.max(2, calls[o.status]) : calls[o.status] }]));
     const arrived = new Map([...asking].map(([id, a]) => [id, a.born]));
-    const input: PaintInput = { arrived, names, items, hubs: paintHubs, links: paintLinks, sparks: paintSparks, marked, active, size, narrow: size.w <= NARROW, now: 0, held: HELD_MS, at: 0, rest: false, ease: ease.current };
+    const input: PaintInput = { keep: keep.current, arrived, names, items, hubs: paintHubs, links: paintLinks, sparks: paintSparks, marked, active, size, narrow: size.w <= NARROW, now: 0, held: HELD_MS, at: 0, rest: false, ease: ease.current };
     return { input, itemNodes };
   }, [objects, links, laid, drag, focus, selected, member, markedSig, pulses, data?.events, size, hubState]);
   useLayoutEffect(() => {
@@ -1173,8 +1184,12 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     if (back) { restore.current = null; show(back.view); return; }
     // a keyboard coming up is not a new screen
     if (beside.current) fitted.current = tall; // room given to the composer is no new screen: the view stays
-    if (!typing.current && (fitted.current !== tall || !moved.current)) { fitted.current = tall; halt(); show(fitAll()); }
+    const screen = `${size.w}x${size.h}`, other = sizeFitted.current !== screen;
+    if (!typing.current && (fitted.current !== tall || (!moved.current && other))) { fitted.current = tall; halt(); show(fitAll()); }
+    sizeFitted.current = screen;
   }, [laid, size.w, size.h]);
+  // after a Fit press: to all of what the new places make
+  useEffect(() => { if (tidied) fly(fitAll()); }, [tidied]);
   // What is written to in the composer is selected and stays where it can be seen: the zoom is left, and the
   // map moves only as far as shows it beside the panel (above the sheet, on a phone).
   const panelKey = panel ? ("chat" in panel ? `chat ${panel.chat}` : `new ${panel.circle}`) : null, ready = !!laid.hubs.size;
@@ -1251,7 +1266,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
       </button>
       {error ? <div className="cm-state err">Map failed: {error}</div> : data && !data.objects.some((o) => o.open) && <div className="cm-state">No chats</div>}
       <div className="cm-layers">
-        <button type="button" className="cm-fit" aria-label="Fit" title="Fit" onClick={() => { moved.current = false; fly(fitAll()); }}>
+        <button type="button" className="cm-fit" aria-label="Fit" title="Fit" onClick={tidy}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
         </button>
         {LAYERS.map((l) => <button key={l.id} type="button" className={hidden.has(l.id) ? "" : "on"} aria-pressed={!hidden.has(l.id)} onClick={() => toggle(l.id)}>{l.label}</button>)}
