@@ -3,7 +3,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { attachedCount, draftKey, loadDraft, onDraft, saveDraft, setAttached } from "./composer-store";
 import { MapComposer, panToSee, sheetBox } from "./map-composer";
-import { Say, SayContext, canSay, type SayHere } from "./map-say";
+import { Say, PanelOpen, SayContext, canSay, type SayHere } from "./map-say";
 import { createNav } from "./nav";
 
 const kept = new Map<string, string>();
@@ -33,7 +33,7 @@ test("text typed in a window's row is the chat's draft, which the panel opens wi
   saveDraft("c1", "look at this ", "map");
   expect(heard).toEqual(["ct-draft:c1|look at this |map"]);
   expect(kept.get(draftKey("c1"))).toBe("look at this "); // the chat view's key
-  expect(main).toContain("setInput(loadDraft(p.chat))");
+  expect(main).toContain("restoreDraft(p.chat)");
   saveDraft("c1", "look at this clip");
   expect(row("c1")).toContain('value="look at this clip"');
   saveDraft("c1", "one\ntwo");
@@ -65,7 +65,7 @@ test("Back closes the panel first; another chat in it adds no entry", () => {
   nav.panel({ chat: "a" });
   nav.panel({ chat: "b" });
   expect(list).toHaveLength(2);
-  expect(nav.current()).toEqual({ chat: null, panel: { chat: "b" } });
+  expect(nav.current()).toEqual({ chat: null, focus: "b", panel: { chat: "b" }, opened: true });
   i = 0; // Back
   expect(nav.current()).toEqual({ chat: null });
   i = 1; // Forward
@@ -82,4 +82,12 @@ test("the sheet ends where the keyboard begins; a window is moved out from under
   expect(panToSee({ left: 40, top: 400, right: 300, bottom: 520 }, box)).toEqual({ x: 0, y: 292 });
   expect(panToSee({ left: 40, top: 80, right: 300, bottom: 200 }, box)).toEqual({ x: 0, y: 0 });
   expect(panToSee({ left: 40, top: 300, right: 300, bottom: 640 }, box)).toEqual({ x: 0, y: 244 }); // taller than the room: its top
+});
+
+test("with the panel open no window has a box, a Stop or an expand of its own; the draft is the chat's", () => {
+  const say = (panel: boolean, status = "busy") => renderToStaticMarkup(React.createElement(PanelOpen.Provider, { value: panel }, React.createElement(SayContext.Provider, { value: {} as SayHere }, React.createElement(Say, { chat: "c", id: "c", status, onSent: () => {} }))));
+  expect(say(false)).toContain("<input");
+  expect(say(false)).toContain("Stop");
+  expect(say(true)).toBe("");
+  expect(say(true, "idle")).toBe("");
 });

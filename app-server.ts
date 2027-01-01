@@ -5,6 +5,7 @@
 // to this sidecar, and /_ct/app* strips to the same). Returns a Response for an app route,
 // or null to let server.ts keep matching its own routes.
 
+import { addMapPlaces, readMapPlaces, seenOnMap } from "./map-places.ts";
 import { browserRoute } from "./browser.ts";
 import { terminalRoute } from "./terminal.ts";
 import { compareVersions } from "./app/updates.ts";
@@ -39,7 +40,7 @@ import { sessionHolders, heldMessage } from "./session-lock";
 import { folded, typedStore, type TypedStore } from "./app-typed";
 import { appNotices } from "./chat-notices.ts";
 import { family, parentOf } from "./self-usage.ts";
-import { HOME_ID, circleContext, circleInfo, circleOf, circlePaths, readNotes, readRoots, recentNotes, recordStore, setCircleContext, stateRoots, projectAt, type CircleConfig, type CircleDef } from "./circles.ts";
+import { HOME_ID, circleContext, circleInfo, circleOf, ownFolders, circlePaths, readNotes, readRoots, recentNotes, recordStore, setCircleContext, stateRoots, projectAt, type CircleConfig, type CircleDef } from "./circles.ts";
 import type { ChatTail } from "./chat-tail.ts";
 import { chatScan, workStore } from "./map-scan.ts";
 import { failed, ok } from "./map-run.ts";
@@ -388,6 +389,59 @@ export async function chatRows(ctx: AppCtx): Promise<ChatRow[]> {
     return { id: c.id, title: await chatTitle(ctx, c), provider: c.providerId(), model: c.model ?? "", busy: s.busy, waiting: s.waiting, cwd: c.cwd, name: chatName(c) };
   }));
 }
+// #region chat index (app/chat-links.ts): what a link to a chat shows, and the titles a chat's name is found by
+export type ChatIndexRow = { id: string; title: string; name: string; provider: string; mtime: number };
+const INDEX_TTL = 20_000;
+const indexCache = new WeakMap<AppCtx, { at: number; rows: Promise<ChatIndexRow[]> }>();
+// One of this server's chats as the chat list would show it; null: no such chat, or one the list leaves out.
+async function indexRow(ctx: AppCtx, id: string, ends: typeof endsRead): Promise<ChatIndexRow | null> {
+  const found = transcriptOf(ctx, id);
+  if (!found) return null;
+  const meta = await endsMeta(found.path, ends), titles = await loadTitles(ctx.titlesFile);
+  if (ctx.historyHide.some((h) => (meta.cwd || "").startsWith(h)) || ctx.hideProjectDirs.some((d) => found.path.startsWith(d + "/"))) return null;
+  if (!isChat(id, meta.entry, ctx) && !titles[id]) return null;
+  const provider = providerList().find((p) => found.path.startsWith(p.transcriptDir + "/"))?.spec.id ?? "claude";
+  const title = pickTitle(id, meta, titles, await loadAutoTitles(ctx.autoTitlesFile), provider);
+  if (!title) return null;
+  let mtime = 0;
+  try { mtime = statSync(found.path).mtimeMs; } catch (e) { console.error(`[chat-index] ${found.path}:`, (e as Error).message); }
+  const name = loadSpawned(ctx)[id] ?? chosenNames(ctx)[id] ?? `${provider}-${id.slice(0, 8)}`;
+  return { id, title: cleanTitle(title), name, provider, mtime };
+}
+const indexEnds = new WeakMap<AppCtx, typeof endsRead>();
+const endsOf = (ctx: AppCtx): typeof endsRead => { let m = indexEnds.get(ctx); if (!m) indexEnds.set(ctx, (m = new Map())); return m; };
+async function indexAll(ctx: AppCtx): Promise<ChatIndexRow[]> {
+  useSavedReads(ctx); // a server just started: what the search index read of each chat is not read again
+  const ids = new Set([...loadAppSessions(ctx), ...Object.keys(await loadTitles(ctx.titlesFile))]);
+  const out: ChatIndexRow[] = [];
+  let n = 0;
+  for (const id of ids) {
+    if (++n % 50 === 0) await new Promise((go) => setImmediate(go)); // requests run between
+    const row = await indexRow(ctx, id, endsOf(ctx));
+    if (row) out.push(row);
+  }
+  return out;
+}
+// Every chat, with `asked` ones looked up even where the list of app chats does not hold them (a terminal's).
+export async function chatIndex(ctx: AppCtx, asked: string[] = [], open?: ChatRow[]): Promise<ChatIndexRow[]> {
+  let k = indexCache.get(ctx);
+  if (!k || Date.now() - k.at > INDEX_TTL) {
+    const rows = indexAll(ctx);
+    indexCache.set(ctx, (k = { at: Date.now(), rows }));
+    rows.catch(() => indexCache.delete(ctx));
+  }
+  const byId = new Map((await k.rows).map((r) => [r.id, r]));
+  for (const id of asked) {
+    if (byId.has(id)) continue;
+    const row = await indexRow(ctx, id, endsOf(ctx));
+    if (row) byId.set(id, row);
+  }
+  // the running ones as they are now: one started since the last read is there too
+  for (const r of open ?? await chatRows(ctx)) byId.set(r.id, { id: r.id, title: r.title, name: r.name, provider: r.provider, mtime: byId.get(r.id)?.mtime ?? Date.now() });
+  return [...byId.values()];
+}
+// #endregion
+
 // #region chat map (app/chatmap.tsx): projects, their chats and notes, and the last hour of messages between them
 const MAP_WINDOW_MS = 60 * 60_000;
 const TAIL_LINES = 12;
@@ -418,13 +472,27 @@ function workOfClosed(ctx: AppCtx) {
   return closedWork.store;
 }
 // The circle of a chat: `cwd` answers for the chats whose folder is known without reading a transcript.
+// Which unlisted folders are circles, worked out again only when a count changed.
+const owned = new WeakMap<ReturnType<typeof workStore>, { key: string; own: (folder: string) => boolean }>();
+function ownedFolders(store: ReturnType<typeof workStore>, defs: CircleDef[]): (folder: string) => boolean {
+  const key = `${store.version()} ${defs.map((d) => d.id).join(" ")}`;
+  let k = owned.get(store);
+  if (k?.key !== key) owned.set(store, (k = { key, own: ownFolders(store.works(), defs) }));
+  return k.own;
+}
+// A chat that is not on the map has its count looked at this often.
+const RECOUNT_MS = 10 * 60_000;
+// The folders that are no topic themselves: what is in them is.
+const circleHomes = (ctx: AppCtx) => [...new Set([process.env.HOME ?? "", ctx.defaultCwd ?? ""].filter(Boolean))];
 function circleResolver(ctx: AppCtx, defs: CircleDef[], cwd: (id: string) => string | null | undefined, records: Record<string, string> = {}, folderOf?: (id: string) => Promise<string | null>) {
-  const paths = circlePaths(ctx.circles), store = circlesOfChats(ctx);
+  const paths = circlePaths(ctx.circles), store = circlesOfChats(ctx), counts = workOfClosed(ctx);
+  const own = ownedFolders(counts, defs); // one answer for all the chats filed with it
   const sources = {
-    defs, homes: [...new Set([process.env.HOME ?? "", ctx.defaultCwd ?? ""].filter(Boolean))],
+    defs, homes: circleHomes(ctx),
     record: (id: string) => records[id] ?? store.get(id),
     roots: (id: string) => stateRoots(paths.state, id),
-    work: (id: string) => scanned.work(id) ?? workOfClosed(ctx).get(id),
+    work: counts.get,
+    own,
     cwd: async (id: string) => {
       const known = cwd(id);
       if (known !== undefined) return known;
@@ -470,7 +538,7 @@ async function scanPast(ctx: AppCtx): Promise<Past> {
   const out: PastChat[] = [], count = new Map<string, number>();
   const agents = { ...chosenNames(ctx), ...loadSpawned(ctx) }, typed = typedChats(ctx);
   const rows = await listConversations(ctx);
-  const next: typeof endsRead = new Map(), paths_ = new Map(rows.map((r) => [r.sessionId, r.path]));
+  const homes = circleHomes(ctx), next: typeof endsRead = new Map(), paths_ = new Map(rows.map((r) => [r.sessionId, r.path]));
   const circleFor = circleResolver(ctx, defs, () => undefined, {}, async (id) => { const p = paths_.get(id); return p ? (await endsMeta(p, next)).cwd : null; });
   // one listing of the hook's folder, not a failed stat per chat
   let touchedRoots = new Set<string>();
@@ -481,12 +549,12 @@ async function scanPast(ctx: AppCtx): Promise<Past> {
     if (i % 50 === 49) await new Promise((go) => setImmediate(go));
     // an old chat that touched no project root would cost a transcript read to place it: left out
     if (i >= PAST_FOLDERS && !touchedRoots.has(r.sessionId) && !circlesOfChats(ctx).get(r.sessionId)) continue;
-    // one that touched several projects is filed by where it worked; counted behind this, used from the next scan
-    if (touchedRoots.has(r.sessionId) && new Set(stateRoots(paths.state, r.sessionId).map((p) => projectAt(defs, p)?.id).filter(Boolean)).size > 1) workOfClosed(ctx).add(r.sessionId, r.path, defs);
-    const circle = await circleFor(r.sessionId);
     const meta = await endsMeta(r.path, next);
     if (ctx.historyHide.some((h) => (meta.cwd || "").startsWith(h))) continue;
     if (!isChat(r.sessionId, meta.entry, ctx) && !titles[r.sessionId]) continue;
+    // filed by where it worked: counted behind this, used from the next scan
+    if (!circlesOfChats(ctx).get(r.sessionId)) workOfClosed(ctx).later(r.sessionId, r.path, defs, homes, RECOUNT_MS);
+    const circle = await circleFor(r.sessionId);
     const title = pickTitle(r.sessionId, meta, titles, autoTitles);
     if (!title) continue;
     const label = mapLabel({ id: r.sessionId, provider: chatProvider(r.sessionId), meta, titles, autos: autoTitles, title: cleanTitle(title), agent: agents[r.sessionId], typed: typed.has(r.sessionId) });
@@ -608,14 +676,14 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   await loadModelChoices(join(dirname(ctx.mcpFile), "claude-app-models.json"));
   const store = typedChats(ctx);
   const paths = circlePaths(ctx.circles), defs = readRoots(paths.roots);
-  const circleFor = circleResolver(ctx, defs, (id) => rows.get(id)?.cwd, from.records);
   const tail = from.tail ?? ((id: string) => get(id)?.tail(TAIL_LINES) ?? null);
   const weigh = (o: Stacked): MapObject => ({ ...o, weight: o.weight ?? weightOf({ status: o.status as MapObject["status"], direct: o.direct, idleMs: o.at === undefined ? 0 : now - o.at, events: traffic.get(o.id) }) }) as MapObject;
   const scans: Promise<void>[] = [];
   const chats = await Promise.all([...ids].map(async (id): Promise<{ object: MapObject; circle: string; named: Omit<Parameters<typeof mapLabel>[0], "typed"> }> => {
     const row = rows.get(id), found = transcriptOf(ctx, id);
     if (found) {
-      const reading = Promise.all([scanned.scan(id, found.path, defs), store.scan(id, found.path)]).then(() => {});
+      const counted = circlesOfChats(ctx).get(id) ? undefined : workOfClosed(ctx).now(id, found.path, defs, circleHomes(ctx));
+      const reading = Promise.all([scanned.scan(id, found.path), store.scan(id, found.path), counted]).then(() => {});
       if (firstLook(found.path)) scans.push(reading);
     }
     // last activity as the conversations list has it: the page marks a result nobody has read with it
@@ -647,6 +715,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   }
   if (scans.length) await Promise.race([Promise.all(scans), new Promise((done) => setTimeout(done, ARTIFACT_WAIT))]);
   // filed once the transcripts are read: where a chat worked is in them
+  const circleFor = circleResolver(ctx, defs, (id) => rows.get(id)?.cwd, from.records);
   for (const c of chats) { c.circle = await circleFor(c.object.id); c.object.group = hubId(c.circle); c.object.label = mapLabel({ ...c.named, typed: store.has(c.object.id) }); }
   for (const { object } of chats) if (!object.direct && store.has(object.id)) Object.assign(object, weigh({ ...object, direct: true, weight: undefined }));
   // each is drawn as a chat, in its parent's project, wired to its parent
@@ -737,6 +806,15 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   return { objects, links, events: [...sent, ...thin([...spoke, ...writes, ...git.events].filter((w) => w.ts >= now - MAP_WINDOW_MS))], now };
 }
 // Every open page polls: those that ask alike within MAP_TTL_MS, or while one is being built, get one answer.
+// the map's places are kept beside the read marks: one file per user (map-places.ts)
+const placesFile = (ctx: AppCtx): string => join(dirname(ctx.readsFile), "claude-app-map-places.json");
+// The shared places ride on the poll when the page has another version of them.
+export function withPlaces(file: string, body: string, have: number): string {
+  try {
+    const p = readMapPlaces(file);
+    return p.v === have ? body : `${body.slice(0, -1)},"shared":${JSON.stringify(p)}}`;
+  } catch (e) { console.error("[map-places]", e); return body; }
+}
 const MAP_TTL_MS = 1000, MAP_KEYS = 8;
 type Poll = { at: number; body: string; busy: Promise<string> | null };
 const polls = new WeakMap<AppCtx, Map<string, Poll>>();
@@ -749,7 +827,9 @@ export function chatMapBody(ctx: AppCtx, tails: boolean, focus: string, build: (
   mine.delete(key);
   mine.set(key, k);
   for (const [old, p] of mine) { if (mine.size <= MAP_KEYS) break; if (!p.busy) mine.delete(old); }
-  return (k.busy = build().then((map) => { ok("chat-map", "poll"); k.at = Date.now(); return (k.body = JSON.stringify(map)); })
+  return (k.busy = build().then((map) => { ok("chat-map", "poll"); k.at = Date.now();
+    if (ctx.readsFile) try { seenOnMap(placesFile(ctx), map.objects.map((o) => (o.group ? `${o.group}/${o.id}` : o.id))); } catch (e) { console.error("[map-places]", e); }
+    return (k.body = JSON.stringify(map)); })
     .catch((e) => { // the page keeps the last picture, else an empty one
       failed("chat-map", "poll", (e as Error).stack ?? (e as Error).message);
       return k.body || JSON.stringify({ objects: [], links: [], events: [], now: Date.now() } satisfies MapData);
@@ -1457,6 +1537,8 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     providers: providerList().filter((p) => p.spec.plans).map(providerPlanBody),
   });
   const planErr = (error: string) => jsonRes({ error }, ctx, req, 400);
+  // A finished sign-in: `added` is the plan it was filed as, `renewed` says the person already had it.
+  const signedIn = (r: { id: string; renewed?: true }) => ({ ...planBody(), added: r.id, ...(r.renewed ? { renewed: true } : {}) });
   if (req.method === "GET" && path === "/app/api/plan") return jsonRes(planBody(), ctx, req);
   if (req.method === "POST" && path === "/app/api/plan") {
     let b: any = {}; try { b = await req.json(); } catch {}
@@ -1486,26 +1568,29 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   }
   if (req.method === "POST" && path === "/app/api/plan/signin" && signinMode() === "flow") {
     let b: any = {}; try { b = await req.json(); } catch {}
-    if (typeof b.provider === "string" && b.provider && b.provider !== "claude") {
-      const flow = providerById(b.provider)?.spec.plans?.signin;
+    const provider = typeof b.provider === "string" && b.provider ? b.provider : "claude";
+    // "Sign in again": the plan to sign in to. An unknown id is ignored.
+    const target = typeof b.plan === "string" && /^[a-z0-9]{8}$/.test(b.plan) && plansOf(provider).some((p) => p.id === b.plan) ? (b.plan as string) : undefined;
+    if (provider !== "claude") {
+      const flow = providerById(provider)?.spec.plans?.signin;
       if (!flow) return planErr("Sign-in failed");
-      const r = await startProviderSignin(b.provider, flow);
+      const r = await startProviderSignin(provider, flow, undefined, undefined, undefined, undefined, target);
       return "error" in r ? planErr(r.error) : jsonRes(r, ctx, req);
     }
-    const url = await startSignin();
+    const url = await startSignin(undefined, undefined, undefined, undefined, target);
     return url ? jsonRes({ url }, ctx, req) : planErr("Sign-in failed");
   }
   // A sign-in with nothing to paste back (a device code): the client asks until it is done.
   if (req.method === "GET" && path === "/app/api/plan/signin" && signinMode() === "flow") {
     const r = providerSigninState();
     if ("pending" in r) return jsonRes(r, ctx, req);
-    return "error" in r ? planErr(r.error) : jsonRes({ ...planBody(), added: r.id }, ctx, req);
+    return "error" in r ? planErr(r.error) : jsonRes(signedIn(r), ctx, req);
   }
   if (req.method === "POST" && path === "/app/api/plan/signin/code" && signinMode() === "flow") {
     let b: any = {}; try { b = await req.json(); } catch {}
     const r = typeof b.code !== "string" ? { error: "Code not accepted" }
       : pendingProviderSignin() ? await finishProviderSignin(b.code) : await finishSignin(b.code);
-    return "error" in r ? planErr(r.error) : jsonRes({ ...planBody(), added: r.id }, ctx, req);
+    return "error" in r ? planErr(r.error) : jsonRes(signedIn(r), ctx, req);
   }
   if (req.method === "POST" && path === "/app/api/plan/token") {
     let b: any = {}; try { b = await req.json(); } catch {}
@@ -1868,6 +1953,7 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const title = String(b.title ?? "").trim().slice(0, 200);
     if (title) t[id] = title; else delete t[id]; // empty title clears the override
     await saveTitles(ctx.titlesFile);
+    indexCache.delete(ctx); // the chips show the new name at their next read
     return jsonRes({ ok: true, title: t[id] || null }, ctx, req);
   }
 
@@ -1892,6 +1978,10 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   // Live per-conversation status (thinking / waiting-for-input) for the sidebar indicators.
   // The chat registry: the chats open on this server, on every provider (claude-agents reads it).
   if (req.method === "GET" && path === "/app/api/chats") return jsonRes({ chats: await chatRows(ctx) }, ctx, req);
+  if (req.method === "GET" && path === "/app/api/chat-index") {
+    const asked = new URL(req.url).searchParams.getAll("id").filter((id) => /^[A-Za-z0-9-]{6,80}$/.test(id)).slice(0, 50);
+    return jsonRes({ chats: await chatIndex(ctx, asked) }, ctx, req);
+  }
   if (req.method === "GET" && path === "/app/api/chat-map/artifact") {
     const q = new URL(req.url).searchParams, found = chatArtifact(q.get("chat") ?? "", q.get("id") ?? "");
     return jsonRes(found ?? { error: "Not found" }, ctx, req, found ? 200 : 404);
@@ -1900,9 +1990,17 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const id = new URL(req.url).searchParams.get("id") ?? "", items = await chatMapStack(ctx, id);
     return jsonRes(items ? { id, items } : { error: "Not found" }, ctx, req, items ? 200 : 404);
   }
+  if (path === "/app/api/chat-map/places" && (req.method === "GET" || req.method === "POST")) {
+    try {
+      if (req.method === "GET") return jsonRes(readMapPlaces(placesFile(ctx)), ctx, req);
+      let b: any = {}; try { b = await req.json(); } catch {}
+      return jsonRes(addMapPlaces(placesFile(ctx), b.places), ctx, req);
+    } catch (e) { console.error("[map-places]", e); return jsonRes({ error: "Places not saved" }, ctx, req, 500); }
+  }
   if (req.method === "GET" && path === "/app/api/chat-map") {
     const q = new URL(req.url).searchParams, focus = q.get("focus") ?? "";
-    const body = await chatMapBody(ctx, q.get("tails") === "1", /^[A-Za-z0-9-]{6,80}$/.test(focus) ? focus : "");
+    let body = await chatMapBody(ctx, q.get("tails") === "1", /^[A-Za-z0-9-]{6,80}$/.test(focus) ? focus : "");
+    if (q.has("pv")) body = withPlaces(placesFile(ctx), body, Number(q.get("pv")));
     return new Response(body, { headers: { ...ctx.cors(req), "Content-Type": "application/json", "Cache-Control": "no-store" } });
   }
   if (req.method === "GET" && path === "/app/api/statuses") {
@@ -1920,16 +2018,15 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     return jsonRes({ ...(u ? { available: true, ...u } : { available: false }), subscription, activeUsers, warnPct }, ctx, req);
   }
 
-  // Notices newer than `since`, which of them were seen, the chats with a finish bell, and the push kinds.
+  // Notices newer than `since`, which of them were seen, and the push kinds.
   if (path === "/app/api/notices" && (req.method === "GET" || req.method === "POST")) {
     const n = appNotices();
     if (!n) return jsonRes({ error: "notices are off" }, ctx, req, 404);
     let since = Number(new URL(req.url).searchParams.get("since")) || 0;
     if (req.method === "POST") {
-      const b = await req.json().catch(() => null) as { seen?: unknown; watch?: { id?: unknown; on?: unknown }; push?: Record<string, unknown> } | null;
+      const b = await req.json().catch(() => null) as { seen?: unknown; push?: Record<string, unknown> } | null;
       if (!b) return jsonRes({ error: "body required" }, ctx, req, 400);
       if (Array.isArray(b.seen)) n.seen(b.seen.map(String));
-      if (typeof b.watch?.id === "string" && b.watch.id) n.watch(b.watch.id, !!b.watch.on);
       if (b.push && typeof b.push === "object") n.setPrefs(b.push);
       since = Number.MAX_SAFE_INTEGER; // a write answers with the state, not with the list again
     }

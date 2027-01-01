@@ -2,6 +2,7 @@
 // headless Agent SDK via the /app* routes in app-server.ts. The terminal stays one
 // click away (the "Terminal" link -> "/").
 import { CLAUDE_ICON } from "../model-icons.ts";
+import { HIDDEN_STRIP } from "../user-rows.ts";
 import "../bstats-client.js"; // first: patches EventSource/WebSocket/setInterval for battery diagnostics
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
@@ -40,15 +41,22 @@ import { buildConvTree, leadWorker, workersOf, type TreeNode } from "./conv-tree
 import { stripLeadingTitle, thoughtText } from "./thought-text";
 import { initPlugins, WidgetCard, PluginToolCard, isPluginTool, cachedPluginThemes, usePluginThemes, setHostBridge, PluginPanelButtons, PluginComposerButtons, PluginSettings, PluginManager, PluginFrame, transformPrompt } from "./pluginhost";
 import { isUnread } from "./unread";
-import { NoticeToasts, NoticeTray, PushKinds, WatchBell, WatchMenuItem } from "./notices.tsx";
+import { NoticeToasts, NoticeTray, PushKinds } from "./notices.tsx";
 import { pullNotices, useHiddenUnseen } from "./notices.ts";
 const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
 const ChatMapOverlay = React.lazy(() => import("./chatmap"));
 import { loadDraft, onDraft, pastedImages, saveDraft, setAttached } from "./composer-store";
 import { MapComposer, useMapDrop, type PanelAt } from "./map-composer";
+import { rowPick } from "./map-row";
+import { createReadPusher } from "./reads";
+import { choosePlan, needsSignIn, renewedSignin } from "./pick";
+import { intoList, mayScrollList } from "./map-focus";
+import { answersAsk, askScroll, openAskAt, writing } from "./map-ask";
 import { sendOutcome, type SayApi } from "./map-say";
 import { opensChat } from "./landing";
-import { createNav } from "./nav";
+import { createNav, type Entry } from "./nav";
+import { listenForChatLinks, loadChats, setChatLook } from "./chat-links";
+import { ChatChip, ChatName } from "./chat-chip";
 import { SpawnSheet, useSpawnedList, type SpawnedEntry } from "./spawnview";
 import type { View } from "./chatmap-layout";
 import { foldInSlices, idle } from "./slice-fold";
@@ -87,6 +95,7 @@ function UploadChip({ u, onRemove, onRetry }: { u: Upload; onRemove?: () => void
   );
 }
 
+const ASK_LAND_MS = 10_000; // a card that comes later than this does not move the reader
 // A message sent while its files were still uploading: a pending bubble in its own chat.
 function HeldSends({ convKey }: { convKey: string | null }) {
   const snap = useUploads();
@@ -461,7 +470,7 @@ type SearchResult = { results?: SearchHit[]; titles?: Conv[]; indexing?: boolean
 // for dedup, regardless of whether the server build already strips them.
 function sanitizeUserText(t: string): string {
   return (t || "")
-    .replace(/\s*<(voice-mode|turn-context)>[\s\S]*?<\/\1>\s*/g, "")
+    .replace(HIDDEN_STRIP, "")
     .replace(/\s*\[Image[^\]]*\]\s*/g, " ")
     .trim();
 }
@@ -1344,17 +1353,18 @@ type ModelError = { provider: string; label: string; error: string; icon?: strin
 type PlanInfo = { plans: PlanEntry[]; plan: string; signin?: "flow" | "token"; providers?: ProviderPlanInfo[] };
 const SIGNIN_FAILED = "Sign-in failed";
 
-/** One connected plan: its name, editable in place (saved on Enter or leaving the field), and Disconnect. */
-function PlanRow({ plan, provider, busy, onRename, onDisconnect }: { plan: PlanEntry; provider?: string; busy: boolean; onRename: (id: string, name: string) => void; onDisconnect: (id: string) => void }) {
+/** One connected plan: its name, editable in place (saved on Enter or leaving the field), and Disconnect. One signed out also has Log in, for that same plan. */
+function PlanRow({ plan, provider, busy, onRename, onDisconnect, onSignIn }: { plan: PlanEntry; provider?: string; busy: boolean; onRename: (id: string, name: string) => void; onDisconnect: (id: string) => void; onSignIn?: () => void }) { // onSignIn: absent where a pasted token is the way in
   const [draft, setDraft] = useState(plan.label);
   useEffect(() => setDraft(plan.label), [plan.label]);
   const save = () => { const n = draft.trim(); if (n && n !== plan.label) onRename(plan.id, n); else setDraft(plan.label); };
   return (
-    <div className="settings-row">
+    <div className="settings-row settings-plan">
       <input className="settings-select settings-name" value={draft} maxLength={40} autoComplete="off" spellCheck={false} disabled={busy} aria-label="Plan name"
         onChange={(e) => setDraft(e.target.value)} onBlur={save} onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }} />
       {provider && <span className="settings-row-desc">{provider}</span>}
       {plan.login === false && <span className="settings-row-desc">Sign in again</span>}
+      {plan.login === false && onSignIn && <button className="settings-select" disabled={busy} onClick={onSignIn}>Log in</button>}
       <button className="settings-select" disabled={busy} onClick={() => onDisconnect(plan.id)}>Disconnect</button>
     </div>
   );
@@ -1363,7 +1373,7 @@ function PlanRow({ plan, provider, busy, onRename, onDisconnect }: { plan: PlanE
 /** The plans setting: each connected plan (rename, disconnect), and connecting another: sign-in link, then code, then a name. */
 type Device = { userCode?: string; wait?: boolean };
 /** Asks how a sign-in with no pasted code stands, until it is done or refused. */
-function useSigninPoll(on: boolean, done: (d: { added?: string; error?: string }) => void) {
+function useSigninPoll(on: boolean, done: (d: { added?: string; renewed?: boolean; error?: string }) => void) {
   const cb = useRef(done);
   cb.current = done;
   useEffect(() => {
@@ -1371,7 +1381,7 @@ function useSigninPoll(on: boolean, done: (d: { added?: string; error?: string }
     let stop = false;
     let timer: ReturnType<typeof setTimeout>;
     const ask = async () => {
-      let d: { pending?: boolean; added?: string; error?: string } = { pending: true };
+      let d: { pending?: boolean; added?: string; renewed?: boolean; error?: string } = { pending: true };
       try { d = await fetch("/app/api/plan/signin").then((r) => r.json()); }
       catch (e) { console.error("[signin]", e); } // a dropped request: ask again
       if (stop) return;
@@ -1407,7 +1417,8 @@ function ProviderSetup({ row, first, busy, onAnswer, onClose }: { row: SetupRow;
     </div>
   );
 }
-function PlanSettings({ info, setInfo, connect, onSetup }: { info: PlanInfo | null; setInfo: (p: PlanInfo) => void; connect?: string; onSetup: (row: SetupRow) => void }) { // connect: the provider a person was just sent here to connect
+type SigninTarget = { id: string; provider: string }; // the existing plan a sign-in is for
+function PlanSettings({ info, setInfo, connect, connectPlan, onSetup }: { info: PlanInfo | null; setInfo: (p: PlanInfo) => void; connect?: string; connectPlan?: string; onSetup: (row: SetupRow) => void }) { // connect: the provider a person was just sent here to connect; connectPlan: the plan of it that has no login
   const [setups, setSetups] = useState<SetupRow[]>([]);
   useEffect(() => { api.setups().then((d) => setSetups(d.providers ?? [])).catch((e) => console.error("[setup]", e)); }, []);
   const [tok, setTok] = useState("");
@@ -1418,18 +1429,20 @@ function PlanSettings({ info, setInfo, connect, onSetup }: { info: PlanInfo | nu
   const [added, setAdded] = useState<string | null>(null); // id of the plan just connected, while it is being named
   const [name, setName] = useState("");
   const [picked, setPicked] = useState(""); // the provider a new plan is for
+  const [target, setTarget] = useState<SigninTarget | null>(null); // set by a row's Log in, and kept so a refused try is repeated for the same plan
+  const had = useRef<PlanEntry[]>([]); // the plans from before the sign-in: the poll may already list its result
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   useSigninPoll(!!device?.wait, (d) => {
     setDevice(null);
-    if (d.added) connectedNow(d as PlanInfo & { added: string }); else { setLink(null); setErr(d.error ?? SIGNIN_FAILED); }
+    if (d.added) connectedNow(d as PlanInfo & { added: string; renewed?: boolean }); else { setLink(null); setErr(d.error ?? SIGNIN_FAILED); }
   });
   if (!info || !info.signin) return null;
   const others = (info.providers ?? []).filter((p) => p.signin);
   const choices = [{ id: "claude", label: "Claude" }, ...others];
   const provider = [picked, connect].find((id) => choices.some((p) => p.id === id)) || "claude";
   const named = others.length > 0; // rows say whose plan they are once there is more than one provider
-  const every: (PlanEntry & { provider?: string })[] = [...info.plans.map((p) => ({ ...p, provider: named ? "Claude" : undefined })), ...others.flatMap((o) => o.plans.map((p) => ({ ...p, provider: o.label })))];
+  const every: (PlanEntry & { provider?: string; providerId: string })[] = [...info.plans.map((p) => ({ ...p, provider: named ? "Claude" : undefined, providerId: "claude" })), ...others.flatMap((o) => o.plans.map((p) => ({ ...p, provider: o.label, providerId: o.id })))];
   const connected = every.filter((p) => p.id !== "shared" && p.id !== added);
   /** Runs one plan request; a body with `error` or a network failure leaves the plans unchanged and shows the message. */
   const run = async (req: () => Promise<any>, ok: (d: any) => void) => {
@@ -1440,12 +1453,17 @@ function PlanSettings({ info, setInfo, connect, onSetup }: { info: PlanInfo | nu
     } catch { setErr(SIGNIN_FAILED); }
     setBusy(false);
   };
-  const reset = () => { setTok(""); setCode(""); setLink(null); setDevice(null); setAdded(null); setName(""); setErr(null); setPicked(""); };
-  /** A plan was connected under a default name: show the name step for it. */
-  const connectedNow = (d: PlanInfo & { added: string }) => {
+  const reset = () => { setTok(""); setCode(""); setLink(null); setDevice(null); setAdded(null); setName(""); setErr(null); setPicked(""); setTarget(null); };
+  /** A sign-in worked. A new plan is under a default name: show the name step for it. A renewed one keeps its name. */
+  const connectedNow = (d: PlanInfo & { added: string; renewed?: boolean }) => {
     setInfo({ plans: d.plans, plan: d.plan, signin: d.signin, providers: d.providers });
-    setTok(""); setCode(""); setLink(null); setAdded(d.added); setName("");
+    if (renewedSignin(had.current, d)) { reset(); return; }
+    setTok(""); setCode(""); setLink(null); setDevice(null); setTarget(null); setAdded(d.added); setName("");
   };
+  // The plan the sign-in is for: the row's, else the one the person was sent here for, while its provider is the one picked.
+  const aim: SigninTarget | null = target ?? (connectPlan && provider === connect ? { id: connectPlan, provider } : null);
+  const aimed = aim ? every.find((p) => p.id === aim.id) : undefined;
+  const line = aimed ? (aimed.login === false ? aimed.label : null) : connect ? `Connect a ${choices.find((c) => c.id === connect)?.label} plan` : null;
   const addedLabel = every.find((x) => x.id === added)?.label;
   const saveName = () => {
     const n = name.trim();
@@ -1455,13 +1473,17 @@ function PlanSettings({ info, setInfo, connect, onSetup }: { info: PlanInfo | nu
   /** Sends the pasted code. A refusal ends that sign-in on the server, so the steps go back to the start. */
   const submitCode = () => void run(() => api.planPost("/signin/code", { code: code.trim() }).then((d) => { if (d?.error) { setLink(null); setCode(""); } return d; }), connectedNow);
   /** Opens the authorization page in a new tab. The tab is opened in the click itself so the browser allows it, then pointed at the link. */
-  const login = () => {
+  const login = (to: SigninTarget | null) => {
     const tab = window.open("", "_blank");
-    void run(() => api.planPost("/signin", provider === "claude" ? {} : { provider }).then((d) => { if (d?.error) tab?.close(); return d; }), (d) => {
+    const p = to?.provider ?? provider;
+    had.current = every;
+    void run(() => api.planPost("/signin", { ...(p === "claude" ? {} : { provider: p }), ...(to ? { plan: to.id } : {}) }).then((d) => { if (d?.error) tab?.close(); return d; }), (d) => {
       if (tab) { tab.opener = null; tab.location.href = d.url; }
       setBlocked(!tab); setLink(d.url); setDevice({ userCode: d.userCode, wait: d.wait });
     });
   };
+  /** A row's Log in: drops any sign-in under way and starts one for that plan. */
+  const loginPlan = (to: SigninTarget) => { reset(); setPicked(to.provider); setTarget(to); login(to); };
   let steps: React.ReactNode;
   if (added) {
     steps = (
@@ -1480,7 +1502,7 @@ function PlanSettings({ info, setInfo, connect, onSetup }: { info: PlanInfo | nu
         <span className="settings-row-main"><span className="settings-row-title">Token</span></span>
         <span className="settings-ctl">
           <input className="settings-select" type="password" autoComplete="off" spellCheck={false} value={tok} disabled={busy} onChange={(e) => setTok(e.target.value)} placeholder="sk-ant-oat01-…" aria-label="Token" />
-          <button className="settings-select" disabled={busy || !tok.trim()} onClick={() => void run(() => api.planPost("/token", { token: tok }), connectedNow)}>{busy ? "Checking" : "Save"}</button>
+          <button className="settings-select" disabled={busy || !tok.trim()} onClick={() => { had.current = every; void run(() => api.planPost("/token", { token: tok }), connectedNow); }}>{busy ? "Checking" : "Save"}</button>
         </span>
       </div>
     );
@@ -1488,7 +1510,7 @@ function PlanSettings({ info, setInfo, connect, onSetup }: { info: PlanInfo | nu
     steps = (
       <div className="settings-row">
         <span className="settings-row-main"><span className="settings-row-title">Sign in</span><span className="settings-row-desc">{provider === "claude" ? "Claude subscription" : `${choices.find((p) => p.id === provider)?.label} plan`}</span></span>
-        <button className="settings-select" disabled={busy} onClick={login}>{busy ? "Opening" : "Log in"}</button>
+        <button className="settings-select" disabled={busy} onClick={() => login(aimed ? aim : null)}>{busy ? "Opening" : "Log in"}</button>
       </div>
     );
   } else if (device?.wait) {
@@ -1519,7 +1541,8 @@ function PlanSettings({ info, setInfo, connect, onSetup }: { info: PlanInfo | nu
       {connected.map((p) => (
         <PlanRow key={p.id} plan={p} provider={p.provider} busy={busy}
           onRename={(id, n) => void run(() => api.planRename(id, n), (d) => setInfo(d))}
-          onDisconnect={(id) => void run(() => api.planDisconnect(id), (d) => setInfo(d))} />
+          onDisconnect={(id) => void run(() => api.planDisconnect(id), (d) => setInfo(d))}
+          onSignIn={p.providerId === "claude" && info.signin === "token" ? undefined : () => loginPlan({ id: p.id, provider: p.providerId })} />
       ))}
       {setups.map((o) => (
         <div className="settings-row" key={"setup-" + o.id}>
@@ -1528,11 +1551,11 @@ function PlanSettings({ info, setInfo, connect, onSetup }: { info: PlanInfo | nu
         </div>
       ))}
       <div className="settings-section">Connect a plan</div>
-      {connect && <div className="settings-row"><span className="settings-row-desc settings-row-err">Connect a {choices.find((c) => c.id === connect)?.label} plan</span></div>}
+      {line && <div className="settings-row"><span className="settings-row-desc settings-row-err">{line}</span></div>}
       {!added && !link && choices.length > 1 && (
         <div className="settings-row">
           <span className="settings-row-main"><span className="settings-row-title">Provider</span></span>
-          <select className="settings-select" value={provider} disabled={busy} aria-label="Provider" onChange={(e) => { setPicked(e.target.value); setErr(null); }}>
+          <select className="settings-select" value={provider} disabled={busy} aria-label="Provider" onChange={(e) => { setPicked(e.target.value); setTarget(null); setErr(null); }}>
             {choices.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
           </select>
         </div>
@@ -1818,13 +1841,16 @@ function thinkingRun(items: Item[], i: number, liveIdx: number): { merged: Think
 }
 
 // #region user quote: the person's own words that came with another chat's message (user-quotes.ts)
-type UserQuote = { user: string; words: string; context?: string; asked?: boolean; at: number; chat: string; via?: string[] };
-function QuoteBlock({ q }: { q: UserQuote }) {
+type UserQuote = { user: string; words: string; context?: string; asked?: boolean; at: number; chat: string; chatId?: string; via?: string[] };
+function QuoteBlock({ q, own }: { q: UserQuote; own: string | null }) {
   const at = new Date(q.at), today = at.toDateString() === new Date().toDateString();
   const time = at.toLocaleString("en-GB", { ...(today ? {} : { day: "numeric", month: "short" }), hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   return (
     <figure className="user-quote">
-      <figcaption>{[`${q.user} quote`, time, q.chat, ...(q.via ? [`Via ${q.via.join(", ")}`] : [])].join(" · ")}</figcaption>
+      <figcaption>
+        {`${q.user} quote · ${time} · `}<ChatName name={q.chat} id={q.chatId} own={own} />
+        {q.via && <> · Via {q.via.map((v, n) => <React.Fragment key={n}>{n > 0 && ", "}<ChatName name={v} own={own} /></React.Fragment>)}</>}
+      </figcaption>
       {q.context && <div className="user-quote-context"><span>{q.asked ? "Question" : "Chat before"}</span>{q.context}</div>}
       <blockquote>{q.words}</blockquote>
     </figure>
@@ -1833,11 +1859,19 @@ function QuoteBlock({ q }: { q: UserQuote }) {
 // #endregion
 
 // #region notice row (automated and system text): two lines, opens to the whole text
-function NoticeRow({ it }: { it: Extract<Item, { kind: "notice" }> }) {
+// Another chat's message starts `From chat "name":`; its last line has that chat's id.
+function fromChatLine(text: string, full: string, own: string | null): React.ReactNode {
+  const m = /^From chat "([^"]+)": /.exec(text);
+  if (!m) return text;
+  const id = /\[Sent by another chat\.[^\n]*?message_chat, chat "([A-Za-z0-9-]{6,80})"/.exec(full)?.[1];
+  // that last line is for the model, and its id and link would show as text: the chip above is the way there
+  return <>From chat <ChatName name={m[1]!} id={id} own={own} />: {text.slice(m[0].length).replace(/\s*\[Sent by another chat\.[^\n]*\]$/, "")}</>;
+}
+function NoticeRow({ it, own }: { it: Extract<Item, { kind: "notice" }>; own: string | null }) {
   const [open, setOpen] = useState(false);
   const [clipped, setClipped] = useState(false);
   const textRef = useRef<HTMLSpanElement>(null);
-  const prefix = it.noticeKind === "peer" ? (it.from ? `${it.from}: ` : "Agent: ") : "";
+  const prefix = it.noticeKind === "peer" ? (it.from ? <><ChatName name={it.from} own={own} />: </> : "Agent: ") : "";
   const suffix = it.status ? ` · ${it.status}` : "";
   const short = it.noticeKind === "task" ? taskLabel(it.text) : it.text;
   const full = it.full ?? it.text;
@@ -1863,7 +1897,7 @@ function NoticeRow({ it }: { it: Extract<Item, { kind: "notice" }> }) {
           <span className="notice-ic">{icon}</span>
         </button>
       ) : <span className="notice-ic">{icon}</span>}
-      <span ref={textRef} className="notice-text">{prefix}{open ? full : short}{suffix}</span>
+      <span ref={textRef} className="notice-text">{prefix}{fromChatLine(open ? full : short, full, own)}{suffix}</span>
     </div>
   );
 }
@@ -2047,7 +2081,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
           <div className="agent-msg" {...menuBind(agent.body, "user")}>
             <div className="agent-msg-head">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M17 8l4 4-4 4" /><path d="M7 8l-4 4 4 4" /><path d="M14 4l-4 16" /></svg>
-              <span>{agent.from}</span>
+              <span><ChatName name={agent.from} own={convId} /></span>
             </div>
             <AssistantContent text={agent.body} convId={convId} onOpenArtifact={onOpenArtifact} v={i} streaming={false} />
           </div>
@@ -2106,7 +2140,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
         </div>
       );
     }
-    return it.quotes ? <>{it.quotes.map((q, n) => <QuoteBlock key={n} q={q} />)}<NoticeRow it={it} /></> : <NoticeRow it={it} />;
+    return it.quotes ? <>{it.quotes.map((q, n) => <QuoteBlock key={n} q={q} own={convId} />)}<NoticeRow it={it} own={convId} /></> : <NoticeRow it={it} own={convId} />;
   }
   // assistant — show a role label only when it opens an assistant run
   const prev = items[i - 1];
@@ -2275,6 +2309,7 @@ function App() {
   // The plan the open chat's next message runs on: its own pick, else the selection (new chat, or a chat from before per-chat plans).
   const chatPlanId = isRealConv ? activeStore!.plan : null;
   const activePlan = (chatPlanId && (!modelProvider || planList.some((p) => p.id === chatPlanId)) ? chatPlanId : null) || (modelProvider ? providerPlans?.plan : planInfo?.plan) || "shared";
+  const planFlow = modelProvider ? !!providerPlans?.signin : planInfo?.signin === "flow"; // plans are signed in to here (pick.ts)
   const planPending = busy && isRealConv && !!activeStore!.runPlan && activeStore!.runPlan !== activePlan;
   const fableSelected = /fable/i.test(rawModel) || /fable/i.test(model);
   // A provider chat always shows its plan's limits; a Claude chat only on a connected plan (shared has the ration bars).
@@ -2300,6 +2335,7 @@ function App() {
   const chatShownRef = useRef(chatShown);
   chatShownRef.current = chatShown;
   const mapOpen = !chatShown;
+  const [mapFocus, setMapFocus] = useState<string | null>(null); // what the map's selection is, as it reports it
   // #region map composer: the composer open over the map (map-composer.tsx)
   const [mapPanel, setMapPanel] = useState<PanelAt | null>(null);
   const mapPanelRef = useRef(mapPanel);
@@ -2322,11 +2358,9 @@ function App() {
   const [mapSpawned, setMapSpawned] = useState<{ chat: string; agent: string } | null>(null);
   const closeSpawned = useCallback(() => setMapSpawned(null), []);
   const [mapAt, setMapAt] = useState<{ view: View; n: number } | null>(null); // where Back or Forward puts it
-  // Over the map a chat row in the sidebar shows the chat there first; the same row again opens it.
-  const [mapGo, setMapGo] = useState<{ id: string; n: number } | null>(null);
+  // Over the map a chat row in the sidebar flies the map to it (map-row.ts).
+  const [mapGo, setMapGo] = useState<{ id: string; n: number; quiet?: boolean } | null>(null);
   const [mapEnter, setMapEnter] = useState(0);
-  const mapPicked = useRef<string | null>(null);
-  useEffect(() => { if (!mapOpen) mapPicked.current = null; }, [mapOpen]);
   // Wrapped: the season's year comes from the server (wrappedSeason in wrapped.ts), as does whether it was already opened or dismissed.
   const [wrappedYear, setWrappedYear] = useState<number | null>(null);
   const [wrapPrompt, setWrapPrompt] = useState(false);
@@ -2433,6 +2467,7 @@ function App() {
   const [hasMore, setHasMore] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [connect, setConnect] = useState<string | undefined>(); // Settings opened to connect this provider's plan
+  const [connectPlan, setConnectPlan] = useState<string | undefined>(); // and, for a plan with no login, which one
   const [theme, setThemeState] = useState<ThemePref>(loadThemePref);
   const pluginThemes = usePluginThemes();
   const setTheme = useCallback((t: ThemePref) => { setThemeState(t); try { localStorage.setItem(THEME_LS, t); } catch { /* */ } applyTheme(t); }, []);
@@ -2681,7 +2716,10 @@ function App() {
     if (!s || s.compacting) return;
     trail.resume(); forceBottom.current = true; // pin to the bottom so the banner (then the card) is in view
     s.beginCompact(); // optimistic banner; the backend "compacting"/"compact" events keep it honest
-    try { await api.compact(s.id); } catch { /* */ }
+    try {
+      const r = await api.compact(s.id);
+      if (r?.error) { console.error("[compact]", r.error); s.endCompactFallback(); setModelError(r.error === "no live conversation to compact" ? "Compact: chat not running" : r.error); return; }
+    } catch (e) { console.error("[compact]", e); setModelError("Compact: server not reached"); }
     // Safety net: if the compact events never arrive (e.g. dropped stream), clear the banner anyway.
     // A real compaction of a full context takes minutes, not seconds (measured: 122s on a 477k-token
     // conversation). At 45s this fired MID-compaction: the banner vanished, the ring refreshed against
@@ -2703,12 +2741,13 @@ function App() {
   // always saw the PREVIOUS list. After a turn finished, refreshConvs brought the new mtime, this
   // marked read against the old one, and the conversation you were sat in looked unread the moment
   // you navigated away, clearing only when you came back.
+  const [readPusher] = useState(() => createReadPusher((reads) => api.pushReads(reads)));
   const markRead = useCallback((id: string | null, list?: Conv[]) => {
     if (!id || id.startsWith("pending-")) return;
     const conv = (list ?? convsRef.current).find((c) => c.sessionId === id);
     const mark = conv ? Math.max(conv.mtime, lastReadRef.current[id] || 0) : (lastReadRef.current[id] || Date.now());
     lastReadRef.current[id] = mark; saveLastRead(lastReadRef.current); setReadTick((t) => t + 1);
-    void api.pushReads({ [id]: mark }).catch(() => { /* offline: local marker holds; a later syncReads reconciles */ });
+    readPusher.push(id, mark);
     // Tell the service worker what is now read so it can dismiss any tray notification whose
     // conversations have all been read. A "conversation finished" notification otherwise sat there
     // until tapped, even though you had already opened and read it.
@@ -3043,6 +3082,11 @@ function App() {
   // Before the effects below, which read the thread's height.
   useLayoutEffect(() => { if (unsized.size) { sizeChunks(unsized); unsized.clear(); } });
 
+  const landAsk = useRef(0); // until when the panel may still scroll to its open question
+  const [boxFocused, setBoxFocused] = useState(false);
+  const typingNow = writing(boxFocused, input);
+  const heldAsk = useRef<string | null>(null);
+  const [askTap, setAskTap] = useState(0); // a question that came while the box was written in
   // autoscroll: jump to the end when a conversation is opened, else follow while the trail is on.
   // useLayoutEffect (pre-paint) so a cache->network reconcile re-pins to the bottom BEFORE the browser
   // paints — otherwise the reconcile paints near the top and this yanks it down a second time (the
@@ -3050,25 +3094,40 @@ function App() {
   useLayoutEffect(() => {
     const el = scrollRef.current; if (!el) return;
     const list = panelOn ? mapPanel : null;
-    if (listIn.current !== list) { listIn.current = list; forceBottom.current = true; } // the list moved into or out of the panel
-    if (highlightRef.current) {
-      const blocks = Array.from(el.querySelectorAll(".thread > :not(.chunk), .chunk > *"));
-      const found: Element | null = blocks[findHitIndex(blocks.map((n) => n.textContent || ""), highlightRef.current)] ?? null;
-      // The chat is still on its way (nothing cached, or a cached copy without the hit): keep the jump pending.
-      if (!found && (!items.length || loadingConv)) return;
-      // A search hit can live above the mounted window. Mount the rest and let this effect run again
-      // (keeping the pending highlight) rather than silently falling through to the bottom.
-      if (!found && visible < items.length) { setVisible(items.length); return; }
-      highlightRef.current = "";
-      if (found) { trail.stop(); (found as HTMLElement).scrollIntoView({ block: "center" }); found.classList.add("hl-flash"); const f = found; setTimeout(() => f.classList.remove("hl-flash"), 2200); }
-      else { trail.resume(); trail.pin(el, items.length); }
-      return;
+    if (listIn.current !== list) { listIn.current = list; forceBottom.current = true; landAsk.current = list && "chat" in list ? Date.now() + ASK_LAND_MS : 0; } // the list moved into or out of the panel
+    // Written in: the view is left where it is, whatever arrives (a switch of chat still goes to its end).
+    const open = items[openAskAt(items)], ask = open?.kind === "ask" ? open.askId : open?.kind === "widget" ? open.widgetId : null;
+    if (typingNow && ask && !(ask in typedOver.current) && draftStartRef.current < (askSeenRef.current[ask] ?? Date.now())) typedOver.current[ask] = null; // it came while the box was written in
+    if (typingNow && !forceBottom.current) { if (ask && !heldAsk.current) heldAsk.current = ask; return; }
+    if (heldAsk.current) { if (ask) landAsk.current = Date.now() + ASK_LAND_MS; heldAsk.current = null; } // sent or cleared
+    // The composer opens on the question its chat waits on. The card may come after the list does (the
+    // network, after the cache), be drawn again by it, and stand above the mounted tail: it is gone to until
+    // the reader does something, or the time is up.
+    if (landAsk.current > Date.now() && !highlightRef.current) {
+      const at = openAskAt(items);
+      if (at >= 0 && items.length - at >= visible) { setVisible(items.length - at + 2); return; }
+      if (at >= 0 && el.querySelector("[data-open-ask]")) {
+        forceBottom.current = false; trail.stop(); setAtBottom(false);
+        const go = () => {
+          const card = el.querySelector<HTMLElement>("[data-open-ask]");
+          if (card && landAsk.current) el.scrollTop = askScroll(el.scrollTop, card.getBoundingClientRect(), el.getBoundingClientRect());
+        };
+        go(); requestAnimationFrame(go); setTimeout(go, 300); // what is above is measured as it comes into view
+        return;
+      }
     }
     if (forceBottom.current) { forceBottom.current = false; trail.resume(); setAtBottom(true); trail.pin(el, items.length); requestAnimationFrame(() => trail.pin(el, items.length)); return; }
     // The first upward input turns the trail off (app/trail.ts) and this stops moving the view.
     trail.pin(el, items.length);
     syncJump(el);
-  }, [items, busy, compacting, visible, heldHere, loadingConv, mapPanel, panelOn]);
+  }, [items, busy, compacting, visible, heldHere, loadingConv, mapPanel, panelOn, typingNow, askTap]);
+  // whatever the reader does in the list or the box ends the going to the question
+  useEffect(() => {
+    const stop = (e: Event) => { if ((e.target as Element).closest?.(".scroll, textarea")) landAsk.current = 0; };
+    const kinds = ["wheel", "touchstart", "pointerdown", "keydown"];
+    for (const kind of kinds) document.addEventListener(kind, stop, { capture: true, passive: true });
+    return () => { for (const kind of kinds) document.removeEventListener(kind, stop, { capture: true }); };
+  }, []);
 
   // Every scroll: update the trail and the jump-to-latest button.
   const onThreadScroll = useCallback(() => {
@@ -3275,7 +3334,7 @@ function App() {
     const s = manager.ensure(id);
     setActiveStore(s); activeStoreRef.current = s;
     activeIdRef.current = id;
-    if (switching) setInput(loadDraft(id)); // swap the composer to this conversation's saved draft
+    if (switching) restoreDraft(id); // swap the composer to this conversation's saved draft
     if (!resync) {
       setSearch(""); setSearchHits([]); setSearchTitles([]); // opening a result clears the search so the full list is back
       stopReadAloud(); setReading(null); // don't keep reading a message from the conversation you just left
@@ -3597,7 +3656,7 @@ function App() {
     // out as a normal (queued) message and the card stays open for them to answer.
     const askStore = activeStoreRef.current;
     const openAsk = live.length ? undefined : (askStore?.items.find((it) => it.kind === "ask" && it.answered === undefined && !it.approval) as Extract<Item, { kind: "ask" }> | undefined);
-    const typedForAsk = !!openAsk && draftStartRef.current >= (askSeenRef.current[openAsk.askId] ?? 0);
+    const typedForAsk = !!openAsk && answersAsk(draftStartRef.current, askSeenRef.current[openAsk.askId] ?? 0, openAsk.askId in typedOver.current, typedOver.current[openAsk.askId] ?? null);
     if (askStore && openAsk && typedForAsk) {
       askStore.answerAsk(openAsk.askId, raw);
       void deliverAsk(askStore, openAsk.askId, raw);
@@ -3745,7 +3804,8 @@ function App() {
     if (next == null) return;
     const t = next.trim();
     setConvs((cs) => cs.map((c) => (c.sessionId === id ? { ...c, title: t || c.title } : c)));
-    try { await api.setTitle(id, t); } catch { /* */ }
+    try { const r = await api.setTitle(id, t); if (r?.error) { console.error("[title]", r.error); setModelError(r.error); } }
+    catch (e) { console.error("[title]", e); setModelError("Rename failed: server not reached"); }
   };
   // #endregion
 
@@ -3842,6 +3902,10 @@ function App() {
   const askSeenRef = useRef<Record<string, number>>({});
   useEffect(() => { if (pendingAsk && askSeenRef.current[pendingAsk.askId] == null) askSeenRef.current[pendingAsk.askId] = Date.now(); }, [pendingAsk]);
   const draftStartRef = useRef(0);
+  const typedOver = useRef<Record<string, number | null>>({}); // questions that came over typed text, and when each was tapped
+  const tapAsk = () => { for (const id in typedOver.current) typedOver.current[id] = Date.now(); if (draftStartRef.current) draftStartRef.current = Date.now(); };
+  // a draft brought back was begun before whatever question stands now
+  const restoreDraft = (key: string | null) => { const text = loadDraft(key); draftStartRef.current = text.trim() ? 1 : 0; setInput(text); };
   useEffect(() => { if (!input.trim()) draftStartRef.current = 0; else if (!draftStartRef.current) draftStartRef.current = Date.now(); }, [input]);
 
   const closeChatSettings = useCallback(() => setChatSettings(false), []);
@@ -3859,7 +3923,7 @@ function App() {
       },
     }];
     if (effortValue) list.push({ label: "Effort", value: effortValue, options: effortOptions, onPick: (id) => void onPickEffort(id) });
-    if (planList.length > 1) list.push({ label: "Plan", value: activePlan, options: planList, onPick: (id) => void onPickPlan(id) });
+    if (planList.length > 1) list.push({ label: "Plan", value: activePlan, options: planList.map((p) => (needsSignIn(p, planFlow) ? { ...p, label: `${p.label} · ${"Sign-in needed"}` } : p)), onPick: (id) => void onPickPlan(id) });
     return list;
   };
   const [handoff, setHandoff] = useState<{ id: string; model: string; label: string; to: string; from: string; sending?: boolean } | null>(null);
@@ -3883,8 +3947,8 @@ function App() {
       if (s && s.id === r.id) { s.model = h.model; s.signal(); }
     } catch (e) { console.error("[handoff]", e); setHandoff(null); setModelError((e as Error).message); }
   };
-  const openConnect = (provider: string) => { setConnect(provider); setChatSettings(false); setSettingsOpen(true); };
-  useEffect(() => { if (!settingsOpen) setConnect(undefined); }, [settingsOpen]);
+  const openConnect = (provider: string, plan?: string) => { setConnect(provider); setConnectPlan(plan); setChatSettings(false); setSettingsOpen(true); };
+  useEffect(() => { if (!settingsOpen) { setConnect(undefined); setConnectPlan(undefined); } }, [settingsOpen]);
   // The setup dialog; pick: the model that was picked, chosen once the dialog is answered.
   const [setup, setSetup] = useState<{ row: SetupRow; pick?: string; sending?: boolean } | null>(null);
   const closeSetup = useCallback(() => setSetup(null), []);
@@ -3906,7 +3970,7 @@ function App() {
       s.model = r.model; s.fromStart = true; s.setBusy(true); s.connect(false);
       activeStoreRef.current?.flushCache();
       setActiveStore(s); activeStoreRef.current = s; activeIdRef.current = r.id;
-      setEditing(null); setEditError(null); clearChips(); setInput(loadDraft(r.id)); setDrawer(false);
+      setEditing(null); setEditError(null); clearChips(); restoreDraft(r.id); setDrawer(false);
       nav.swap(r.id);
       trail.resume(); setAtBottom(true);
       refreshConvs();
@@ -3939,8 +4003,8 @@ function App() {
       s.model = m; s.signal(); // this conversation only; the server's model event confirms it for every device
       try {
         const r = await api.setModel({ id: s.id, model: m });
-        // another provider's model: the chat stays as it was. Any other refusal is "not live": the next send resumes with s.model
-        if (r?.code === "provider") { s.model = before; s.signal(); setModelError(r.error); }
+        // "not live" is no refusal: the next send resumes with s.model. Any other leaves the chat as it was, and says why
+        if (r?.error && r.error !== "no live conversation") { console.error("[model] pick refused:", r.error); s.model = before; s.signal(); setModelError(r.error); }
       } catch (e) { console.error("[model]", e); /* offline: the next send resumes with s.model */ }
       return;
     }
@@ -3954,8 +4018,9 @@ function App() {
     if (id === claudeEffort) return;
     const s = activeStoreRef.current;
     if (s && !s.id.startsWith("new-") && !s.id.startsWith("pending-")) {
+      const before = s.effort;
       s.effort = id; s.signal();
-      try { const r = await api.setModel({ id: s.id, effort: id }); if (r?.error) setModelError(r.error); }
+      try { const r = await api.setModel({ id: s.id, effort: id }); if (r?.error) { console.error("[effort] pick refused:", r.error); s.effort = before; s.signal(); setModelError(r.error); } }
       catch (e) { console.error("[effort]", e); /* offline: the next send resumes with s.effort */ }
       return;
     }
@@ -3965,14 +4030,16 @@ function App() {
   /** Picks a plan: for the open chat from its next message, and as the plan new chats start on. An error leaves both as they were. */
   const onPickPlan = async (id: string) => {
     setPlanMenuOpen(false);
-    if (id === activePlan) return;
+    if (id === activePlan && !needsSignIn(planList.find((p) => p.id === id), planFlow)) return;
     const s = activeStoreRef.current, real = !!s && !s.id.startsWith("new-") && !s.id.startsWith("pending-");
-    try {
-      const d = await api.planPost("", { plan: id, ...(modelProvider ? { provider: modelProvider } : {}), ...(real ? { id: s!.id } : {}) });
-      if (!d?.plans) return;
-      setPlanInfo(d);
-      if (real) { s!.plan = id; s!.signal(); }
-    } catch { /* the next poll shows the real selection */ }
+    const plan = planList.find((p) => p.id === id);
+    if (!plan) return;
+    setModelError(null);
+    await choosePlan(plan, planFlow, () => api.planPost("", { plan: id, ...(modelProvider ? { provider: modelProvider } : {}), ...(real ? { id: s!.id } : {}) }), {
+      done: (d) => { setPlanInfo(d as unknown as PlanInfo); if (real) { s!.plan = id; s!.signal(); } },
+      refused: setModelError,
+      signIn: () => openConnect(modelProvider ?? "claude", id),
+    });
   };
 
   const startRename = () => { if (!activeId) return; setTitleDraft(convs.find((c) => c.sessionId === activeId)?.title || ""); setEditingTitle(true); };
@@ -3981,7 +4048,8 @@ function App() {
     setEditingTitle(false);
     if (!activeId) return;
     if (t) setConvs((cs) => cs.map((c) => (c.sessionId === activeId ? { ...c, title: t } : c)));
-    try { await api.setTitle(activeId, t); } catch { /* */ }
+    try { const r = await api.setTitle(activeId, t); if (r?.error) { console.error("[title]", r.error); setModelError(r.error); } }
+    catch (e) { console.error("[title]", e); setModelError("Rename failed: server not reached"); }
     setTimeout(refreshConvs, 300);
   };
 
@@ -4116,7 +4184,7 @@ function App() {
     setSide(null); setMapSpawned(null); setDrawer(false); setMenuOpen(false); setEffortMenuOpen(false); setPlanMenuOpen(false);
     setMapPanel(p);
     if ("chat" in p) {
-      setInput(loadDraft(p.chat));
+      restoreDraft(p.chat);
       void loadConv(p.chat, undefined, { panel: true });
       return;
     }
@@ -4125,16 +4193,17 @@ function App() {
     activeStoreRef.current?.flushCache();
     setActiveStore(null); activeStoreRef.current = null; activeIdRef.current = null;
     setEditing(null); setEditError(null); cwdRef.current = defaultCwd;
-    setInput(loadDraft("circle:" + p.circle));
+    restoreDraft("circle:" + p.circle);
   };
   const dropPanel = () => {
     setMapPanel(null);
     if (!newCircle.current) return;
     swapChips(draftId(), null);
     newCircle.current = null;
-    setInput(loadDraft(activeIdRef.current));
+    restoreDraft(activeIdRef.current);
   };
-  const closePanel = () => { if (nav.current()?.panel) history.back(); else dropPanel(); };
+  // the step that opened it is undone; a panel turned to other chats since is shut where it is
+  const closePanel = () => { const at = nav.current(); if (at?.panel && at.opened) history.back(); else { nav.unpanel(); dropPanel(); } };
   // The panel's chat in the chat view; Back returns to the map with the panel as it was.
   const fullView = (chat: string) => { nav.open(chat, null); setChatShown(true); };
   const composeRef = useRef<(p: PanelAt, files?: File[]) => void>(() => {});
@@ -4257,15 +4326,18 @@ function App() {
   };
   const popRef = useRef<() => void>(() => {});
   popRef.current = () => {
-    const e = nav.current() ?? { chat: new URLSearchParams(location.search).get("c") };
+    const e: Entry = nav.current() ?? { chat: new URLSearchParams(location.search).get("c") };
+    // Back and Forward step through what was picked on the map
+    const step = e.chat === null && (e.focus ?? null) !== mapFocus;
+    if (step) setMapGo((go) => ({ id: e.focus ?? "", n: (go?.n ?? 0) + 1, quiet: true }));
     if (e.chat === null && e.panel) { setChatShown(false); showPanel(e.panel); return; }
     if (e.chat === null && mapPanelRef.current && !chatShownRef.current) { setDrawer(false); dropPanel(); return; } // Back closes the composer: the map stays as it is
     const shown = e.chat === null ? !chatShownRef.current : chatShownRef.current && (e.chat || null) === activeIdRef.current;
-    if (shown && !e.view) return;
+    if (shown && (!e.view || step)) return;
     setDrawer(false);
     if (e.chat === null) {
       setChatShown(false);
-      if (e.view) { const view = e.view; setMapAt((a) => ({ view, n: (a?.n ?? 0) + 1 })); }
+      if (e.view && !step) { const view = e.view; setMapAt((a) => ({ view, n: (a?.n ?? 0) + 1 })); }
       return;
     }
     setChatShown(true);
@@ -4280,19 +4352,56 @@ function App() {
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
+  // The map's selection is the chat in focus: the sidebar row lights and an open panel turns to it.
+  const focusChat = (chat: string | null, byPerson: boolean) => {
+    setMapFocus(chat);
+    if (!byPerson) return;
+    nav.focus(chat, mapView.current);
+    const p = mapPanelRef.current;
+    if (chat && panelOn && p && !("chat" in p && p.chat === chat)) { const find = highlightRef.current; showPanel({ chat }); if (find) highlightRef.current = find; }
+  };
+  const focused = mapOpen ? mapFocus : activeId;
+  // its row is brought into the list if it is off it, once per change, and never while a box is written in
+  useEffect(() => {
+    const list = convListRef.current;
+    if (!mapOpen || !mapFocus || !list || !mayScrollList(document.activeElement?.tagName)) return;
+    const row = list.querySelector(`.conv-item[data-chat="${CSS.escape(mapFocus)}"]`);
+    if (row) list.scrollTop += intoList(row.getBoundingClientRect(), list.getBoundingClientRect());
+  }, [mapFocus, mapOpen]);
   const pickChat = (id: string, find?: string) => {
-    if (mapOpen && mapPicked.current !== id) {
-      mapPicked.current = id;
-      setMapGo((go) => ({ id, n: (go?.n ?? 0) + 1 }));
-      setDrawer(false);
-      return;
-    }
-    mapPicked.current = null;
+    const pick = rowPick(mapOpen, panelOn);
+    if (pick.fly) { setMapGo((go) => ({ id, n: (go?.n ?? 0) + 1 })); setDrawer(false); }
+    if (pick.panel && find) highlightRef.current = find; // the panel turns to it with the map's selection (focusChat)
+    if (!pick.view) return;
     nav.open(id, mapView.current);
     setChatShown(true);
     void loadConv(id, find);
   };
-  const openNotice = (id: string) => { mapPicked.current = id; setMapSpawned(null); pickChat(id); setDrawer(false); }; // the chat itself, also from the map
+  // #region chat links (chat-links.ts)
+  const [linkMiss, setLinkMiss] = useState("");
+  useEffect(() => listenForChatLinks({ open: (id) => openChatRef.current(id), missing: setLinkMiss }), []);
+  useEffect(() => { if (!linkMiss) return; const t = setTimeout(() => setLinkMiss(""), 3000); return () => clearTimeout(t); }, [linkMiss]);
+  useEffect(() => {
+    const read = () => { if (document.visibilityState === "visible") void loadChats(); };
+    void loadChats();
+    const t = setInterval(read, 60_000);
+    document.addEventListener("visibilitychange", read);
+    return () => { clearInterval(t); document.removeEventListener("visibilitychange", read); };
+  }, []);
+  const titled = useMemo(() => convs.map((c) => c.sessionId + c.title).sort().join(), [convs]); // not their times, which move all day
+  useEffect(() => { const t = setTimeout(() => void loadChats(), 1000); return () => clearTimeout(t); }, [titled]); // a new or renamed chat
+  useEffect(() => {
+    setChatLook({
+      status: (c) => { const s = statuses[c.id]; return s?.waiting ? "waiting" : s?.busy ? "thinking" : isUnread(c.id, c.mtime, lastReadRef.current, activeId) ? "unread" : null; },
+      icon: (provider) => (provider === "claude" ? CLAUDE_ICON : [...models, ...moreModels].find((m) => m.provider === provider)?.icon),
+    });
+  }, [statuses, readTick, activeId, models, moreModels]);
+  // #endregion
+  const openNotice = (id: string) => { setMapSpawned(null); pickChat(id); setDrawer(false); }; // over the map, as a sidebar row
+  // A chat link goes where a sidebar row goes: pickChat. Over the map its flight selects the chat, and the
+  // focus owner (focusChat) takes it from there: the history step, the open panel, the lit row.
+  const openChatRef = useRef(openNotice);
+  openChatRef.current = openNotice;
   const renderConv = (c: Conv, depth = 0, pill: React.ReactNode = null) => {
     const nest = depth ? " nested" : "";
     const indent = depth ? ({ "--depth": Math.min(depth, 3) } as React.CSSProperties) : undefined;
@@ -4309,13 +4418,12 @@ function App() {
       );
     }
     return (
-      <div key={c.sessionId} className={"conv-item" + nest + (c.sessionId === activeId ? " active" : "")} style={indent} title={c.title} onClick={() => pickChat(c.sessionId, search.trim() || undefined)} {...longPressBind((x, y) => setConvMenu({ x, y, id: c.sessionId, title: c.title, fav }))}>
+      <div key={c.sessionId} data-chat={c.sessionId} className={"conv-item" + nest + (c.sessionId === focused ? " active" : "")} style={indent} title={c.title} onClick={() => pickChat(c.sessionId, search.trim() || undefined)} {...longPressBind((x, y) => setConvMenu({ x, y, id: c.sessionId, title: c.title, fav }))}>
         {status
           ? <span className={"conv-status " + status + (convIsTerminal(c) ? " terminal" : "")} title={STATUS_LABEL[status]} aria-label={STATUS_LABEL[status]} />
           : <svg className="conv-ic" width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M21 11.5a8.5 8.5 0 0 1-9 8.32 8.5 8.5 0 0 1-3.6-.8L3 20l1.3-3.9A8.5 8.5 0 1 1 21 11.5z" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>}
         <span className={"conv-title" + (status === "unread" ? " unread" : "")}>{c.title}</span>
         {pill}
-        <WatchBell id={c.sessionId} />
         <button className={"conv-star" + (fav ? " on" : "")} onClick={(e) => { e.stopPropagation(); toggleFav(c.sessionId); }} aria-label={fav ? "Unfavorite" : "Favorite"} title={fav ? "Unfavorite" : "Favorite"}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill={fav ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26" /></svg>
         </button>
@@ -4436,7 +4544,7 @@ function App() {
 
   // The message list and the box: in the chat view, or in the composer over the map.
   const thread = (
-    <div className="scroll" ref={scrollRef} onScroll={onThreadScroll} {...trail.handlers}>
+    <div className="scroll" onPointerDownCapture={(e) => { if ((e.target as Element).closest("[data-open-ask]")) tapAsk(); }} ref={scrollRef} onScroll={onThreadScroll} {...trail.handlers}>
       {items.length === 0 && !heldHere ? (
         <div className="empty">
           <h2>What can I help with?</h2>
@@ -4457,12 +4565,16 @@ function App() {
   const composer = (
     <div className="composer-wrap">
       {!atBottom && items.length > 0 && (
-        <button className="jump-latest" onClick={jumpToLatest} title="Jump to latest" aria-label="Jump to latest">
+        <button className={"jump-latest" + (pendingAsk ? " inline" : "")} onClick={jumpToLatest} title="Jump to latest" aria-label="Jump to latest">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 5v14M6 13l6 6 6-6" /></svg>
         </button>
       )}
       <SpawnedWork items={items} sessionId={activeId} onJump={jumpToAgent} onOpenConversation={loadConv} />
       {todos && <TodoChecklist todos={todos} />}
+      {typingNow && pendingAsk && (
+        // the bar over the box: a press keeps the focus, the click goes to the card
+        <button type="button" className="ask-bar" onPointerDown={(e) => e.preventDefault()} onClick={() => { tapAsk(); heldAsk.current = null; taRef.current?.blur(); setBoxFocused(false); landAsk.current = Date.now() + ASK_LAND_MS; setAskTap((n) => n + 1); }}>Question</button>
+      )}
       {modelError && (
         <div className="edit-banner error" role="alert">
           <span>{modelError}</span>
@@ -4492,7 +4604,7 @@ function App() {
             ))}
           </div>
         )}
-        <textarea ref={taRef} value={input} onChange={onInput} onKeyDown={onKey} onPaste={onPaste} rows={1} placeholder={pendingAsk && !pendingAsk.approval ? "Answer the question above…" : panelOn && mapPanel && "circle" in mapPanel ? "Message" : `Reply to ${roleLabel || "Claude"}...`} />
+        <textarea ref={taRef} value={input} onChange={onInput} onKeyDown={onKey} onFocus={() => setBoxFocused(true)} onBlur={() => setBoxFocused(false)} onPaste={onPaste} rows={1} placeholder={pendingAsk && !pendingAsk.approval && !(pendingAsk.askId in typedOver.current) ? "Answer the question above…" : panelOn && mapPanel && "circle" in mapPanel ? "Message" : `Reply to ${roleLabel || "Claude"}...`} />
         <div className="composer-actions">
           {/* Photo/gallery picker: accept=image/* makes Android/iOS open the photo library (with a
               camera option), not the file browser. The paperclip stays for any-file attachments. */}
@@ -4595,8 +4707,8 @@ function App() {
             {planMenuOpen && (
               <div className="model-menu" onMouseLeave={() => setPlanMenuOpen(false)}>
                 {planList.map((p) => (
-                  <button key={p.id} className="model-row" onClick={() => onPickPlan(p.id)}>
-                    <span className="model-line">{p.label}{p.id === activePlan && <span className="dot">●</span>}</span>
+                  <button key={p.id} className={"model-row" + (needsSignIn(p, planFlow) ? " signed-out" : "")} onClick={() => onPickPlan(p.id)}>
+                    <span className="model-line">{p.label}{needsSignIn(p, planFlow) && <span className="model-note">{"Sign-in needed"}</span>}{p.id === activePlan && <span className="dot">●</span>}</span>
                   </button>
                 ))}
               </div>
@@ -4619,6 +4731,7 @@ function App() {
   );
   const ui = (
     <div className={"app" + (drawer ? " drawer-open" : "")} onTouchStart={onAppTouchStart} onTouchMove={onAppTouchMove} onTouchEnd={onAppTouchEnd}>
+      {linkMiss && <div className="chat-miss" role="status">{linkMiss}</div>}
       <NoticeToasts open={mapOpen ? (panelOn && mapPanel && "chat" in mapPanel ? mapPanel.chat : null) : activeId} onOpen={openNotice} />
       {updateAvail && (
         <div className="update-toast" role="status">
@@ -4692,7 +4805,7 @@ function App() {
                   {pluginThemes.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
                 </select>
               </label>
-              <PlanSettings info={planInfo} setInfo={setPlanInfo} connect={connect} onSetup={(row) => { setSettingsOpen(false); setSetup({ row }); }} />
+              <PlanSettings info={planInfo} setInfo={setPlanInfo} connect={connect} connectPlan={connectPlan} onSetup={(row) => { setSettingsOpen(false); setSetup({ row }); }} />
               <PluginManager />
               <PluginSettings convId={activeId} />
               <div className="settings-section">Notifications</div>
@@ -4792,7 +4905,7 @@ function App() {
               {titleMatches.length > 0 && (<><div className="conv-group-label">Conversations</div>{titleMatches.map((c) => renderConv(c))}</>)}
               {(contentMatches.length > 0 || searching) && <div className="conv-group-label">Messages{searching ? " …" : ""}</div>}
               {contentMatches.map((h) => (
-                <div key={h.sessionId} className={"conv-item search-hit" + (h.sessionId === activeId ? " active" : "")} title={h.title} onClick={() => pickChat(h.sessionId, q)}>
+                <div key={h.sessionId} className={"conv-item search-hit" + (h.sessionId === focused ? " active" : "")} title={h.title} onClick={() => pickChat(h.sessionId, q)}>
                   <div className="hit-title">{h.title}{h.count > 1 && <span className="hit-count">{h.count}</span>}</div>
                   <div className="hit-snippet">{h.snippet}</div>
                 </div>
@@ -4847,7 +4960,7 @@ function App() {
       <main className="main">
         {mapOpen && (
           <React.Suspense fallback={null}>
-            <ChatMapOverlay onSpawned={(chat, agent) => setMapSpawned({ chat, agent })} markOf={providerMark} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} panel={panelOn ? mapPanel : null} onCompose={(circle, name, files) => composeRef.current({ circle, name }, files)} fit={mapFit} viewRef={mapView} at={mapAt} onJump={(from, to) => nav.jump(from, to)} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
+            <ChatMapOverlay onSpawned={(chat, agent) => setMapSpawned({ chat, agent })} markOf={providerMark} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} onFocus={focusChat} panel={panelOn ? mapPanel : null} onCompose={(circle, name, files) => composeRef.current({ circle, name }, files)} fit={mapFit} viewRef={mapView} at={mapAt} onJump={(from, to, chat) => nav.jump(from, to, chat)} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)} onRead={(chats) => { for (const c of chats) markRead(c.chat, [{ sessionId: c.chat, title: "", cwd: null, mtime: c.at }]); }}
               onPanel={(id, mtime, name) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); composeRef.current({ chat: id, name }); }} />
           </React.Suspense>
         )}
@@ -4872,7 +4985,6 @@ function App() {
               )}
             </div>
           )}
-          {isRealConv && <WatchBell id={activeId!} place="top" />}
           {browserReady && <button className="icon-btn browser-btn" aria-label="Browser" title="Browser" aria-pressed={!!browserView} onClick={() => setSide(browserView ? null : { browser: { chat: activeId } })}><GlobeIcon size={20} /></button>}
           {terminalReady && <button className={"icon-btn terminal-btn" + (browserReady ? "" : " first")} aria-label="Terminal" title="Terminal" aria-pressed={!!terminalView} onClick={() => setSide(terminalView ? null : { terminal: { chat: activeId } })}><TerminalIcon size={20} /></button>}
         </div>
@@ -4944,7 +5056,6 @@ function App() {
           <div className="ctx-menu" style={{ top: Math.min(convMenu.y, window.innerHeight - 200), left: Math.min(convMenu.x, window.innerWidth - 180) }}>
             <button onClick={() => renameConv(convMenu.id, convMenu.title)}>Rename</button>
             <button onClick={() => { toggleFav(convMenu.id); setConvMenu(null); }}>{convMenu.fav ? "Unfavorite" : "Favorite"}</button>
-            <WatchMenuItem id={convMenu.id} onDone={() => setConvMenu(null)} />
             <button className="ctx-danger" onClick={() => deleteConv(convMenu.id)}>Delete</button>
           </div>
         </>

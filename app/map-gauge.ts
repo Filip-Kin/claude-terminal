@@ -1,5 +1,5 @@
 // The map's dials: what a machine, a container, a process and a held device show as arcs. Pure: the numbers,
-// the arcs and the sizes. map-dial.tsx draws them, map-paint.ts sizes a machine's by the zoom.
+// the arcs and the sizes. map-dial.tsx draws them.
 import { DIAL_R } from "./map-kinds";
 import type { MapObject } from "./map-model";
 
@@ -64,10 +64,8 @@ export function dialsOf(o: Pick<MapObject, "kind" | "sub" | "detail" | "dim">): 
 // The two main dials are DIAL_R round in the scene, the two small ones stand just outside them, low down.
 export const IO_X = 150, IO_Y = 128, IO_R = 42, DIALS_R = Math.round(Math.hypot(IO_X, IO_Y) + IO_R);
 export const DEVICE_Y = 200; // a machine's devices stand under its dials, between the two small ones
-export const DIAL_PX = 112, DIAL_PX_NARROW = 76; // across, on screen, at least: the numbers are read from far out
-const DIAL_MOST = 2800; // in the scene; the map spreads so that no two meet (spreadFactor)
-export const dialScale = (k: number, narrow: boolean): number => Math.max(1, Math.min(DIAL_MOST, (narrow ? DIAL_PX_NARROW : DIAL_PX) / 2 / k) / DIAL_R);
-// What comes out as the dials grow on screen (`d`: the main ones' width in px): the numbers (there at every
-// size above), then their names, then disk and network, which are read as soon as they are there.
+// A machine is sized as every hub is (map-paint.ts): there is no least size for the sake of its numbers.
+// What comes out as the dials grow on screen (`d`: the main ones' width in px): the arcs alone, then the
+// numbers, then their names, then disk and network, which are read as soon as they are there.
 export const SHOW = { numbers: [56, 72], names: [130, 156], io: [132, 148] } as const;
 // #endregion

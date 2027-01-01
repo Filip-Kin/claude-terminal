@@ -25,7 +25,7 @@ export function boundsOf(rects: Rect[]): Rect {
 }
 const seedOf = (s: string): number => { let h = 2166136261; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619); return (h >>> 0) / 4294967296; };
 
-export type Body = { key: string; w: number; h: number; gap?: number; pin?: Point; near?: string; round?: boolean; tier?: number }; // pin and positions: the centre, from the hub. near: the body it stands beside. round: a circle of width w. tier: the lower, the nearer the middle
+export type Body = { key: string; w: number; h: number; gap?: number; pin?: Point; seat?: Point; near?: string; round?: boolean; tier?: number }; // pin and positions: the centre, from the hub. seat: where it goes while it has had no place. near: the body it stands beside. round: a circle of width w. tier: the lower, the nearer the middle
 export type Spring = [string, string]; // two bodies, or a body and the hub
 type Spot = { x: number; y: number; w: number; h: number; gap: number; round: boolean };
 
@@ -64,12 +64,13 @@ export function settleCluster(hub: string, bodies: Body[], springs: Spring[] = [
   const links = new Map<string, number>();
   for (const [a, b] of springs) if (a !== b) { links.set(a, (links.get(a) ?? 0) + 1); links.set(b, (links.get(b) ?? 0) + 1); }
   const spot = (b: Body): Spot => ({ x: 0, y: 0, w: b.w, h: b.h, gap: b.gap ?? BODY_GAP, round: !!b.round });
-  const order = [...bodies].sort((a, b) => Number(!!b.pin) - Number(!!a.pin) || (a.tier ?? 0) - (b.tier ?? 0) || (links.get(b.key) ?? 0) - (links.get(a.key) ?? 0) || (a.key < b.key ? -1 : 1));
+  const set = (b: Body): Point | undefined => b.pin ?? (from.has(b.key) ? undefined : b.seat);
+  const order = [...bodies].sort((a, b) => Number(!!set(b)) - Number(!!set(a)) || (a.tier ?? 0) - (b.tier ?? 0) || (links.get(b.key) ?? 0) - (links.get(a.key) ?? 0) || (a.key < b.key ? -1 : 1));
   const placed: Spot[] = size.w ? [{ x: 0, y: 0, w: size.w, h: size.h, gap: BODY_GAP, round: size.w === MACHINE_BOX }] : [];
   const at = new Map<string, Point>(), done = new Map<string, number>(); // done: by size, how far out the last one went
   for (const b of order) {
-    const d = spot(b), was = b.pin ?? from.get(b.key), beside = b.near ? at.get(b.near) : undefined;
-    if (b.pin) { d.x = b.pin.x; d.y = b.pin.y; }
+    const d = spot(b), fixed = set(b), was = from.get(b.key), beside = b.near ? at.get(b.near) : undefined;
+    if (fixed) { d.x = fixed.x; d.y = fixed.y; }
     else if (was || beside) place(d, placed, was ?? beside!, 0, seedOf(b.key) * 2 * Math.PI);
     else { const like = `${b.w}x${b.h}`; done.set(like, place(d, placed, { x: 0, y: 0 }, done.get(like) ?? 0, seedOf(b.key) * 2 * Math.PI)); }
     placed.push(d);
@@ -83,17 +84,17 @@ export type HubIn = { id: string; r: number; members: Point[] }; // members: cen
 // The projects on the plane: those that have a place first, then by size. Each takes the free
 // place nearest to where it was (`from`), else to the middle, in the screen's shape. No two overlap, and
 // every member stays nearer its own hub than any other.
-export function settleHubs(items: HubIn[], aspect: number, from: ReadonlyMap<string, Point> = new Map()): Map<string, Point> {
+export function settleHubs(items: HubIn[], aspect: number, from: ReadonlyMap<string, Point> = new Map(), fixed: ReadonlySet<string> = new Set()): Map<string, Point> {
   const a = clamp(aspect, 0.4, 2.5), out = new Map<string, Point>(), placed: (HubIn & Point)[] = [];
   const own = (p: HubIn & Point, other: Point) => p.members.every((m) => Math.hypot(m.x, m.y) < Math.hypot(p.x + m.x - other.x, p.y + m.y - other.y));
-  const order = [...items].sort((p, q) => Number(from.has(q.id)) - Number(from.has(p.id)) || q.r - p.r || p.id.localeCompare(q.id));
+  const order = [...items].sort((p, q) => Number(fixed.has(q.id)) - Number(fixed.has(p.id)) || Number(from.has(q.id)) - Number(from.has(p.id)) || q.r - p.r || p.id.localeCompare(q.id));
   for (const c of order) {
     const free = (x: number, y: number) => placed.every((p) => {
       const d = Math.hypot(p.x - x, p.y - y);
       return d >= p.r + c.r + HUB_GAP && (d > 2 * Math.max(p.r, c.r) || (own(p, { x, y }) && own({ ...c, x, y }, p)));
     });
     const want = from.get(c.id) ?? { x: 0, y: 0 }, turn0 = seedOf(c.id) * 2 * Math.PI;
-    let spot: Point | null = free(want.x, want.y) ? want : null;
+    let spot: Point | null = fixed.has(c.id) || free(want.x, want.y) ? want : null;
     for (let d = 50; !spot; d += 50) { // ellipses of the screen's shape, outwards
       const rx = d * Math.sqrt(a), ry = d / Math.sqrt(a), steps = Math.ceil((2 * Math.PI * Math.max(rx, ry)) / 110);
       for (let i = 0; i < steps && !spot; i++) {
@@ -139,7 +140,9 @@ export function slide(hubs: Iterable<Point>, p: Point, s0: number, s1: number): 
 }
 // #endregion
 export type Cluster = { id: string; bodies: Body[]; springs: Spring[]; hub?: Size };
-export type GraphLayout = { hubs: Map<string, Disc>; at: Map<string, Point> }; // at: top left corners, with the hubs at their far places
+export const LAYOUT_ASPECT = 1.2; // the shape places are packed in: one for every screen, so every device agrees
+export type GraphLayout = { hubs: Map<string, Disc>; at: Map<string, Point>; mem?: Map<string, Point>; fixed?: ReadonlySet<string> }; // fixed: hubs that stand where they are said to, whatever is near (map-shared.ts)
+// at: top left corners, with the hubs at their far places. mem: every centre ever given, from its hub, also of what has gone
 
 export const attention = (status: MapStatus | undefined): boolean => status === "waiting" || status === "ready";
 // The room the layout keeps for an object: its kind's open size, whatever it is doing now, so that a chat
@@ -190,7 +193,7 @@ export function clustersFor(objects: MapObject[], links: MapLink[], pins: Readon
       const look = slotOf(o);
       const parent = o.inner ? ties.find((l) => l[1] === o.id && l[0] !== hub.id)?.[0] : undefined; // a subagent starts beside its chat
       const kind = kindOf(o.kind), tier = look?.circle ? 1 : kind.satellite ? 2 : 0;
-      return look ? [{ key: o.id, w: look.w, h: look.h, tier, ...(look.circle ? { round: true } : {}), ...(parent ? { near: parent } : {}), ...(look.gap ? { gap: look.gap } : {}), ...(pins.has(o.id) || under.has(o.id) ? { pin: pins.get(o.id) ?? under.get(o.id) } : {}) }] : [];
+      return look ? [{ key: o.id, w: look.w, h: look.h, tier, ...(look.circle ? { round: true } : {}), ...(parent ? { near: parent } : {}), ...(look.gap ? { gap: look.gap } : {}), ...(pins.has(o.id) ? { pin: pins.get(o.id) } : under.has(o.id) ? { seat: under.get(o.id) } : {}) }] : [];
     });
     const here = new Set([hub.id, ...bodies.map((b) => b.key)]);
     return { id: hub.id, bodies, springs: ties.filter(([a, b]) => here.has(a) && here.has(b) && a !== hub.id && b !== hub.id), hub: hubSize(hub) };
@@ -200,40 +203,52 @@ export function clustersFor(objects: MapObject[], links: MapLink[], pins: Readon
 // A project's settling, kept while nothing about it changed: a change elsewhere costs nothing here.
 export type Settled = Map<string, { sig: string; at: Map<string, Point>; r: number }>;
 const sigOf = (c: Cluster): string => JSON.stringify([c.bodies, c.springs, c.hub]);
-// What already has a place keeps it, unless something now stands there: those bodies are pinned, the rest
-// settle round them.
-function held(c: Cluster, prev: GraphLayout): Body[] {
-  const hub = prev.hubs.get(c.id);
-  if (!hub) return c.bodies;
-  const size = c.hub ?? { w: 0, h: 0 }, taken: Rect[] = size.w ? [{ x: -size.w / 2, y: -size.h / 2, ...size }] : [];
-  for (const b of c.bodies) if (b.pin) taken.push({ x: b.pin.x - b.w / 2, y: b.pin.y - b.h / 2, w: b.w, h: b.h }); // what stood there gives way
-  return c.bodies.map((b) => {
-    const was = prev.at.get(b.key), pin = b.pin ?? (was ? { x: was.x + b.w / 2 - hub.x, y: was.y + b.h / 2 - hub.y } : undefined);
-    if (!pin) return b;
-    const box = { x: pin.x - b.w / 2, y: pin.y - b.h / 2, w: b.w, h: b.h };
-    if (b.pin) return b;
-    if (taken.some((t) => box.x < t.x + t.w - 1 && t.x < box.x + box.w - 1 && box.y < t.y + t.h - 1 && t.y < box.y + box.h - 1)) return b;
-    taken.push(box);
-    return { ...b, pin };
-  });
+// What has a place keeps it: its centre, whatever its size has become and whatever now stands near. Nothing is
+// moved for another. What was gone and is back takes its old place if that is still free, else the free one
+// nearest it; what is new looks for one beside what it is linked to.
+function held(c: Cluster, prev: GraphLayout): { bodies: Body[]; from: Map<string, Point> } {
+  const hub = prev.hubs.get(c.id), from = new Map<string, Point>();
+  if (!hub) return { bodies: c.bodies, from };
+  const taken: Rect[] = []; // not the hub: a place once given was clear of it, by the rules of its own row
+  const boxOf = (p: Point, b: Body): Rect => ({ x: p.x - b.w / 2, y: p.y - b.h / 2, w: b.w, h: b.h });
+  const free = (r: Rect) => !taken.some((t) => r.x < t.x + t.w - 1 && t.x < r.x + r.w - 1 && r.y < t.y + t.h - 1 && t.y < r.y + r.h - 1);
+  const place = new Map<string, Point>();
+  for (const b of c.bodies) {
+    const was = prev.at.get(b.key), p = b.pin ?? (was ? prev.mem?.get(b.key) ?? { x: was.x + b.w / 2 - hub.x, y: was.y + b.h / 2 - hub.y } : undefined);
+    if (p) { place.set(b.key, p); taken.push(boxOf(p, b)); }
+  }
+  for (const b of c.bodies) {
+    const old = place.has(b.key) ? undefined : prev.mem?.get(b.key);
+    if (!old) continue;
+    if (free(boxOf(old, b))) { place.set(b.key, old); taken.push(boxOf(old, b)); } else from.set(b.key, old);
+  }
+  const linked = (key: string) => c.springs.flatMap(([a, b]) => (a === key && place.has(b) ? [b] : b === key && place.has(a) ? [a] : []))[0];
+  return { from, bodies: c.bodies.map((b) => {
+    const pin = place.get(b.key);
+    if (pin) return { ...b, pin };
+    const near = b.near ?? linked(b.key);
+    return near ? { ...b, near } : b;
+  }) };
 }
 const R_LEAST = 110; // of a project with next to nothing in it
 export function layoutGraph(clusters: Cluster[], aspect: number, prev?: GraphLayout, settled?: Settled): GraphLayout {
   const parts = clusters.map((c) => {
     const sig = settled ? sigOf(c) : "", had = settled?.get(c.id);
     if (had && had.sig === sig) return { ...c, at: had.at, r: had.r };
-    const s = settleCluster(c.id, prev ? held(c, prev) : c.bodies, c.springs, new Map(), c.hub), r = Math.max(R_LEAST, Math.round(s.r));
+    const h = prev ? held(c, prev) : { bodies: c.bodies, from: new Map<string, Point>() };
+    // a project does not get smaller under what is in it: its radius says how soon that comes out (map-zoom.ts boost)
+    const s = settleCluster(c.id, h.bodies, c.springs, h.from, c.hub), r = Math.max(R_LEAST, Math.round(s.r), prev?.hubs.get(c.id)?.r ?? 0);
     settled?.set(c.id, { sig, at: s.at, r });
     return { ...c, at: s.at, r };
   });
   // a hub stays where it was for as long as that place is free
   const from = new Map(parts.flatMap((p): [string, Point][] => { const h = prev?.hubs.get(p.id); return h ? [[p.id, { x: h.x / FAR_WIDE, y: h.y }]] : []; }));
-  const spots = settleHubs(parts.map((p) => ({ id: p.id, r: farRadius(p.id), members: [] })), aspect / FAR_WIDE, from);
-  const out: GraphLayout = { hubs: new Map(), at: new Map() };
+  const spots = settleHubs(parts.map((p) => ({ id: p.id, r: farRadius(p.id), members: [] })), aspect / FAR_WIDE, from, prev?.fixed);
+  const out: GraphLayout = { hubs: new Map(), at: new Map(), mem: new Map(prev?.mem) };
   for (const p of parts) {
-    const q0 = spots.get(p.id)!, c = { x: q0.x * FAR_WIDE, y: q0.y };
+    const q0 = spots.get(p.id)!, said = prev?.fixed?.has(p.id) ? prev.hubs.get(p.id) : undefined, c = said ? { x: said.x, y: said.y } : { x: q0.x * FAR_WIDE, y: q0.y };
     out.hubs.set(p.id, { ...c, r: p.r });
-    for (const b of p.bodies) { const q = p.at.get(b.key)!; out.at.set(b.key, { x: c.x + q.x - b.w / 2, y: c.y + q.y - b.h / 2 }); }
+    for (const b of p.bodies) { const q = p.at.get(b.key)!; out.mem!.set(b.key, q); out.at.set(b.key, { x: c.x + q.x - b.w / 2, y: c.y + q.y - b.h / 2 }); }
   }
   return out;
 }
@@ -242,13 +257,13 @@ export function layoutGraph(clusters: Cluster[], aspect: number, prev?: GraphLay
 // The layout as text, with what was kept before for things that are not there now.
 export function savePlaces(now: GraphLayout, before?: GraphLayout): string {
   const all = <T,>(a: Map<string, T> | undefined, b: Map<string, T>) => [...new Map([...(a ?? []), ...b])].slice(-3000);
-  return JSON.stringify({ hubs: all(before?.hubs, now.hubs), at: all(before?.at, now.at) });
+  return JSON.stringify({ hubs: all(before?.hubs, now.hubs), at: all(before?.at, now.at), mem: all(before?.mem, now.mem ?? new Map()) });
 }
 export function readPlaces(text: string | null): GraphLayout | undefined {
   if (!text) return undefined;
   try {
-    const j = JSON.parse(text) as { hubs: [string, Disc][]; at: [string, Point][] };
-    return { hubs: new Map(j.hubs), at: new Map(j.at) };
+    const j = JSON.parse(text) as { hubs: [string, Disc][]; at: [string, Point][]; mem?: [string, Point][] };
+    return { hubs: new Map(j.hubs), at: new Map(j.at), ...(j.mem ? { mem: new Map(j.mem) } : {}) };
   } catch (e) {
     console.error("[chatmap] places not read:", e);
     return undefined;

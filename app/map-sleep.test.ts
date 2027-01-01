@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { BEAT_MS, createGate, createRest, onBeat, toBeat } from "./map-sleep";
+import { BEAT_MS, createGate, onBeat, toBeat } from "./map-sleep";
 
 function gateRig() {
   let ids = 0, hidden = false, runs = 0;
@@ -43,18 +43,6 @@ test("an effect still on its way schedules the next frame; run ahead of time, th
   p.gate.flush(0); // the canvas's frame came first
   p.step();
   expect(p.runs()).toBe(4);
-});
-
-test("the float's clock stands after the idle time and goes on from there", () => {
-  const r = createRest(1000, 8000);
-  r.check(8999);
-  expect(r.resting()).toBe(false);
-  r.check(9000);
-  expect([r.resting(), r.time(20_000)]).toEqual([true, 9000]);
-  expect(r.input(20_000)).toBe(true);
-  expect(r.time(20_000)).toBe(9000);
-  expect(r.time(20_100)).toBe(9100);
-  expect(r.input(20_200)).toBe(false);
 });
 
 test("the beat: starts are moved onto it and a wait ends on it", () => {

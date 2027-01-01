@@ -64,7 +64,9 @@ function takeName(caller: Conversation, as: string | undefined): string | null {
 export const fromChat = (name: string, message: string): string => `From chat "${name}": ${message}`;
 // The last line of it: where an answer goes. The model reads it at the moment it has to choose. The id
 // and not the name: it is valid for as long as the chat exists.
-const toSender = (id: string): string => `\n\n[Sent by another chat. Only the user reads what you write here. Send your answer or result to that chat with message_chat, chat "${id}".]`;
+const toSender = (id: string, title: string): string => `\n\n[Sent by another chat. Only the user reads what you write here. Send your answer or result to that chat with message_chat, chat "${id}". To name that chat to the user, write ${chatLink(title, id)}]`;
+// A chat named to the user: the app shows it as a chip they tap to get there (app/chat-links.ts).
+export const chatLink = (title: string, id: string): string => `[${title.replace(/[\\[\]]/g, "\\$&")}](/app?c=${id})`;
 
 type Answer = { content: { type: "text"; text: string }[]; isError?: boolean };
 const say = (text: string): Answer => ({ content: [{ type: "text", text }] });
@@ -188,7 +190,7 @@ export async function listChats(caller: Conversation): Promise<Answer> {
   if (!host) return refuse("Chats unavailable");
   const rows = await host.list();
   const models = await host.models(), plans = Object.fromEntries([...new Set(["claude", ...models.map((m) => m.provider)])].map((p) => [p, host!.plans(p).map((x) => x.name)]));
-  return say(JSON.stringify({ chats: rows.map((r) => (r.id === caller.id ? { ...r, you: true } : r)), models, plans }));
+  return say(JSON.stringify({ chats: rows.map((r) => ({ ...r, link: chatLink(r.title, r.id), ...(r.id === caller.id ? { you: true } : {}) })), models, plans }));
 }
 
 // #region switching: plan, model and effort, only on the person's own words (user-asks.ts)
@@ -279,7 +281,7 @@ export async function spawnChatTool(caller: Conversation, a: { model: string; pr
   }
   const picked = await quoted(caller, a.quote);
   if (typeof picked === "string") return refuse(picked);
-  const made = await host.spawn({ prompt: fromChat(chatName(caller), prompt) + toSender(caller.id), ...(picked.length ? { head: headFor(picked, caller) } : {}), model: a.model, plan: plan?.id, effort: a.effort, name, cwd: a.cwd || caller.cwd });
+  const made = await host.spawn({ prompt: fromChat(chatName(caller), prompt) + toSender(caller.id, await host.title(caller)), ...(picked.length ? { head: headFor(picked, caller) } : {}), model: a.model, plan: plan?.id, effort: a.effort, name, cwd: a.cwd || caller.cwd });
   if ("error" in made) return refuse(made.error);
   noteStarted(caller.id, made.id);
   logTraffic({ ts: Date.now(), from: caller.id, to: made.id, kind: "spawn", chars: prompt.length });
@@ -297,7 +299,7 @@ export async function messageChat(caller: Conversation, a: { chat: string; messa
   const badName = takeName(caller, a.as);
   if (badName) return refuse(badName);
   if (!message) return refuse("Empty message");
-  const text = fromChat(chatName(caller), message) + toSender(caller.id), target = running(ref);
+  const text = fromChat(chatName(caller), message) + toSender(caller.id, await host.title(caller)), target = running(ref);
   if (target === caller) return refuse("A chat cannot message itself");
   const picked = await quoted(caller, a.quote);
   if (typeof picked === "string") return refuse(picked);
@@ -328,7 +330,7 @@ export function chatsServer(caller: Conversation) {
     tools: [
       tool(
         "list_chats",
-        "List the running chats of this app (every model provider; yours is marked `you`; `name` or `id` is the address, `title` is for the user), the model ids spawn_chat accepts, and each provider's plans.",
+        "List the running chats of this app (every model provider; yours is marked `you`; `name` or `id` is the address, `title` is for the user, `link` is what to write when you name a chat to the user), the model ids spawn_chat accepts, and each provider's plans.",
         {},
         async () => listChats(caller),
       ),
@@ -401,6 +403,8 @@ export const CHATS_PROMPT = [
   "  send with these tools. Nothing waits for an answer: it arrives as a new message, so go on, or end your",
   "  turn. When the user wants another model's input (\"ask Gemini about X\"), call spawn_chat with that",
   "  model, and when its answer arrives report it as that model's.",
+  "- When you name another chat to the user, write it as a link, [Title](/app?c=<id>): copy `link` from",
+  "  list_chats, or the one in the message's last line. The user taps it to get there. Never a bare quoted title.",
   "- mcp__chats__switch_chat: moves this chat or another one to another plan, model or effort. Only when the",
   "  user asks for it or has allowed it here.",
   "- A message that starts with `From chat \"...\":` comes from another chat, not from the user. Answer it",

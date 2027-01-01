@@ -1,33 +1,27 @@
-// The map's light and motion, on two canvases under the DOM nodes. It also drifts the nodes, so that a wire
 // and its ends stay together. Behind: dust, project light, halos and wires, drawn again only when they change
-// (the drift a few times a second) and moved by CSS during a pan. In front: sparks and rings, at 60 fps while
 // something travels or the view moves. When nothing moves the loop stops and the last frame stays. A machine
-// that cannot keep up (or has no GPU) gets fewer pixels, no dust and at last no drift and no ripples. One whose
-// idle steps run slow keeps its last frame until sparks or a zoom run fast again, and for good the second time.
 // Nothing while the tab is hidden; still with prefers-reduced-motion.
 import type { Point } from "./chatmap-layout";
-import { BEAT_MS, createRest, toBeat } from "./map-sleep";
+import { BEAT_MS, toBeat } from "./map-sleep";
 
 export type Curve = { a: Point; c: Point; b: Point };
 export type Wire = { from: string; to: string; curve: Curve; tint: string; alphaA: number; alphaB: number; width: number; stub?: number }; // stub: 0 the whole wire, 1 only its two ends when long
 export type Light = { x: number; y: number; r: number; tint: string; power: number };
-export type Halo = { id: string; x: number; y: number; rx: number; ry: number; tint: string; power: number; ring?: "waiting" | "notice" | "ready" | "found" };
+export type Halo = { id: string; x: number; y: number; rx: number; ry: number; tint: string; power: number; ring?: "waiting" | "notice" | "ready" | "found"; born?: number }; // born: performance.now() when it began to ask
 export type Spark = { key: string; from: string; to: string; curve: Curve; born: number; tint: string; group?: string }; // born: performance.now(); group: its project, else the nearest light
 export type Cover = { id: string; x: number; y: number; w: number; h: number; form?: number }; // a window: wires pass under it; form: how much of one it is yet, 0 to 1 (none: all)
 // A project's border: a soft circle. fill and line: their strengths. glow: what asks or how loaded it is.
-export type Region = { id: string; x: number; y: number; r: number; tint: string; fill: number; line: number; glow: number; ring?: "waiting" | "notice" | "ready" | "found" };
+export type Region = { id: string; x: number; y: number; r: number; tint: string; fill: number; line: number; glow: number; ring?: "waiting" | "notice" | "ready" | "found"; mark?: boolean }; // mark: a far outline, which is the project to a tap
 export type Scene = { regions?: Region[]; lights: Light[]; wires: Wire[]; halos: Halo[]; sparks: Spark[]; covers: Cover[]; spots: ReadonlyMap<string, Point> };
 export type ViewNow = { x: number; y: number; k: number };
 
-const TRAVEL_S = 0.6, LINGER_S = 1.2, COMET = 0.34, BLOOM_S = 0.55, DRIFT_PX = 2.6, WINDOW_DRIFT = 0.35, SLOW_STEP_MS = BEAT_MS, MARGIN_PX = 96, UNDER = 0.9, DUST = 150;
+const TRAVEL_S = 0.6, LINGER_S = 1.2, COMET = 0.34, BLOOM_S = 0.55, SLOW_STEP_MS = BEAT_MS, MARGIN_PX = 96, UNDER = 0.9, DUST = 150;
 export const STUB_PX = 120; // how long an end of a stubbed wire is on screen
-const STEPS = 5, SLOW_STEPS = 3, FREEZES = 2, THAW_FRAMES = 20; // idle steps looked at, how many slow ones freeze
 const EARLY_MS = 20; // how long before its beat a timed redraw asks for frames
 const GROUND = 0.25; // the light is soft: it is drawn at this share of the pixels
 const SLOW_MS = 24, WARMUP_MS = 3000, GOOD_SPELLS = 10, CLIMBS = 2;
-// what each level of quality draws: 0 all, 2 the least. layer: how often the back canvas follows the drift
-// (it moves under 3 px a second, so a step is under half a pixel)
-const LEVELS = [{ dpr: 2, layer: 125, dirty: 0 }, { dpr: 1, layer: 250, dirty: 200 }, { dpr: 0.75, layer: Infinity, dirty: 500 }];
+// what each level of quality draws: 0 all, 2 the least
+const LEVELS = [{ dpr: 2, dirty: 0 }, { dpr: 1, dirty: 200 }, { dpr: 0.75, dirty: 500 }];
 const LIT_FULL = 4, LIT_MAX = 8; // lit wires in one project: this many at full strength, never more than the second
 const VIOLET = "#a78bfa", SKY = "#38bdf8"; // a question; a notice
 
@@ -64,16 +58,15 @@ export function hashOf(id: string): number {
   for (let i = 0; i < id.length; i++) h = (Math.imul(h, 31) + id.charCodeAt(i)) >>> 0;
   return h;
 }
-// Where an object floats from its place at second `t`, in screen pixels: its own slow period and phase.
-export function driftOf(id: string, t: number, amp = DRIFT_PX): Point {
-  const h = hashOf(id), turns = 2 + (h % 3), phase = (h % 628) / 100;
-  return { x: Math.sin((t * 6.283 * turns) / 30 + phase) * amp, y: Math.cos((t * 6.283 * (turns + 1)) / 30 + phase * 1.7) * amp };
+export const RIPPLE_S = 1.6;
+// The one ripple of an arrival, `age` seconds after it: how far off the ring it is (px) and how strong.
+export function rippleAt(age: number): { out: number; alpha: number } | null {
+  if (!(age >= 0 && age < RIPPLE_S)) return null;
+  const f = age / RIPPLE_S;
+  return { out: 3 + (1 - (1 - f) * (1 - f)) * 44, alpha: (1 - f) ** 1.4 * Math.min(1, f * 8) };
 }
-// A halo's breath at second `t`, -1 to 1: 4 to 6 seconds a breath, each object at its own point in it.
-export function breathOf(id: string, t: number): number {
-  const h = hashOf(id);
-  return Math.sin((t * 6.283) / (4 + (h % 201) / 100) + (h % 628) / 100);
-}
+// Is any ripple still on its way (milliseconds, performance.now())? Steady rings ask for no frames.
+export const rippling = (halos: readonly Pick<Halo, "born" | "ring">[], now: number): boolean => halos.some((h) => h.ring && h.born !== undefined && now - h.born < RIPPLE_S * 1000);
 // A spark `age` seconds old: how far along its wire the head is (null once arrived) and how lit the wire is.
 export function sparkAt(age: number, linger = LINGER_S): { head: number | null; glow: number } | null {
   if (age < 0 || age > TRAVEL_S + linger) return null;
@@ -122,12 +115,12 @@ export function paceAfter(p: Pace, frames: readonly number[]): Pace {
   return good >= GOOD_SPELLS && p.level > 0 && p.climbs > 0 ? { level: p.level - 1, good: 0, climbs: p.climbs - 1 } : { ...p, good };
 }
 // When the loop runs next: 0 the next frame, else after that many ms, null not before something new arrives.
-// `ages`: seconds since each spark was born (under 0: not begun), `drift` and `wait`: ms to the next drift
+// `ages`: seconds since each spark was born (under 0: not begun), `wait`: ms to the next
 // step and to a redraw that was put off, Infinity for none.
-export function nextWake(b: { shifting: boolean; ages: readonly number[]; ripples: boolean; drift: number; wait: number }): number | null {
+export function nextWake(b: { shifting: boolean; ages: readonly number[]; ripples: boolean; wait: number }): number | null {
   if (b.shifting || b.ages.some((a) => a < TRAVEL_S + BLOOM_S)) return 0;
   const glowing = b.ages.some((a) => a <= TRAVEL_S + LINGER_S);
-  const ms = Math.min(glowing || b.ripples ? SLOW_STEP_MS : Infinity, b.drift, b.wait);
+  const ms = Math.min(glowing || b.ripples ? SLOW_STEP_MS : Infinity, b.wait);
   return ms === Infinity ? null : ms;
 }
 // A colour for strokes on paper: more saturated and darker than the one that glows on a dark ground.
@@ -168,7 +161,6 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
   canvas.before(under);
   const calm = window.matchMedia("(prefers-reduced-motion: reduce)");
   let scene: Scene = { lights: [], wires: [], halos: [], sparks: [], covers: [], spots: new Map() };
-  let moving: { el: HTMLElement; id: string; at?: string }[] = [];
   let covers = new Map<string, Cover>();
   let beat = 0; // a timed redraw waits for the first frame of this beat: the CSS rings step in that one
   let size = { w: 0, h: 0, dpr: 1 }, frame = 0, timer: ReturnType<typeof setTimeout> | undefined, painted = false, dirty = true, shifted = false, seenView = "", themeAt = -1e9, dark = true;
@@ -176,10 +168,6 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
   const bare = noGpu();
   let level = bare ? 2 : 0, speed = { level, good: 0, climbs: bare ? 0 : CLIMBS }, built = 0, stale = false, places = "", looks = ""; // stale: `under` shows an older look
   let pace: number[] = [], paced = 0, prev = 0;
-  // the drift's clock: it stands at `frozen` while idle steps are too dear, and goes on from there (`lag` behind)
-  let frozen: number | null = null, lag = 0, freezes = 0, timed = false, probe = 0, thaw: number[] = [];
-  let steps: { from: number; to: number; slow: boolean }[] = [];
-  const rest = createRest(performance.now()); // the float stands while nobody touches anything
   const began = performance.now();
   const colors = new Map<string, string>(), sprites = new Map<string, HTMLCanvasElement>();
 
@@ -245,11 +233,9 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
 
   // what a frame and the layer both need for the view they are drawn for
   const sight = (v: ViewNow, t: number) => {
-    const px = 1 / v.k, still = calm.matches, fixed = still || level > 1; // px: one screen pixel, in world units
-    const off = (id: string): Point => {
-      if (fixed || !id) return { x: 0, y: 0 };
-      const d = driftOf(id, t, DRIFT_PX * mixed(1, WINDOW_DRIFT, formOf(id))); // a window's text stays readable
-      return { x: d.x * px, y: d.y * px };
+    const px = 1 / v.k, still = calm.matches; // px: one screen pixel, in world units
+    const off = (_id: string): Point => {
+      return { x: 0, y: 0 }; // nothing floats: what stands on the map stands still
     };
     const m = MARGIN_PX * px;
     const box = { x0: v.x - m, y0: v.y - m, x1: v.x + size.w * px + m, y1: v.y + size.h * px + m };
@@ -260,7 +246,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     };
     const onScreen = (q: Curve) => seen((Math.min(q.a.x, q.b.x, q.c.x) + Math.max(q.a.x, q.b.x, q.c.x)) / 2, (Math.min(q.a.y, q.b.y, q.c.y) + Math.max(q.a.y, q.b.y, q.c.y)) / 2,
       (Math.max(q.a.x, q.b.x, q.c.x) - Math.min(q.a.x, q.b.x, q.c.x)) / 2, (Math.max(q.a.y, q.b.y, q.c.y) - Math.min(q.a.y, q.b.y, q.c.y)) / 2);
-    return { px, still, fixed, off, seen, moved, onScreen };
+    return { px, still, off, seen, moved, onScreen };
   };
   const toWorld = (g: CanvasRenderingContext2D, v: ViewNow, margin: number, res = size.dpr) =>
     g.setTransform(res * v.k, 0, 0, res * v.k, (margin - v.x * v.k) * res, (margin - v.y * v.k) * res);
@@ -286,7 +272,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
 
   // #region layer: dust, project light and the wires at rest
   const drawUnder = (v: ViewNow, t: number) => {
-    const g = back, { px, fixed, off, seen, moved, onScreen } = sight(v, t), res = under.width / (size.w + 2 * MARGIN_PX);
+    const g = back, { px, off, seen, moved, onScreen } = sight(v, t), res = under.width / (size.w + 2 * MARGIN_PX);
     g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, under.width, under.height);
     g.globalCompositeOperation = dark ? "lighter" : "source-over"; // on a light ground added light is invisible
     g.lineCap = "round";
@@ -311,11 +297,11 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     const lamp = dark ? 1 : 0.42;
     for (const l of scene.lights) {
       if (!seen(l.x, l.y, l.r * 1.6, l.r * 1.6)) continue;
-      const id = l.tint + l.x, pulse = 1 + (fixed ? 0 : 0.1 * breathOf(id, t));
+      const id = l.tint + l.x;
       const soft = lamp * Math.max(0.4, Math.min(1, 320 / (l.r * v.k))); // a light that fills the screen is a wash
-      stamp(f, l.tint, l.x, l.y, l.r * 1.35, l.r * 1.35, l.power * pulse * soft);
+      stamp(f, l.tint, l.x, l.y, l.r * 1.35, l.r * 1.35, l.power * soft);
       for (let i = 0; i < (level < 2 ? 3 : 1); i++) {
-        const turn = (hashOf(id) % 628) / 100 + i * 2.094 + (fixed ? 0 : Math.sin(t / 9 + i) * 0.35), far = l.r * (0.42 + 0.1 * i);
+        const turn = (hashOf(id) % 628) / 100 + i * 2.094, far = l.r * (0.42 + 0.1 * i);
         stamp(f, l.tint, l.x + Math.cos(turn) * far, l.y + Math.sin(turn) * far, l.r * 0.8, l.r * 0.8, l.power * 0.55 * soft);
       }
     }
@@ -327,9 +313,9 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     for (const h of scene.halos) { // the glow of each node, close round it
       const d = off(h.id), x = h.x + d.x, y = h.y + d.y;
       if (!seen(x, y, h.rx * 2, h.ry * 2)) continue;
-      const breath = fixed ? 0 : breathOf(h.id, t), swell = 1 + 0.12 * breath, soft = lamp * (dark ? 1 : 1.35);
-      stamp(f, h.tint, x, y, h.rx * swell, h.ry * swell, h.power * (1 + 0.22 * breath) * soft);
-      stamp(f, h.tint, x, y, h.rx * 0.68 * swell, h.ry * 0.68 * swell, h.power * 0.5 * soft * (1 - formOf(h.id)));
+      const soft = lamp * (dark ? 1 : 1.35);
+      stamp(f, h.tint, x, y, h.rx, h.ry, h.power * soft);
+      stamp(f, h.tint, x, y, h.rx * 0.68, h.ry * 0.68, h.power * 0.5 * soft * (1 - formOf(h.id)));
     }
     g.setTransform(1, 0, 0, 1, 0, 0); g.globalCompositeOperation = "destination-over"; // each thing goes behind what is drawn
     g.drawImage(ground, 0, 0, under.width, under.height);
@@ -349,22 +335,13 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
       const cx = v.x + size.w / 2 / v.k, cy = v.y + size.h / 2 / v.k, w = size.w + 2 * MARGIN_PX, h = size.h + 2 * MARGIN_PX;
       const count = Math.round(DUST * Math.min(1, (size.w * size.h) / 1_300_000 + 0.25));
       for (let i = 0; i < count; i++) {
-        const d = dustAt(i, fixed ? 0 : t, cx, cy, w, h);
+        const d = dustAt(i, 0, cx, cy, w, h);
         if (i % 11 === 0) stamp(g, "#c9b8a8", d.x, d.y, d.size * 5, d.size * 5, d.alpha * 0.7);
         g.fillStyle = `rgba(226,214,204,${d.alpha.toFixed(3)})`; g.fillRect(d.x, d.y, d.size, d.size);
       }
     }
     layer = { at: t, x: v.x, y: v.y, k: v.k };
     built = performance.now(); stale = false;
-    // the nodes float with their wires, in the same step; only those on screen are touched
-    for (const m of moving) {
-      const spot = scene.spots.get(m.id);
-      if (!spot || !seen(spot.x, spot.y, 200, 150)) continue;
-      const d = off(m.id);
-      if (fixed) { if (m.el.style.translate) m.el.style.translate = ""; continue; }
-      const step = 0.5 * px, to = `${(Math.round(d.x / step) * step).toFixed(2)}px ${(Math.round(d.y / step) * step).toFixed(2)}px`;
-      if (to !== m.at) m.el.style.translate = m.at = to;
-    }
   };
   // #endregion
 
@@ -380,19 +357,19 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
 
   const draw = (now: number, fresh: boolean) => {
     theme(now);
-    const v = view(), q_ = LEVELS[level], fixed = calm.matches || level > 1;
+    const v = view(), q_ = LEVELS[level];
     stale ||= fresh;
     const shoved = shifted;
     shifted = false;
     const gone = !layer || Math.abs(v.k / layer.k - 1) > (level ? 0.3 : 0.12) || Math.abs(v.x - layer.x) * v.k > MARGIN_PX || Math.abs(v.y - layer.y) * v.k > MARGIN_PX;
     const settled = !!layer && level > 0 && !shifting && (layer.x !== v.x || layer.y !== v.y || layer.k !== v.k); // redrawn sharp once a pan ends
-    if (gone || settled || shoved || (stale && now - built >= q_.dirty) || (!fixed && frozen === null && !rest.resting() && now - built >= q_.layer - 4)) drawUnder(v, (frozen ?? rest.time(now) - lag) / 1000);
+    if (gone || settled || shoved || (stale && now - built >= q_.dirty)) drawUnder(v, now / 1000);
     // the back canvas was drawn for the view of a moment ago: it is moved to this one
     const l = layer!, zoom = v.k / l.k;
     const shift = `translate(${((l.x - v.x) * v.k - MARGIN_PX * zoom).toFixed(2)}px, ${((l.y - v.y) * v.k - MARGIN_PX * zoom).toFixed(2)}px) scale(${zoom})`;
     if (shift !== under.style.transform) under.style.transform = shift;
     // in front, everything stands where the layer has it
-    const g = main, t = now / 1000, { px, still, off, seen, moved, onScreen } = sight(v, l.at), quiet = still || level > 1 || frozen !== null;
+    const g = main, t = now / 1000, { px, still, off, seen, moved, onScreen } = sight(v, l.at), quiet = still || level > 1;
     const ringed = scene.halos.some((h) => h.ring && seen(h.x, h.y, h.rx * 2, h.ry * 2));
     const content = ringed || scene.sparks.some((s) => sparkAt((now - s.born) / 1000));
     if (!content && !painted) return false; // nothing in front, and nothing to take away
@@ -449,21 +426,13 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
         if (box) frameOf(g, box, d, out, px);
         else g.ellipse(x, y, h.rx / 2.2 + out * px, h.ry / 2.2 + out * px, 0, 0, 6.2832);
       };
-      if (h.ring === "ready") { // a steady warm ring, a soft light going round it
-        for (const [width, alpha] of [[11, 0.1], [6, 0.18], [2.2, 0.85]]) { around(6); g.strokeStyle = rgba("--accent", alpha); g.lineWidth = width * px; g.stroke(); }
-        if (quiet) continue;
-        const turn = ((t / 4.5 + (hashOf(h.id) % 100) / 100) % 1) * 6.2832, reach = box ? Math.hypot(box.w, box.h) / 2 : h.rx / 2.2 + 6 * px;
-        g.save(); around(6);
-        const sheen = g.createRadialGradient(x + Math.cos(turn) * reach, y + Math.sin(turn) * reach, 0, x + Math.cos(turn) * reach, y + Math.sin(turn) * reach, reach * 0.9);
-        sheen.addColorStop(0, dark ? "rgba(255,222,204,.55)" : "rgba(255,255,255,.9)"); sheen.addColorStop(1, "rgba(255,236,224,0)");
-        g.strokeStyle = sheen; g.lineWidth = 2.6 * px; g.stroke(); g.restore();
-        continue;
-      }
-      const tint = h.ring === "waiting" ? VIOLET : h.ring === "notice" ? SKY : "--text", rings = quiet ? 1 : 3;
-      for (let i = 0; i < rings; i++) { // ripples that ease outward
-        const f = quiet ? 0.25 : (t / 2.4 + i / rings + (hashOf(h.id) % 100) / 100) % 1, out = 3 + (1 - (1 - f) * (1 - f)) * 36, a = (1 - f) ** 1.4 * Math.min(1, f * 8);
-        around(out); g.strokeStyle = rgba(tint, a * 0.16); g.lineWidth = 8 * px; g.stroke();
-        g.strokeStyle = rgba(tint, a * 0.85); g.lineWidth = 2 * px; g.stroke();
+      // a steady glow in its colour, and once, as it arrives, a ripple off it
+      const tint = h.ring === "ready" ? "--accent" : h.ring === "waiting" ? VIOLET : h.ring === "notice" ? SKY : "--text";
+      for (const [width, alpha] of [[16, 0.12], [9, 0.24], [2.4, 0.9]]) { around(6); g.strokeStyle = rgba(tint, alpha); g.lineWidth = width * px; g.stroke(); }
+      const wave = quiet || h.born === undefined ? null : rippleAt((now - h.born) / 1000);
+      if (wave) {
+        around(6 + wave.out); g.strokeStyle = rgba(tint, wave.alpha * 0.2); g.lineWidth = 9 * px; g.stroke();
+        g.strokeStyle = rgba(tint, wave.alpha * 0.9); g.lineWidth = 2.2 * px; g.stroke();
       }
     }
     for (const { s, q } of live) { // arrival: a small bloom on what received it
@@ -489,7 +458,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
       stamp(g, s.tint, spot.x + d.x, spot.y + d.y, r * 1.6, r * 1.6, at.glow * 0.45);
     }
     g.globalCompositeOperation = "source-over";
-    return ringed && !quiet; // the ripples go on
+    return !quiet && rippling(scene.halos, now);
   };
   // #endregion
 
@@ -505,43 +474,14 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
   };
   let shifting = false, spent: number[] = [];
 
-  // #region idle steps: what one costs is the time to the frame after it, or a long task over it
-  const judge = () => {
-    if (frozen !== null || steps.filter((s) => s.slow).length < SLOW_STEPS) return;
-    frozen = rest.time(performance.now()) - lag; freezes++; steps = []; thaw = [];
-    canvas.dataset.drift = "frozen";
-  };
-  const measure = (from: number) => {
-    const step = { from, to: Infinity, slow: false };
-    steps = [...steps.slice(1 - STEPS), step];
-    cancelAnimationFrame(probe);
-    probe = requestAnimationFrame((next) => { step.to = next; step.slow ||= next - from > SLOW_MS; judge(); });
-  };
-  const longTasks = typeof PerformanceObserver !== "undefined" && PerformanceObserver.supportedEntryTypes?.includes("longtask")
-    ? new PerformanceObserver((list) => {
-      for (const e of list.getEntries()) for (const s of steps) if (e.startTime < s.to && e.startTime + e.duration > s.from) s.slow = true;
-      judge();
-    }) : null;
-  longTasks?.observe({ type: "longtask" });
-  // sparks or a zoom that run fast bring a frozen drift back, once
-  const warmer = (gap: number, now: number) => {
-    if (frozen === null || freezes >= FREEZES || thaw.push(gap) < THAW_FRAMES) return;
-    if (middleOf(thaw) <= SLOW_MS) { lag = rest.time(now) - frozen; frozen = null; delete canvas.dataset.drift; }
-    thaw = [];
-  };
-  // #endregion
-
   const tick = (now: number) => {
     frame = 0;
     if (now < beat - 1) { frame = requestAnimationFrame(tick); return; } // woken early: nothing is drawn yet
     beat = 0;
-    rest.check(now);
     before(now);
     // only frames that follow one another say how fast the machine is: a loop that slept says nothing
-    const gap = now - prev, idled = timed;
-    timed = false;
+    const gap = now - prev;
     if (prev && gap < 1000) {
-      warmer(gap, now);
       if (now - began > WARMUP_MS) { pace.push(gap); paced += gap; }
     }
     if (paced >= 1000) {
@@ -561,20 +501,18 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     spent.push(performance.now() - t0);
     if (spent.length > 240) spent.shift();
     const ages = scene.sparks.map((s) => (now - s.born) / 1000);
-    // woken by its own timer with nothing new: an idle step, and its cost is what the drift costs
-    if (idled && !fresh && !shifting && now - began > WARMUP_MS && frozen === null && !rest.resting() && !ages.some((a) => a <= TRAVEL_S + LINGER_S)) measure(now);
     const next = nextWake({
       shifting, ripples, ages,
-      drift: calm.matches || level > 1 || frozen !== null || rest.resting() ? Infinity : LEVELS[level].layer, wait: stale ? Math.max(0, built + LEVELS[level].dirty - now) : Infinity,
+      wait: stale ? Math.max(0, built + LEVELS[level].dirty - now) : Infinity,
     });
     cancelAnimationFrame(frame); clearTimeout(timer); // fit() above may have asked for a frame already
     frame = 0; timer = undefined; prev = 0;
     if (next === 0) { prev = now; frame = requestAnimationFrame(tick); }
     else if (next !== null) {
-      // a little before its beat: a timer late by less than a frame still draws with the rings
-      // (the beat at least `next` less half a beat away: every beat for ripples, every second one for the float)
+      // a little before its beat: a timer late by less than a frame still draws with the spin rings
+      // (the beat at least `next` less half a beat away)
       const wait = toBeat(now, next - BEAT_MS / 2 - EARLY_MS, EARLY_MS), at = now + wait + EARLY_MS;
-      timer = setTimeout(() => { timed = true; wake(at); }, wait);
+      timer = setTimeout(() => wake(at), wait);
     }
     const state = next === null ? "asleep" : next === 0 ? "running" : "waiting";
     if (state !== canvas.dataset.loop) canvas.dataset.loop = state;
@@ -586,12 +524,8 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     clearTimeout(timer); timer = undefined;
     frame = requestAnimationFrame(tick);
   }
-  const halt = () => { cancelAnimationFrame(frame); cancelAnimationFrame(probe); clearTimeout(timer); frame = 0; timer = undefined; prev = 0; timed = false; steps = []; };
-  const run = () => { halt(); rest.input(performance.now()); wake(); };
-  // any touch of the page brings the float back
-  const TOUCHES = ["pointermove", "pointerdown", "wheel", "keydown"] as const, heard = { capture: true, passive: true } as const;
-  const touched = () => { if (rest.input(performance.now())) wake(); };
-  for (const type of TOUCHES) window.addEventListener(type, touched, heard);
+  const halt = () => { cancelAnimationFrame(frame); clearTimeout(timer); frame = 0; timer = undefined; prev = 0; };
+  const run = () => { halt(); wake(); };
   // what can change the look while the loop sleeps and no new scene comes
   const restyle = () => { themeAt = -1e9; dirty = true; wake(); };
   const paper = window.matchMedia("(prefers-color-scheme: light)"), themed = new MutationObserver(restyle);
@@ -608,7 +542,6 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     scene(next: Scene) {
       scene = next;
       covers = new Map(next.covers.map((c) => [c.id, c]));
-      moving = [...world.querySelectorAll<HTMLElement>("[data-drift]")].map((el) => ({ el, id: el.dataset.drift! }));
       if (!calm.matches) for (const el of world.querySelectorAll<HTMLElement>(".cm-load")) el.style.transition = "--load .9s ease-in-out";
       // the back canvas follows at once when something on it moved (a zoom), in its own time when only its light did
       const at = (n: number) => Math.round(n);
@@ -626,10 +559,9 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
       fit();
     },
     stop() {
-      halt(); themed.disconnect(); longTasks?.disconnect();
+      halt(); themed.disconnect();
       paper.removeEventListener("change", restyle); calm.removeEventListener("change", restyle);
       document.removeEventListener("visibilitychange", run); under.remove();
-      for (const type of TOUCHES) window.removeEventListener(type, touched, heard);
     },
   };
 }

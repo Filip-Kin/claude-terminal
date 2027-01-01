@@ -22,9 +22,9 @@ export function openSet(rings: readonly Ring[], v: View, size: Size, lead: strin
     return area > 0 && large(o) ? [{ id: o.id, area: area * (was.has(o.id) ? STICK : 1), off: Math.hypot(x - size.w / 2, y - size.h / 2) / Math.max(1, r) }] : [];
   });
   const out = new Set<string>();
-  // what is picked stays open wherever the screen goes
+  // what is picked or written in stays open wherever the screen goes, and at any zoom: its window is not taken away
   const held = lead === null ? undefined : rings.find((o) => o.id === lead);
-  if (held && (large(held) || seen.length)) out.add(held.id);
+  if (held) out.add(held.id);
   const middle = seen.filter((o) => o.off <= 1).sort((a, b) => a.off - b.off)[0];
   if (middle) out.add(middle.id);
   for (const o of [...seen].sort((a, b) => b.area - a.area || (a.id < b.id ? -1 : 1))) {
@@ -34,6 +34,5 @@ export function openSet(rings: readonly Ring[], v: View, size: Size, lead: strin
   return out;
 }
 
-// How much of a member is there. `open`: how far its circle is open; `any`: how far some circle is. While none
-// is, a live chat keeps its dot round the mark, as from far out.
-export const presence = (live: number, open: number, any: number): number => Math.max(open, live * (1 - any));
+// How much of a member is there. `open`: how far its circle is open. A closed one shows its live members' dots.
+export const presence = (live: number, open: number): number => Math.max(open, live);

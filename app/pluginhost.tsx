@@ -140,7 +140,7 @@ export function WidgetCard({ it, convId }: { it: WidgetItem; convId: string | nu
   else if (it.result) body = <div className="plugin-note">{"cancelled" in it.result ? "Cancelled" : "Submitted"}</div>;
   else body = <div className="plugin-note">Widget unavailable: {label} <button className="plugin-btn" onClick={cancel}>Cancel</button></div>;
   return (
-    <div className="widget-card" data-plugin={it.plugin}>
+    <div className="widget-card" data-plugin={it.plugin} data-open-ask={it.result ? undefined : true}>
       {it.title && <div className="widget-title">{it.title}</div>}
       {body}
       {err && <div className="plugin-err" role="alert">{err}</div>}
