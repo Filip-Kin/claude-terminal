@@ -131,4 +131,7 @@ test("one view, mounted by both containers", () => {
   expect(between("<MapComposer", "</MapComposer>")).toContain('{chatView("panel")}');
   expect(main).not.toContain('addEventListener("keydown", onKey);\n    return () => document.removeEventListener("keydown", onKey);\n  }, [jumpToTop'); // the keys are the view's own
 });
+test("the panel stops no touch: a swipe on the sheet opens the sidebar, as on the page view", async () => {
+  expect(await Bun.file(new URL("./map-composer.tsx", import.meta.url)).text()).not.toContain("onTouchStart={(e) => e.stopPropagation()}");
+});
 // #endregion
