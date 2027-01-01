@@ -10,10 +10,11 @@ import { HIDDEN_STRIP, textOfContent } from "./user-rows.ts";
 export type Subject = "plan" | "model" | "effort";
 export type Said = { text: string; at: number; question?: string }; // question: the card this answers
 // words: the whole message, for a quote of it (user-quotes.ts); reply: what the chat had written before it.
-export type Typed = { words: string; at: number; reply: () => string };
-export type Asked = { question: string; answer: string; at: number }; // an ask_user card and what came back
+export type Typed = { id: string; words: string; at: number; reply: () => string }; // id: the row's, part of its reference
+export type Asked = { id: string; question: string; answer: string; at: number }; // an ask_user card and what came back
 // What a chat's transcript holds now, for quotes. A deleted or edited-away turn is in none of these.
-export type ChatRecord = { typed: Typed[]; asked: Asked[]; quoteIds: Set<string> };
+// refs: the ct-msg references that reached the chat, typed into it or sent to it.
+export type ChatRecord = { typed: Typed[]; asked: Asked[]; quoteIds: Set<string>; refs: Set<string> };
 export type Choice = { id: string; words: string[] }; // the words that name it in a sentence
 
 // #region reading
@@ -70,7 +71,7 @@ export async function typedIn(path: string): Promise<Typed[]> {
   const out = new Map<string, Typed>(); // a row copied by a compaction or a resume counts once
   for (const r of rows) {
     const words = wordsOf(r.content);
-    if (words.replace(/\[pasted text\]/g, "").trim() && !words.startsWith("<")) out.set(r.id, { words, at: r.at, reply: () => replyBefore(lines, r.index) });
+    if (words.replace(/\[pasted text\]/g, "").trim() && !words.startsWith("<")) out.set(r.id, { id: r.id, words, at: r.at, reply: () => replyBefore(lines, r.index) });
   }
   return [...out.values()];
 }
@@ -84,27 +85,32 @@ async function askedIn(path: string): Promise<Asked[]> {
     for (const b of Array.isArray(o.message?.content) ? (o.message.content as ToolBlock[]) : []) {
       if (o.type === "assistant" && b.type === "tool_use" && b.name === "mcp__app-ui__ask_user" && b.id) open.set(b.id, String(b.input?.question ?? ""));
       const question = b.type === "tool_result" && !b.is_error ? open.get(b.tool_use_id ?? "") : undefined;
-      if (question !== undefined) out.set(b.tool_use_id!, { question, answer: textOfContent(b.content), at: Date.parse(o.timestamp ?? "") || 0 });
+      if (question !== undefined) out.set(b.tool_use_id!, { id: b.tool_use_id!, question, answer: textOfContent(b.content), at: Date.parse(o.timestamp ?? "") || 0 });
     }
   }
   return [...out.values()];
 }
 const QUOTE_ID = /<user-quote id="(q_[0-9a-f]+)">/g;
-// The quotes delivered to this chat that are still in it.
-async function quoteIdsIn(path: string): Promise<Set<string>> {
-  const out = new Set<string>();
+export const REF_RE = /ct-msg:[A-Za-z0-9-]{6,64}\/[A-Za-z0-9_-]{1,80}/g;
+// What was put in front of the chat: the quotes delivered to it and still in it, and the references in its
+// messages. A tool result and the chat's own text are neither.
+async function sentTo(path: string): Promise<{ quoteIds: Set<string>; refs: Set<string> }> {
+  const quoteIds = new Set<string>(), refs = new Set<string>();
   for (const line of (await transcriptLines(path)).lines) {
-    if (!line.includes("<user-quote id=")) continue;
+    if (!line.includes("<user-quote id=") && !line.includes("ct-msg:")) continue;
     const o = parse(line);
     const queued = o && queuedOf(o);
     if (!o || o.isSidechain || (o.type !== "user" && !queued)) continue;
-    const text = textOfContent(queued ? queued.prompt : o.message?.content);
-    if (text.startsWith("<user-quote ")) for (const m of text.matchAll(QUOTE_ID)) out.add(m[1]);
+    const content = queued ? queued.prompt : o.message?.content;
+    if (blocksOf(content).some((b) => b.type === "tool_result")) continue;
+    const text = textOfContent(content);
+    if (text.startsWith("<user-quote ")) for (const m of text.matchAll(QUOTE_ID)) quoteIds.add(m[1]);
+    for (const m of text.matchAll(REF_RE)) refs.add(m[0]);
   }
-  return out;
+  return { quoteIds, refs };
 }
-export const emptyRecord = (): ChatRecord => ({ typed: [], asked: [], quoteIds: new Set() });
-export const chatRecord = async (path: string): Promise<ChatRecord> => ({ typed: await typedIn(path), asked: await askedIn(path), quoteIds: await quoteIdsIn(path) });
+export const emptyRecord = (): ChatRecord => ({ typed: [], asked: [], quoteIds: new Set(), refs: new Set() });
+export const chatRecord = async (path: string): Promise<ChatRecord> => ({ typed: await typedIn(path), asked: await askedIn(path), ...(await sentTo(path)) });
 // #endregion
 
 // #region judging

@@ -4,7 +4,7 @@ import { test, expect, afterAll } from "bun:test";
 import { writeFileSync } from "fs";
 import { join } from "path";
 import { chatRecord } from "./user-asks";
-import { defuse, deliverQuotes, guardQuotes, leadingQuotes, noteTap, pickQuotes, quotesRenamed, useQuoteFile, WORDS_MAX, type Quotable } from "./user-quotes";
+import { defuse, deliverQuotes, guardQuotes, leadingQuotes, noteTap, parseRef, pickQuotes, quotesRenamed, useQuoteFile, WORDS_MAX, type Quotable } from "./user-quotes";
 import { classifyUserRow, shortTitle } from "./user-rows";
 import { tmpTracker } from "./tmpdirs";
 const tmp = tmpTracker();
@@ -52,7 +52,7 @@ test("a fragment of a typed message brings the whole message and its time", asyn
 test("what the person did not type is not found", async () => {
   for (const text of ["zebra", "kangaroo", "walrus", "ocelot", "narwhal", "lemur", "ibex", "now or after"]) expect(await pick([{ text }])).toBe("Quote not found");
   expect(await pick([{ text: "go ahead" }])).toBe("Quote matches 2 messages");
-  expect(await pick([{}])).toBe("Quote: text or last needed");
+  expect(await pick([{}])).toBe("Quote: ref, text or last needed");
   expect((await one({ text: "go ahead", last: true })).words).toBe("go ahead with the docs too");
   expect((await one({ last: true })).words).toBe("go ahead with the docs too");
 });
@@ -149,4 +149,27 @@ Filip's answer:
 `);
   // the same tap does not count in another chat
   expect(await pick([{ text: "deploy now" }], { id: "chat-z", title: "Z" }, file)).toBe("Quote not found");
+});
+
+test("a reference picks exactly one typed message or tapped answer, once it was sent to the chat", async () => {
+  const typed = user("go ahead do it", at("20:13")), again = user("go ahead do it", at("20:14")), reply = { ...said("I will ship it"), uuid: crypto.randomUUID() };
+  const a = transcript([typed, reply, again, ...card("toolu_r1", "Ship the otter?", "Ship", at("20:14"))]);
+  const chatA = { id: "ref-chat-a", title: "Source" }, chatB = { id: "ref-chat-b", title: "Holder" };
+  noteTap(chatA.id, "Ship the otter?", "Ship", Date.parse(at("20:14")));
+  const ref = (row: string) => `ct-msg:${chatA.id}/${row}`;
+  expect(parseRef(ref(typed.uuid))).toEqual({ chat: chatA.id, row: typed.uuid });
+  const others = new Map([[chatA.id, { title: chatA.title, record: await chatRecord(a) }]]);
+  const b = transcript([user(`do what I said: ${ref(typed.uuid)}.`, at("20:15")), user(`From chat "x": also ${ref(reply.uuid)} ${ref("toolu_r1")} ct-msg:gone-chat/123`, at("20:15"), {})]);
+  const from = async (r: string, file = b) => pickQuotes([{ ref: r }], chatB, "Filip", await chatRecord(file), others);
+  // two messages with the same words: the reference means one
+  expect((await from(ref(typed.uuid)) as Quotable[])[0]).toMatchObject({ words: "go ahead do it", typedAt: Date.parse(at("20:13")), source: chatA });
+  expect((await from(ref("toolu_r1")) as Quotable[])[0]).toMatchObject({ words: "Ship", asked: "Ship the otter?" });
+  for (const r of [ref(reply.uuid), "ct-msg:gone-chat/123", "ct-msg:nonsense"]) expect(await from(r)).toBe("Quote ref: no message the user typed or answered");
+  expect(await from(ref(again.uuid))).toBe("Quote ref: not sent to this chat");
+  expect(await from(ref(typed.uuid), transcript([said(`I found ${ref(typed.uuid)}`)]))).toBe("Quote ref: not sent to this chat");
+  // its own chat needs no sending
+  expect(pickQuotes([{ ref: ref(again.uuid) }], chatA, "Filip", await chatRecord(a))).toHaveLength(1);
+  // after an edit the chat has a new id and the rows keep theirs
+  quotesRenamed(chatA.id, "ref-chat-a2");
+  expect(parseRef(ref(typed.uuid))!.chat).toBe("ref-chat-a2");
 });

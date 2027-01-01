@@ -48,10 +48,12 @@ chat points at messages; it writes none of them.
 
 ```json
 "quote": [{ "text": "go ahead", "context": true }]
+"quote": [{ "ref": "ct-msg:<chat id>/<row id>" }]
 ```
 
 | Field | Picks |
 | --- | --- |
+| `ref` | Exactly that message (below). |
 | `text` | The one message holding this fragment (case and spacing ignored). None: `Quote not found`. Several: `Quote matches 3 messages`. |
 | `last` | The latest one, or the latest that holds `text`. |
 | `context` | The chat's own text before it (the last 600 characters), marked as the chat's. On unless `false`. |
@@ -63,6 +65,20 @@ chat points at messages; it writes none of them.
 - A card answer: the page sends `human: true` to `/app/api/ask-answer`, which records question, answer, time
   and chat. It is offered while the transcript holds the same question and answer. `text` matches either. Its
   question always goes with it.
+### References
+
+- `ct-msg:<chat id>/<row id>`: the transcript's own ids (a typed row's uuid, a card answer's tool id), one token.
+  The person copies one from a message's menu (long press on a phone, right click): **Copy reference**. Card
+  answers have no menu. No machine part: the app has no host id, and another server's chat id finds nothing.
+- A ref to anything but a typed message or a tapped answer: `Quote ref: no message the user typed or answered`.
+- Into another chat, a ref works only once it reached the quoting chat, typed into it or sent to it (a
+  message, a brief). Else: `Quote ref: not sent to this chat`. Chats run as one user and can read each other's
+  files, so a chat that could build refs could go through every old "go ahead" for one to use. The block still
+  names the chat and time it was said in.
+- Each server reads its own chats only: a ref to another user's chat finds nothing.
+- An edit gives the chat a new id and keeps the row ids: an old ref is read in the chat as it is now, and a
+  removed message is gone.
+
 - The words go whole, cut at 8000 characters with a mark. Pasted text, images and files are named, not carried.
 - The receiver gets, in front of the message:
 

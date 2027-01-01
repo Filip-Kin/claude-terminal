@@ -4733,6 +4733,7 @@ function App() {
             {msgMenu.link && <button onClick={() => { window.open(msgMenu.link!, "_blank", "noopener"); setMsgMenu(null); }}>Open link</button>}
             {msgMenu.code !== undefined && <button onClick={() => { copyText(msgMenu.code!); setMsgMenu(null); }}>Copy code</button>}
             <button onClick={() => { copyText(msgMenu.text); setMsgMenu(null); }}>Copy text</button>
+            {msgMenu.kind === "user" && !isCopied(msgMenu.i) && (activeStore?.items[msgMenu.i] as { uuid?: string } | undefined)?.uuid && <button onClick={() => { copyText(`ct-msg:${activeId}/${(activeStore!.items[msgMenu.i] as { uuid: string }).uuid}`); setMsgMenu(null); }}>Copy reference</button>}
             {canRewind && msgMenu.kind === "user" && !isCopied(msgMenu.i) && !(activeStore?.items[msgMenu.i] as { midTurn?: boolean } | undefined)?.midTurn && <button onClick={() => startEdit(msgMenu.i, msgMenu.text)}>Edit &amp; rerun</button>}
             {canRewind && msgMenu.kind === "user" && !isCopied(msgMenu.i) && activeStore && !(activeStore.items[msgMenu.i] as { midTurn?: boolean } | undefined)?.midTurn && !isFirstTurn(activeStore.items, msgMenu.i) && !busy && <button className="ctx-danger" onClick={() => void deleteFrom(msgMenu.i)}>Delete from here</button>}
           </div>

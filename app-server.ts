@@ -801,6 +801,12 @@ function registerChats(ctx: AppCtx) {
     saidOf: (id) => saidOf(ctx, id),
     record: async (id) => { const found = findTranscript(ctx, id); return found ? chatRecord(found.path) : emptyRecord(); },
     title: (c) => chatTitle(ctx, c),
+    titleOf: async (id) => {
+      const open = get(id);
+      if (open) return chatTitle(ctx, open);
+      const found = findTranscript(ctx, id);
+      return found ? pickTitle(id, await convMeta(found.path), await loadTitles(ctx.titlesFile), await loadAutoTitles(ctx.autoTitlesFile)) ?? "Chat" : null;
+    },
     userName: () => { const n = hostUserName() ?? "The user"; return n[0].toUpperCase() + n.slice(1); },
     model: (id) => knownModel(ctx, id),
     providerOf: (model) => providerForModel(model)?.spec.id ?? "claude",

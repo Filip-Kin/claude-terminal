@@ -419,6 +419,28 @@ if (!process.env.CT_CHATS_CHILD) {
     await until(() => !from.midTurn && !to.midTurn);
   }, 30_000);
 
+  test("a reference sent to a chat brings the message from the chat it was typed in; another user's does not", async () => {
+    const source = (await open("gemini-fake-pro", "paint it teal")).c, holder = runner.getOrCreate(null, { cwd: "/usr", model: "gemini-fake-pro" }), to = (await open("opus", "Ref target")).c;
+    const rows = (file: string) => readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { type: string; uuid: string; origin?: { kind: string } });
+    const typed = rows(await transcriptOf(source.id)).find((r) => r.origin?.kind === "human")!;
+    // another user's chat: a transcript this server's folders do not hold
+    const otherId = crypto.randomUUID(), elsewhere = join(HOME, "other-user", ".claude", "projects", "p");
+    mkdirSync(elsewhere, { recursive: true });
+    writeFileSync(join(elsewhere, `${otherId}.jsonl`), JSON.stringify({ type: "user", uuid: "row-1", origin: { kind: "human" }, message: { role: "user", content: "secret plan" } }) + "\n");
+    const ref = `ct-msg:${source.id}/${typed.uuid}`, foreign = `ct-msg:${otherId}/row-1`;
+    const seen = events(holder);
+    void holder.run(`pass on ${ref} and ${foreign}`, undefined, true);
+    await until(() => seen.some((e) => e.t === "result"));
+    const no = await chats.messageChat(holder, { chat: to.id, message: "x", quote: [{ ref: foreign }] });
+    expect([no.isError, textOf(no)]).toEqual([true, "Quote ref: no message the user typed or answered"]);
+    expect(textOf(await chats.messageChat(holder, { chat: to.id, message: "teal it is", quote: [{ ref }] }))).toEndWith('Quoted: "paint it teal".');
+    const got = await arrived("teal it is");
+    expect(got).toStartWith("<user-quote id=");
+    expect(got).toContain('Said to: chat "paint it teal"');
+    expect(got).toContain("\nTester:\n> paint it teal\n</user-quote>");
+    await until(() => !holder.midTurn && !to.midTurn);
+  }, 30_000);
+
   test("a spawned chat and a closed chat get the quote too", async () => {
     const from = (await open("gemini-fake-pro", "go ahead do it")).c;
     const r = await chats.spawnChatTool(from, { model: "gemini-fake-pro", prompt: "carry on", name: "quoted-worker", quote: [{ last: true }] });
