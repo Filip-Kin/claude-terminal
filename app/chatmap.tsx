@@ -456,6 +456,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
   const [selected, setSelected] = useState<string | null>(null);
   const picked = useRef<string | null>(null), side = useRef<ReadonlySet<string>>(new Set()); // the selection, for the painter and the handlers
   const typing = useRef<string | null>(null); // the window being written in: it is held open and in view
+  const anchor = useRef<{ id: string; x: number; y: number } | null>(null); // where its place was at the last frame
   const flown = useRef<{ wire: string; from: View; to: View } | null>(null); // the last jump along a wire
   // its strength follows the view as everything else does, written straight onto it
   const showTitle = useCallback(() => {
@@ -523,6 +524,12 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
     for (const [id, n] of out.inside) built.set(id + "#n", n);
     spread.current = out.spread;
     fx.current.scene(out.scene);
+    // A new layout (a chat or a process appearing) moves places. The view goes with the one being written
+    // in, so that it stays where it is on the screen.
+    const id = typing.current, at = id ? /translate\((-?[\d.]+)px, *(-?[\d.]+)px\)/.exec(els.get(id)?.slot?.style.transform ?? "") : null;
+    const was = anchor.current, is = at ? { id: id!, x: +at[1], y: +at[2] } : null;
+    anchor.current = is;
+    if (is && was?.id === is.id && Math.hypot(is.x - was.x, is.y - was.y) > 0.5) show({ ...view.current, x: view.current.x + is.x - was.x, y: view.current.y + is.y - was.y });
     setTails(out.tails);
     titled.current = out.here;
     showTitle();
@@ -555,17 +562,25 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
     flight.current = requestAnimationFrame(step);
   }, [halt, show, size]);
   useEffect(() => halt, [halt]);
-  // the row written in stays above the on-screen keyboard: the view pans, the page does not scroll
+  useEffect(() => () => document.documentElement.removeAttribute("data-cm-title"), []);
+  // The row written in stays on the part of the screen the on-screen keyboard leaves: the map pans, the
+  // page does not scroll (a phone's browser scrolls it to show the field it focuses: put back).
   const inView = useCallback(() => {
     const id = typing.current, root = stageRef.current, row = id ? root?.querySelector<HTMLElement>(`.cm-slot[data-id="${CSS.escape(id)}"] .cm-say`) : null;
     if (!row || !root) return;
-    const seen = window.visualViewport, foot = seen ? seen.offsetTop + seen.height : window.innerHeight, over = row.getBoundingClientRect().bottom - (foot - 8), v = view.current;
-    if (over > 1) { moved.current = true; show({ ...v, y: v.y + over / v.k }); }
+    if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
+    const seen = window.visualViewport, top = (seen?.offsetTop ?? 0) + 56, foot = (seen ? seen.offsetTop + seen.height : window.innerHeight) - 8;
+    const r = row.getBoundingClientRect(), box = root.getBoundingClientRect(), v = view.current;
+    const dy = r.bottom > foot ? r.bottom - foot : r.top < top ? r.top - top : 0;
+    const dx = r.right > box.right - 8 ? r.right - box.right + 8 : r.left < box.left + 8 ? r.left - box.left - 8 : 0;
+    if (Math.abs(dx) > 1 || Math.abs(dy) > 1) { moved.current = true; show({ ...v, x: v.x + dx / v.k, y: v.y + dy / v.k }); }
   }, [show]);
   inViewRef.current = inView;
   useEffect(() => {
-    window.visualViewport?.addEventListener("resize", inView);
-    return () => window.visualViewport?.removeEventListener("resize", inView);
+    const seen = window.visualViewport;
+    seen?.addEventListener("resize", inView);
+    seen?.addEventListener("scroll", inView);
+    return () => { seen?.removeEventListener("resize", inView); seen?.removeEventListener("scroll", inView); };
   }, [inView]);
   // a zoom about a screen point: what is under it stays, also while the projects round it make room
   const zoomOn = useCallback((v: View, p: Point, factor: number): View => {
