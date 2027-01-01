@@ -1,5 +1,5 @@
 // Machines, networks, containers, processes and devices for the chat map. This host is read from /proc,
-// others as config.json `machines` says, devices as `devices` says. Nothing here names a machine or a
+// others over ssh (map-remote.ts) or from a URL, as config.json `machines` says, devices as `devices` says. Nothing here names a machine or a
 // device. Each source has its own period (EVERY) and is read behind the polls, only while someone asks:
 // a slow or hung one holds back neither a poll nor the other sources.
 import { existsSync, readFileSync, readlinkSync } from "fs";
@@ -8,6 +8,7 @@ import { hostname, networkInterfaces } from "os";
 import { basename, resolve, sep } from "path";
 import type { MapLink } from "./app/map-model.ts";
 import { behind, failed, limiter, ok, runCommand, stackOf, type Ran, type Stacked } from "./map-run.ts";
+import { parseAnswer, remoteCommand, type Answer, type Reading } from "./map-remote.ts";
 
 // A number in a JSON answer: the path to a share of 1, or [path, path or number] for a part of a whole.
 export type JsonValue = string | [string, string | number];
@@ -324,9 +325,84 @@ const cgroupOf = (pid: number | "self"): string => {
   catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") failed("map-machines", "cgroup", (e as Error).message); return ""; }
 };
 
+// Which processes are shown: a chat's, and the busiest over the last while. CPU is the share of one core
+// since the reading before; `boxed`: one inside a container, which is not listed on its own.
+type Load = { pid: number; cpu: number; chat?: string };
+function picker() {
+  let ticks = new Map<number, number>(), ticksAt = 0;
+  const seenTop = new Map<number, number>(); // pid -> when it last was among the busiest
+  // `at`: ms of the clock the ticks were read by
+  return (procs: readonly Proc[], at: number, owned: ReadonlyMap<number, string>, boxed: (pid: number) => boolean): Load[] => {
+    if (at < ticksAt) { ticks = new Map(); ticksAt = 0; seenTop.clear(); } // the machine started again
+    const span = (at - ticksAt) / 1000;
+    // Linux counts 100 ticks a second
+    const cpu = (p: Proc) => (ticksAt && span > 0 && ticks.has(p.pid) ? Math.max(0, p.ticks - ticks.get(p.pid)!) / 100 / span : 0);
+    const all: Load[] = procs.filter((p) => p.args.length).map((p) => ({ pid: p.pid, cpu: cpu(p), ...(owned.has(p.pid) ? { chat: owned.get(p.pid)! } : {}) }));
+    ticks = new Map(procs.map((p) => [p.pid, p.ticks])); ticksAt = at;
+    let taken = 0;
+    for (const p of all.filter((p) => !p.chat && p.cpu > 0.01).sort((a, b) => b.cpu - a.cpu)) {
+      if (taken >= TOP_PROCS) break;
+      if (boxed(p.pid)) continue;
+      seenTop.set(p.pid, at); taken++;
+    }
+    for (const [pid, last] of seenTop) if (at - last > TOP_STAYS_MS || !ticks.has(pid)) seenTop.delete(pid);
+    return [...all.filter((p) => p.chat), ...all.filter((p) => !p.chat && seenTop.has(p.pid)).sort((a, b) => b.cpu - a.cpu).slice(0, TOP_MAX)];
+  };
+}
+
+// #region another machine
+export type Remote = { use: Usage; containers: Container[]; procs: Running[] };
+// What one answer of remoteCommand says, against the answers before it.
+export function remoteReader() {
+  const pick = picker();
+  let last: { sample: Sample; counted: Map<string, Counters> } | null = null, readAt = -Infinity;
+  const counters = (r: Reading): Map<string, Counters> => new Map([...r.boxes].flatMap(([id, b]) => (b.cpuUsec === undefined || b.current === undefined ? []
+    : [[id, { at: r.at, cpuUsec: b.cpuUsec, mem: Math.max(0, b.current - (b.inactive ?? 0)), ...(b.max ? { max: b.max } : {}) }] as [string, Counters]])));
+  const stale = (clock: number) => !last || clock - readAt >= EVERY.ssh * 3;
+  return {
+    twice: stale, // nothing recent to compare the next reading with
+    read(answer: Answer, clock: number): Remote | null {
+      if (stale(clock)) last = null;
+      let found: Remote | null = null;
+      for (const [i, r] of answer.readings.entries()) {
+        const sample = parseProc(r.proc, r.at);
+        if (!sample) continue;
+        const counted = counters(r);
+        const procs = [...r.stats].map(([pid, stat]) => parseStat(pid, stat, answer.cmd.get(pid) ?? ""));
+        const byPid = new Map(procs.map((p) => [p.pid, p]));
+        // the probe itself and what carried it here (the shell, sshd)
+        const probe = new Set<number>();
+        for (let at = answer.self; at > 1 && !probe.has(at); at = byPid.get(at)?.ppid ?? 0) probe.add(at);
+        const boxOf = (pid: number) => containerOf(answer.cgroup.get(pid) ?? "");
+        const picked = pick(procs.filter((p) => !probe.has(p.pid) && p.ppid !== answer.self), r.at, new Map(), (pid) => !!boxOf(pid));
+        if (i === answer.readings.length - 1) {
+          const containers: Container[] = [...counted].map(([id, now]) => {
+            // where docker may not be asked: the first program in it and the start of its id
+            const first = answer.names.has(id) ? undefined : procs.filter((p) => p.args.length && boxOf(p.pid).includes(id)).sort((a, b) => a.pid - b.pid)[0];
+            const name = answer.names.get(id) ?? [first && programOf(first.args).name, id.slice(0, 8)].filter(Boolean).join(" ");
+            return { name, dir: "", id, ...containerUsage(last?.counted.get(id), now, sample.memTotal) };
+          });
+          // a running one whose cgroup is not where it is looked for: listed without figures
+          for (const [id, name] of answer.names) if (!counted.has(id)) containers.push({ name, dir: "", id });
+          const btime = /^btime (\d+)/m.exec(r.proc)?.[1], booted = btime ? Number(btime) * 1000 : null;
+          found = {
+            use: usage(last?.sample, sample), containers,
+            procs: picked.map((p) => ({ ...p, ...described(byPid.get(p.pid)!, byPid, answer.cwd.get(p.pid) ?? null, booted) })),
+          };
+        }
+        last = { sample, counted };
+      }
+      if (found) readAt = clock;
+      return found;
+    },
+  };
+}
+// #endregion
+
 // cmd is scrubbed; cwd and script: absolute, only where /proc lets this user read them; started: ms.
 type Running = { pid: number; name: string; cpu: number; chat?: string; cmd?: string; cwd?: string; script?: string; started?: number };
-type Machine = { def: MachineDef; up: boolean | null; use: Usage };
+// containers, procs: of a machine reached over ssh; this host's are the snapshot's own.
+type Machine = { def: MachineDef; up: boolean | null; use: Usage; containers?: Container[]; procs?: Running[] };
 export type Snapshot = {
   machines: Machine[]; // this host first
   containers: Container[];
@@ -345,8 +421,7 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
   const remote = machines.filter((m) => m.probe && m.id !== here.id);
   const pool = limiter(4);
   const samples = new Map<string, Sample>();
-  let ticks = new Map<number, number>(), ticksAt = 0;
-  const seenTop = new Map<number, number>(); // pid -> when it last was among the busiest
+  const pick = picker(), readers = new Map(remote.map((def) => [def.id, remoteReader()]));
   const own = cgroupOf("self");
 
   // A program's answer, or null: logged once per program and caller until it answers again.
@@ -367,9 +442,13 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
   const probe = async (def: MachineDef): Promise<Machine> => {
     const key = `machine ${def.id}`, off = { def, up: false, use: {} };
     if (def.probe?.ssh) {
+      const reader = readers.get(def.id)!, mark = crypto.randomUUID();
+      const command = remoteCommand(mark, PROC_FILES, reader.twice(clock()));
       // 255: ssh itself failed. Any other exit is a machine that answered.
-      const r = await ask(key, ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", def.probe.ssh, `cat ${PROC_FILES}`], DEADLINE.ssh, (x) => x.code !== 255);
-      return r ? { def, up: true, use: measure(def.id, r.out) ?? {} } : off;
+      const r = await ask(key, ["ssh", "-C", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", def.probe.ssh, command], DEADLINE.ssh, (x) => x.code !== 255);
+      if (!r) return off;
+      const answer = parseAnswer(r.out, mark);
+      return { def, up: true, use: {}, ...(answer ? reader.read(answer, clock()) ?? {} : {}) };
     }
     try {
       const res = await fetch(def.probe?.url ?? "", { signal: AbortSignal.timeout(DEADLINE.url), redirect: "manual" });
@@ -385,22 +464,9 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
 
   const processes = async (): Promise<Running[]> => {
     const procs = await readProcs(), now = clock(), sessions = await readSessions(o.sessionsDir, procs), owned = ownedProcs(procs, sessions);
-    const span = (now - ticksAt) / 1000;
-    // Linux counts 100 ticks a second
-    const cpu = (p: Proc) => (ticksAt && span > 0 && ticks.has(p.pid) ? Math.max(0, p.ticks - ticks.get(p.pid)!) / 100 / span : 0);
-    const all = procs.filter((p) => p.args.length).map((p) => ({ pid: p.pid, cpu: cpu(p), ...(owned.has(p.pid) ? { chat: owned.get(p.pid)! } : {}) }));
-    ticks = new Map(procs.map((p) => [p.pid, p.ticks])); ticksAt = now;
-    let taken = 0;
-    for (const p of all.filter((p) => !p.chat && p.cpu > 0.01).sort((a, b) => b.cpu - a.cpu)) {
-      if (taken >= TOP_PROCS) break;
-      const box = cgroupOf(p.pid);
-      if (box && box !== own) continue; // inside another container: not this server's to show
-      seenTop.set(p.pid, now); taken++;
-    }
-    for (const [pid, last] of seenTop) if (now - last > TOP_STAYS_MS || !ticks.has(pid)) seenTop.delete(pid);
-    const top = all.filter((p) => !p.chat && seenTop.has(p.pid)).sort((a, b) => b.cpu - a.cpu).slice(0, TOP_MAX);
+    const shown = pick(procs, now, owned, (pid) => { const box = cgroupOf(pid); return !!box && box !== own; }); // inside another container: not this server's to show
     const byPid = new Map(procs.map((p) => [p.pid, p])), booted = bootedAt();
-    return [...all.filter((p) => p.chat), ...top].map((p) => ({ ...p, ...described(byPid.get(p.pid)!, byPid, cwdOf(p.pid), booted) }));
+    return shown.map((p) => ({ ...p, ...described(byPid.get(p.pid)!, byPid, cwdOf(p.pid), booted) }));
   };
 
   const local = behind(EVERY.local, async () => {
@@ -480,6 +546,12 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
 
 // #region objects
 type Out = { objects: Stacked[]; links: MapLink[] };
+const thousandth = (v: number) => Math.round(v * 1000) / 1000;
+// The same figures as the text rows, as numbers; undefined: none known.
+function numbersOf({ cpu, mem, disk, net }: Usage): Stacked["use"] {
+  const out = { ...(cpu === undefined ? {} : { cpu: thousandth(cpu) }), ...(mem === undefined ? {} : { mem: thousandth(mem) }), ...(disk === undefined ? {} : { disk: Math.round(disk) }), ...(net === undefined ? {} : { net: Math.round(net) }) };
+  return Object.keys(out).length ? out : undefined;
+}
 const two = (n: number) => String(n).padStart(2, "0");
 const clockTime = (ms: number) => { const d = new Date(ms); return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`; };
 const hubName = (hub: string) => { const id = hub.slice(hub.indexOf(":") + 1); return id.startsWith("dir:") ? basename(id) : id; };
@@ -500,32 +572,40 @@ export function machineMap(snap: Snapshot, devices: readonly DeviceDef[], roots:
   const local = `machine:${snap.machines[0].def.id}`;
   for (const { def, up, use } of snap.machines) {
     const shares = [use.load, use.cpu, use.mem].filter((v): v is number => v !== undefined), load = shares.length ? Math.max(...shares) : undefined, rows = usageRows(use);
+    const numbers = numbersOf(use);
     out.objects.push({
       id: `machine:${def.id}`, kind: "machine", label: def.label || def.id, icon: def.icon || "server",
       ...(up === false ? { status: "off" as const, dim: true } : {}), ...(load === undefined ? {} : { load: Math.round(load * 100) / 100 }),
-      ...(rows.length ? { detail: { rows } } : {}),
+      ...(numbers ? { use: numbers } : {}), ...(rows.length ? { detail: { rows } } : {}),
     });
   }
-  // one of a listed project is its own object, and the busiest of the others; a host runs dozens, the rest is one
-  const boxes = snap.containers.map((c) => ({ c, hub: hubOfContainer(c, roots) })).sort((x, y) => Number(!!y.hub) - Number(!!x.hub) || (y.c.cpu ?? 0) - (x.c.cpu ?? 0));
-  const own = boxes.filter((b) => b.hub).length + CONTAINERS_SHOWN; // sorted: those of a project, then the busiest
-  for (const { c, hub } of boxes.slice(0, own)) {
-    out.objects.push({ id: `container:${c.name}`, kind: "container", label: c.name, group: hub ?? local, ...(c.cpu === undefined && c.mem === undefined ? {} : { load: Math.round(Math.min(1, Math.max(c.cpu ?? 0, c.mem ?? 0)) * 100) / 100 }), ...(c.cpu === undefined ? {} : { sub: `CPU ${Math.round(c.cpu * 100)}%` }) });
-  }
-  const rest = boxes.slice(own).map(({ c }) => ({ id: `container:${c.name}`, label: c.name, ...(c.cpu === undefined ? {} : { sub: `CPU ${Math.round(c.cpu * 100)}%` }) }));
-  if (rest.length) out.objects.push({ id: "containers:rest", kind: "container-stack", label: "Containers", group: local, ...stackOf(rest) });
-  for (const p of snap.procs) {
-    const chat = p.chat && chats.has(p.chat) ? p.chat : undefined;
-    // the script's project, else the folder's
-    const hub = hubOfDir(p.script ?? "", roots) ?? hubOfDir(p.cwd ?? "", roots);
-    const where = hub ? hubName(hub) : p.cwd?.split("/").filter(Boolean).slice(-2).join("/");
-    const pct = `CPU ${Math.round(p.cpu * 100)}%`, ran = chat ? chatName(chat) : undefined;
-    const rows = ([["Command", p.cmd], ["Folder", p.cwd], ["Project", hub && hubName(hub)], ["PID", String(p.pid)], ["Started", p.started && clockTime(p.started)], ["Chat", ran]] as const)
-      .flatMap(([label, value]) => (value ? [{ label, value }] : []));
-    out.objects.push({ id: `process:${p.pid}`, kind: "process", label: p.name, sub: where ? `${where} · ${pct}` : pct, group: local, detail: { rows } });
-    if (hub) out.links.push({ from: hub, to: `process:${p.pid}`, kind: "on" });
-    if (chat) out.links.push({ from: chat, to: `process:${p.pid}`, kind: "runs" });
-  }
+  // What runs on one machine. `tag` keeps the ids of another machine's apart from this host's (both run a
+  // coolify-proxy, both have a pid 900); its folders are not this host's, so no project is read from them.
+  const running = (at: string, tag: string, containers: readonly Container[], procs: readonly Running[]) => {
+    // one of a listed project is its own object, and the busiest of the others; a host runs dozens, the rest is one
+    const boxes = containers.map((c) => ({ c, hub: tag ? null : hubOfContainer(c, roots) })).sort((x, y) => Number(!!y.hub) - Number(!!x.hub) || (y.c.cpu ?? 0) - (x.c.cpu ?? 0));
+    const own = boxes.filter((b) => b.hub).length + CONTAINERS_SHOWN; // sorted: those of a project, then the busiest
+    const shown = (c: Container) => (c.cpu === undefined ? {} : { sub: `CPU ${Math.round(c.cpu * 100)}%` });
+    for (const { c, hub } of boxes.slice(0, own)) {
+      out.objects.push({ id: `container:${tag}${c.name}`, kind: "container", label: c.name, group: hub ?? at, ...(c.cpu === undefined && c.mem === undefined ? {} : { load: Math.round(Math.min(1, Math.max(c.cpu ?? 0, c.mem ?? 0)) * 100) / 100 }), ...shown(c), ...(c.cpu === undefined ? {} : { cpu: thousandth(c.cpu) }) });
+    }
+    const rest = boxes.slice(own).map(({ c }) => ({ id: `container:${tag}${c.name}`, label: c.name, ...shown(c) }));
+    if (rest.length) out.objects.push({ id: tag ? `containers:rest:${tag.slice(0, -1)}` : "containers:rest", kind: "container-stack", label: "Containers", group: at, ...stackOf(rest) });
+    for (const p of procs) {
+      const chat = p.chat && chats.has(p.chat) ? p.chat : undefined;
+      // the script's project, else the folder's
+      const hub = tag ? null : hubOfDir(p.script ?? "", roots) ?? hubOfDir(p.cwd ?? "", roots);
+      const where = hub ? hubName(hub) : p.cwd?.split("/").filter(Boolean).slice(-2).join("/");
+      const pct = `CPU ${Math.round(p.cpu * 100)}%`, ran = chat ? chatName(chat) : undefined, id = `process:${tag}${p.pid}`;
+      const rows = ([["Command", p.cmd], ["Folder", p.cwd], ["Project", hub && hubName(hub)], ["PID", String(p.pid)], ["Started", p.started && clockTime(p.started)], ["Chat", ran]] as const)
+        .flatMap(([label, value]) => (value ? [{ label, value }] : []));
+      out.objects.push({ id, kind: "process", label: p.name, sub: where ? `${where} · ${pct}` : pct, cpu: thousandth(p.cpu), group: at, detail: { rows } });
+      if (hub) out.links.push({ from: hub, to: id, kind: "on" });
+      if (chat) out.links.push({ from: chat, to: id, kind: "runs" });
+    }
+  };
+  running(local, "", snap.containers, snap.procs);
+  for (const m of snap.machines.slice(1)) running(`machine:${m.def.id}`, `${m.def.id}/`, m.containers ?? [], m.procs ?? []);
   for (const d of devices) {
     const state = snap.states?.get(d.id), holder = snap.held.get(d.id), queue = state?.queue ?? [], off = state?.connected === false, id = `device:${d.id}`;
     const nameOf = (chat: string) => chatName(chat) ?? (UUID.test(chat) ? chat.slice(0, 8) : chat);

@@ -1,11 +1,13 @@
 import { test, expect, afterAll } from "bun:test";
-import { writeFileSync } from "fs";
+import { chmodSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpTracker } from "./tmpdirs";
 
 const tmp = tmpTracker();
 afterAll(tmp.clean);
-import { resolveChats, hostsOf, hubOfContainer, hubOfDir, lanOf, machineMap, machineStore, ownedProcs, parseContainers, parseProc, parseStat, deviceState, programOf, scrubbed, described, sameSubnet, usage, usageRows, type Snapshot } from "./map-machines";
+import { resolveChats, hostsOf, hubOfContainer, hubOfDir, lanOf, machineMap, machineStore, ownedProcs, parseContainers, parseProc, parseStat, remoteReader, deviceState, programOf, scrubbed, described, sameSubnet, usage, usageRows, type Snapshot } from "./map-machines";
+import { parseAnswer, remoteCommand } from "./map-remote";
+import { runCommand } from "./map-run";
 
 const proc = (busy: number, idle: number, disk: number, rx: number) => `cpu  ${busy} 0 0 ${idle} 0 0 0 0\nMemTotal: 1000 kB\nMemAvailable: 250 kB\n   8 0 sda 1 0 ${disk} 0 1 0 0 0\n   8 1 sda1 1 0 999 0 1 0 999 0\n  eth0: ${rx} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n    lo: 500 0 0 0 0 0 0 0 500 0 0 0 0 0 0 0\n`;
 
@@ -142,3 +144,68 @@ test("a holder and a queue written as a name or an id: the chat, its label and i
     .toEqual([`${id}>device:a:holds`, `${id}>device:a:waits`, `${other}>device:a:waits`, `${other}>device:b:holds`]);
   expect(snap.locks).toEqual([{ ts: 1, from: id, to: "device:a", kind: "write" }]);
 });
+
+// #region another machine, over a fake ssh
+const BOX = "ab".repeat(32), HOSTILE = "$(touch${IFS}/tmp/x)<img/onerror=1>";
+// Answers as remoteCommand's shell would: every file line with its path, two readings a second apart.
+const FAKE_SSH = `#!${process.execPath}
+const args = process.argv.slice(2), host = args[args.indexOf("--") + 1], command = args.at(-1);
+if (host === "dead@h") await Bun.sleep(30000);
+const mark = /@@([0-9a-f-]+)/.exec(command)[1];
+const stat = (pid, ppid, ticks) => "/proc/" + pid + "/stat:" + pid + " (x) S " + ppid + " 0 0 0 0 0 0 0 0 0 " + ticks + " 0 0 0 0 0 0 0 500 0 0";
+const cmd = (pid, ...a) => "/proc/" + pid + "/cmdline:" + (a.join("\\0") + "\\0").split("\\n").join("\\n/proc/" + pid + "/cmdline:");
+const reading = (n) => [
+  ["time", (100 + n) + ".00 1.00"],
+  ["proc", "cpu  " + (100 + 50 * n) + " 0 0 " + (900 + 50 * n) + " 0 0 0 0\\nbtime 1000\\nMemTotal: 1000 kB\\nMemAvailable: 250 kB\\n   8 0 sda 1 0 " + 2000 * n + " 0 1 0 0 0\\n  eth0: " + 5000 * n + " 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"],
+  ["stat", [stat(10, 1, 100 * n), stat(11, 1, 90 * n), stat(12, 1, 0), stat(13, 1, 80 * n), stat(20, 1, 99 * n), stat(21, 20, 99 * n)].join("\\n")],
+  ["box", ["cpu.stat:usage_usec " + 500000 * n, "memory.current:3000", "memory.stat:inactive_file 1000", "memory.max:max"].map((l) => "/sys/fs/cgroup/system.slice/docker-${BOX}.scope/" + l).join("\\n")],
+];
+const rest = [
+  ["self", "21"],
+  ["cmd", [cmd(10, "python3", "/srv/a/train.py", "--token=hunter2"), cmd(11, "/usr/bin/evil\\n@@deadbeef ps\\n<b>x</b>"), cmd(12, "idle"), cmd(13, "postgres"), cmd(20, "sshd:"), cmd(21, "sh")].join("\\n")],
+  ["cgroup", "/proc/10/cgroup:0::/user.slice/a.scope\\n/proc/13/cgroup:0::/system.slice/docker-${BOX}.scope"],
+  ["cwd", "/proc/10/cwd\\0/srv/a\\0"],
+  ["ps", "${BOX} " + ${JSON.stringify(JSON.stringify(HOSTILE))}.slice(1, -1)],
+];
+for (const [name, body] of [...reading(0), ...reading(1), ...rest]) console.log("@@" + mark + " " + name + "\\n" + body);
+`;
+
+test("another machine's containers and busy processes stand under it; one that hangs is dim and has none", async () => {
+  const bin = tmp.dir("ct-ssh-");
+  writeFileSync(join(bin, "ssh"), FAKE_SSH);
+  chmodSync(join(bin, "ssh"), 0o755);
+  const p = Bun.spawn([process.execPath, "-e", `
+    const { machineStore, machineMap, DEADLINE } = await import("./map-machines.ts");
+    DEADLINE.ssh = 1500;
+    const store = machineStore({ machines: [{ id: "far", probe: { ssh: "u@h" } }, { id: "gone", probe: { ssh: "dead@h" } }] }, { sessionsDir: "/nonexistent" });
+    await store.read().done;
+    await Bun.sleep(50);
+    console.log(JSON.stringify(machineMap(store.peek(), [], [{ hub: "project:a", root: "/srv/a" }], new Set())));
+    process.exit(0);
+  `], { cwd: import.meta.dir, env: { ...process.env, PATH: bin }, stdout: "pipe", stderr: "pipe" });
+  const out = JSON.parse((await new Response(p.stdout).text()).trim().split("\n").at(-1)!) as ReturnType<typeof machineMap>;
+  const by = new Map(out.objects.map((o) => [o.id, o])), under = (id: string) => out.objects.filter((o) => o.group === `machine:${id}`).map((o) => o.id);
+  expect(under("far")).toEqual(["container:far/" + HOSTILE, "process:far/10", "process:far/11"]); // not: idle, in a container, the probe's own
+  expect(under("gone")).toEqual([]);
+  expect(by.get("machine:gone")).toMatchObject({ status: "off", dim: true });
+  expect(by.get("machine:gone")!.use).toBeUndefined();
+  expect(by.get("machine:far")!.use).toEqual({ cpu: 0.5, mem: 0.75, disk: 1_024_000, net: 5000 });
+  expect(by.get("machine:far")!.detail!.rows!.map((r) => r.label)).toEqual(["CPU", "Memory", "Disk", "Network"]);
+  expect(by.get("container:far/" + HOSTILE)).toMatchObject({ kind: "container", label: HOSTILE, sub: "CPU 50%", cpu: 0.5, load: 0.5 });
+  expect(by.get("process:far/10")).toMatchObject({ kind: "process", label: "train.py", sub: "srv/a · CPU 100%", cpu: 1 });
+  expect(by.get("process:far/10")!.detail!.rows!.map((r) => [r.label, r.value]).slice(0, 2)).toEqual([["Command", "python3 /srv/a/train.py --token=…"], ["Folder", "/srv/a"]]);
+  expect(by.get("process:far/11")!.detail!.rows![0].value).toBe("/usr/bin/evil @@deadbeef ps <b>x</b>"); // text, and no section of its own
+  expect(out.links.filter((l) => l.kind === "on" || l.kind === "runs")).toEqual([]); // its folders are not this host's
+}, 20_000);
+
+test("the command for another machine runs in a shell and its answer is read", async () => {
+  const mark = crypto.randomUUID();
+  const r = await runCommand(["/bin/sh", "-c", remoteCommand(mark, "/proc/stat /proc/meminfo /proc/diskstats /proc/net/dev", true)], { timeoutMs: 15_000 });
+  const got = remoteReader().read(parseAnswer(r.out, mark)!, 0)!;
+  expect(parseAnswer(r.out, mark)!.readings.length).toBe(2);
+  expect(parseAnswer(r.out, mark)!.cwd.get(process.pid)).toBe(process.cwd());
+  expect([got.use.cpu !== undefined, got.use.mem !== undefined]).toEqual([true, true]);
+  expect(parseAnswer(r.out, crypto.randomUUID())).toBeNull();
+  expect(() => remoteCommand("x'; id", "/proc/stat", false)).toThrow();
+}, 30_000);
+// #endregion
