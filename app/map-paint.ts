@@ -1,11 +1,11 @@
 // One frame of the map: where everything is drawn at this zoom (map-zoom.ts), written straight onto the
 // elements (transforms, opacity and clipping only, so a zoom lays nothing out and renders nothing), and the
 // same places handed to the canvas for wires and light.
-import { BLOOM, DOT_PX, FORM, HUB, HUB_DISC, KIND, METERS, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, restBy, smooth, unfold, type Disc, type Item, type Role } from "./map-zoom";
+import { BLOOM, DOT_PX, FORM, HUB, HUB_DISC, KIND, METERS, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, narrowOpen, restBy, smooth, unfold, type Disc, type Item, type Role } from "./map-zoom";
 import { tintOf } from "./map-kinds";
 import { clearOf, nameSize, type Box } from "./map-labels";
 import { BODY, FRAME, LABEL, type Need } from "./map-built";
-import type { Ease } from "./map-ease";
+import { createTrail, type Ease, type Trail } from "./map-ease";
 import type { Cover, Halo, Light, Scene, Spark, Wire } from "./map-fx";
 import type { Point, Size, View } from "./chatmap-layout";
 import type { MapStatus } from "./map-model";
@@ -17,7 +17,7 @@ export type PaintHub = Disc & { chars: number; id: string; top: number; count: n
 export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean; until?: number }; // until: a message's wire, faded out by then
 export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string };
 export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; rest: boolean; ease: Ease }; // now: the server's clock; at: the frame's; rest: the zoom stands
-export type Painted = { scene: Scene; tails: boolean; here: Here | null; need: Map<string, Need> };
+export type Painted = { scene: Scene; tails: boolean; here: Here | null; need: Map<string, Need>; spread: Map<string, number> }; // spread: by hub, for a drag
 export type Here = { id: string; alpha: number }; // the project the screen is in, and how far its pinned name shows
 
 // #region elements
@@ -29,12 +29,15 @@ export function partsOf(slot: HTMLElement): Parts {
   return parts;
 }
 const pictured = new WeakSet<Ease>(); // those that have had a first picture: after it, what is new comes up
+type Trails = { wires: Trail<Wire>; halos: Trail<Halo>; lights: Trail<Light> };
+const trailsOf = new WeakMap<Ease, Trails>();
+const SORTS = ["wire", "halo", "light"];
 // The parts of an object the view needs (map-built.ts): built a little before they show (`early` times the zoom,
 // `rim` of a screen round it), kept a while after.
-function needOf(i: PaintItem, ke: number, f: number, off: number): Need {
+function needOf(i: PaintItem, ke: number, sooner: number, f: number, off: number): Need {
   const at = (early: number, rim: number): number => {
-    if (off > rim || (!i.live && ke * early <= BLOOM[i.role][0])) return 0;
-    return BODY | (ke * early > NAME[0] && f < 0.5 ? LABEL : 0) | (i.morph && ke * early > FORM[0] ? FRAME : 0);
+    if (off > rim || (!i.live && ke * sooner * early <= BLOOM[i.role][0])) return 0;
+    return BODY | (ke * sooner * early > NAME[0] && f < 0.5 ? LABEL : 0) | (i.morph && ke * early > FORM[0] ? FRAME : 0);
   };
   return { build: at(1.2, 0.35), keep: at(1.5, 0.9) };
 }
@@ -70,7 +73,8 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   });
   const discs = new Map(input.hubs.map((h) => {
     const d = hubDisc(eased(h.id + "\nf", farPx(h.count) * (0.7 + 0.3 * h.weight)), eased(h.id + "\ng", 0.85 + 0.15 * h.weight), k, h.r);
-    return [h.id, { ...h, y: lerp(h.y, h.top, smooth(...HUB, k * boost(h.r))), rim: d / 2, centre: h.y }];
+    const open = narrow ? narrowOpen((h.r * k) / size.w) : { early: 1, spread: 1 };
+    return [h.id, { ...h, ...open, y: lerp(h.y, h.top, smooth(...HUB, k * boost(h.r))), rim: d / 2, centre: h.y }];
   })), drawn = unfold(items, discs, k);
   const badge = counter(11, k, 10, 16); // a status badge stays readable at every zoom
   const spots = new Map<string, Point>(), lights: Light[] = [], halos: Halo[] = [], wires: Wire[] = [], sparks: Spark[] = [], covers: Cover[] = [];
@@ -81,11 +85,14 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   const need = new Map<string, Need>();
   const held = new Map<string, number>(); // what is still inside the one it comes out of
   for (const i of items) if (i.from && (i.role === "worker" || i.role === "deep")) held.set(i.from, Math.max(held.get(i.from) ?? 0, 1 - (drawn.get(i.id)?.bloom ?? 1)));
-  // names wait for all places: the projects and the windows are there first, then chats, then the rest
-  type Name = { el: HTMLElement; shows: number; box: Box; rank: string };
-  const taken: Box[] = [], names: Name[] = [], kinds: Name[] = [];
+  // Names wait for all places. A project that asks or works is named first; then the other projects, where
+  // there is room beside the discs and badges; a member's badge stays off all of those; then the names of the
+  // members, off every window and every other dot, and last the small lines under them.
+  type Name = { el: HTMLElement; shows: number; box: Box; rank: string; key: string };
+  const urgent: Name[] = [], quiet: Name[] = [], badges: Name[] = [], names: Name[] = [], kinds: Name[] = [];
+  const hubTaken: Box[] = [], taken: Box[] = [];
   // a badge keeps its size on screen
-  const badgeAt = (x: number, foot: number, alpha: number): Box => { const s = badge * k, px = (x - v.x) * k, py = (foot - v.y) * k; return { x0: px - 32 * s, y0: py - 18 * s, x1: px + 32 * s, y1: py, alpha }; };
+  const badgeAt = (x: number, foot: number, alpha: number, of: string): Box => { const s = badge * k, px = (x - v.x) * k, py = (foot - v.y) * k; return { x0: px - 32 * s, y0: py - 18 * s, x1: px + 32 * s, y1: py, alpha, of }; };
   const boxAt = (x: number, top: number, w: number, h: number, alpha: number): Box => ({ x0: (x - v.x) * k - w / 2, y0: (top - v.y) * k, x1: (x - v.x) * k + w / 2, y1: (top - v.y) * k + h, alpha });
   const ranks: Record<Role, number> = { member: 0, worker: 1, deep: 2, satellite: 3 };
   const ringOf = (id: string, status: MapStatus) => (input.marked.has(id) ? "found" as const : status === "waiting" || status === "ready" ? status : undefined);
@@ -94,7 +101,8 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
 
   for (const h of input.hubs) {
     const ke = k * boost(h.r), s = smooth(...HUB, ke), { y, rim } = discs.get(h.id)!, d = rim * 2;
-    round.set(h.id, { x: h.x, y, r: d / 2, alpha: 1 });
+    const born = ease.to(h.id + "\nn", 1, now, seenBefore ? 0 : 1);
+    round.set(h.id, { x: h.x, y, r: d / 2, alpha: born });
     spots.set(h.id, { x: h.x, y });
     const tint = h.status === "waiting" ? "#a78bfa" : tintVar(h.id), ring = ringOf(h.id, h.status);
     lights.push({ x: h.x, y: h.y, r: h.r, tint: tintVar(h.id), power: h.status === "off" ? 0.07 : h.lively ? 0.24 : 0.14 });
@@ -110,11 +118,18 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     if (!p || !shown) continue;
     const ls = counter(14, k, 12, 16);
     put(p.slot, "transform", at(h.x, y, 1));
+    put(p.slot, "opacity", born > 0.995 ? "" : num(born));
     put(p.face, "transform", at(0, 0, d / HUB_DISC));
     const under = (d / 2) * (h.ring ? 1.33 : 1) + 5 * ls, name = nameSize(h.chars, 14);
     put(p.label, "transform", at(0, under, ls));
-    taken.push(boxAt(h.x, y - d / 2, d * k, d * k, 1), boxAt(h.x, y + under, name.w * ls * k, name.h * ls * k, 1));
-    if (h.status === "waiting" || h.status === "ready") taken.push(badgeAt(h.x, y - d / 2 - 4 * badge, 1));
+    hubTaken.push({ ...boxAt(h.x, y - d / 2, d * k, d * k, born), of: h.id });
+    if (h.status === "waiting" || h.status === "ready") hubTaken.push(badgeAt(h.x, y - d / 2 - 4 * badge, born, h.id));
+    if (p.label) {
+      const asks = h.status === "waiting" || h.status === "ready" || h.status === "busy";
+      const box = { ...boxAt(h.x, y + under, name.w * 1.08 * ls * k, name.h * ls * k, born), of: h.id };
+      // of two quiet ones the fuller wins
+      (asks ? urgent : quiet).push({ el: p.label, shows: 1, box, key: h.id + "\nc", rank: `${h.status === "waiting" ? 0 : h.status === "ready" ? 1 : h.lively ? 2 : 3}${String(1e6 - h.count).padStart(7, "0")}${h.id}` });
+    }
     put(p.badge, "transform", at(0, -d / 2 - 4 * badge, badge));
     const meters = smooth(...METERS, ke);
     fade(p.rows, meters);
@@ -131,7 +146,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const full = g * counter(i.disc * g, k, 18, 96), discScale = lerp(full * d.scale, lerp(DOT_PX / (i.disc * k), full, d.bloom), i.live), R0 = (i.disc * discScale) / 2;
     const own = lerp(R0, Math.min(W, H) / 2, f), rim = round.get(i.hub)!.r;
     round.set(i.id, { x: d.x, y: y, r: lerp(rim, own, d.alpha), alpha });
-    need.set(i.id, needOf(i, k * boost(hub.r), f, off(d.x, y, Math.max(W, H) / 2)));
+    need.set(i.id, needOf(i, k * boost(hub.r), hub.early, f, off(d.x, y, Math.max(W, H) / 2)));
     const p = els.get(i.id), shown = alpha >= 0.02 && seen(d.x, y, Math.max(W, H) / 2);
     if (shown) spots.set(i.id, { x: d.x, y: y }); // the canvas drifts only what is drawn
     put(p?.slot, "display", shown ? "" : "none");
@@ -152,19 +167,22 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     put(p.face, "transform", at(fx_, fy, fs));
     fade(p.face, 1 - smooth(0.75, 1, f));
     const ls = counter(12, k, 11, 15) * d.scale;
-    const under = R0 * (i.ring ? 1.33 : 1) + 4 * u * Math.min(1, k), shows = smooth(...NAME, k * boost(hub.r)) * (1 - smooth(0, 0.3, f));
+    const under = R0 * (i.ring ? 1.33 : 1) + 4 * u * Math.min(1, k), shows = smooth(...NAME, k * boost(hub.r) * hub.early) * (1 - smooth(0, 0.3, f));
     put(p.label, "transform", at(0, under, ls));
-    if (f > 0.5) taken.push(boxAt(d.x, y - H / 2, W * k, H * k, alpha * f));
+    // what no other name may lie on: the window, or the dot and a little round it
+    if (f > 0.5) taken.push({ ...boxAt(d.x, y - H / 2, W * k, H * k, alpha * f), of: i.id });
+    else { const dot = R0 * 2 * k + 4; taken.push({ ...boxAt(d.x, y - dot / 2 / k, dot, dot, alpha), of: i.id }); }
     if (p.label) {
       const name = nameSize(i.chars, 12), top = y + under, deep = name.h * ls * k, kind = smooth(...KIND, k * boost(hub.r));
       if (shows < 0.02) fade(p.label, 0);
-      else names.push({ el: p.label, shows, box: { ...boxAt(d.x, top, name.w * ls * k, deep, alpha * shows), of: i.id }, rank: `${ranks[i.role]}${i.id}` });
+      else names.push({ el: p.label, shows, key: i.id + "\nc", box: { ...boxAt(d.x, top, name.w * ls * k, deep, alpha * shows), of: i.id }, rank: `${ranks[i.role]}${i.id}` });
       if (kind < 0.02 || shows < 0.02) fade(p.kind, 0);
-      else if (p.kind) kinds.push({ el: p.kind, shows: kind, box: { ...boxAt(d.x, top + deep / k, 48 * ls * k, deep, alpha * shows * kind), of: i.id }, rank: `${ranks[i.role]}${i.id}` });
+      else if (p.kind) kinds.push({ el: p.kind, shows: kind, key: i.id + "\nk", box: { ...boxAt(d.x, top + deep / k, 48 * ls * k, deep, alpha * shows * kind), of: i.id }, rank: `${ranks[i.role]}${i.id}` });
     }
-    if (i.status === "waiting" || i.status === "ready") taken.push(badgeAt(d.x, y - lerp(R0, H / 2, f) - 3 * badge, alpha * smooth(0.45, 0.8, d.bloom)));
     put(p.badge, "transform", at(0, -lerp(R0, H / 2, f) - 3 * badge, badge));
-    fade(p.badge, smooth(0.45, 0.8, d.bloom)); // a dot says it with its ring
+    const says = smooth(0.45, 0.8, d.bloom); // a dot says it with its ring
+    if (p.badge && says >= 0.02 && (i.status === "waiting" || i.status === "ready")) badges.push({ el: p.badge, shows: says, key: i.id + "\np", box: badgeAt(d.x, y - lerp(R0, H / 2, f) - 3 * badge, alpha * says, i.id), rank: `${ranks[i.role]}${i.id}` });
+    else fade(p.badge, says);
     put(p.face, "pointerEvents", d.bloom < 0.3 ? "none" : ""); // a tap on a dot is a tap on its project
     put(p.stk, "opacity", num(held.get(i.id) ?? 0));
     if (p.hit) { put(p.hit, "display", narrow && R0 * 2 * k < 40 && f < 0.5 ? "" : "none"); put(p.hit, "transform", at(0, 0, u)); }
@@ -182,12 +200,26 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   }
 
   const byRank = (a: Name, b: Name) => (a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : 0);
-  const all = [...names.sort(byRank), ...kinds.sort(byRank)];
-  const clear = clearOf(all.map((n) => n.box), taken);
-  all.forEach((n, j) => fade(n.el, n.shows * clear[j]));
+  // what gives way does so as far as it is covered; a change of who wins takes a moment, not a frame
+  const settle = (list: Name[], fixed: Box[]): Box[] => {
+    list.sort(byRank);
+    const clear = clearOf(list.map((n) => n.box), fixed);
+    return list.map((n, j) => {
+      const share = ease.toward(n.key, clear[j], now);
+      fade(n.el, n.shows * share);
+      return { ...n.box, alpha: n.box.alpha * share };
+    });
+  };
+  const first = settle(urgent, []), hubs = [...first, ...hubTaken];
+  hubs.push(...settle(quiet, hubs));
+  const pills = settle(badges, hubs);
+  settle([...names.sort(byRank), ...kinds.sort(byRank).map((n) => ({ ...n, rank: "9" + n.rank }))], [...hubs, ...pills, ...taken]);
 
   const stub = smooth(...STUB, k);
+  const tied = new Map<string, Wire>(), linked = new Set<string>();
   for (const l of input.links) {
+    const key = `${l.a}\t${l.b}\t${l.tie}`;
+    linked.add(key);
     const a = round.get(l.a), b = round.get(l.b);
     if (!a || !b || Math.hypot(a.x - b.x, a.y - b.y) < 1) continue;
     // a tie shows as far as what it holds is out; a message goes to wherever its end is drawn
@@ -197,8 +229,16 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const curve = l.back ? { a: q.b, c: q.c, b: q.a } : q, from = l.back ? l.b : l.a, to = l.back ? l.a : l.b;
     const cut = l.cross && !l.focused ? stub : 0; // zoomed into a project, a wire to another draws back to its ends
     const dim = 1 - 0.5 * cut;
-    wires.push({ from, to, curve, tint: l.tint, alphaA: alpha * dim, alphaB: alpha * dim, width: l.width, stub: cut });
+    tied.set(key, { from, to, curve, tint: l.tint, alphaA: alpha * dim, alphaB: alpha * dim, width: l.width, stub: cut });
   }
+  let trails = trailsOf.get(ease);
+  if (!trails) trailsOf.set(ease, (trails = { wires: createTrail<Wire>(ease, "wire"), halos: createTrail<Halo>(ease, "halo"), lights: createTrail<Light>(ease, "light") }));
+  for (const { value, share } of trails.wires(now, tied, linked)) wires.push(share >= 1 ? value : { ...value, alphaA: value.alphaA * share, alphaB: value.alphaB * share });
+  // light comes and goes with what casts it
+  const there = new Set<string>([...items.map((i) => i.id), ...discs.keys()]);
+  const halod = new Map(halos.map((h) => [h.id, h])), lit = new Map(lights.map((l, j) => [input.hubs[j].id, l]));
+  const shownHalos = trails.halos(now, halod, there).map(({ value, share }) => (share >= 1 ? value : { ...value, power: value.power * share }));
+  const shownLights = trails.lights(now, lit, there).map(({ value, share }) => (share >= 1 ? value : { ...value, power: value.power * share }));
   for (const s of input.sparks) {
     const a = round.get(s.from), b = round.get(s.to);
     if (!a || !b) continue;
@@ -206,6 +246,6 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const curve = together ? { a, b: a, c: a } : curveBetween(a, b, a.r, b.r, 0.14);
     sparks.push({ key: s.key, group: s.group, from: s.from, to: together ? s.from : s.to, curve, born: s.born, tint: s.tint }); // a spark lights its whole wire
   }
-  ease.keep((key) => { const id = key.slice(0, key.lastIndexOf("\n")); return need.has(id) || discs.has(id); });
-  return { scene: { lights, wires, halos, sparks, covers, spots }, tails, here, need };
+  ease.keep((key) => { const cut = key.indexOf("\n"), id = key.slice(0, cut); return SORTS.includes(id) ? true : need.has(id) || discs.has(id); });
+  return { scene: { lights: shownLights, wires, halos: shownHalos, sparks, covers, spots }, tails, here, need, spread: new Map([...discs].map(([id, d]) => [id, d.spread])) };
 }

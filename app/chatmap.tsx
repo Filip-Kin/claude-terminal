@@ -135,9 +135,24 @@ function Disc_({ object, size, load }: { object: MapObject; size: number; load?:
 // What the painter works on: the parts each object has in the DOM now, and which it should have.
 type Stage = { built: Built; els: Elements; changed: () => void };
 const Stage = React.createContext<Stage>(null!);
+// An object that goes while it is on screen (gone from the data, or its layer off) leaves a picture of
+// itself that fades out: nothing of it can be tapped or found.
+function leaveGhost(el: HTMLElement): void {
+  if (el.style.display === "none" || !el.parentElement?.isConnected) return;
+  const ghost = el.cloneNode(true) as HTMLElement;
+  for (const node of [ghost, ...ghost.querySelectorAll<HTMLElement>("*")]) {
+    for (const name of ["data-id", "data-drift", "data-tap", "data-drag", "data-el", "role", "tabindex", "aria-label", "title"]) node.removeAttribute(name);
+    node.style.pointerEvents = "none";
+  }
+  ghost.classList.add("cm-ghost");
+  ghost.setAttribute("aria-hidden", "true");
+  el.parentElement.appendChild(ghost);
+  ghost.animate([{ opacity: 0, offset: 1 }], { duration: EASE_MS, easing: "ease-in-out", fill: "forwards" }).finished.then(() => ghost.remove(), () => ghost.remove());
+}
 // The painter reads an object's parts again after each time it rendered.
 function useParts(id: string) {
   const { els, changed } = React.useContext(Stage), slot = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => { const el = slot.current; return () => { if (el) leaveGhost(el); }; }, []);
   useLayoutEffect(() => {
     const el = slot.current;
     if (!el) return;
@@ -288,6 +303,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const bounds = useRef<{ scene: Rect; min: number } | null>(null);
   const settled = useRef<Settled>(new Map());
   const input = useRef<PaintInput | null>(null), dirty = useRef(true), ease = useRef(createEase());
+  const spread = useRef(new Map<string, number>()); // how far out of its layout place each project's members are drawn
   const zoomed = useRef(-Infinity), resting = useRef<ReturnType<typeof setTimeout> | undefined>(undefined); // when the zoom last changed
   const tween = useRef<{ from: Map<string, Point>; began: number } | null>(null), last = useRef(new Map<string, Point>()); // where each was last drawn settled
   const [composer, setComposer] = useState<string | null>(null); // the hub a new chat is being written for
@@ -351,6 +367,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     const out = paint({ ...base, items, hubs, now: serverNow(), at: now, rest: now - zoomed.current >= REST_MS }, view.current, els, fresh);
     if (base.ease.turn()) dirty.current = true;
     for (const [id, need] of out.need) built.set(id, levelOf(built.get(id), need)); // what renders for it paints again
+    spread.current = out.spread;
     fx.current.scene(out.scene);
     setTails(out.tails);
     titled.current = out.here;
@@ -575,7 +592,8 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     g.moved = true;
     clearTimeout(hold.current);
     g.at.set(e.pointerId, p);
-    if (g.node) setDrag({ id: g.node, x: g.origin.x + (p.x - g.start.x) / v.k, y: g.origin.y + (p.y - g.start.y) / v.k });
+    const wide = g.node ? spread.current.get(byId.get(g.node)?.group ?? "") ?? 1 : 1; // the finger keeps hold of what it drags
+    if (g.node) setDrag({ id: g.node, x: g.origin.x + (p.x - g.start.x) / v.k / wide, y: g.origin.y + (p.y - g.start.y) / v.k / wide });
     else { moved.current = true; show({ ...v, x: v.x - (p.x - from.x) / v.k, y: v.y - (p.y - from.y) / v.k }); }
   };
   const onPointerEnd = (e: React.PointerEvent) => {
