@@ -460,6 +460,7 @@ a { color: var(--accent-2); }
 
 /* ---------- main ---------- */
 .main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
+.chat-view { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .topbar {
   height: 52px; flex: 0 0 52px; display: flex; align-items: center; gap: 10px; padding: 0 14px;
   border-bottom: 1px solid var(--line-2); background: color-mix(in srgb, var(--bg) 88%, transparent);
@@ -1603,7 +1604,9 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 /* #region map composer: the chat view's messages and box beside the chat map (map-composer.tsx) */
 .mc-panel { position: relative; flex: 0 0 420px; min-width: 0; display: flex; flex-direction: column; background: var(--bg); border-left: 1px solid var(--line); }
 .mc-head { flex: none; display: flex; align-items: center; gap: 8px; padding: calc(6px + env(safe-area-inset-top)) 8px 6px 14px; border-bottom: 1px solid var(--line-2); }
-.mc-title { flex: 1; min-width: 0; font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mc-title { min-width: 0; font-size: 14px; font-weight: 600; color: var(--text); }
+.mc-head .topbar-title-input { padding: 4px 8px; }
+.mc-head .icon-btn.browser-btn, .mc-head .icon-btn.terminal-btn { margin-left: 0; }
 .mc-model { flex: none; max-width: 40%; font-size: 12px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mc-close { flex: none; width: 36px; height: 36px; border: 0; border-radius: 8px; background: none; color: var(--text-2); font-size: 22px; line-height: 1; }
 .mc-close:hover { background: var(--bg-3); color: var(--text); }
@@ -1621,8 +1624,9 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
   .mc-panel { position: fixed; z-index: 30; left: 0; right: 0; bottom: auto; border-left: 0; border-top: 1px solid var(--line); border-radius: 16px 16px 0 0; box-shadow: 0 -10px 30px rgba(0, 0, 0, .35); overflow: hidden; }
   .mc-head { padding-top: 6px; }
   .mc-grip { display: none; }
-  .mc-panel .as-strip, .mc-panel .td-panel { display: none; } /* the sheet's height is the messages' */
-  .mc-close, .mc-full { width: 44px; height: 44px; }
+  .mc-model { display: none; } /* the model pill under the box says it; the head's width is the title's */
+  .mc-close, .mc-full, .mc-head .icon-btn { width: 44px; height: 44px; }
+  :root[data-mc="full"] .mc-panel .as-strip, :root[data-mc="full"] .mc-panel .td-panel { display: none; } /* keyboard up: the height is the messages' */
   :root[data-mc="full"] .mc-panel { border-radius: 0; }
   :root[data-mc="full"] .mc-head { padding-top: calc(6px + env(safe-area-inset-top)); }
 }
