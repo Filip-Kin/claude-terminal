@@ -36,7 +36,8 @@ import { tailSub, type Box } from "./map-labels";
 import { useNoticed } from "./notices.ts";
 import { pressed, joined, moved as moved_, lifted, wheelZooms, type Gesture } from "./map-gesture";
 import { nextOf, queueOf, readsOf, track, type Asking } from "./map-attention";
-import { holdsKind, hubUnder, itemObject, matching, noteRows, tapAction, TAP_MS, HOLD_MS, isTap, tapStep, titleOpens, chatOf, askOf, onlyNoticed } from "./map-tap";
+import { holdsKind, hubUnder, itemObject, matching, noteRows, tapAction, TAP_MS, HOLD_MS, isTap, tapStep, titleOpens, chatOf, askOf, onlyNoticed, nearestDisc } from "./map-tap";
+import { firstHubs } from "./map-first";
 import { chatFocus } from "./map-focus";
 import { flowing, flowStarts } from "./map-flow";
 import { cardSides, unsent, withShared, type Shared } from "./map-shared";
@@ -45,7 +46,7 @@ import { CardContext, CardFace, type CardEnv } from "./map-pinned.tsx";
 import { WEIGHTS, type MapData, type MapEvent, type MapItem, type MapObject, type MapStatus } from "./map-model";
 
 const TOP_BAR = 52, PILL_ROOM = 40; // the controls along the top; a pill over its window
-const SENT_MS = 120_000, NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, DOUBLE_MS = 350, DOUBLE_PX = 30, FLY_MS = 450, FLY_LEAST = 0.3, FLY_MOST = 2.4, SETTLE_MS = 450, ROW_K = 0.5, DEVICE_DOT = 22, FAR_K = 0.09, NARROW_FAR_K = 0.07, FAILS = 3, PLACES = "ct-map-places-3", PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000, AGE_MS = 60_000, FADE_MS = 2000;
+const SENT_MS = 120_000, NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, DOUBLE_MS = 350, DOUBLE_PX = 30, FLY_MS = 450, FLY_LEAST = 0.3, FLY_MOST = 2.4, SETTLE_MS = 450, ROW_K = 0.5, DEVICE_DOT = 22, FAR_K = 0.09, NARROW_FAR_K = 0.07, FIRST_ROOM = { x: 48, y: 36 }, /* px round a mark in a first view: its name and pill */ FAILS = 3, PLACES = "ct-map-places-3", PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000, AGE_MS = 60_000, FADE_MS = 2000;
 
 // the map as it is at a zoom, worked out once for each that is asked for
 const arrangements = new WeakMap<PaintInput, Map<number, ReturnType<typeof arrange>>>();
@@ -58,7 +59,7 @@ function arranged(input: PaintInput, k: number): ReturnType<typeof arrange> {
 }
 
 // What the map was when it was last left (a chat opened from it, the list mode): it comes back as it was.
-type Kept = { data: MapData; view: View; laid: GraphLayout; size: Size; fitted: boolean; moved: boolean };
+type Kept = { data: MapData; view: View; laid: GraphLayout; size: Size; fitted: boolean; moved: boolean; aim: string[] | null; whole: boolean };
 let kept: Kept | null = null;
 // The server's clock, set by every answer: an answer that says nothing new renders nothing.
 const clock = { server: 0, at: 0 };
@@ -568,7 +569,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   const parked = useRef<{ id: number; p: Point } | null>(null); // a finger on an input row or a button
   const tapped = useRef<{ tap: string; at: Point } | null>(null);
   const lastTap = useRef<{ t: number; x: number; y: number } | null>(null);
-  const dismissed = useRef(false), downAt = useRef(0), empty = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const dismissed = useRef(false), onName = useRef(false), downAt = useRef(0), empty = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [found, setFound] = useState<string | null>(null); // the object just flown to
   const sought = useRef<string | null>(null); // the same, for the painter
   sought.current = found;
@@ -853,6 +854,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   }, [shape, pinned, placesV, sent]);
   const fitted = useRef<boolean | null>(kept?.fitted ?? null); // the screen's shape the view was last fitted to
   const sizeFitted = useRef("");
+  const aim = useRef<string[] | null>(kept?.aim ?? null), whole = useRef(kept?.whole ?? false); // aim: what a phone's first view looks at, kept while upright; whole: Fit was pressed
   // where the hubs and their circles are at `k`; 0: as the far marks they are, each with its room round it
   const farDiscs = (): [string, Disc][] => [...laid.hubs].map(([id, h]) => [id, { x: h.x, y: h.y, r: farRadius(id) }]);
   const hubsAt = (k: number): [string, Disc][] => (k && input.current ? arranged(input.current, k).hubs.map((h) => [h.id, { x: h.x, y: h.y, r: h.R }]) : farDiscs());
@@ -883,6 +885,17 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     const found = fitScene(ready ? world : () => world(0), { w: size.w, h }, farK), view_ = { ...found, y: found.y - top / found.k };
     if (ready) fits.current = { laid, w: size.w, h: size.h, view: view_ };
     return view_;
+  };
+  // The first sight. On a narrow upright screen not the whole map but what asks or works, filling the width
+  // (map-first.ts). Chosen once: no later answer of the server moves the view to something else.
+  const firstView = (): View => {
+    const all = fitAll(), now = input.current;
+    if (size.w > NARROW || !tall || !now || drawnFrom.current !== laid) return all;
+    if (!aim.current?.some((id) => laid.hubs.has(id))) aim.current = firstHubs(now.hubs);
+    const ids = new Set(aim.current), { top, h } = inset();
+    const at = (k: number) => boundsOf(hubsAt(k).filter(([id]) => ids.has(id)).map(([, c]) => ({ x: c.x - FIRST_ROOM.x / k, y: c.y - FIRST_ROOM.y / k, w: 2 * FIRST_ROOM.x / k, h: 2 * FIRST_ROOM.y / k })));
+    const v = fitScene(at, { w: size.w, h }, farK);
+    return v.k > all.k ? { ...v, y: v.y - top / v.k } : all;
   };
   // no further out than the whole scene, and never so far off it that the screen is empty
   bounds.current = laid.hubs.size ? { scene: world, min: fitAll().k } : null;
@@ -949,7 +962,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   // the last of the map, for the way back
   const leave = useRef<() => void>(() => {});
   leave.current = () => {
-    if (live && shown.current && fitted.current !== null) kept = { data: live, view: view.current, laid: shown.current, size, fitted: fitted.current, moved: moved.current };
+    if (live && shown.current && fitted.current !== null) kept = { data: live, view: view.current, laid: shown.current, size, fitted: fitted.current, moved: moved.current, aim: aim.current, whole: whole.current };
   };
   useEffect(() => () => leave.current(), []);
   // #endregion
@@ -962,7 +975,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   }, [at]);
   // Fit: what has gone leaves no gap any more, and the view has all of it
   const tidy = () => {
-    moved.current = false; restore.current = null; setTidied((n) => n + 1); // the view only: nothing is placed again
+    moved.current = false; whole.current = true; restore.current = null; setTidied((n) => n + 1); // the view only: nothing is placed again
     if (shown.current) shown.current = { hubs: shown.current.hubs, at: new Map() };
     settled.current.clear(); keep.current.k = 0; dirty.current = true;
   };
@@ -999,6 +1012,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     const hub = node ? laid.hubs.get(byId.get(node)?.group ?? "") : undefined, spot = node ? laid.at.get(node) : undefined;
     gesture.current = pressed(e.pointerId, p, hub && spot ? node : null, spot ?? { x: 0, y: 0 });
     const tap = el.closest("[data-tap]")?.getAttribute("data-tap");
+    onName.current = !!el.closest(".cm-name, .cm-badge");
     if (tap) tapped.current = { tap, at: p };
     downAt.current = e.timeStamp;
     clearTimeout(hold.current);
@@ -1034,6 +1048,11 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
       setDrag(null);
     }
     if (e.type !== "pointerup" || !isTap(g, local(e), e.timeStamp - downAt.current, e.pointerType)) { lastTap.current = null; tapped.current = null; return; }
+    // a finger on a far disc, or just beside it: that project, whichever target it came down on. A name stays its own
+    if (e.pointerType !== "mouse" && !dismissed.current && !onName.current && (!tapped.current || tapped.current.tap.startsWith("hub:"))) {
+      const at = local(e), near = discAt(at);
+      if (near) tapped.current = { tap: "hub:" + near, at };
+    }
     if (tapped.current) { lastTap.current = null; return; }
     const p = local(e), last = lastTap.current, t = e.timeStamp;
     // a wire under the finger: after every object, before the empty space
@@ -1059,6 +1078,11 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     const can = hubsAt(view.current.k).map(([id, h]): [string, Disc] => [id, circles.get(id) ?? h]).filter(([id]) => { const o = byId.get(id); return o && kindOf(o.kind).compose; });
     const home = can.find(([id]) => id === HOME_HUB)?.[0] ?? null, to = hubUnder(at, can, home);
     setComposer((open) => (!open ? to : draftText(open) ? open : open === to ? null : to));
+  };
+  // the projects that are still marks, as drawn on the screen
+  const discAt = (p: Point): string | null => {
+    const now = input.current, v = view.current;
+    return now ? nearestDisc(p, arranged(now, v.k).hubs.filter((h) => h.born < 0.5).map((h) => ({ id: h.id, x: (h.x - v.x) * v.k, y: (h.y - v.y) * v.k, r: h.markR * v.k }))) : null;
   };
   const wireAt = (p: Point, tol: number) => (painted.current ? hitWire(painted.current.wires, painted.current.covers, view.current, p, tol) : null);
   const point = (e: React.PointerEvent) => {
@@ -1296,7 +1320,10 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     // a keyboard coming up is not a new screen
     if (beside.current) fitted.current = tall; // room given to the composer is no new screen: the view stays
     const screen = `${size.w}x${size.h}`, other = sizeFitted.current !== screen;
-    if (!typing.current && (fitted.current !== tall || (!moved.current && other))) { fitted.current = tall; halt(); show(fitAll()); }
+    if (!typing.current && (fitted.current !== tall || (!moved.current && other))) {
+      if (fitted.current !== tall) { aim.current = null; whole.current = false; } // the screen was turned: looked for anew
+      fitted.current = tall; halt(); show(whole.current ? fitAll() : firstView());
+    }
     sizeFitted.current = screen;
   }, [laid, size.w, size.h]);
   // after a Fit press: to all of what the new places make
