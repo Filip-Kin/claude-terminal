@@ -46,7 +46,7 @@ const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: 
 const ChatMapOverlay = React.lazy(() => import("./chatmap"));
 import { loadDraft, onDraft, pastedImages, saveDraft, setAttached } from "./composer-store";
 import { MapComposer, useMapDrop, type PanelAt } from "./map-composer";
-import { askScroll, openAskAt } from "./map-ask";
+import { askScroll, openAskAt, writing } from "./map-ask";
 import { sendOutcome, type SayApi } from "./map-say";
 import { opensChat } from "./landing";
 import { createNav } from "./nav";
@@ -3040,6 +3040,10 @@ function App() {
   useLayoutEffect(() => { if (unsized.size) { sizeChunks(unsized); unsized.clear(); } });
 
   const landAsk = useRef(0); // until when the panel may still scroll to its open question
+  const [boxFocused, setBoxFocused] = useState(false);
+  const typingNow = writing(boxFocused, input);
+  const heldAsk = useRef<string | null>(null);
+  const [askTap, setAskTap] = useState(0); // a question that came while the box was written in
   // autoscroll: jump to the end when a conversation is opened, else follow while the trail is on.
   // useLayoutEffect (pre-paint) so a cache->network reconcile re-pins to the bottom BEFORE the browser
   // paints — otherwise the reconcile paints near the top and this yanks it down a second time (the
@@ -3048,38 +3052,38 @@ function App() {
     const el = scrollRef.current; if (!el) return;
     const list = panelOn ? mapPanel : null;
     if (listIn.current !== list) { listIn.current = list; forceBottom.current = true; landAsk.current = list && "chat" in list ? Date.now() + ASK_LAND_MS : 0; } // the list moved into or out of the panel
+    // Written in: the view is left where it is, whatever arrives (a switch of chat still goes to its end).
+    const open = items[openAskAt(items)], ask = open?.kind === "ask" ? open.askId : open?.kind === "widget" ? open.widgetId : null;
+    if (typingNow && !forceBottom.current) { if (ask && !heldAsk.current) heldAsk.current = ask; return; }
+    if (heldAsk.current) { if (ask) landAsk.current = Date.now() + ASK_LAND_MS; heldAsk.current = null; } // sent or cleared
     // The composer opens on the question its chat waits on. The card may come after the list does (the
-    // network, after the cache) and may stand above the mounted tail.
+    // network, after the cache), be drawn again by it, and stand above the mounted tail: it is gone to until
+    // the reader does something, or the time is up.
     if (landAsk.current > Date.now() && !highlightRef.current) {
       const at = openAskAt(items);
       if (at >= 0 && items.length - at >= visible) { setVisible(items.length - at + 2); return; }
-      const card = at >= 0 ? el.querySelector<HTMLElement>("[data-open-ask]") : null;
-      if (card) {
-        landAsk.current = 0; forceBottom.current = false; trail.stop(); setAtBottom(false);
-        const go = () => { if (!trail.following && card.isConnected) el.scrollTop = askScroll(el.scrollTop, card.getBoundingClientRect(), el.getBoundingClientRect()); };
+      if (at >= 0 && el.querySelector("[data-open-ask]")) {
+        forceBottom.current = false; trail.stop(); setAtBottom(false);
+        const go = () => {
+          const card = el.querySelector<HTMLElement>("[data-open-ask]");
+          if (card && landAsk.current) el.scrollTop = askScroll(el.scrollTop, card.getBoundingClientRect(), el.getBoundingClientRect());
+        };
         go(); requestAnimationFrame(go); setTimeout(go, 300); // what is above is measured as it comes into view
         return;
       }
-      if (!trail.following && !forceBottom.current) landAsk.current = 0; // the reader moved: the view is theirs
-    }
-    if (highlightRef.current) {
-      const blocks = Array.from(el.querySelectorAll(".thread > :not(.chunk), .chunk > *"));
-      const found: Element | null = blocks[findHitIndex(blocks.map((n) => n.textContent || ""), highlightRef.current)] ?? null;
-      // The chat is still on its way (nothing cached, or a cached copy without the hit): keep the jump pending.
-      if (!found && (!items.length || loadingConv)) return;
-      // A search hit can live above the mounted window. Mount the rest and let this effect run again
-      // (keeping the pending highlight) rather than silently falling through to the bottom.
-      if (!found && visible < items.length) { setVisible(items.length); return; }
-      highlightRef.current = "";
-      if (found) { trail.stop(); (found as HTMLElement).scrollIntoView({ block: "center" }); found.classList.add("hl-flash"); const f = found; setTimeout(() => f.classList.remove("hl-flash"), 2200); }
-      else { trail.resume(); trail.pin(el, items.length); }
-      return;
     }
     if (forceBottom.current) { forceBottom.current = false; trail.resume(); setAtBottom(true); trail.pin(el, items.length); requestAnimationFrame(() => trail.pin(el, items.length)); return; }
     // The first upward input turns the trail off (app/trail.ts) and this stops moving the view.
     trail.pin(el, items.length);
     syncJump(el);
-  }, [items, busy, compacting, visible, heldHere, loadingConv, mapPanel, panelOn]);
+  }, [items, busy, compacting, visible, heldHere, loadingConv, mapPanel, panelOn, typingNow, askTap]);
+  // whatever the reader does in the list or the box ends the going to the question
+  useEffect(() => {
+    const stop = (e: Event) => { if ((e.target as Element).closest?.(".scroll, textarea")) landAsk.current = 0; };
+    const kinds = ["wheel", "touchstart", "pointerdown", "keydown"];
+    for (const kind of kinds) document.addEventListener(kind, stop, { capture: true, passive: true });
+    return () => { for (const kind of kinds) document.removeEventListener(kind, stop, { capture: true }); };
+  }, []);
 
   // Every scroll: update the trail and the jump-to-latest button.
   const onThreadScroll = useCallback(() => {
@@ -4473,6 +4477,10 @@ function App() {
       )}
       <SpawnedWork items={items} sessionId={activeId} onJump={jumpToAgent} onOpenConversation={loadConv} />
       {todos && <TodoChecklist todos={todos} />}
+      {typingNow && pendingAsk && (
+        // the bar over the box: a press keeps the focus, the click goes to the card
+        <button type="button" className="ask-bar" onPointerDown={(e) => e.preventDefault()} onClick={() => { heldAsk.current = null; taRef.current?.blur(); setBoxFocused(false); landAsk.current = Date.now() + ASK_LAND_MS; setAskTap((n) => n + 1); }}>Question</button>
+      )}
       {modelError && (
         <div className="edit-banner error" role="alert">
           <span>{modelError}</span>
@@ -4502,7 +4510,7 @@ function App() {
             ))}
           </div>
         )}
-        <textarea ref={taRef} value={input} onChange={onInput} onKeyDown={onKey} onPaste={onPaste} rows={1} placeholder={pendingAsk && !pendingAsk.approval ? "Answer the question above…" : panelOn && mapPanel && "circle" in mapPanel ? "Message" : `Reply to ${roleLabel || "Claude"}...`} />
+        <textarea ref={taRef} value={input} onChange={onInput} onKeyDown={onKey} onFocus={() => setBoxFocused(true)} onBlur={() => setBoxFocused(false)} onPaste={onPaste} rows={1} placeholder={pendingAsk && !pendingAsk.approval ? "Answer the question above…" : panelOn && mapPanel && "circle" in mapPanel ? "Message" : `Reply to ${roleLabel || "Claude"}...`} />
         <div className="composer-actions">
           {/* Photo/gallery picker: accept=image/* makes Android/iOS open the photo library (with a
               camera option), not the file browser. The paperclip stays for any-file attachments. */}
@@ -4857,7 +4865,7 @@ function App() {
       <main className="main">
         {mapOpen && (
           <React.Suspense fallback={null}>
-            <ChatMapOverlay onSpawned={(chat, agent) => setMapSpawned({ chat, agent })} markOf={providerMark} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} panel={panelOn ? mapPanel : null} onCompose={(circle, name, files) => composeRef.current({ circle, name }, files)} fit={mapFit} viewRef={mapView} at={mapAt} onJump={(from, to) => nav.jump(from, to)} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
+            <ChatMapOverlay onSpawned={(chat, agent) => setMapSpawned({ chat, agent })} markOf={providerMark} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} panel={panelOn ? mapPanel : null} onCompose={(circle, name, files) => composeRef.current({ circle, name }, files)} fit={mapFit} viewRef={mapView} at={mapAt} onJump={(from, to) => nav.jump(from, to)} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)} onRead={(chats) => { for (const c of chats) markRead(c.chat, [{ sessionId: c.chat, title: "", cwd: null, mtime: c.at }]); }}
               onPanel={(id, mtime, name) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); composeRef.current({ chat: id, name }); }} />
           </React.Suspense>
         )}

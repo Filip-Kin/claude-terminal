@@ -6,3 +6,6 @@ export const openAskAt = (items: readonly Asked[]): number =>
 // Where the list is scrolled to so that the card shows: in the middle, or from its top where it is taller than the list.
 export const askScroll = (scrollTop: number, card: { top: number; height: number }, view: { top: number; height: number }): number =>
   Math.max(0, scrollTop + card.top - view.top - Math.max(8, (view.height - card.height) / 2));
+// What the list may do now. A box that has the focus and holds text is being written in: nothing scrolls the
+// list, a question that came then is a bar over the box, and it is gone to once the text is sent or cleared.
+export const writing = (focused: boolean, text: string): boolean => focused && text.trim() !== "";

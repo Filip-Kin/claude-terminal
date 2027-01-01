@@ -30,8 +30,8 @@ import type { PanelAt } from "./map-composer";
 import { placeBox, titleSpot } from "./map-place";
 import { tailSub, type Box } from "./map-labels";
 import { useNoticed } from "./notices.ts";
-import { pressed, joined, moved as moved_, lifted, type Gesture } from "./map-gesture";
-import { nextOf, queueOf, track, type Asking } from "./map-attention";
+import { pressed, joined, moved as moved_, lifted, wheelZooms, type Gesture } from "./map-gesture";
+import { nextOf, queueOf, readsOf, track, type Asking } from "./map-attention";
 import { holdsKind, hubUnder, itemObject, matching, noteRows, tapAction, TAP_MS, HOLD_MS, isTap, tapStep, titleOpens, chatOf, askOf, onlyNoticed } from "./map-tap";
 import { inUse, LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
 import { WEIGHTS, type MapData, type MapEvent, type MapItem, type MapObject, type MapStatus } from "./map-model";
@@ -138,7 +138,7 @@ const tint = (hub: string) => ({ "--tint": `var(--cm-p${tintOf(hub)})` });
 function Pill({ status, noticed }: { status: MapStatus; noticed?: boolean }) { // noticed: waiting only because of a notice
   const last = useRef<"waiting" | "ready" | null>(null), on = status === "waiting" || status === "ready";
   if (status === "waiting" || status === "ready") last.current = status;
-  return last.current ? <span className={`cm-pill${last.current === "waiting" ? (noticed ? " noticed" : " waiting") : ""}${on ? "" : " gone"}`}>{last.current === "waiting" ? (noticed ? "Notice" : "Waiting") : "✓ Ready"}</span> : null;
+  return last.current ? <span className={`cm-pill${last.current === "waiting" ? (noticed ? " noticed" : " waiting") : ""}${on ? "" : " gone"}`}>{last.current === "waiting" ? (noticed ? "Notice" : "Waiting") : "✓ Done"}</span> : null;
 }
 // A provider's own mark (the one the model picker shows); null: no such provider.
 export type MarkOf = (provider: string) => React.ReactNode;
@@ -467,6 +467,7 @@ type Props = {
   onMenu: () => void; onStart: StartInCircle;
   onPanel: (chat: string, at: number | undefined, name: string) => void; // its composer over the map
   unread: (id: string, at: number) => boolean; // the sidebar's definition
+  onRead: (chats: { chat: string; at: number }[]) => void; // seen here: what the sidebar then shows as read
   onView: (chat: string, artifact: string) => Promise<string | null>; // null: shown, else why not
   markOf: MarkOf;
   onSpawned: (chat: string, key: string) => void; // a subagent's transcript, in the panel the chat view has for it
@@ -489,7 +490,7 @@ const lastAwake = new Map<string, number>(); // when each object last had reason
 const pins = new Map<string, Point>(); // objects a person dragged, from their hub's centre: for the session
 let asking: ReadonlyMap<string, Asking> = new Map(); // outlives the map: coming back to it ripples nothing again
 
-export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpawned, unread, markOf, say, fit, goTo, panel, onCompose, query, enter, viewRef, at, onJump }: Props) {
+export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpawned, unread, onRead, markOf, say, fit, goTo, panel, onCompose, query, enter, viewRef, at, onJump }: Props) {
   const [tails, setTails] = useState(false); // a window is open enough to be read
   const [asked, setAsked] = useState<string | null>(null); // a chat the map does not hold until it is asked for
   const { data: live, error, pull } = useMapData(tails, asked);
@@ -513,6 +514,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   const hold = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [pinned, setPinned] = useState(0);
   const gesture = useRef<Gesture | null>(null);
+  const parked = useRef<{ id: number; p: Point } | null>(null); // a finger on an input row or a button
   const tapped = useRef<{ tap: string; at: Point } | null>(null);
   const lastTap = useRef<{ t: number; x: number; y: number } | null>(null);
   const dismissed = useRef(false), downAt = useRef(0), empty = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -527,7 +529,6 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   const pickedMember = useRef<string | null>(null);
   const picked = useRef<string | null>(null), side = useRef<ReadonlySet<string>>(new Set()); // the selection, for the painter and the handlers
   const typing = useRef<string | null>(null); // the window being written in: it is held open and in view
-  const anchor = useRef<{ id: string; x: number; y: number } | null>(null); // where its place was at the last frame
   const flown = useRef<{ wire: string; from: View; to: View } | null>(null); // the last jump along a wire
   // its strength follows the view as everything else does, written straight onto it
   // Where it would lie on a window, a node or a name, it moves to the foot of the map, else it is not shown.
@@ -606,12 +607,6 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     if (base.ease.turn()) dirty.current = true;
     for (const [id, need] of out.need) built.set(id, levelOf(built.get(id), need)); // what renders for it paints again
     for (const [id, n] of out.inside) built.set(id + "#n", n);
-    // A new layout (a chat or a process appearing) moves places. The view goes with the one being written
-    // in, so that it stays where it is on the screen.
-    const id = typing.current, at = id ? /translate\((-?[\d.]+)px, *(-?[\d.]+)px\)/.exec(els.get(id)?.slot?.style.transform ?? "") : null;
-    const was = anchor.current, is = at ? { id: id!, x: +at[1], y: +at[2] } : null;
-    anchor.current = is;
-    if (is && was?.id === is.id && Math.hypot(is.x - was.x, is.y - was.y) > 0.5) show({ ...view.current, x: view.current.x + is.x - was.x, y: view.current.y + is.y - was.y });
     fx.current.scene(out.scene);
     setTails(out.tails);
     titled.current = out.here;
@@ -650,6 +645,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   // The row written in stays on the part of the screen the on-screen keyboard leaves: the map pans, the
   // page does not scroll (a phone's browser scrolls it to show the field it focuses: put back).
   const inView = useCallback(() => {
+    if (gesture.current) return; // fingers on the map: the view is theirs, keyboard up or not
     const id = typing.current, root = stageRef.current, row = id ? root?.querySelector<HTMLElement>(`.cm-slot[data-id="${CSS.escape(id)}"] .cm-say`) : null;
     if (!row || !root) return;
     if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
@@ -706,25 +702,27 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   }, [note, composer]);
   // wheel and trackpad pinch: a native listener, React's cannot stop the page from zooming
   useEffect(() => {
-    const el = stageRef.current;
-    if (!el) return;
+    const el = stageRef.current, root = el?.parentElement; // the whole map: also what lies over the stage
+    if (!el || !root) return;
     let box: DOMRect | null = null; // read once per resize: asked per wheel step it forces a style pass each time
     const watch = new ResizeObserver(() => { box = null; });
     watch.observe(el);
+    const scrolls = (x: unknown) => /auto|scroll/.test(getComputedStyle(x as Element).overflowY);
     const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !wheelZooms(e.target as Element, root, e.deltaY, scrolls)) return; // a long draft scrolls itself
       e.preventDefault();
-      if (typing.current) return; // a zoom would close the window under the words
       halt(); setNote(null); setFocus(null); moved.current = true; // a zoom points at nothing: no dimming under it
       const r = (box ??= el.getBoundingClientRect()), step = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY, p = { x: e.clientX - r.left, y: e.clientY - r.top };
       show(zoomOn(view.current, p, Math.exp(-step * (e.ctrlKey ? 0.01 : 0.0015))));
     };
-    el.addEventListener("wheel", onWheel, { passive: false });
-    return () => { watch.disconnect(); el.removeEventListener("wheel", onWheel); };
+    root.addEventListener("wheel", onWheel, { passive: false });
+    return () => { watch.disconnect(); root.removeEventListener("wheel", onWheel); };
   }, [halt, show, zoomOn]);
 
   useLayoutEffect(showTitle, [here]);
 
-  const select = useCallback((id: string | null, row: string | null = null) => { picked.current = id; pickedMember.current = row; setSelected(id); setMember(row); dirty.current = true; }, []);
+  const readRef = useRef<(id: string) => void>(() => {});
+  const select = useCallback((id: string | null, row: string | null = null) => { if (id) readRef.current(id); picked.current = id; pickedMember.current = row; setSelected(id); setMember(row); dirty.current = true; }, []);
   // #region what is on the map
   const raw = data?.objects ?? NONE.objects, links = data?.links ?? NONE.links;
   if (typing.current && data) lastAwake.set(typing.current, data.now);
@@ -753,6 +751,8 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     }));
     return { objects, byId, hubs, members, hubState };
   }, [raw, stateSig]);
+  // picking a finished chat reads it (the pill goes with it)
+  readRef.current = (id) => { if (byId.get(id)?.group) { const seen = readsOf(objects, id); if (seen.length) onRead(seen); } };
   asking = useMemo(() => track(asking, [...objects.filter((o) => o.group), ...hubs.map((h) => ({ id: h.id, status: hubState.get(h.id)!.urgent, noticed: hubState.get(h.id)!.noticed }))], data?.now ?? 0, performance.now()), [objects, hubState]);
   // #endregion
 
@@ -844,6 +844,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     if (!id) return false;
     visited.current = { hub, id };
     if (data) lastAwake.set(id, data.now);
+    if (want === "ready") { const done = readsOf(objects, hub); if (done.length) onRead(done); }
     select(id); setNote(null); setFound(null);
     zoomTo(hub, id);
     return true;
@@ -884,11 +885,17 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     tapped.current = null;
     const el = e.target as Element;
     if (gesture.current) gesture.current.pinched = true; // a second finger, wherever it lands: no tap
-    if (el.closest("button, .cm-say")) return; // the "+" and a window's input row take their own
+    // the "+" and a window's input row take their own; a second finger still makes it a pinch
+    if (el.closest("button, .cm-say")) {
+      if (gesture.current) joined(gesture.current, e.pointerId, local(e)); else if (e.pointerType === "touch") parked.current = { id: e.pointerId, p: local(e) };
+      return;
+    }
     halt(); dismissed.current = !!note || !!typing.current; setNote(null); // the tap that leaves a row does nothing else
     clearTimeout(empty.current);
     e.currentTarget.setPointerCapture(e.pointerId);
-    const p = local(e), g = gesture.current;
+    const p = local(e);
+    if (!gesture.current && parked.current) gesture.current = pressed(parked.current.id, parked.current.p, null, { x: 0, y: 0 });
+    const g = gesture.current;
     if (g) { clearTimeout(hold.current); joined(g, e.pointerId, p); setDrag(null); return; }
     const node = el.closest("[data-drag]")?.getAttribute("data-drag") ?? null;
     const hub = node ? laid.hubs.get(byId.get(node)?.group ?? "") : undefined, spot = node ? laid.at.get(node) : undefined;
@@ -914,6 +921,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     else show(zoomOn({ ...v, x: v.x - (m.to.x - m.from.x) / v.k, y: v.y - (m.to.y - m.from.y) / v.k }, m.to, m.factor));
   };
   const onPointerEnd = (e: React.PointerEvent) => {
+    if (parked.current?.id === e.pointerId) parked.current = null;
     const g = gesture.current;
     if (!g || !lifted(g, e.pointerId)) return;
     gesture.current = null;
@@ -1147,7 +1155,6 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     const calls: Record<MapStatus, number> = { waiting: 5, ready: 4, busy: 3, idle: 1, off: 1, held: 1, free: 1 };
     const names = new Map(objects.map((o): [string, EndName] => [o.id, { label: o.label, group: o.group ?? o.id, rank: active.has(o.id) ? Math.max(2, calls[o.status]) : calls[o.status] }]));
     const arrived = new Map([...asking].map(([id, a]) => [id, a.born]));
-    if (found) arrived.set(found, performance.now());
     const input: PaintInput = { arrived, names, items, hubs: paintHubs, links: paintLinks, sparks: paintSparks, marked, active, size, narrow: size.w <= NARROW, now: 0, held: HELD_MS, at: 0, rest: false, ease: ease.current };
     return { input, itemNodes };
   }, [objects, links, laid, drag, focus, selected, member, markedSig, pulses, data?.events, size, hubState]);

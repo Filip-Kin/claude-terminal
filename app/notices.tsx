@@ -54,7 +54,10 @@ export function NoticeToasts({ open, onOpen }: { open: string | null; onOpen: (c
       // a panel over the page keeps its header, and the close button in it, clear
       const heads = [...document.querySelectorAll(".sv-head, .ct-av-head, .plugin-dock-head")].map((h) => h.getBoundingClientRect().bottom);
       const above = Math.max(document.querySelector(map ? ".cm-layers" : ".topbar")?.getBoundingClientRect().bottom ?? 0, ...heads);
-      const below = document.querySelector(map ? ".cm-composer" : ".composer-wrap")?.getBoundingClientRect().top ?? window.innerHeight;
+      // the toasts end above every box written in, the one with the focus among them
+      const boxes = [...document.querySelectorAll(map ? ".cm-composer, .mc-panel .composer-wrap" : ".composer-wrap")];
+      if (document.activeElement?.matches("textarea, input")) boxes.push(document.activeElement);
+      const below = Math.min(window.innerHeight, ...boxes.map((b) => b.getBoundingClientRect().top));
       if (!above) return;
       el.style.setProperty("--nt-top", `${above + 8}px`);
       el.style.setProperty("--nt-room", `${(below > above ? below : window.innerHeight) - above - 16}px`);

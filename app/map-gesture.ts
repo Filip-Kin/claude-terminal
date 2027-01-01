@@ -39,3 +39,12 @@ export function lifted(g: Gesture, id: number): boolean {
   if (g.pinched) g.spent = true;
   return g.at.size === 0;
 }
+// A wheel step zooms the map unless what is under it scrolls that way itself. `root`: the map.
+type Boxed = { scrollTop: number; scrollHeight: number; clientHeight: number; parentElement: Boxed | null };
+export function wheelZooms(target: Boxed | null, root: Boxed, dy: number, scrolls: (el: Boxed) => boolean): boolean {
+  for (let el = target; el && el !== root; el = el.parentElement) {
+    if (el.scrollHeight <= el.clientHeight + 1 || !scrolls(el)) continue;
+    if (dy < 0 ? el.scrollTop > 0 : el.scrollTop + el.clientHeight < el.scrollHeight - 1) return false;
+  }
+  return true;
+}

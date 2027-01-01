@@ -1,6 +1,8 @@
 import { test, expect } from "bun:test";
-import { angleOf, arcPath, dialScale, dialsOf, levelOf, rateParts, rateShare, useOf, DIAL_PX, DIAL_PX_NARROW, RATE_EMPTY, RATE_FULL, SHOW, SWEEP } from "./map-gauge";
+import { angleOf, arcPath, dialsOf, levelOf, rateParts, rateShare, useOf, RATE_EMPTY, RATE_FULL, SHOW, SWEEP } from "./map-gauge";
 import { DIAL_R } from "./map-kinds";
+import { arrange, type PaintHub } from "./map-paint";
+import { HUB } from "./map-zoom";
 import type { MapObject } from "./map-model";
 
 const machine = (over: Partial<MapObject> = {}): MapObject => ({
@@ -41,14 +43,25 @@ test("a machine that does not answer has its tracks and nothing in them", () => 
   expect(dialsOf(machine({ status: "off" })).cpu).toBe(0.97); // "off" alone is every machine's status
 });
 
-test("from far out the dials keep a size on screen at which their numbers show in full; disk and network come later, all at once", () => {
-  for (const narrow of [false, true]) for (const k of [0.02, 0.035, 0.045, 0.06, 0.09, 0.2]) {
-    const across = 2 * DIAL_R * dialScale(k, narrow) * k;
-    expect(across).toBeGreaterThanOrEqual((narrow ? DIAL_PX_NARROW : DIAL_PX) - 0.5);
-    expect(across).toBeGreaterThanOrEqual(SHOW.numbers[1]);
-    if (k <= 0.09) expect(across).toBeLessThan(SHOW.io[0]);
+// how wide a hub's mark is on the screen at `k`
+const across = (dials: boolean, k: number, narrow: boolean) => {
+  const hub: PaintHub = { id: "x", x: 0, y: 0, r: 500, chars: 4, top: 0, count: 6, weight: 0.5, status: "idle", lively: false, ring: false, dials };
+  return 2 * arrange({ hubs: [hub], items: [], size: { w: narrow ? 412 : 1440, h: 900 }, narrow }, k).hubs[0].markR * k;
+};
+
+test("far out a machine is exactly as big as a project with the same in it", () => {
+  for (const narrow of [false, true]) for (const k of [0.02, 0.035, 0.056, 0.09]) {
+    expect(across(true, k, narrow)).toBeCloseTo(across(false, k, narrow), 6);
+    expect(across(true, k, narrow)).toBeLessThan(SHOW.numbers[0]); // arcs alone
   }
-  expect(2 * DIAL_R * 0.5).toBeGreaterThanOrEqual(SHOW.io[1]); // at zoom 0.5 disk and network are whole
-  expect(SHOW.io[1] - SHOW.io[0]).toBeLessThanOrEqual(16);     // and hardly ever half there
-  expect(dialScale(1, false)).toBe(1);
+});
+
+test("no least size: from where it stands by itself a machine's size on screen goes with the zoom", () => {
+  for (const narrow of [false, true]) {
+    for (const k of [HUB[1] * 1.2, 0.8, 1, 2]) expect(across(true, k, narrow) / k).toBeCloseTo(across(true, 1, narrow), 6);
+    let was = 0;
+    for (let k = 0.02; k < 2; k *= 1.1) { const now = across(true, k, narrow); expect(now).toBeGreaterThanOrEqual(was - 0.5); was = now; }
+  }
+  expect(across(true, 1, false)).toBeLessThanOrEqual(2 * DIAL_R);
+  expect(across(true, 1, false)).toBeGreaterThanOrEqual(SHOW.io[1]); // close up disk and network are whole
 });

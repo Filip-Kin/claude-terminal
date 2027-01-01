@@ -3,7 +3,7 @@
 // same places handed to the canvas for wires and light.
 import { BLOOM, DOT_PX, FORM, HUB_DISC, KIND, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, narrowOpen, restBy, smooth, unfold, type Drawn, type Item, type Role } from "./map-zoom";
 import { DIAL_R, stackDrawn, stackSpread, tintOf } from "./map-kinds";
-import { DIALS_R, IO_R, IO_X, IO_Y, SHOW, dialScale } from "./map-gauge";
+import { DIALS_R, IO_R, IO_X, IO_Y, SHOW } from "./map-gauge";
 import { clearOf, nameSize, type Box } from "./map-labels";
 import { BODY, FRAME, LABEL, type Need } from "./map-built";
 import { ringFor } from "./map-attention";
@@ -93,8 +93,8 @@ function extent(i: PaintItem, d: Drawn, k: number, ke: number): number {
 export function arrange(input: Pick<PaintInput, "items" | "hubs" | "size" | "narrow">, k: number): Arranged {
   const marks = new Map<string, Circle>(input.hubs.map((h) => {
     const calls = h.lively || h.status === "waiting" || h.status === "ready";
-    const markR = h.dials ? DIAL_R * dialScale(k, input.narrow)
-      : Math.min(hubDisc(h.px ?? farPx(h.count) * (0.7 + 0.3 * h.weight) * (calls ? 1.35 : 1), h.g ?? 0.85 + 0.15 * h.weight, k, h.r) / 2, MARK_MOST * farRadius(h.id));
+    // one rule for a project and a machine: size says how much is there. No least size on the screen
+    const markR = Math.min(hubDisc(h.px ?? farPx(h.count) * (0.7 + 0.3 * h.weight) * (calls ? 1.35 : 1), h.g ?? 0.85 + 0.15 * h.weight, k, h.r, h.dials ? 2 * DIAL_R : HUB_DISC) / 2, MARK_MOST * farRadius(h.id));
     const early = input.narrow ? narrowOpen((h.r * k) / input.size.w).early : 1;
     return [h.id, { ...h, markR, R: markR, born: 0, early, live: 0 }];
   }));
@@ -241,7 +241,8 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   for (const i of items) {
     const d = drawn.get(i.id)!, born = Math.min(fresh.get(i.id) ?? 1, i.born), hub = discs.get(i.hub);
     if (!hub) continue;
-    const alpha = d.alpha * born, g = i.grow, W = i.w * g, H = i.h * g, f = i.morph ? Math.min(1, Math.max(0, d.form + eased(i.id + "\ns", restBy(d.form, input.rest)))) * i.win : 0, y = d.y - 10 * (1 - i.win) * d.bloom; // a node stands a little above the middle of its window
+    // the window written in stays open at any zoom: closed, it would take the box and its words away
+    const alpha = d.alpha * born, g = i.grow, W = i.w * g, H = i.h * g, f = !i.morph ? 0 : input.typing === i.id ? 1 : Math.min(1, Math.max(0, d.form + eased(i.id + "\ns", restBy(d.form, input.rest)))) * i.win, y = d.y - 10 * (1 - i.win) * d.bloom; // a node stands a little above the middle of its window
     const full = g * counter(i.disc * g, k, 18, 96), discScale = lerp(full * d.scale, lerp((i.dot ?? DOT_PX) / (i.disc * k), full, d.bloom), i.live), R0 = (i.disc * discScale) / 2;
     const ringR = i.circle ? stackDrawn(i.circle, k * boost(hub.r)) : 0;
     const own = ringR || lerp(R0, Math.min(W, H) / 2, f), outer = round.get(i.hub)!;

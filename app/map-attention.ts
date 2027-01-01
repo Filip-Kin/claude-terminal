@@ -29,3 +29,8 @@ export function queueOf(all: readonly (Seen & { group?: string })[], hub: string
 // The one after the one last gone to; the first where that one no longer asks.
 export const nextOf = (queue: readonly string[], last: string | null): string | null =>
   (queue.length ? queue[(last === null ? 0 : queue.indexOf(last) + 1) % queue.length] : null);
+// What a tap on a finished thing reads: the chat itself, or for a project every finished chat in it. A chat at
+// work is "busy" here, never "ready", so it is never marked.
+export function readsOf(all: readonly (Seen & { group?: string; open?: { chat: string; artifact?: string; spawned?: string } })[], id: string): { chat: string; at: number }[] {
+  return all.flatMap((o) => ((o.id === id || o.group === id) && o.status === "ready" && o.open && !o.open.artifact && !o.open.spawned && o.at !== undefined ? [{ chat: o.open.chat, at: o.at }] : []));
+}

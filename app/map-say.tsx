@@ -35,7 +35,8 @@ export function Say({ chat, id, status, onSent }: { chat: string; id: string; st
   const files = useSyncExternalStore(onAttached, () => attachedCount(chat), () => attachedCount(chat));
   const [note, setNote] = useState<string | null>(null);
   const [question, setQuestion] = useState<string | null>(null);
-  const focused = useRef(false), sending = useRef(false), waiting = status === "waiting";
+  const [focused, setFocused] = useState(false);
+  const sending = useRef(false), waiting = status === "waiting";
   useEffect(() => {
     if (!waiting || !api) { setQuestion(null); return; }
     let dead = false;
@@ -43,8 +44,9 @@ export function Say({ chat, id, status, onSent }: { chat: string; id: string; st
     return () => { dead = true; };
   }, [waiting, chat]);
   // a row that goes while it has the focus gives it back (no blur is told of an element taken away)
-  useEffect(() => { if (waiting && focused.current) { focused.current = false; api?.focus(null); } }, [waiting]);
-  useEffect(() => () => { if (focused.current) api?.focus(null); }, []);
+  const had = useRef(false);
+  had.current = focused;
+  useEffect(() => () => { if (had.current) api?.focus(null); }, []);
   const write = (v: string) => { setText(v); saveDraft(chat, v, "map"); };
   const expand = (add?: File[]) => api?.compose(chat, add);
   const send = async () => {
@@ -61,15 +63,17 @@ export function Say({ chat, id, status, onSent }: { chat: string; id: string; st
       onSent(out, false); write(out); setNote(`Send failed: ${(e as Error).message}`);
     } finally { sending.current = false; }
   };
-  // a question is answered in the composer: the window, tapped as any window, opens it
-  if (waiting) return question ? <div className="cm-ask" data-chat={chat}>{question}</div> : null;
+  // a question is answered in the composer: the window, tapped as any window, opens it. While this box is
+  // written in it stays as it is, and the question is a bar over it.
+  if (waiting && !focused) return question ? <div className="cm-ask" data-chat={chat}>{question}</div> : null;
   return (
     <>
+      {waiting && <button type="button" className="cm-askbar" onPointerDown={(e) => e.preventDefault()} onClick={() => expand()}>Question</button>}
       <form className={"cm-say" + (status === "busy" ? " busy" : "")} data-el="say" data-chat={chat} onSubmit={(e) => { e.preventDefault(); void send(); }}>
         <input value={text.replace(/\n+/g, " ")} placeholder="Message" aria-label="Message" enterKeyHint="send" onChange={(e) => write(e.target.value)}
           onPaste={(e) => { const add = pastedImages(e.clipboardData); if (add.length) { e.preventDefault(); expand(add); } }}
           // a one-line box would lose the lines of a draft: that one is written in the composer
-          onFocus={() => { if (text.includes("\n")) { expand(); return; } focused.current = true; api?.focus(id); }} onBlur={() => { focused.current = false; api?.focus(null); }}
+          onFocus={() => { if (text.includes("\n")) { expand(); return; } setFocused(true); api?.focus(id); }} onBlur={() => { setFocused(false); api?.focus(null); }}
           // the keys are the text's: not the window's (Enter would open the chat) nor the page's
           onKeyDown={(e) => { e.stopPropagation(); if (e.key === "Escape") e.currentTarget.blur(); else if (e.key === "Enter" && !e.nativeEvent.isComposing) { e.preventDefault(); void send(); } }} />
         {status === "busy" && <button type="button" onClick={() => { api?.stop(chat).catch((e) => { console.error("[chatmap] not stopped:", e); setNote(`Stop failed: ${(e as Error).message}`); }); }}>Stop</button>}

@@ -50,6 +50,7 @@ export function MapComposer({ title, model, chat, onClose, onFull, onFiles, chil
   // a desktop types at once; a phone keeps its keyboard down until the box is tapped
   useEffect(() => {
     if (window.matchMedia("(pointer: coarse)").matches) return;
+    if (document.activeElement?.matches("input, textarea")) return; // one is written in: its caret stays
     const box = root.current?.querySelector("textarea");
     box?.focus();
     box?.setSelectionRange(box.value.length, box.value.length);
