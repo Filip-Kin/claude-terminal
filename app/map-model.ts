@@ -10,6 +10,8 @@ export type MapObject = {
   card?: Card;         // kind "card": what a chat pinned (map-card.ts)
   id: string; kind: string; label: string; sub?: string;
   icon?: string;           // over the kind's own glyph (map-icons.tsx)
+  image?: string;          // custom monochrome icon image URL (e.g. a project's own icon)
+  color?: string;          // custom project color (palette name or hue 0-359)
   group?: string;          // the hub object this one belongs to; a hub has none
   status?: MapStatus;
   load?: number;           // 0..1

@@ -1058,8 +1058,8 @@ body.theme-light .sc-deal-high { background: rgba(192, 57, 43, .12); color: var(
 .term-view .xterm .xterm-viewport, .term-view .xterm .xterm-scrollable-element { background-color: var(--panel) !important; }
 
 /* #region chat map (app/chatmap.tsx) */
-.cm-root { --cm-disc: #241e1a; --cm-p0: #e08a6d; --cm-p1: #d8a94a; --cm-p2: #7fb77e; --cm-p3: #5fb3ad; --cm-p4: #7aa7d9; --cm-p5: #b79cf5; --cm-p6: #d98cb0; }
-body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a7014; --cm-p2: #3f7d46; --cm-p3: #22807a; --cm-p4: #3a6da8; --cm-p5: #7451c4; --cm-p6: #a84a78; }
+.cm-root { --cm-disc: #241e1a; --cm-s: 58%; --cm-l: 68%; --cm-p0: #e08a6d; --cm-p1: #d8a94a; --cm-p2: #7fb77e; --cm-p3: #5fb3ad; --cm-p4: #7aa7d9; --cm-p5: #b79cf5; --cm-p6: #d98cb0; --cm-c-red: #e57373; --cm-c-coral: #e08a6d; --cm-c-orange: #e39a55; --cm-c-amber: #d8a94a; --cm-c-lime: #a6c462; --cm-c-green: #7fb77e; --cm-c-teal: #5fb3ad; --cm-c-cyan: #5cb5cf; --cm-c-blue: #7aa7d9; --cm-c-indigo: #8e95e8; --cm-c-violet: #b79cf5; --cm-c-pink: #d98cb0; }
+body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-s: 52%; --cm-l: 43%; --cm-p0: #c25a3c; --cm-p1: #9a7014; --cm-p2: #3f7d46; --cm-p3: #22807a; --cm-p4: #3a6da8; --cm-p5: #7451c4; --cm-p6: #a84a78; --cm-c-red: #c24242; --cm-c-coral: #c25a3c; --cm-c-orange: #b8641c; --cm-c-amber: #9a7014; --cm-c-lime: #5f851e; --cm-c-green: #3f7d46; --cm-c-teal: #22807a; --cm-c-cyan: #1c7b99; --cm-c-blue: #3a6da8; --cm-c-indigo: #4b55b8; --cm-c-violet: #7451c4; --cm-c-pink: #a84a78; }
 .cm-root { position: absolute; inset: 0; z-index: 8; overflow: hidden; background: var(--bg); color: var(--text); user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
 .cm-stage { position: absolute; inset: 0; overflow: hidden; touch-action: none; cursor: grab; }
 .cm-stage:active { cursor: grabbing; }
@@ -1068,10 +1068,19 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-world { position: absolute; left: 0; top: 0; width: 0; height: 0; transform-origin: 0 0; --u: 1; }
 .cm-slot { position: absolute; left: 0; top: 0; }
 .cm-glyph { display: block; width: 56%; height: 56%; }
+.cm-icon-probe { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; }
+.cm-icon-mask { display: block; flex: none; width: 60%; height: 60%; background-color: currentColor; -webkit-mask-size: contain; mask-size: contain; -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat; -webkit-mask-position: center; mask-position: center; pointer-events: none; }
+.cm-name-mark { display: inline-block; width: calc(var(--open, 0) * 1.17em); height: 1.17em; margin-right: calc(var(--open, 0) * .33em); opacity: var(--open, 0); vertical-align: -.22em; background-color: var(--tint); -webkit-mask-size: contain; mask-size: contain; -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat; -webkit-mask-position: center; mask-position: center; }
+.cm-title .cm-name-mark { --open: 1; flex: none; margin-right: 0; }
 /* a project's soft colour; tapping it starts a chat there */
 /* one anatomy: a disc with a glyph in a coloured ring, a load ring round it, the name under it. An object is a
    point (cm-slot): map-paint.ts puts it there and places its parts round it as far as the zoom says */
 .cm-disc { position: relative; flex: none; display: flex; align-items: center; justify-content: center; box-sizing: border-box; border-radius: 50%; background: var(--cm-disc); border: 3.5px solid var(--tint); color: var(--tint); outline: 0 solid transparent; transition: border-color .3s, color .3s, outline-color .3s, outline-width .3s; }
+/* a project's own silhouette (map-paint.ts sets --bare by the disc's size on screen): at 1 it fills the disc,
+   in full colour, with no ring and no plate; at 0 it sits in the ring like any glyph. The mask has a margin of
+   its own, so 112% of the inside of the disc is a silhouette 90% of the disc. The status rings stay. */
+.cm-disc:has(> .cm-icon-mask) { border-color: color-mix(in srgb, var(--tint) calc((1 - var(--bare, 0)) * 100%), transparent); background: color-mix(in srgb, var(--cm-disc) calc((1 - var(--bare, 0)) * 100%), transparent); transition: color .3s, outline-color .3s, outline-width .3s; }
+.cm-disc > .cm-icon-mask { width: calc(60% + var(--bare, 0) * 52%); height: calc(60% + var(--bare, 0) * 52%); }
 .cm-load { position: absolute; inset: -16%; border-radius: 50%; background: conic-gradient(var(--tint) calc(var(--load) * 360deg), var(--line) 0); -webkit-mask: radial-gradient(closest-side, transparent 84%, #000 85%); mask: radial-gradient(closest-side, transparent 84%, #000 85%); }
 .cm-slot { position: absolute; left: 0; top: 0; width: 0; height: 0; pointer-events: none; }
 .cm-item { position: absolute; left: 0; top: 0; width: 0; height: 0; cursor: pointer; outline: none; transition: opacity .25s; }
@@ -1086,6 +1095,7 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-label .cm-name, .cm-kind { padding: 0 4px; border-radius: 5px; background: color-mix(in srgb, var(--bg) 88%, transparent); }
 .cm-kind { font-size: 12px; line-height: 1.2; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cm-item.off .cm-disc { border-color: color-mix(in srgb, var(--tint) 50%, var(--bg)); color: color-mix(in srgb, var(--tint) 65%, var(--bg)); }
+.cm-item.off .cm-disc:has(> .cm-icon-mask) { border-color: color-mix(in srgb, color-mix(in srgb, var(--tint) 50%, var(--bg)) calc((1 - var(--bare, 0)) * 100%), transparent); color: color-mix(in srgb, var(--tint) calc(65% + var(--bare, 0) * 35%), var(--bg)); }
 .cm-item.off .cm-label .cm-name { color: var(--text-2); }
 .cm-item.dim { opacity: .78; }
 .cm-item.direct .cm-face > .cm-disc { outline: 1.5px solid color-mix(in srgb, var(--tint) 55%, transparent); outline-offset: 4px; }

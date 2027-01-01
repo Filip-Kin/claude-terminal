@@ -1,7 +1,7 @@
 // One frame of the map: where everything is drawn at this zoom (map-zoom.ts), written straight onto the
 // elements (transforms, opacity and clipping only, so a zoom lays nothing out and renders nothing), and the
 // same places handed to the canvas for wires and light.
-import { BLOOM, DOT_PX, FORM, HUB_DISC, KIND, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, narrowOpen, restBy, smooth, unfold, type Drawn, type Item, type Role } from "./map-zoom";
+import { BLOOM, DOT_PX, bareness, FORM, HUB_DISC, KIND, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, narrowOpen, restBy, smooth, unfold, type Drawn, type Item, type Role } from "./map-zoom";
 import { DIAL_R, stackDrawn, stackSpread, tintOf } from "./map-kinds";
 import { DIALS_R, IO_R, IO_X, IO_Y, SHOW } from "./map-gauge";
 import { clearOf, fromSecond, nameSize, type Box } from "./map-labels";
@@ -20,7 +20,7 @@ import { CARD_FACE, CARD_SMALL, MARK_PX, besideDisc, cardShow, keepOff, type Bes
 // window: one now; morph: of a kind that can be
 export const WAITING = "#a78bfa", NOTICE = "#38bdf8"; // a question; a notice (styles.css has the same)
 export type PaintItem = Item & { chars: number; w: number; h: number; window: boolean; morph: boolean; disc: number; ring: boolean; dot?: number; circle?: number; held?: number; win?: number; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role; noticed?: boolean; kindChars?: number; card?: number; side?: 1 | -1 }; // card: a pinned card's importance; side: of its project's disc. kindChars: the length of the small label under its name
-export type PaintHub = Disc & { px?: number; g?: number; chars: number; id: string; top: number; count: number; weight: number; status: MapStatus; noticed?: boolean; lively: boolean; ring: boolean; dials: boolean; load?: number };
+export type PaintHub = Disc & { px?: number; g?: number; chars: number; id: string; top: number; count: number; weight: number; status: MapStatus; noticed?: boolean; lively: boolean; ring: boolean; dials: boolean; load?: number; tint?: string; mark?: boolean }; // mark: it has its own silhouette
 export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean; until?: number }; // until: a message's wire, faded out by then
 export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string };
 // What the map was drawn with at the zoom it stands at. While the zoom stands, what arrives changes no spread and
@@ -59,11 +59,13 @@ function needOf(i: PaintItem, ke: number, sooner: number, f: number, off: number
 }
 // A style is written only when it changes.
 const written = new WeakMap<HTMLElement, Record<string, string>>();
-function put(el: HTMLElement | undefined, prop: "transform" | "opacity" | "display" | "clipPath" | "pointerEvents", value: string): void {
+function put(el: HTMLElement | undefined, prop: "transform" | "opacity" | "display" | "clipPath" | "pointerEvents" | "--bare" | "--open", value: string): void {
   if (!el) return;
   let had = written.get(el);
   if (!had) written.set(el, (had = {}));
-  if (had[prop] !== value) { had[prop] = value; el.style[prop] = value; }
+  if (had[prop] === value) return;
+  had[prop] = value;
+  if (prop === "--bare" || prop === "--open") el.style.setProperty(prop, value); else el.style[prop] = value;
 }
 const num = (v: number) => v.toFixed(3);
 const at = (x: number, y: number, scale: number) => `translate(${x.toFixed(2)}px, ${y.toFixed(2)}px) scale(${scale.toFixed(4)})`;
@@ -74,7 +76,8 @@ function fade(el: HTMLElement | undefined, alpha: number): void {
 }
 // #endregion
 
-const tintVar = (hub: string) => `--cm-p${tintOf(hub)}`;
+const BARE_R = 1.15; // of a disc's radius: a bare silhouette reaches past it (styles.css .cm-icon-mask)
+const tintVar = (hub: string, own?: string) => own ?? `--cm-p${tintOf(hub)}`;
 // A stack's ring at this radius: the element is built at its full size, and its members stand as far apart
 // as fills the ring with those that show.
 function stretch(p: Parts, r: number, full: number, n: number): void {
@@ -113,6 +116,7 @@ export function markPx(h: Pick<PaintHub, "count" | "weight" | "lively" | "status
   const own = farPx(h.count) * (0.7 + 0.3 * h.weight) * (h.lively || h.status === "waiting" || h.status === "ready" ? 1.35 : 1);
   return h.dials ? Math.max(own, MACHINE_FAR) : own;
 }
+const MARK_W = 21; // px of a 14 px name: the silhouette beside it and its gap (styles.css .cm-name-mark)
 const MARK_MOST = 0.55; // of a hub's far room: no mark grows into its neighbour's
 // How big an item is drawn: its dot, its window or its ring, out to where it reaches.
 function extent(i: PaintItem, d: Drawn, k: number, ke: number): number {
@@ -247,10 +251,10 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const ke = k * boost(h.r), { R, markR, y, live } = h, open = h.born * hubOpen.get(h.id)!, mark = 1 - open, ringed = Math.max(open, live); // closed: its mark, and an outline round its live chats
     const born = ease.to(h.id + "\nn", 1, now, seenBefore ? 0 : 1);
     round.set(h.id, { x: h.x, y, r: lerp(markR, R, Math.max(hubOpen.get(h.id)!, live)), alpha: born }); // a wire ends on the outline where there is one
-    const tint = h.status === "waiting" ? asking(h) : tintVar(h.id), ring = ringOf(h.id, h.status, h.noticed);
+    const tint = h.status === "waiting" ? asking(h) : tintVar(h.id, h.tint), ring = ringOf(h.id, h.status, h.noticed);
     // the border and the fill go as the circle grows past the screen: inside it is the project's own space
     const past = smooth(0.55, 1.5, (R * k) / Math.min(size.w, size.h));
-    lights.push({ x: h.x, y, r: lerp(farRadius(h.id), R, open), tint: tintVar(h.id), power: lerp(h.status === "off" ? 0.07 : h.lively ? 0.24 : 0.14, (h.status === "off" ? 0.05 : h.lively ? 0.2 : 0.1) * (1 - 0.6 * past), open) });
+    lights.push({ x: h.x, y, r: lerp(farRadius(h.id), R, open), tint: tintVar(h.id, h.tint), power: lerp(h.status === "off" ? 0.07 : h.lively ? 0.24 : 0.14, (h.status === "off" ? 0.05 : h.lively ? 0.2 : 0.1) * (1 - 0.6 * past), open) });
     if (ringed > 0.02) regions.push({ id: h.id, x: h.x, y, r: R, tint, fill: born * open * lerp(0.07, 0.015, past), line: born * ringed * lerp(h.status === "off" ? 0.22 : 0.5, 0.12, past), glow: born * ringed * Math.max(ring ? 0.8 : h.lively ? 0.4 : 0, h.dials ? 0 : 0.9 * (h.load ?? 0)) * (1 - 0.7 * past), ...(ring ? { ring } : {}), ...(live > 0.5 && open < 0.5 ? { mark: true } : {}) });
     // the mark's own glow, until the circle takes its place
     if (mark > 0.02) halos.push({ id: h.id, x: h.x, y, rx: markR * 2.1, ry: markR * 2.1, tint, power: born * mark * (h.status === "off" ? 0.12 : h.lively ? 0.6 : 0.36) * (h.dials ? 0.5 : 1), ...(ring && mark > 0.5 ? { ring, born: input.arrived?.get(h.id) } : {}) });
@@ -269,7 +273,8 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const p = els.get(h.id), shown = seen(h.x, y, Math.max(R, markR * 1.4) + 60 / k);
     put(p?.slot, "display", shown ? "" : "none");
     // its name is moved in from an edge that would cut it, while the mark itself is on the screen
-    const sx = (h.x - v.x) * k, half = (Math.min(180, h.chars * 14 * 0.62 + 16) * ls * k) / 2 + 4; // of the bold letters, not less
+    const beside = h.mark ? open * MARK_W : 0; // the silhouette beside the name of an open circle
+    const sx = (h.x - v.x) * k, half = (Math.min(180, h.chars * 14 * 0.62 + 16 + beside) * ls * k) / 2 + 4; // of the bold letters, not less
     const dx = sx > 0 && sx < size.w ? Math.min(Math.max(sx, half), size.w - half) - sx : 0;
     if (shown && ((sx > -PAN_STEP && sx < half + PAN_STEP) || (sx > size.w - half - PAN_STEP && sx < size.w + PAN_STEP))) follows = true;
     if (!p || !shown) continue;
@@ -288,6 +293,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     } else {
       put(p.face, "transform", at(0, 0, d / HUB_DISC));
       fade(p.face, mark);
+      if (h.mark) { put(p.face, "--bare", bareness(d * k).toFixed(2)); put(p.label, "--open", open.toFixed(2)); }
     }
     if (h.dials || mark > 0.5) hubTaken.push({ ...boxAt(h.x, y - markR, d * k, d * k, born), of: h.id, round: h.dials });
     if (h.dials && smooth(...SHOW.io, d * k) > 0.5) for (const side of [-1, 1]) { // disk and network, which stand outside
@@ -298,12 +304,13 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     if (h.status === "waiting" || h.status === "ready") hubTaken.push(badgeAt(h.x, y + over, born, h.id));
     if (p.label) {
       const asks = h.status === "waiting" || h.status === "ready" || h.status === "busy";
-      const box = { ...boxAt(h.x + dx * u, top, name.w * 1.08 * ls * k, tall * k, born), of: h.id };
+      const wide = Math.min(180, name.w + beside) * 1.08 * ls * k;
+      const box = { ...boxAt(h.x + dx * u, top, wide, tall * k, born), of: h.id };
       // of two quiet ones the fuller wins
       // its second place while it is a mark, for where the first is taken: under a machine's dials, over a
       // project's mark and badge
       const below = h.dials ? y + markR * 1.08 + 2 / k : y + Math.min(over, -lerp(markR * (h.ring ? 1.33 : 1), R, live)) - (h.status === "waiting" || h.status === "ready" ? 18 * badge : 0) - tall, second = open < 0.5;
-      if (second) box.alt = { ...boxAt(h.x + dx * u, below, name.w * 1.08 * ls * k, tall * k, born), of: h.id };
+      if (second) box.alt = { ...boxAt(h.x + dx * u, below, wide, tall * k, born), of: h.id };
       (h.dials ? machines : asks ? urgent : quiet).push({ el: p.label, shows: 1 - alpha, box, ...(second ? { place: [at(dx * u, top - y, ls), at(dx * u, below - y, ls)] as [string, string] } : {}), key: h.id + "\nc", rank: `${h.status === "waiting" ? 0 : h.status === "ready" ? 1 : h.lively ? 2 : 3}${String(1e6 - h.count).padStart(7, "0")}${h.id}` });
     }
     put(p.badge, "transform", at(0, over, badge));
@@ -347,7 +354,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
       if (f > 0) { const w = lerp(2 * R0, W, f), h = lerp(2 * R0, H, f); covers.push({ id: i.id, x: d.x - w / 2, y: y - h / 2, w, h, form: f }); } // form: how far open, for the light round it
       if (!i.dim || ring) {
         const power = (input.active.has(i.id) ? 0.55 : 0.12 + i.weight * 0.25) * lerp(1, 0.6, f) * alpha;
-        halos.push({ id: i.id, x: d.x, y: y, rx: lerp(R0 * 2.3, i.w * 0.75, f), ry: lerp(R0 * 2.3, i.h * 0.8, f), tint: i.status === "waiting" ? asking(i) : tintVar(i.hub), power, ...(ring ? { ring, born: input.arrived?.get(i.id) } : {}) });
+        halos.push({ id: i.id, x: d.x, y: y, rx: lerp(R0 * 2.3, i.w * 0.75, f), ry: lerp(R0 * 2.3, i.h * 0.8, f), tint: i.status === "waiting" ? asking(i) : tintVar(i.hub, hub.tint), power, ...(ring ? { ring, born: input.arrived?.get(i.id) } : {}) });
       }
     }
     if (i.circle) { // a stack: its ring, as big as what it shows, and as many of its members as there is room for
@@ -464,8 +471,8 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
       }
     }
     if (s.home < 1) { // touching its own project
-      const others = [...discs].flatMap(([id, d]) => { const at = round.get(id); return id !== i.hub && at ? [{ x: (at.x - v.x) * k, y: (at.y - v.y) * k, r: d.markR * k }] : []; });
-      const b = besideDisc({ x: (ring.x - v.x) * k, y: (ring.y - v.y) * k, r: hub.markR * k, reach: ring.r * k, side: i.side ?? 1, scale: s.scale,
+      const others = [...discs].flatMap(([id, d]) => { const at = round.get(id); return id !== i.hub && at ? [{ x: (at.x - v.x) * k, y: (at.y - v.y) * k, r: d.markR * (d.mark ? BARE_R : 1) * k }] : []; });
+      const b = besideDisc({ x: (ring.x - v.x) * k, y: (ring.y - v.y) * k, r: hub.markR * (hub.mark ? BARE_R : 1) * k, reach: ring.r * k, side: i.side ?? 1, scale: s.scale,
         boxes: [...names_, ...taken.filter((t) => t.alpha > 0.2), ...laidCards, controls], discs: others, was: input.keep?.beside?.get(i.id) });
       input.keep?.beside?.set(i.id, b.at);
       small = b.small && s.home < 0.5;
@@ -541,7 +548,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   for (const l of leaders) {
     const a = round.get(l.hub)!, b = round.get(l.id)!, key = `${l.hub}\t${l.id}\tcard`;
     linked.add(key);
-    if (Math.hypot(a.x - b.x, a.y - b.y) > a.r + b.r) tied.set(key, { from: l.hub, to: l.id, curve: curveBetween(a, b, a.r, b.r, 0.06), tint: tintVar(l.hub), alphaA: l.alpha, alphaB: l.alpha, width: 1.1, stub: 0 });
+    if (Math.hypot(a.x - b.x, a.y - b.y) > a.r + b.r) tied.set(key, { from: l.hub, to: l.id, curve: curveBetween(a, b, a.r, b.r, 0.06), tint: tintVar(l.hub, discs.get(l.hub)?.tint), alphaA: l.alpha, alphaB: l.alpha, width: 1.1, stub: 0 });
   }
   let trails = trailsOf.get(ease);
   if (!trails) trailsOf.set(ease, (trails = { wires: createTrail<Wire>(ease, "wire"), halos: createTrail<Halo>(ease, "halo"), lights: createTrail<Light>(ease, "light") }));

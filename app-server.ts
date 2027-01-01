@@ -6,11 +6,12 @@
 // or null to let server.ts keep matching its own routes.
 
 import { addMapPlaces, readMapPlaces, seenOnMap } from "./map-places.ts";
+import { clearProjectLook, describeLook, handleProjectIconRoute, loadLooks, projectIconFields, projectIconsFile, projectIconStore, projectNotFound, recordMaskResult, requireColor, resolveProject, setProjectColor, setProjectIconFromPath, setProjectIconSvg, setProjectIconsHost, type KnownProject } from "./project-icons.ts";
 import { dismissCard, initCards, readCardsForMap, toMapCard, updateCard, type Card, type CardImportance, type MapCard, type StoredCard } from "./cards.ts";
 import { browserRoute } from "./browser.ts";
 import { terminalRoute } from "./terminal.ts";
 import { compareVersions } from "./app/updates.ts";
-import { dirname, join, resolve } from "path";
+import { basename, dirname, join, resolve } from "path";
 import { homedir } from "os";
 import { existsSync, readdirSync, statSync, unlinkSync, rmSync, readFileSync, writeFileSync, mkdirSync, truncateSync } from "fs";
 import { readOrSeedAppSessions, startCwd, spawnName } from "./app-sessions";
@@ -599,7 +600,10 @@ export async function circleStart(ctx: AppCtx, wanted: string): Promise<{ id: st
 }
 // #endregion
 
-const scanned = chatScan(), repos = repoStore(), inner = innerStore();
+const scanned = chatScan(), repos = repoStore(), inner = innerStore(), projectIcons = projectIconStore();
+// The project circles of each user's last map, with their roots (null: no folder of its own). The icon routes
+// and the chat's look tool answer for these only.
+const mapProjects = new WeakMap<AppCtx, Map<string, string | null>>();
 // findTranscript looks through every project folder; the map asks for each of its chats at every poll.
 const transcripts = new Map<string, { at: number; found: ReturnType<typeof findTranscript> }>();
 const MISS_MS = 10_000;
@@ -821,9 +825,16 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   }
   const members = new Map<string, number>();
   for (const o of objects) if (o.group && !o.dim) members.set(o.group, (members.get(o.group) ?? 0) + 1);
+  const iconsOverrideFile = iconsFile(ctx), looks = await loadLooks(iconsOverrideFile), shown = new Map<string, string | null>();
+  mapProjects.set(ctx, shown);
   for (const circle of circles) {
     const id = hubId(circle); // a recorded circle whose project left the list keeps its id as name
-    objects.push({ id, kind: "project", label: circleInfo(circle, defs, ctx.defaultCwd)?.name ?? circle, weight: weightOf({ members: members.get(id) }) });
+    const info = circleInfo(circle, defs, ctx.defaultCwd);
+    // a project whose folders are gone falls back to the home folder, whose icon is not the project's
+    const root = circle === HOME_ID || info?.root === ctx.defaultCwd ? null : info?.root ?? null;
+    shown.set(circle, root);
+    const customIcon = projectIconFields(projectIcons, looks, iconsOverrideFile, circle, root);
+    objects.push({ id, kind: "project", label: info?.name ?? circle, weight: weightOf({ members: members.get(id) }), ...customIcon });
   }
   const there = new Set(objects.map((o) => o.id));
   const full = new Map<string, StackItem[]>();
@@ -836,6 +847,17 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
 // Every open page polls: those that ask alike within MAP_TTL_MS, or while one is being built, get one answer.
 // the map's places are kept beside the read marks: one file per user (map-places.ts)
 const placesFile = (ctx: AppCtx): string => join(dirname(ctx.readsFile), "claude-app-map-places.json");
+const iconsFile = (ctx: AppCtx): string => (ctx.readsFile || ctx.mcpFile ? projectIconsFile(ctx.readsFile || ctx.mcpFile) : "");
+// The projects a chat can name: those on the user's last map, the listed ones, and Home.
+function knownProjects(ctx: AppCtx, defs: CircleDef[]): KnownProject[] {
+  const ids = new Set<string>([HOME_ID, ...defs.map((d) => d.id), ...(mapProjects.get(ctx)?.keys() ?? [])]);
+  return [...ids].map((id) => {
+    const def = defs.find((d) => d.id === id);
+    const label = id === HOME_ID || id.startsWith("dir:") ? circleInfo(id, defs, ctx.defaultCwd)?.name ?? id : id;
+    const folders = def ? def.roots.map((r) => basename(r)) : id.startsWith("dir:") ? [basename(id.slice(4))] : [];
+    return { id, label, folders };
+  });
+}
 const cardsFile = (ctx: AppCtx): string => join(dirname(ctx.readsFile || ctx.mcpFile), "claude-app-cards.json");
 
 const CARD_WEIGHT: Record<CardImportance, number> = { 1: 0.25, 2: 0.6, 3: 1 };
@@ -1089,6 +1111,57 @@ function registerChats(ctx: AppCtx) {
     switchTo: (t, o) => switchChat(ctx, t, o),
     said: (c) => saidTo(ctx, c),
     refusal: (c) => messageRefusal(c.providerId(), c.model ?? "", c.planChoice)?.body.error ?? null,
+  });
+  setProjectIconsHost({
+    setLook: async (convId, cwd, args) => {
+      try {
+        const defs = readRoots(circlePaths(ctx.circles).roots), known = knownProjects(ctx, defs);
+        let circleId: string;
+        const named = args.project?.trim();
+        if (named) {
+          const found = resolveProject(named, known);
+          if (!found) return { error: projectNotFound(named, known) };
+          circleId = found;
+        } else {
+          const circleFor = circleResolver(ctx, defs, (id) => (id === convId ? cwd : get(id)?.cwd));
+          circleId = await circleFor(convId);
+        }
+        const file = iconsFile(ctx);
+        if (!file) return { error: "Look not saved: icons store unavailable" };
+        const name = known.find((k) => k.id === circleId)?.label ?? circleId;
+        if (args.clear) {
+          const r = await clearProjectLook(file, circleId);
+          polls.get(ctx)?.clear();
+          return { ok: true, text: r.cleared ? `Cleared look for ${name}` : `No custom look set for ${name}` };
+        }
+        if (args.path !== undefined && args.svg !== undefined) {
+          return { error: "Provide either path or svg, not both" };
+        }
+        if (args.path === undefined && args.svg === undefined && args.color === undefined) {
+          const mapped = mapProjects.get(ctx)?.get(circleId);
+          const root = mapped !== undefined ? mapped : defs.find((d) => d.id === circleId)?.roots[0] ?? (circleId.startsWith("dir:") ? circleId.slice(4) : null); // no stat: the scan has a time limit
+          return { ok: true, text: `${name}\n${await describeLook(projectIcons, file, circleId, root)}` };
+        }
+        if (args.color !== undefined) requireColor(args.color); // refused before anything is written
+        const parts: string[] = [];
+        if (args.path !== undefined) {
+          await setProjectIconFromPath(file, circleId, args.path, cwd || ctx.defaultCwd);
+          parts.push("icon");
+        } else if (args.svg !== undefined) {
+          await setProjectIconSvg(file, circleId, args.svg);
+          parts.push("svg icon");
+        }
+        if (args.color !== undefined) {
+          const r = await setProjectColor(file, circleId, args.color);
+          parts.push(`color ${r.color}`);
+        }
+        polls.get(ctx)?.clear();
+        const check = args.path !== undefined || args.svg !== undefined ? ". The map checks the silhouette when it next draws it: call again with only project to read the result" : "";
+        return { ok: true, text: `Updated ${name}: ${parts.join(", ")}${check}` };
+      } catch (e) {
+        return { error: e instanceof Error ? e.message : String(e) };
+      }
+    },
   });
 }
 // #endregion
@@ -2116,6 +2189,27 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       let b: any = {}; try { b = await req.json(); } catch {}
       return jsonRes(addMapPlaces(placesFile(ctx), b.places), ctx, req);
     } catch (e) { console.error("[map-places]", e); return jsonRes({ error: "Places not saved" }, ctx, req, 500); }
+  }
+  if (req.method === "GET" && path === "/app/api/project-icon") {
+    const res = await handleProjectIconRoute(req, path, {
+      store: projectIcons,
+      overridesFile: iconsFile(ctx),
+      projects: mapProjects.get(ctx) ?? new Map(),
+      cors: ctx.cors(req),
+    });
+    if (res) return res;
+  }
+  // What the map made of a project's image (a usable silhouette or not): only the browser can tell.
+  if (req.method === "POST" && path === "/app/api/project-icon/result") {
+    try {
+      const b = (await req.json().catch(() => null)) as { project?: unknown; v?: unknown; ok?: unknown; reason?: unknown } | null;
+      if (!b || typeof b.project !== "string" || typeof b.v !== "string" || typeof b.ok !== "boolean") return jsonRes({ error: "Bad result" }, ctx, req, 400);
+      const circle = b.project.replace(/^project:/, ""), root = mapProjects.get(ctx)?.get(circle), file = iconsFile(ctx);
+      const kept = file && root !== undefined && (await recordMaskResult(projectIcons, file, circle, root, b.v, b.ok, typeof b.reason === "string" ? b.reason : undefined));
+      if (!kept) return jsonRes({ error: "Icon not found" }, ctx, req, 404);
+      if (!b.ok) polls.get(ctx)?.clear();
+      return jsonRes({ ok: true }, ctx, req);
+    } catch (e) { console.error("[project-icons]", e); return jsonRes({ error: "Result not saved" }, ctx, req, 500); }
   }
   // Card mutations for jobs and the map UI. Owner-gated with no chat-id check because background
   // scripts have no chat identity; card ids are unguessable UUIDs. The map (/app/api/chat-map) is the reader.

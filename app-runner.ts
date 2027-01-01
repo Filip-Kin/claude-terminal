@@ -36,6 +36,7 @@ import { chatPlanEnv, recordSessionPlan, refreshExpiringPlans, isLoginPlan, logi
 import { bridgeMcp, type McpBridge } from "./mcp-bridge.ts";
 import { CHATS_PROMPT, chatsServer } from "./chats.ts";
 import { appNotices } from "./chat-notices.ts";
+import { projectIconsHost, PROJECT_COLORS } from "./project-icons.ts";
 import { appCardsFile, cardsRenamed, cardUpdateCommand, pinCard, resolveCardProject, unpinCard } from "./cards.ts";
 import { followLimits } from "./provider-ration.ts";
 import { makeUsageCache } from "./usage-cache.ts";
@@ -1769,6 +1770,22 @@ export class Conversation {
             if (!widgetSpec(args.plugin, args.widget)) return { content: [{ type: "text" as const, text: `No widget ${args.plugin}/${args.widget} in this app.` }], isError: true };
             const r = await this.requestWidget(args.plugin, args.widget, args.props || {}, args.title);
             return { content: [{ type: "text" as const, text: JSON.stringify(r) }] };
+          },
+        ),
+        tool(
+          "set_project_look",
+          "Sets the monochrome icon and the colour the user's map shows for a project; pick a colour that fits the project and differs from its neighbours; use when the user asks or when a project you work in has none. With only `project` (or nothing) it returns the current look: colour, icon source and whether the map could use the image.",
+          {
+            project: z.string().optional().describe("Project name, id or folder name (defaults to this chat's own project)"),
+            path: z.string().optional().describe("Path to an image file (png, jpeg, webp, svg, ico, max 1 MB)"),
+            svg: z.string().optional().describe("Inline SVG for a simple monochrome glyph (max 20 KB): svg, g, path, circle, ellipse, rect, line, polyline, polygon, defs, clipPath, mask, title; shape, paint and transform attributes only; no style, comments or links"),
+            color: z.string().optional().describe(`Project color: hue 0-359 or one of ${PROJECT_COLORS.join(", ")}`),
+            clear: z.boolean().optional().describe("Remove custom icon and colour overrides and revert to defaults"),
+          },
+          async (args: { project?: string; path?: string; svg?: string; color?: string; clear?: boolean }) => {
+            const h = projectIconsHost();
+            const r = h ? await h.setLook(this.id, this.cwd, args) : { error: "Look not saved: project icons are off on this server" };
+            return "error" in r ? { content: [{ type: "text" as const, text: r.error }], isError: true } : { content: [{ type: "text" as const, text: r.text }] };
           },
         ),
       ],

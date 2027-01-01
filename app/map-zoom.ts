@@ -92,6 +92,11 @@ export const narrowOpen = (share: number): { early: number; spread: number } =>
 export const hubDisc = (farPx: number, grow: number, k: number, r: number, close = HUB_DISC): number => lerp(farPx / k, close * grow, smooth(...HUB, k * boost(r)));
 export const farPx = (count: number): number => clamp(14 + 6 * Math.sqrt(count), 14, 56);
 
+// A project with its own silhouette, by how wide its disc is on screen: while it is small the silhouette is
+// the mark (1: fills the disc, no ring, no plate); a large disc has it inside the ring (0).
+export const BARE: Ramp = [24, 80];
+export const bareness = (across: number): number => 1 - smooth(...BARE, across);
+
 // The scale that keeps a `font` px label between `min` and `max` px on screen.
 export const counter = (font: number, k: number, min: number, max: number): number => clamp(font * k, min, max) / (font * k);
 

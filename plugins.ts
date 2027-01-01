@@ -703,7 +703,7 @@ export async function runPluginCollectors(cfg: PluginConfig, repoDir: string, st
 // What the app asks of a provider's tool call: plug-in hooks first, then a card for anything that can
 // change something, or reads outside the chat's folder or a sensitive file in it. Claude chats get the same hooks from the SDK itself.
 const NO_APPROVAL_KINDS = new Set(["read", "search", "fetch", "think"]);
-const OWN_TOOLS = new Set(["mcp__app-ui__ask_user", "mcp__app-ui__show_widget", "mcp__app-ui__pin_card", "mcp__app-ui__unpin_card", "mcp__chats__list_chats", "mcp__chats__my_usage", "mcp__chats__set_trigger", "mcp__chats__cancel_trigger"]);
+const OWN_TOOLS = new Set(["mcp__app-ui__ask_user", "mcp__app-ui__show_widget", "mcp__app-ui__set_project_look", "mcp__app-ui__pin_card", "mcp__app-ui__unpin_card", "mcp__chats__list_chats", "mcp__chats__my_usage", "mcp__chats__set_trigger", "mcp__chats__cancel_trigger"]);
 // Symlinks followed, for a file that does not exist too.
 function realOf(path: string): string {
   try { return realpathSync(path); } catch { return dirname(path) === path ? path : join(realOf(dirname(path)), basename(path)); }

@@ -12,6 +12,8 @@ import {
 } from "./chatmap-layout";
 import { DIAL_R, kindOf, linkOf, stackPlace, stackRadius, tintOf, type Look } from "./map-kinds";
 import { Glyph, hasGlyph } from "./map-icons";
+import { ProjectIcon, ProjectMark, retryIcons } from "./map-project-icon";
+import { projectCssTint, projectFxTint } from "./map-icon-mask";
 import { createFx, type Scene } from "./map-fx";
 import { createGate, keepBeat, type Gate } from "./map-sleep";
 import { Dial } from "./map-dial";
@@ -161,7 +163,7 @@ function Lines({ lines, ops }: { lines: string[]; ops?: string[] }) {
   return <div className="cm-lines"><div ref={box} className="cm-rows">{keyed.map((l, i) => <div key={l.key} className={ops?.[i] ? `cm-line ${ops[i]}` : typed ? "cm-line reply" : "cm-line"}>{l.text}</div>)}</div></div>;
 }
 
-const tint = (hub: string) => ({ "--tint": `var(--cm-p${tintOf(hub)})` });
+const tint = (hub: string, color?: string) => ({ "--tint": projectCssTint(hub, color, tintOf) });
 // One that is over stays as it was, faded out.
 function Pill({ status, noticed }: { status: MapStatus; noticed?: boolean }) { // noticed: waiting only because of a notice
   const last = useRef<"waiting" | "ready" | null>(null), on = status === "waiting" || status === "ready";
@@ -174,7 +176,10 @@ const Marks = React.createContext<MarkOf>(() => null);
 // An object's glyph: its provider's mark, a glyph or image of its own `icon`, else its kind's (by its type where the kind has one).
 function Icon({ object }: { object: MapObject }) {
   const mark = React.useContext(Marks)(object.icon ?? "");
-  return mark ? <span className="cm-mark">{mark}</span> : <Glyph name={object.icon && hasGlyph(object.icon) ? object.icon : kindOf(object.kind).bySub?.[object.sub ?? ""] ?? kindOf(object.kind).icon} />;
+  if (mark) return <span className="cm-mark">{mark}</span>;
+  const fallback = object.icon && hasGlyph(object.icon) ? object.icon : kindOf(object.kind).bySub?.[object.sub ?? ""] ?? kindOf(object.kind).icon;
+  if (object.image) return <ProjectIcon image={object.image} fallback={fallback} />;
+  return <Glyph name={fallback} />;
 }
 // The round node every object is: its glyph in a status ring, and a load ring round that.
 function Disc_({ object, size, load }: { object: MapObject; size: number; load?: number }) {
@@ -237,7 +242,7 @@ function useParts(id: string, _again?: number) {
 const lists = new Map<string, MapItem[]>(); // the whole list of each stack that is open (map-stack.ts)
 // A stack: a ring in its project with its name and how many on it; zoomed into, its members are in it, the
 // newest in the middle and first to show. A server that lists no members has their titles only.
-function Stack({ object, status, found, picked, onTap, member }: NodeProps) {
+function Stack({ object, status, found, picked, onTap, member, hubColor }: NodeProps) {
   const { built } = React.useContext(Stage), id = object.id, key = id + "#n";
   const shown = useSyncExternalStore(useCallback((changed: () => void) => built.watch(key, changed), [built, key]), () => built.get(key));
   const slot = useParts(id, shown), R = stackRadius(stackCount(object)), of = holdsKind(object) ?? "note";
@@ -245,7 +250,7 @@ function Stack({ object, status, found, picked, onTap, member }: NodeProps) {
   useEffect(() => { if (!open) return; const stop = watchStack(id, (items) => { setAll(items); lists.set(id, items); }); return () => { stop(); lists.delete(id); setAll(null); }; }, [id, open]);
   const members: { id?: string; label: string; open?: MapObject["open"] }[] = all ?? object.items ?? [...(object.detail?.lines ?? [])].reverse().filter((l) => !/^\+\d+$/.test(l)).map((label) => ({ label }));
   return (
-    <div ref={slot} data-id={id} className={`cm-slot${picked ? " picked" : ""}${found ? " found" : ""}`} style={{ zIndex: 1, ...tint(object.group ?? id) } as React.CSSProperties}>
+    <div ref={slot} data-id={id} className={`cm-slot${picked ? " picked" : ""}${found ? " found" : ""}`} style={{ zIndex: 1, ...tint(object.group ?? id, hubColor) } as React.CSSProperties}>
       <div className={"cm-item cm-stack" + (shown && members.length ? " out" : "") + (object.dim ? " dim" : "") + (status === "waiting" ? " waiting" : "") + (object.noticed ? " noticed" : "")} data-kind={object.kind}>
         <div className="cm-ring" data-el="region" data-tap={"object:" + id} role="button" tabIndex={0} aria-label={object.label} style={{ width: 2 * R, height: 2 * R, left: -R, top: -R }} onKeyDown={(e) => { if (e.key === "Enter") onTap(id); }} />
         <span className="cm-ring-name" data-el="label" data-tap={"object:" + id}>{object.label} <b>{object.sub}</b>{status === "waiting" && <Pill status={status} noticed={object.noticed} />}</span>
@@ -265,7 +270,7 @@ function Stack({ object, status, found, picked, onTap, member }: NodeProps) {
 
 // `under`: the chat's own state, where something nobody has seen shows it as waiting; `noticed`: a notice, not a question
 type Shown = MapObject & { under?: MapStatus; noticed?: boolean };
-type NodeProps = { object: Shown; sig: string; status: MapStatus; label: string; pile: boolean; lit: boolean; onTap: (id: string) => void; into?: Point; found: boolean; picked: boolean; member?: string }; // member: the row picked in a stack. into: the branch it was just merged into, from here
+type NodeProps = { object: Shown; sig: string; status: MapStatus; label: string; pile: boolean; lit: boolean; onTap: (id: string) => void; into?: Point; found: boolean; picked: boolean; member?: string; hubColor?: string }; // member: the row picked in a stack. into: the branch it was just merged into, from here
 // One object. A node and, where its kind opens into one, a window round it: the painter (map-paint.ts) places
 // both and shows as much of each as the zoom says. Only the parts the view needs are there (map-built.ts).
 const Item = React.memo(ItemShell, (a, b) => a.sig === b.sig && a.object.id === b.object.id);
@@ -277,15 +282,15 @@ function ItemShell(props: NodeProps) {
   return slotOf(props.object)?.circle ? <Stack {...props} /> : <ItemView {...props} level={level} />;
 }
 // A pinned card (map-pinned.tsx): the painter places it and its mark.
-function PinnedCard({ object, found, picked }: NodeProps) {
+function PinnedCard({ object, found, picked, hubColor }: NodeProps) {
   const slot = useParts(object.id);
   return (
-    <div ref={slot} data-id={object.id} className={`cm-slot${picked ? " picked" : ""}${found ? " found" : ""}`} style={{ zIndex: 16, ...tint(object.group ?? object.id) } as React.CSSProperties}>
+    <div ref={slot} data-id={object.id} className={`cm-slot${picked ? " picked" : ""}${found ? " found" : ""}`} style={{ zIndex: 16, ...tint(object.group ?? object.id, hubColor) } as React.CSSProperties}>
       <CardFace card={object.card!} object={object.id} />
     </div>
   );
 }
-function ItemView({ object, status, label, pile, onTap, lit, into, found, picked, level }: NodeProps & { level: number }) {
+function ItemView({ object, status, label, pile, onTap, lit, into, found, picked, level, hubColor }: NodeProps & { level: number }) {
   const full = slotOf(object)!, slot = useParts(object.id);
   const chat = chatOf(object), noticed = !!object.noticed, own = object.under ?? status; // own: what the chat itself is at
   const window_ = full.shape === "window", rows = object.detail?.rows ?? [], drag = object.id;
@@ -293,7 +298,7 @@ function ItemView({ object, status, label, pile, onTap, lit, into, found, picked
   const server = object.detail?.lines ?? [];
   const unseen = sent.filter((m) => Date.now() - m.at < SENT_MS && !server.some((l) => l.includes(m.text.slice(0, 30))));
   const disc = (kindOf(object.kind).node?.disc ?? 0) * (object.inner ? INNER : 1) || full.disc || 44;
-  const style = { zIndex: 1 + Math.round(object.weight * 10), ...tint(object.group ?? object.id), ...(into ? { "--mx": `${into.x}px`, "--my": `${into.y}px` } : {}) } as React.CSSProperties;
+  const style = { zIndex: 1 + Math.round(object.weight * 10), ...tint(object.group ?? object.id, hubColor), ...(into ? { "--mx": `${into.x}px`, "--my": `${into.y}px` } : {}) } as React.CSSProperties;
   return (
     <div ref={slot} data-id={object.id} className={`cm-slot${picked ? " picked" : ""}${found ? " found" : ""}${lit ? " lit" : ""}${into ? " merging" : ""}`} style={style}>
       <div className={`cm-item ${window_ ? "cm-morph" : "cm-node"} ${status}${object.direct ? " direct" : ""}${object.dim ? " dim" : ""}${noticed ? " noticed" : ""}`}
@@ -365,20 +370,20 @@ type HubProps = { object: MapObject; state: MapStatus; noticed: boolean; found: 
 const Hub = React.memo(function Hub({ object: h, state, noticed, found, picked, onZoom }: HubProps) {
   const slot = useParts(h.id);
   return (
-    <div ref={slot} data-id={h.id} className={"cm-slot" + (picked ? " picked" : "") + (found ? " found" : "")} style={{ zIndex: 15, ...tint(h.id) } as React.CSSProperties}>
+    <div ref={slot} data-id={h.id} className={"cm-slot" + (picked ? " picked" : "") + (found ? " found" : "")} style={{ zIndex: 15, ...tint(h.id, h.color) } as React.CSSProperties}>
       <div className={`cm-item cm-hub ${state}${noticed ? " noticed" : ""}`}>
         <span className="cm-face" data-el="face" data-tap={"hub:" + h.id}>
           {kindOf(h.kind).rows && h.detail?.rows?.length ? <Dials object={h} /> : <Disc_ object={h} size={HUB_DISC} load={h.load} />}
         </span>
         <span className="cm-hit" data-el="hit" data-tap={"hub:" + h.id} />
         <span className="cm-label" data-el="label" data-tap={"hub:" + h.id} role="button" tabIndex={0} aria-label={h.label} onKeyDown={(e) => { if (e.key === "Enter") onZoom(h.id); }}>
-          <span className="cm-name">{h.label}</span>
+          <span className="cm-name"><ProjectMark image={h.image} />{h.label}</span>
         </span>
         <span className="cm-badge" data-el="badge" data-tap={"badge:" + h.id}><Pill status={state} noticed={noticed} /></span>
       </div>
     </div>
   );
-}, (a, b) => a.state === b.state && a.noticed === b.noticed && a.found === b.found && a.picked === b.picked && a.object.label === b.object.label && a.object.sub === b.object.sub && a.object.icon === b.object.icon && a.object.kind === b.object.kind && a.object.load === b.object.load && a.object.detail === b.object.detail && a.object.dim === b.object.dim);
+}, (a, b) => a.state === b.state && a.noticed === b.noticed && a.found === b.found && a.picked === b.picked && a.object.label === b.object.label && a.object.sub === b.object.sub && a.object.icon === b.object.icon && a.object.image === b.object.image && a.object.color === b.object.color && a.object.kind === b.object.kind && a.object.load === b.object.load && a.object.detail === b.object.detail && a.object.dim === b.object.dim);
 // #endregion
 
 // What a tap on a thing with nothing to open says about it. All of it is on the screen: the card is moved
@@ -535,6 +540,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   const { data: live, error, pull } = useMapData(tails, asked);
   const [hidden, setHidden] = useState(readHidden);
   const data = useMemo(() => (live ? withoutLayers(live, hidden) : null), [live, hidden]);
+  useEffect(() => { retryIcons(); }, [live]);
   const { pulses, last: flows } = usePulses(data);
   const toggle = (layer: string) => setHidden((h) => { const next = new Set(h); if (!next.delete(layer)) next.add(layer); saveHidden(next); return next; });
   const stageRef = useRef<HTMLDivElement>(null), worldRef = useRef<HTMLDivElement>(null);
@@ -1240,7 +1246,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     const paintHubs = hubs.flatMap((h): PaintHub[] => {
       const at = laid.hubs.get(h.id);
       return at ? [{ id: h.id, chars: h.label.length, x: at.x, y: at.y, r: at.r, top: at.y, count: (members.get(h.id) ?? []).filter((o) => !o.dim && !o.card).length, weight: h.weight,
-        ring: h.load !== undefined, load: h.load, status: hubState.get(h.id)!.urgent, noticed: hubState.get(h.id)!.noticed, lively: active.has(h.id) || (members.get(h.id) ?? []).some((o) => active.has(o.id)), dials: !!kindOf(h.kind).rows && !!h.detail?.rows?.length }] : [];
+        ring: h.load !== undefined, mark: !!h.image, load: h.load, status: hubState.get(h.id)!.urgent, noticed: hubState.get(h.id)!.noticed, lively: active.has(h.id) || (members.get(h.id) ?? []).some((o) => active.has(o.id)), dials: !!kindOf(h.kind).rows && !!h.detail?.rows?.length, ...(h.color ? { tint: projectFxTint(h.id, h.color, tintOf) } : {}) }] : [];
     });
     const groupOf = (id: string) => byId.get(id)?.group ?? id;
     const link = (a: string, b: string, alpha: number, tint: string, tie: boolean, back = false): PaintLink => {
@@ -1250,7 +1256,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     // each object's line to what holds it, and any stronger tie
     const known = links.filter((l) => byId.has(l.from) && byId.has(l.to) && !isMembership(byId, l.from, l.to) && drawnLink(l, selected)), top = topLinks(known);
     const ties = [...new Set([...known.filter((l) => !byId.get(l.from)!.group && !byId.get(l.to)!.group), ...top.values(), ...known.filter((l) => !linkOf(l.kind).faint)])];
-    const paintLinks: PaintLink[] = ties.map((l) => link(l.from, l.to, (l.kind === "holds" ? 0.34 : l.kind === "waits" ? 0.12 : linkOf(l.kind).faint ? 0.1 : 0.18) * (active.has(l.from) || active.has(l.to) ? 2 : 1), `--cm-p${tintOf(groupOf(l.to))}`, true));
+    const paintLinks: PaintLink[] = ties.map((l) => link(l.from, l.to, (l.kind === "holds" ? 0.34 : l.kind === "waits" ? 0.12 : linkOf(l.kind).faint ? 0.1 : 0.18) * (active.has(l.from) || active.has(l.to) ? 2 : 1), projectFxTint(groupOf(l.to), byId.get(groupOf(l.to))?.color, tintOf), true));
     for (const [a, b] of lit_) if (!isMembership(byId, a, b)) paintLinks.push(link(a, b, 0.32, "--accent", false)); // traffic going on: steady
     // a message's wire stays a minute, then only shows while one of its ends is pointed at
     for (const m of wires(data?.events ?? [])) {
@@ -1264,8 +1270,9 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     const itemNodes = items.map(({ o }) => {
       const into = mergedInto.get(o.id), flags = [piles.has(o.id), !!lit?.has(o.id), marked.has(o.id), selected === o.id] as const;
       const row = member?.startsWith(o.id + "\t") ? member.slice(o.id.length + 1) : undefined;
-      return <Item key={o.id} object={o} status={o.status} label={subOf(o)} member={row} pile={flags[0]} lit={flags[1]} found={flags[2]} picked={flags[3]} into={into} onTap={onTap}
-        sig={`${o.sig}|${flags.map(Number).join("")}|${row ?? ""}|${into ? `${into.x},${into.y}` : ""}`} />;
+      const hubColor = o.group ? byId.get(o.group)?.color : o.color;
+      return <Item key={o.id} object={o} status={o.status} label={subOf(o)} member={row} hubColor={hubColor} pile={flags[0]} lit={flags[1]} found={flags[2]} picked={flags[3]} into={into} onTap={onTap}
+        sig={`${o.sig}|${flags.map(Number).join("")}|${row ?? ""}|${hubColor ?? ""}|${into ? `${into.x},${into.y}` : ""}`} />;
     });
     const calls: Record<MapStatus, number> = { waiting: 5, ready: 4, busy: 3, idle: 1, off: 1, held: 1, free: 1 };
     const names = new Map(objects.map((o): [string, EndName] => [o.id, { label: o.label, group: o.group ?? o.id, rank: active.has(o.id) ? Math.max(2, calls[o.status]) : calls[o.status] }]));
@@ -1366,7 +1373,8 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
         </div>
       </div>
       {here && byId.get(here) && (
-        <div ref={title} data-hub={here} className={`cm-title here ${hubState.get(here)?.urgent ?? "off"}`} style={tint(here) as React.CSSProperties} {...(["waiting", "ready"].includes(hubState.get(here)?.urgent ?? "") ? { role: "button", tabIndex: 0, onClick: () => { goAsking(here); }, onKeyDown: (e: React.KeyboardEvent) => { if (e.key === "Enter") goAsking(here); } } : {})}>
+        <div ref={title} data-hub={here} className={`cm-title here ${hubState.get(here)?.urgent ?? "off"}`} style={tint(here, byId.get(here)?.color) as React.CSSProperties} {...(["waiting", "ready"].includes(hubState.get(here)?.urgent ?? "") ? { role: "button", tabIndex: 0, onClick: () => { goAsking(here); }, onKeyDown: (e: React.KeyboardEvent) => { if (e.key === "Enter") goAsking(here); } } : {})}>
+          <ProjectMark image={byId.get(here)!.image} />
           <span>{byId.get(here)!.label}</span>
         </div>
       )}
