@@ -15,3 +15,12 @@ export function shared(prev: MapData | null, next: MapData): MapData {
   const out = { objects: same(prev.objects, objects), links: same(prev.links, next.links), events: same(prev.events, next.events), now: next.now };
   return out.objects === prev.objects && out.links === prev.links && out.events === prev.events ? prev : out;
 }
+
+// A poll's answer as text, its clock apart: the same text but for the clock says nothing new.
+export type Answer = { body: string; text: string; now: number; same: boolean };
+const NOW = /"now":(\d+)/g;
+export function sameAnswer(last: Pick<Answer, "body"> | null, text: string): Answer {
+  const at = [...text.matchAll(NOW)].pop(); // the answer's own is its last field
+  const body = at ? text.slice(0, at.index) + text.slice(at.index + at[0].length) : text;
+  return { body, text, now: at ? Number(at[1]) : 0, same: !!at && last?.body === body };
+}

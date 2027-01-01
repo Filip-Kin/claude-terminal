@@ -22,7 +22,8 @@ import { sideOf, tapEmpty, tapObject } from "./map-select";
 import { partsOf, paint, arrange, type Elements, type Here, type PaintHub, type PaintInput, type PaintItem, type PaintLink, type PaintSpark } from "./map-paint";
 import { BLOOM, FORM, HUB_DISC, READ, REST_MS, boost, roles } from "./map-zoom";
 import { BODY, FRAME, LABEL, createBuilt, levelOf, type Built } from "./map-built";
-import { shared } from "./map-share";
+import { sameAnswer, shared, type Answer } from "./map-share";
+import { onlyPan, panned } from "./map-pan";
 import { EASE_MS, createEase } from "./map-ease";
 import { Say, SayContext, canSay, Expand, type SayApi, type SayHere } from "./map-say";
 import { loadDraft, pastedImages, saveDraft } from "./composer-store";
@@ -61,6 +62,7 @@ function useMapData(tails: boolean, asked: string | null): { data: MapData | nul
   const pullRef = useRef<() => void>(() => {});
   useEffect(() => {
     let dead = false, busy = false, again = false, failed = 0, had: MapData | null = kept?.data ?? null;
+    let last: Answer | null = null;
     const pull = async () => {
       if (busy) { again = true; return; }
       busy = true;
@@ -68,13 +70,16 @@ function useMapData(tails: boolean, asked: string | null): { data: MapData | nul
         const q = new URLSearchParams({ ...(tails ? { tails: "1" } : {}), ...(asked ? { focus: asked } : {}) }).toString();
         const r = await fetch("/app/api/chat-map" + (q ? "?" + q : ""));
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        const j = (await r.json()) as MapData;
+        const answer = sameAnswer(last, await r.text());
         if (dead) return;
         failed = 0;
         setError(null);
-        clock.server = j.now; clock.at = performance.now();
+        // an answer that says what the last one said is not read again
+        const j = answer.same && had ? { ...had, now: answer.now } : (JSON.parse(answer.text) as MapData);
+        last = answer;
+        clock.server = answer.now; clock.at = performance.now();
         // what ages by the clock alone (a window of a quiet chat) is looked at again now and then
-        const next = shared(had, j), out = next === had && j.now - had.now > AGE_MS ? { ...next, now: j.now } : next;
+        const next = answer.same && had ? had : shared(had, j), out = next === had && j.now - had.now > AGE_MS ? { ...next, now: j.now } : next;
         if (out !== had) { had = out; setData(out); }
       } catch (e) {
         console.error("[chatmap] not loaded:", e);
@@ -527,6 +532,8 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   const lastTap = useRef<{ t: number; x: number; y: number } | null>(null);
   const dismissed = useRef(false), downAt = useRef(0), empty = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [found, setFound] = useState<string | null>(null); // the object just flown to
+  const sought = useRef<string | null>(null); // the same, for the painter
+  sought.current = found;
   const canvasRef = useRef<HTMLCanvasElement>(null), fx = useRef<ReturnType<typeof createFx> | null>(null);
   const [here, setHere] = useState<string | null>(null); // the hub the screen is in, while its label is off it
   const title = useRef<HTMLDivElement>(null), titled = useRef<Here | null>(null);
@@ -578,20 +585,28 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   };
   const inViewRef = useRef<() => void>(() => {});
   // #region camera: the world is moved on the element itself, so that a pan or a zoom renders nothing
+  const placed = useRef<{ view: View; follows: boolean; occupied: Box[] } | null>(null); // the last frame that placed things
   const show = useCallback((v: View) => {
     const world = worldRef.current;
     if (!world) return;
-    if (v.k !== view.current.k || !world.style.getPropertyValue("--u")) world.style.setProperty("--u", String(1 / v.k));
+    // --u (the size of a screen pixel, for tap targets) is inherited by everything: written once the zoom stands
+    const unit = () => world.style.setProperty("--u", String(1 / view.current.k));
     if (bounds.current) v = keepIn(v, bounds.current.scene(v.k), places.current?.size ?? { w: window.innerWidth, h: window.innerHeight });
     if (v.k !== view.current.k) {
       zoomed.current = performance.now();
       clearTimeout(resting.current);
-      resting.current = setTimeout(() => { dirty.current = true; }, REST_MS + 20);
+      resting.current = setTimeout(() => { unit(); dirty.current = true; }, REST_MS + 20);
     }
     view.current = v;
     viewRef.current = v;
     world.style.transform = `translate(${-v.x * v.k}px, ${-v.y * v.k}px) scale(${v.k})`;
-    dirty.current = true;
+    if (!world.style.getPropertyValue("--u")) unit();
+    const at_ = placed.current;
+    if (!at_ || !onlyPan(at_.view, v, at_.follows)) { dirty.current = true; return; }
+    // a pan: the world and the canvas move, nothing on them is placed again
+    occupied.current = panned(at_.occupied, at_.view, v);
+    showTitle();
+    fx.current?.follow();
   }, []);
   // one frame of everything on it: after a render, and while the view or the places move
   const frame = useCallback((now: number) => {
@@ -610,8 +625,9 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     last.current = new Map([...items, ...hubs].map((o) => [o.id, { x: o.x, y: o.y }]));
     if (done >= 1) tween.current = null; else dirty.current = true;
     const { built, els } = stage.current!;
-    const out = paint({ ...base, items, hubs, now: serverNow(), at: now, rest: now - zoomed.current >= REST_MS, hot: hot.current, selected: side.current, straight: localStorage.getItem("ct-map-straight") === "1", typing: typing.current }, view.current, els, fresh);
+    const out = paint({ ...base, items, hubs, now: serverNow(), at: now, rest: now - zoomed.current >= REST_MS, lead: typing.current ?? picked.current ?? pickedMember.current?.split("\t")[0] ?? sought.current, hot: hot.current, selected: side.current, straight: localStorage.getItem("ct-map-straight") === "1", typing: typing.current }, view.current, els, fresh);
     painted.current = out.scene;
+    placed.current = { view: view.current, follows: out.follows || !!typing.current, occupied: out.occupied };
     tags.current.set(out.tags);
     if (base.ease.turn()) dirty.current = true;
     for (const [id, need] of out.need) built.set(id, levelOf(built.get(id), need)); // what renders for it paints again

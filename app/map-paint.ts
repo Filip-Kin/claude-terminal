@@ -11,6 +11,8 @@ import { alongNames, wireKey, type Along, type EndName } from "./map-wires";
 import type { Cover, Halo, Light, Region, Scene, Spark, Wire } from "./map-fx";
 import { farRadius, spreadFactor, type Disc, type Point, type Size, type View } from "./chatmap-layout";
 import type { MapStatus } from "./map-model";
+import { HUB_OPENS, STACK_OPENS, openSet, presence } from "./map-open";
+import { PAN_STEP } from "./map-pan";
 
 // What there is to draw: fixed between two renders.
 // window: one now; morph: of a kind that can be
@@ -19,32 +21,35 @@ export type PaintItem = Item & { chars: number; w: number; h: number; window: bo
 export type PaintHub = Disc & { px?: number; g?: number; chars: number; id: string; top: number; count: number; weight: number; status: MapStatus; noticed?: boolean; lively: boolean; ring: boolean; dials: boolean; load?: number };
 export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean; until?: number }; // until: a message's wire, faded out by then
 export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string };
-export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; rest: boolean; ease: Ease; names?: ReadonlyMap<string, EndName>; hot?: string | null; selected?: ReadonlySet<string>; straight?: boolean; typing?: string | null }; // typing: the window written in, held open. // hot: the wire pointed at. now: the server's clock; at: the frame's; rest: the zoom stands
-export type Painted = { occupied: Box[]; scene: Scene; tails: boolean; here: Here | null; need: Map<string, Need>; tags: Along[]; inside: Map<string, number> }; // inside: how many of each stack's members show. tags: names at the ends of wires
+export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; rest: boolean; ease: Ease; lead?: string | null; names?: ReadonlyMap<string, EndName>; hot?: string | null; selected?: ReadonlySet<string>; straight?: boolean; typing?: string | null }; // typing: the window written in, held open. // hot: the wire pointed at. now: the server's clock; at: the frame's; rest: the zoom stands
+export type Painted = { follows: boolean; occupied: Box[]; scene: Scene; tails: boolean; here: Here | null; need: Map<string, Need>; tags: Along[]; inside: Map<string, number> }; // inside: how many of each stack's members show. tags: names at the ends of wires
 export type Here = { id: string; alpha: number }; // the project the screen is in, and how far its pinned name shows
 
 // How many of a stack's members there is room for at this zoom: a handful, then dozens.
 export const stackShown = (ke: number): number => (ke < 0.22 ? 0 : [24, 48, 96].filter((n) => ke >= 0.3 * Math.cbrt(n / 12)).pop() ?? 12);
 // #region elements
-type Parts = { slot: HTMLElement; face?: HTMLElement; disc?: HTMLElement; label?: HTMLElement; kind?: HTMLElement; frame?: HTMLElement; say?: HTMLElement; region?: HTMLElement; badge?: HTMLElement; hit?: HTMLElement; stk?: HTMLElement; lines: HTMLElement[]; nums?: HTMLElement; io?: HTMLElement };
+type Parts = { slot: HTMLElement; face?: HTMLElement; disc?: HTMLElement; label?: HTMLElement; kind?: HTMLElement; frame?: HTMLElement; say?: HTMLElement; region?: HTMLElement; members?: HTMLElement[]; badge?: HTMLElement; hit?: HTMLElement; stk?: HTMLElement; lines: HTMLElement[]; nums?: HTMLElement; io?: HTMLElement };
 export type Elements = Map<string, Parts>;
 export function partsOf(slot: HTMLElement): Parts {
-  const parts: Parts = { slot, lines: [...slot.querySelectorAll<HTMLElement>(".cm-line")] };
-  for (const el of slot.querySelectorAll<HTMLElement>("[data-el]")) /* a dial's groups are SVG, styled the same way */ parts[el.dataset.el as Exclude<keyof Parts, "slot" | "lines">] = el;
+  const parts: Parts = { slot, lines: [...slot.querySelectorAll<HTMLElement>(".cm-line")], members: [...slot.querySelectorAll<HTMLElement>(".cm-member")] };
+  for (const el of slot.querySelectorAll<HTMLElement>("[data-el]")) /* a dial's groups are SVG, styled the same way */ parts[el.dataset.el as Exclude<keyof Parts, "slot" | "lines" | "members">] = el;
   return parts;
 }
 const pictured = new WeakSet<Ease>(); // those that have had a first picture: after it, what is new comes up
 type Trails = { wires: Trail<Wire>; halos: Trail<Halo>; lights: Trail<Light> };
 const trailsOf = new WeakMap<Ease, Trails>();
-const SORTS = ["wire", "halo", "light", "sel"];
+const SORTS = ["wire", "halo", "light", "sel", "zoomed"]; // ease keys that are no object's
+const NONE: Need = { build: 0, keep: 0 };
+// the circles that were open at the last frame, of hubs and of stacks
+const openOf = new WeakMap<Ease, { hubs: Set<string>; stacks: Set<string> }>();
 // The parts of an object the view needs (map-built.ts): built a little before they show (`early` times the zoom,
-// `rim` of a screen round it), kept a while after.
+// `rim` of a screen round it), kept a while after. Nothing further than about half a screen away is built.
 function needOf(i: PaintItem, ke: number, sooner: number, f: number, off: number): Need {
   const at = (early: number, rim: number): number => {
     if (off > rim || (!i.live && ke * sooner * early <= BLOOM[i.role][0])) return 0;
     return BODY | (ke * sooner * early > NAME[0] && f < 0.5 ? LABEL : 0) | (i.morph && ke * early > FORM[0] ? FRAME : 0);
   };
-  return { build: at(1.2, 0.35), keep: at(1.5, 0.9) };
+  return { build: at(1.2, 0.5), keep: at(1.5, 0.6) };
 }
 // A style is written only when it changes.
 const written = new WeakMap<HTMLElement, Record<string, string>>();
@@ -140,6 +145,23 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   });
   const laid = arrange({ hubs: sized, items: coming, size, narrow }, k);
   const items = laid.items as typeof coming, drawn = laid.drawn, discs = new Map(laid.hubs.map((h) => [h.id, h]));
+  // #region which circles are open (map-open.ts): where things are is the same either way, only what is built
+  const was = openOf.get(ease) ?? { hubs: new Set<string>(), stacks: new Set<string>() };
+  const lead = input.lead ?? null, leadHub = (lead && items.find((i) => i.id === lead)?.hub) || lead;
+  const opened = openSet(laid.hubs.map((h) => ({ id: h.id, x: h.x, y: h.y, r: h.R, k: k * boost(h.r) })), v, size, leadHub, was.hubs, HUB_OPENS);
+  const any = eased("zoomed\no", opened.size ? 1 : 0);
+  const hubOpen = new Map(laid.hubs.map((h) => [h.id, eased(h.id + "\no", opened.has(h.id) ? 1 : 0)]));
+  const there_ = new Map(items.map((i) => [i.id, presence(Number(i.live), hubOpen.get(i.hub) ?? 0, any)]));
+  const stacks = openSet(items.flatMap((i) => {
+    const d = drawn.get(i.id)!, hub = discs.get(i.hub);
+    if (!i.circle || !hub || !opened.has(i.hub)) return [];
+    const ke = k * boost(hub.r);
+    return [{ id: i.id, x: d.x, y: d.y, r: stackDrawn(i.circle, ke) * Math.max(0.05, d.scale), k: ke }];
+  }), v, size, lead, was.stacks, STACK_OPENS);
+  openOf.set(ease, { hubs: opened, stacks });
+  const shut = new Map<string, string>(); // a member that is not there, and the hub whose mark stands for it
+  let follows = false;
+  // #endregion
   const badge = counter(11, k, 10, 16); // a status badge stays readable at every zoom
   const regions: Region[] = [], spots = new Map<string, Point>(), lights: Light[] = [], halos: Halo[] = [], wires: Wire[] = [], sparks: Spark[] = [], covers: Cover[] = [];
   const round = new Map<string, { x: number; y: number; r: number; alpha: number }>(); // where a wire ends on each
@@ -165,9 +187,9 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   const pinned: Here[] = [];
 
   for (const h of laid.hubs) {
-    const ke = k * boost(h.r), { R, born: open, markR, y } = h, mark = 1 - open;
+    const ke = k * boost(h.r), { R, markR, y } = h, open = h.born * hubOpen.get(h.id)!, mark = 1 - open; // closed: its mark
     const born = ease.to(h.id + "\nn", 1, now, seenBefore ? 0 : 1);
-    round.set(h.id, { x: h.x, y, r: R, alpha: born });
+    round.set(h.id, { x: h.x, y, r: lerp(markR, R, hubOpen.get(h.id)!), alpha: born });
     const tint = h.status === "waiting" ? asking(h) : tintVar(h.id), ring = ringOf(h.id, h.status, h.noticed);
     // the border and the fill go as the circle grows past the screen: inside it is the project's own space
     const past = smooth(0.55, 1.5, (R * k) / Math.min(size.w, size.h));
@@ -183,11 +205,15 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const inside = 1 - smooth(0.85, 1.1, Math.hypot(h.x - v.x - size.w / 2 / k, y - v.y - size.h / 2 / k) / R);
     const alpha = open * inside * smooth(-15, 15, 20 - (y - R - v.y) * k);
     if (alpha > 0) pinned.push({ id: h.id, alpha });
+    // its pinned name comes or goes within a step of a pan
+    const edge = (y - R - v.y) * k;
+    if (open > 0 && inside > 0 && (inside < 1 || (edge > 5 - PAN_STEP && edge < 35 + PAN_STEP))) follows = true;
     const p = els.get(h.id), shown = seen(h.x, y, Math.max(R, markR * 1.4) + 60 / k);
     put(p?.slot, "display", shown ? "" : "none");
     // its name is moved in from an edge that would cut it, while the mark itself is on the screen
     const sx = (h.x - v.x) * k, half = (Math.min(180, h.chars * 14 * 0.62 + 16) * ls * k) / 2 + 4; // of the bold letters, not less
     const dx = sx > 0 && sx < size.w ? Math.min(Math.max(sx, half), size.w - half) - sx : 0;
+    if (shown && ((sx > -PAN_STEP && sx < half + PAN_STEP) || (sx > size.w - half - PAN_STEP && sx < size.w + PAN_STEP))) follows = true;
     if (!p || !shown) continue;
     put(p.slot, "transform", at(h.x, y, 1));
     p.slot.classList.toggle("round", open > 0.5); // its name takes a border once it stands on one
@@ -233,16 +259,19 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   for (const i of items) {
     const d = drawn.get(i.id)!, born = Math.min(fresh.get(i.id) ?? 1, i.born), hub = discs.get(i.hub);
     if (!hub) continue;
-    const alpha = d.alpha * born, g = i.grow, W = i.w * g, H = i.h * g, f = i.morph ? Math.min(1, Math.max(0, d.form + eased(i.id + "\ns", restBy(d.form, input.rest)))) * i.win : 0, y = d.y - 10 * (1 - i.win) * d.bloom; // a node stands a little above the middle of its window
+    const there = there_.get(i.id)!, wanted = there > 0 || opened.has(i.hub);
+    if (!there) shut.set(i.id, i.hub);
+    const alpha = d.alpha * born * there, g = i.grow, W = i.w * g, H = i.h * g, f = i.morph ? Math.min(1, Math.max(0, d.form + eased(i.id + "\ns", restBy(d.form, input.rest)))) * i.win : 0, y = d.y - 10 * (1 - i.win) * d.bloom; // a node stands a little above the middle of its window
     const full = g * counter(i.disc * g, k, 18, 96), discScale = lerp(full * d.scale, lerp((i.dot ?? DOT_PX) / (i.disc * k), full, d.bloom), i.live), R0 = (i.disc * discScale) / 2;
     const ringR = i.circle ? stackDrawn(i.circle, k * boost(hub.r)) : 0;
     const own = ringR || lerp(R0, Math.min(W, H) / 2, f), outer = round.get(i.hub)!;
-    const inW = Math.min(1, d.alpha);
+    const inW = Math.min(1, d.alpha) * there;
     round.set(i.id, { x: lerp(outer.x, d.x, inW), y: lerp(outer.y, y, inW), r: lerp(outer.r, own, inW), alpha });
     // a wire from outside reaches what is not yet out at its project's border
-    border.set(i.id, { x: lerp(outer.x, d.x, d.bloom), y: lerp(outer.y, y, d.bloom), r: lerp(outer.r, own, d.bloom), alpha });
-    need.set(i.id, needOf(i, k * boost(hub.r), hub.early, f, input.typing === i.id ? 0 : off(d.x, y, Math.max(W, H) / 2)));
-    const p = els.get(i.id), shown = input.typing === i.id || (alpha >= 0.02 && seen(d.x, y, Math.max(W, H) / 2));
+    const out_ = d.bloom * there;
+    border.set(i.id, { x: lerp(outer.x, d.x, out_), y: lerp(outer.y, y, out_), r: lerp(outer.r, own, out_), alpha });
+    need.set(i.id, wanted ? needOf(i, k * boost(hub.r), hub.early, f, input.typing === i.id || lead === i.id ? 0 : off(d.x, y, Math.max(W, H) / 2)) : NONE);
+    const p = els.get(i.id), shown = there > 0 && (input.typing === i.id || (alpha >= 0.02 && seen(d.x, y, Math.max(W, H) / 2)));
     if (shown) spots.set(i.id, { x: d.x, y: y }); // the canvas drifts only what is drawn
     put(p?.slot, "display", shown ? "" : "none");
     const ring = ringOf(i.id, i.status, i.noticed);
@@ -254,15 +283,18 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
       }
     }
     if (i.circle) { // a stack: its ring, as big as what it shows, and as many of its members as there is room for
-      const out = alpha >= 0.02 && seen(d.x, y, ringR), n = out ? stackShown(k * boost(hub.r)) : 0;
+      // its members are there while it is open, and go over in a moment
+      const out = alpha >= 0.02 && seen(d.x, y, ringR), within = eased(i.id + "\no", stacks.has(i.id) ? 1 : 0), n = out && (within > 0 || stacks.has(i.id)) ? stackShown(k * boost(hub.r)) : 0;
       if (out) spots.set(i.id, { x: d.x, y });
       put(p?.slot, "display", out ? "" : "none");
-      need.set(i.id, { build: out && d.bloom > 0.02 ? BODY : 0, keep: out ? BODY : 0 });
+      const near = wanted && off(d.x, y, ringR) <= 0.5;
+      need.set(i.id, { build: near && d.bloom > 0.02 ? BODY : 0, keep: near ? BODY : 0 });
       inside.set(i.id, n);
       if (!p || !out) continue;
       put(p.slot, "transform", at(d.x, y, Math.max(0.05, d.scale)));
       put(p.slot, "opacity", alpha > 0.995 ? "" : num(alpha));
       stretch(p, ringR, i.circle, Math.min(n, i.held ?? n));
+      for (const m of p.members ?? []) put(m, "opacity", within > 0.995 ? "" : num(within));
       // names from outside do not run into its ring
       if (n) { const r = ringR * d.scale * k, px = (d.x - v.x) * k, py = (y - v.y) * k; taken.push({ x0: px - r, y0: py - r, x1: px + r, y1: py + r, alpha, of: i.id, round: true }); }
       const ls = counter(12, k, 11, 15);
@@ -334,9 +366,15 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
 
   const stub = smooth(...STUB, k);
   const tied = new Map<string, Wire>(), linked = new Set<string>();
+  const marked_ = new Set<string>(); // pairs of ends that already have their wire, where a closed circle is one end
   for (const l of input.links) {
     const key = `${l.a}\t${l.b}\t${l.tie}`;
     linked.add(key);
+    if (shut.has(l.a) || shut.has(l.b)) {
+      const pair = [shut.get(l.a) ?? l.a, shut.get(l.b) ?? l.b].sort().join("\t");
+      if (marked_.has(pair)) continue;
+      marked_.add(pair);
+    }
     const a = (l.cross ? border.get(l.a) : undefined) ?? round.get(l.a), b = (l.cross ? border.get(l.b) : undefined) ?? round.get(l.b);
     if (!a || !b || Math.hypot(a.x - b.x, a.y - b.y) < 1) continue;
     // a tie shows as far as what it holds is out; a message goes to wherever its end is drawn
@@ -372,5 +410,5 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   if (hot) wires[wires.indexOf(hot)] = { ...hot, alphaA: 0.9, alphaB: 0.9, width: hot.width * 2, stub: 0 };
   ease.keep((key) => { const cut = key.indexOf("\n"), id = key.slice(0, cut); return SORTS.includes(id) ? true : need.has(id) || discs.has(id); });
   const occupied = [...hubs, ...pills, ...taken, ...named].filter((b) => b.alpha > 0.2);
-  return { occupied, inside, scene: { regions, lights: shownLights, wires, halos: shownHalos, sparks, covers, spots }, tails, here, tags, need };
+  return { follows: follows || tags.length > 0 || !!input.hot, occupied, inside, scene: { regions, lights: shownLights, wires, halos: shownHalos, sparks, covers, spots }, tails, here, tags, need };
 }

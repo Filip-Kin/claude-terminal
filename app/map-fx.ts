@@ -620,6 +620,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
       if (dirty || shifted || `${v.x} ${v.y} ${v.k}` !== seenView || next.sparks.some((s) => (now - s.born) / 1000 <= TRAVEL_S + LINGER_S)) wake();
       else if (now - themeAt > 1000) { const was = dark; theme(now); if (dark !== was) { dirty = true; wake(); } }
     },
+    follow() { wake(); }, // the view moved and no new scene comes: a pan
     resize(w: number, h: number) {
       size = { ...size, w, h };
       fit();
