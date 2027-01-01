@@ -294,6 +294,21 @@ const Hub = React.memo(function Hub({ object: h, state, found, picked, onZoom }:
 }, (a, b) => a.state === b.state && a.found === b.found && a.picked === b.picked && a.object.label === b.object.label && a.object.sub === b.object.sub && a.object.icon === b.object.icon && a.object.kind === b.object.kind && a.object.load === b.object.load && a.object.detail === b.object.detail);
 // #endregion
 
+// What a tap on a thing with nothing to open says about it. All of it is on the screen: the card is moved
+// up by its own height where it would end below, and scrolls where the screen is lower than it is.
+function Card({ note, size }: { note: { rows: { label: string; value: string }[] } & Point; size: Size }) {
+  const box = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (el) el.style.top = `${Math.max(8, Math.min(note.y + 12, size.h - el.offsetHeight - 8))}px`;
+  }, [note, size.h]);
+  return (
+    <div ref={box} className="cm-note" style={{ left: Math.max(8, Math.min(note.x, size.w - 288)), maxHeight: size.h - 16 }}>
+      {note.rows.map((r, i) => <React.Fragment key={i}><strong>{r.label}</strong>{r.value && <p>{r.value}</p>}</React.Fragment>)}
+    </div>
+  );
+}
+
 // #region wire names
 // The names written along the selected object's wires, on the screen and not in the scene. Only this renders
 // when they move.
@@ -1032,11 +1047,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
           <span>{byId.get(here)!.label}</span>
         </div>
       )}
-      {note && (
-        <div className="cm-note" style={{ left: Math.max(8, Math.min(note.x, size.w - 288)), top: Math.max(8, Math.min(note.y + 12, size.h - 180)) }}>
-          {note.rows.map((r, i) => <React.Fragment key={i}><strong>{r.label}</strong>{r.value && <p>{r.value}</p>}</React.Fragment>)}
-        </div>
-      )}
+      {note && <Card note={note} size={size} />}
       <button className="icon-btn cm-menu" onClick={onMenu} aria-label="Menu">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" strokeWidth="2" strokeLinecap="round" /></svg>
       </button>

@@ -1172,7 +1172,7 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-mark .model-icon { flex: 1; width: 100%; height: 100%; }
 .cm-mini .cm-mark { width: 70%; height: 70%; }
 @keyframes cm-flash { 0%, 70% { opacity: 1; } 100% { opacity: 0; } }
-.cm-note { position: absolute; width: 280px; max-height: 172px; overflow: auto; box-sizing: border-box; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg-2); font-size: 13px; box-shadow: 0 8px 24px rgba(0, 0, 0, .3); }
+.cm-note { position: absolute; width: 280px; max-width: calc(100% - 16px); overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere; box-sizing: border-box; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg-2); font-size: 13px; box-shadow: 0 8px 24px rgba(0, 0, 0, .3); }
 .cm-note { z-index: 40; }
 .cm-note strong { display: block; }
 .cm-note p + strong { margin-top: 8px; }
