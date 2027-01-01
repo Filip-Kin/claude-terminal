@@ -22,6 +22,7 @@ export type ViewNow = { x: number; y: number; k: number };
 const TRAVEL_S = 0.6, LINGER_S = 1.2, COMET = 0.34, BLOOM_S = 0.55, DRIFT_PX = 2.6, WINDOW_DRIFT = 0.35, SLOW_STEP_MS = BEAT_MS, MARGIN_PX = 96, UNDER = 0.9, DUST = 150;
 export const STUB_PX = 120; // how long an end of a stubbed wire is on screen
 const STEPS = 5, SLOW_STEPS = 3, FREEZES = 2, THAW_FRAMES = 20; // idle steps looked at, how many slow ones freeze
+const EARLY_MS = 20; // how long before its beat a timed redraw asks for frames
 const GROUND = 0.25; // the light is soft: it is drawn at this share of the pixels
 const SLOW_MS = 24, WARMUP_MS = 3000, GOOD_SPELLS = 10, CLIMBS = 2;
 // what each level of quality draws: 0 all, 2 the least. layer: how often the back canvas follows the drift
@@ -169,6 +170,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
   let scene: Scene = { lights: [], wires: [], halos: [], sparks: [], covers: [], spots: new Map() };
   let moving: { el: HTMLElement; id: string; at?: string }[] = [];
   let covers = new Map<string, Cover>();
+  let beat = 0; // a timed redraw waits for the first frame of this beat: the CSS rings step in that one
   let size = { w: 0, h: 0, dpr: 1 }, frame = 0, timer: ReturnType<typeof setTimeout> | undefined, painted = false, dirty = true, shifted = false, seenView = "", themeAt = -1e9, dark = true;
   let layer: { at: number; x: number; y: number; k: number } | null = null; // when and for which view `under` was drawn
   const bare = noGpu();
@@ -531,6 +533,8 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
 
   const tick = (now: number) => {
     frame = 0;
+    if (now < beat - 1) { frame = requestAnimationFrame(tick); return; } // woken early: nothing is drawn yet
+    beat = 0;
     rest.check(now);
     before(now);
     // only frames that follow one another say how fast the machine is: a loop that slept says nothing
@@ -566,12 +570,19 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     cancelAnimationFrame(frame); clearTimeout(timer); // fit() above may have asked for a frame already
     frame = 0; timer = undefined; prev = 0;
     if (next === 0) { prev = now; frame = requestAnimationFrame(tick); }
-    else if (next !== null) timer = setTimeout(() => { timed = true; wake(); }, toBeat(now, next / 2, 0));
+    else if (next !== null) {
+      // a little before its beat: a timer late by less than a frame still draws with the rings
+      // (the beat at least `next` less half a beat away: every beat for ripples, every second one for the float)
+      const wait = toBeat(now, next - BEAT_MS / 2 - EARLY_MS, EARLY_MS), at = now + wait + EARLY_MS;
+      timer = setTimeout(() => { timed = true; wake(at); }, wait);
+    }
     const state = next === null ? "asleep" : next === 0 ? "running" : "waiting";
     if (state !== canvas.dataset.loop) canvas.dataset.loop = state;
   };
-  function wake() {
+  function wake(at = 0) {
+    if (!at) beat = 0; // something new: the next frame
     if (frame || document.hidden) return;
+    beat = at;
     clearTimeout(timer); timer = undefined;
     frame = requestAnimationFrame(tick);
   }

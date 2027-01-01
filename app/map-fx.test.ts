@@ -296,6 +296,11 @@ test("a ring that asks keeps moving while the float rests, and nothing runs whil
   p.run(1000);
   expect(p.draws() - drawn).toBeGreaterThanOrEqual(14); // the ring, once a beat
   expect(p.draws() - drawn).toBeLessThanOrEqual(16);
+  p.slow(17); // frames that come late in their beat: still once a beat, not every other one
+  p.run(1000);
+  const late = p.draws();
+  p.run(1000);
+  expect(p.draws() - late).toBeGreaterThanOrEqual(14);
   p.hide(true);
   expect(p.pending()).toBe(0);
   p.touch();
