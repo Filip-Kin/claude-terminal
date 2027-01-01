@@ -1203,7 +1203,7 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-composer-err { color: var(--danger); font-size: 12px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cm-send { border: 0; border-radius: 999px; padding: 7px 18px; background: var(--accent); color: #fff; font-size: 14px; cursor: pointer; }
 .cm-send:disabled { opacity: .45; cursor: default; }
-@media (max-width: 480px) { .cm-composer textarea { flex: 1; min-height: 44px; height: 76px; } .cm-composer { max-height: 40%; left: 0; right: 0; bottom: 0; width: auto; border-radius: 16px 16px 0 0; padding-bottom: calc(10px + env(safe-area-inset-bottom)); } }
+@media (max-width: 480px) { .cm-composer textarea { height: 44px; } .cm-composer { max-height: 40%; left: 0; right: 0; bottom: 0; width: auto; border-radius: 16px 16px 0 0; padding-bottom: calc(10px + env(safe-area-inset-bottom)); } }
 @media (prefers-reduced-motion: reduce) { .cm-pill, .cm-item.waiting .cm-face > .cm-disc::before, .cm-item.waiting .cm-frame::before, .cm-item.busy .cm-face > .cm-disc::after { animation: none; } }
 .cm-menu { position: absolute; top: calc(8px + env(safe-area-inset-top)); left: calc(10px + env(safe-area-inset-left)); z-index: 2; background: var(--bg-2); border: 1px solid var(--line); }
 .cm-state { position: absolute; top: 45%; left: 0; right: 0; text-align: center; color: var(--text-3); pointer-events: none; }

@@ -153,7 +153,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   // there is room beside the discs and badges; a member's badge stays off all of those; then the names of the
   // members, off every window and every other dot, and last the small lines under them.
   type Name = { el: HTMLElement; shows: number; box: Box; rank: string; key: string; place?: [string, string] }; // place: its transform at the box and at the box's second place
-  const urgent: Name[] = [], quiet: Name[] = [], badges: Name[] = [], names: Name[] = [], kinds: Name[] = [];
+  const machines: Name[] = [], urgent: Name[] = [], quiet: Name[] = [], badges: Name[] = [], names: Name[] = [], kinds: Name[] = [];
   const hubTaken: Box[] = [], taken: Box[] = [];
   // a badge keeps its size on screen
   const badgeAt = (x: number, foot: number, alpha: number, of: string): Box => { const s = badge * k, px = (x - v.x) * k, py = (foot - v.y) * k; return { x0: px - 32 * s, y0: py - 18 * s, x1: px + 32 * s, y1: py, alpha, of }; };
@@ -186,7 +186,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const p = els.get(h.id), shown = seen(h.x, y, Math.max(R, markR * 1.4) + 60 / k);
     put(p?.slot, "display", shown ? "" : "none");
     // its name is moved in from an edge that would cut it, while the mark itself is on the screen
-    const sx = (h.x - v.x) * k, half = (name.w * 1.08 * ls * k) / 2 + 4;
+    const sx = (h.x - v.x) * k, half = (Math.min(180, h.chars * 14 * 0.62 + 16) * ls * k) / 2 + 4; // of the bold letters, not less
     const dx = sx > 0 && sx < size.w ? Math.min(Math.max(sx, half), size.w - half) - sx : 0;
     if (!p || !shown) continue;
     put(p.slot, "transform", at(h.x, y, 1));
@@ -220,7 +220,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
       // project's mark and badge
       const below = h.dials ? y + markR * 1.08 + 2 / k : y + Math.min(over, -markR * (h.ring ? 1.33 : 1)) - (h.status === "waiting" || h.status === "ready" ? 18 * badge : 0) - tall, second = open < 0.5;
       if (second) box.alt = { ...boxAt(h.x + dx * u, below, name.w * 1.08 * ls * k, tall * k, born), of: h.id };
-      (asks || h.dials ? urgent : quiet).push({ el: p.label, shows: 1 - alpha, box, ...(second ? { place: [at(dx * u, top - y, ls), at(dx * u, below - y, ls)] as [string, string] } : {}), key: h.id + "\nc", rank: `${h.dials ? "!" : h.status === "waiting" ? 0 : h.status === "ready" ? 1 : h.lively ? 2 : 3}${String(1e6 - h.count).padStart(7, "0")}${h.id}` });
+      (h.dials ? machines : asks ? urgent : quiet).push({ el: p.label, shows: 1 - alpha, box, ...(second ? { place: [at(dx * u, top - y, ls), at(dx * u, below - y, ls)] as [string, string] } : {}), key: h.id + "\nc", rank: `${h.status === "waiting" ? 0 : h.status === "ready" ? 1 : h.lively ? 2 : 3}${String(1e6 - h.count).padStart(7, "0")}${h.id}` });
     }
     put(p.badge, "transform", at(0, over, badge));
     if (p.hit) { put(p.hit, "display", narrow ? "" : "none"); put(p.hit, "transform", at(0, top - y, u)); }
@@ -315,17 +315,20 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
 
   const byRank = (a: Name, b: Name) => (a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : 0);
   // what gives way does so as far as it is covered; a change of who wins takes a moment, not a frame
-  const settle = (list: Name[], fixed: Box[]): Box[] => {
+  const settle = (list: Name[], fixed: Box[], always = false): Box[] => { // always: where neither place is free it stays in the first
     list.sort(byRank);
     const clear = clearOf(list.map((n) => n.box), fixed);
     return list.map((n, j) => {
-      const share = ease.toward(n.key, smooth(0.4, 0.85, clear[j]), now); // shown to be read, or not at all
+      const share = ease.toward(n.key, always && clear[j] < 0.85 ? 1 : smooth(0.4, 0.85, clear[j]), now); // shown to be read, or not at all
+      if (always && clear[j] < 0.85) n.box.moved = false;
       fade(n.el, n.shows * share);
       if (n.place) put(n.el, "transform", n.place[Number(n.box.moved)]);
       return { ...(n.box.moved ? n.box.alt! : n.box), alpha: n.box.alpha * share };
     });
   };
-  const first = settle(urgent, hubTaken.filter((b) => b.round)), hubs = [...first, ...hubTaken]; // no name lies on a dial
+  // a machine is always named: over or under its dials, whichever is free of marks and dials
+  const named_ = settle(machines, hubTaken, true);
+  const first = settle(urgent, [...hubTaken.filter((b) => b.round), ...named_]), hubs = [...named_, ...first, ...hubTaken]; // no name lies on a dial
   hubs.push(...settle(quiet, hubs));
   const pills = settle(badges, hubs);
   const named = settle([...names.sort(byRank), ...kinds.sort(byRank).map((n) => ({ ...n, rank: "9" + n.rank }))], [...hubs, ...pills, ...taken]);
