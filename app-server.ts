@@ -37,14 +37,17 @@ import { saidIn, type Said } from "./user-asks";
 import { sessionHolders, heldMessage } from "./session-lock";
 import { folded, typedStore, type TypedStore } from "./app-typed";
 import { family, parentOf } from "./self-usage.ts";
-import { HOME_ID, circleContext, circleInfo, circleOf, circlePaths, readNotes, readRoots, recentNotes, recordStore, setCircleContext, stateRoots, type CircleConfig, type CircleDef } from "./circles.ts";
+import { HOME_ID, circleContext, circleInfo, circleOf, circlePaths, readNotes, readRoots, recentNotes, recordStore, setCircleContext, stateRoots, projectAt, type CircleConfig, type CircleDef } from "./circles.ts";
 import type { ChatTail } from "./chat-tail.ts";
-import { chatScan } from "./map-scan.ts";
+import { chatScan, workStore } from "./map-scan.ts";
 import { failed, ok } from "./map-run.ts";
 import { repoStore, type RepoState } from "./map-git.ts";
 import { repoMap, thin } from "./map-repos.ts";
 import { machineMap, machineStore, type MapHosts, type Snapshot } from "./map-machines.ts";
-import { stackLines, weightOf, type MapData, type MapLink, type MapObject } from "./app/map-model.ts";
+import { UNTITLED } from "./app/artifact-parse.ts";
+import { ITEMS_MAX, stackOf, type StackItem, type Stacked } from "./map-run.ts";
+import { innerStore } from "./map-inner.ts";
+import { STACK_LINES, weightOf, type MapData, type MapLink, type MapObject } from "./app/map-model.ts";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { backgroundIndex, type BackgroundIndex, type IndexedChat, savedReads, type SavedRead } from "./search-index";
 import { metaLine } from "./chat-meta";
@@ -384,6 +387,7 @@ export async function chatRows(ctx: AppCtx): Promise<ChatRow[]> {
 // #region chat map (app/chatmap.tsx): projects, their chats and notes, and the last hour of messages between them
 const MAP_WINDOW_MS = 60 * 60_000;
 const TAIL_LINES = 12;
+const NOTES_SHOWN = 8; // per project; the rest is one stack
 const ranModels = new Map<string, { mtimeMs: number; model: string }>(); // a closed chat's transcript is read once
 const MAP_PATHS_MAX = 2000;
 function closedModel(path: string): string {
@@ -403,6 +407,12 @@ function circlesOfChats(ctx: AppCtx) {
   if (circleRecords?.file !== file) circleRecords = { file, store: recordStore(file) };
   return circleRecords.store;
 }
+let closedWork: { file: string; store: ReturnType<typeof workStore> } | null = null;
+function workOfClosed(ctx: AppCtx) {
+  const file = join(dirname(ctx.mcpFile), "claude-app-work.json");
+  if (closedWork?.file !== file) closedWork = { file, store: workStore(file) };
+  return closedWork.store;
+}
 // The circle of a chat: `cwd` answers for the chats whose folder is known without reading a transcript.
 function circleResolver(ctx: AppCtx, defs: CircleDef[], cwd: (id: string) => string | null | undefined, records: Record<string, string> = {}, folderOf?: (id: string) => Promise<string | null>) {
   const paths = circlePaths(ctx.circles), store = circlesOfChats(ctx);
@@ -410,6 +420,7 @@ function circleResolver(ctx: AppCtx, defs: CircleDef[], cwd: (id: string) => str
     defs, homes: [...new Set([process.env.HOME ?? "", ctx.defaultCwd ?? ""].filter(Boolean))],
     record: (id: string) => records[id] ?? store.get(id),
     roots: (id: string) => stateRoots(paths.state, id),
+    work: (id: string) => scanned.work(id) ?? workOfClosed(ctx).get(id),
     cwd: async (id: string) => {
       const known = cwd(id);
       if (known !== undefined) return known;
@@ -424,7 +435,9 @@ function circleResolver(ctx: AppCtx, defs: CircleDef[], cwd: (id: string) => str
 // Closed chats per circle, newest first: the dim chips. Built off the whole list, so it is kept for
 // PAST_TTL and rebuilt behind the next poll, not in it.
 type PastChat = { id: string; circle: string; title: string; mtime: number };
-const PAST_SHOWN = 5, PAST_PER_CIRCLE = 12, PAST_SPARE = 12, PAST_FOLDERS = 600, PAST_TTL = 60_000, PAST_WAIT = 800; // spare: some are open or talking
+const PAST_SHOWN = 5, PAST_SPARE = 12, PAST_FOLDERS = 600, PAST_TTL = 60_000, PAST_WAIT = 800;
+const PAST_KEPT = PAST_SHOWN + ITEMS_MAX + PAST_SPARE; // spare: some are open or talking
+type Past = { chats: PastChat[]; total: Map<string, number> }; // total: every closed chat of a circle, kept or not
 // What a closed chat's chip needs, from the two ends of its transcript: hundreds of closed chats are
 // gigabytes, so none is read whole for the map.
 const HEAD_BYTES = 256 * 1024, END_BYTES = 128 * 1024;
@@ -446,12 +459,12 @@ async function endsMeta(path: string, next: typeof endsRead): Promise<ConvMeta> 
   next.set(path, { key, meta });
   return meta;
 }
-const pastCache = new Map<string, { at: number; asked: number; busy: Promise<void> | null; chats: PastChat[] | null }>();
-async function scanPast(ctx: AppCtx): Promise<PastChat[]> {
+const pastCache = new Map<string, { at: number; asked: number; busy: Promise<void> | null; past: Past | null }>();
+async function scanPast(ctx: AppCtx): Promise<Past> {
   const paths = circlePaths(ctx.circles), defs = readRoots(paths.roots);
   const titles = await loadTitles(ctx.titlesFile), autoTitles = await loadAutoTitles(ctx.autoTitlesFile);
   const out: PastChat[] = [], count = new Map<string, number>();
-  const full = (circle: string) => (count.get(circle) ?? 0) >= PAST_PER_CIRCLE + PAST_SPARE;
+  const agents = { ...chosenNames(ctx), ...loadSpawned(ctx) }, typed = typedChats(ctx);
   const rows = await listConversations(ctx);
   const next: typeof endsRead = new Map(), paths_ = new Map(rows.map((r) => [r.sessionId, r.path]));
   const circleFor = circleResolver(ctx, defs, () => undefined, {}, async (id) => { const p = paths_.get(id); return p ? (await endsMeta(p, next)).cwd : null; });
@@ -464,30 +477,33 @@ async function scanPast(ctx: AppCtx): Promise<PastChat[]> {
     if (i % 50 === 49) await new Promise((go) => setImmediate(go));
     // an old chat that touched no project root would cost a transcript read to place it: left out
     if (i >= PAST_FOLDERS && !touchedRoots.has(r.sessionId) && !circlesOfChats(ctx).get(r.sessionId)) continue;
+    // one that touched several projects is filed by where it worked; counted behind this, used from the next scan
+    if (touchedRoots.has(r.sessionId) && new Set(stateRoots(paths.state, r.sessionId).map((p) => projectAt(defs, p)?.id).filter(Boolean)).size > 1) workOfClosed(ctx).add(r.sessionId, r.path, defs);
     const circle = await circleFor(r.sessionId);
-    if (full(circle)) continue;
     const meta = await endsMeta(r.path, next);
     if (ctx.historyHide.some((h) => (meta.cwd || "").startsWith(h))) continue;
     if (!isChat(r.sessionId, meta.entry, ctx) && !titles[r.sessionId]) continue;
     const title = pickTitle(r.sessionId, meta, titles, autoTitles);
     if (!title) continue;
-    out.push({ id: r.sessionId, circle, title: cleanTitle(title), mtime: r.mtime });
-    count.set(circle, (count.get(circle) ?? 0) + 1);
+    const label = mapLabel({ id: r.sessionId, provider: chatProvider(r.sessionId), meta, titles, autos: autoTitles, title: cleanTitle(title), agent: agents[r.sessionId], typed: typed.has(r.sessionId) });
+    const n = (count.get(circle) ?? 0) + 1;
+    count.set(circle, n);
+    if (n <= PAST_KEPT) out.push({ id: r.sessionId, circle, title: label, mtime: r.mtime });
   }
   endsRead = next; // only what this scan looked at is kept
-  return out;
+  return { chats: out, total: count };
 }
 // `wait`: how long a caller with nothing yet waits for the first scan (seconds on a cold start); the next poll has it.
-async function pastChats(ctx: AppCtx, now: number, wait = Infinity): Promise<PastChat[]> {
+async function pastChats(ctx: AppCtx, now: number, wait = Infinity): Promise<Past> {
   const key = `${ctx.dataDir} ${ctx.mcpFile}`;
-  const k = pastCache.get(key) ?? { at: 0, asked: Date.now(), busy: null, chats: null };
+  const k = pastCache.get(key) ?? { at: 0, asked: Date.now(), busy: null, past: null };
   pastCache.set(key, k);
-  if (!k.busy && (!k.chats || now - k.at > PAST_TTL)) {
-    k.busy = new Promise<void>((go) => setTimeout(go, 0)).then(() => scanPast(ctx)).then((chats) => { k.chats = chats; k.at = now; }).catch((e) => console.error("[chat-map] past chats not read:", e)).finally(() => { k.busy = null; });
+  if (!k.busy && (!k.past || now - k.at > PAST_TTL)) {
+    k.busy = new Promise<void>((go) => setTimeout(go, 0)).then(() => scanPast(ctx)).then((past) => { k.past = past; k.at = now; }).catch((e) => console.error("[chat-map] past chats not read:", e)).finally(() => { k.busy = null; });
   }
   const left = wait === Infinity ? wait : k.asked + wait - Date.now(); // a poll waits only for the first picture
-  if (!k.chats && k.busy && left > 0) await (left === Infinity ? k.busy : Promise.race([k.busy, new Promise((done) => setTimeout(done, left))]));
-  return k.chats ?? [];
+  if (!k.past && k.busy && left > 0) await (left === Infinity ? k.busy : Promise.race([k.busy, new Promise((done) => setTimeout(done, left))]));
+  return k.past ?? { chats: [], total: new Map() };
 }
 // What POST /app/api/start needs for a chat started in a circle; null: no such circle.
 export async function circleStart(ctx: AppCtx, wanted: string): Promise<{ id: string; cwd: string; block: string } | null> {
@@ -499,12 +515,12 @@ export async function circleStart(ctx: AppCtx, wanted: string): Promise<{ id: st
   const notes = (readNotes(paths.memory, defs).get(info.id) ?? []).map((n) => join(paths.memory, n.file));
   const index = join(paths.memory, "MEMORY.md");
   const rules = (defs.find((d) => d.id === info.id)?.rules ?? []).filter((f) => existsSync(f));
-  const chats = (await pastChats(ctx, Date.now())).filter((c) => c.circle === info.id).slice(0, 8).map((c) => c.title);
+  const chats = (await pastChats(ctx, Date.now())).chats.filter((c) => c.circle === info.id).slice(0, 8).map((c) => c.title);
   return { id: info.id, cwd: info.root, block: circleContext({ name: info.name, root: info.root, rules, notes, index: existsSync(index) ? index : null, chats }) };
 }
 // #endregion
 
-const scanned = chatScan(), repos = repoStore();
+const scanned = chatScan(), repos = repoStore(), inner = innerStore();
 // findTranscript looks through every project folder; the map asks for each of its chats at every poll.
 const transcripts = new Map<string, { at: number; found: ReturnType<typeof findTranscript> }>();
 const MISS_MS = 10_000;
@@ -533,6 +549,12 @@ const hostStore = (ctx: AppCtx) => {
 const HOST_WAIT = 800;
 const REPO_WAIT = 800; // a first read of a repository goes on behind the poll
 const ARTIFACT_WAIT = 800, ARTIFACT_DIM_MS = 24 * 60 * 60_000; // a first read of long chats goes on behind the poll
+const stackRows = new WeakMap<AppCtx, Map<string, StackItem[]>>(); // of the last map built
+// Every member of one stack, newest first; null: no such stack. Builds the map where the last one is old.
+export async function chatMapStack(ctx: AppCtx, id: string): Promise<StackItem[] | null> {
+  await chatMapBody(ctx, false, "");
+  return stackRows.get(ctx)?.get(id) ?? null;
+}
 export const chatArtifact = (chat: string, key: string) => scanned.list(chat).find((m) => m.key === key)?.artifact ?? null;
 export type ChatMapSources = {
   rows?: ChatRow[]; // the open chats
@@ -542,12 +564,19 @@ export type ChatMapSources = {
   hosts?: Snapshot | null; // over the probes; null: no machines on the map
 };
 const PHASE_LABELS: Record<string, string> = { starting: "Starting", waiting: "Sent", thinking: "Thinking", writing: "Writing", tool: "Tool", retrying: "Retrying", limited: "Rate limited", compacting: "Compacting" };
-// The chat's name, else its title: a name made of provider and id says nothing.
-const mapLabel = (id: string, name: string, title: string): string => (name && !name.endsWith(`-${id.slice(0, 8)}`) ? name : title || name);
+// What a chat is called on the map: its title as the sidebar shows it. A spawned worker that has no title of
+// its own, only the first words of its brief, goes by its agent name unless a person writes to it.
+function mapLabel(o: { id: string; provider: string; meta: ConvMeta | null; titles: Record<string, string>; autos: Record<string, string>; title: string; agent?: string; typed: boolean }): string {
+  const { id, meta } = o;
+  const own = o.titles[id] || (o.provider === "claude" ? meta?.aiTitle || o.autos[id] || meta?.title : o.autos[id] || meta?.aiTitle || meta?.title);
+  if (own) return cleanTitle(own);
+  if (o.agent && !o.typed) return o.agent;
+  return shortTitle(o.title) || o.title;
+}
 // The model's family as the small label under a chat's name: "Opus", "Fable".
 const familyLabel = (model: string) => familyOf(model).replace(/\b[a-z]/g, (c) => c.toUpperCase());
 const hubId = (circle: string) => `project:${circle}`;
-const ARTIFACT_LABELS: Record<string, string> = { html: "Page", svg: "Image", react: "Component", js: "Script", mermaid: "Diagram", markdown: "Document" };
+const ARTIFACT_LABELS: Record<string, string> = { ...UNTITLED, react: "Component" };
 // The map's objects, links and events (app/map-model.ts): a project per circle, its chats and notes.
 export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSources = {}, tails = false, asked = ""): Promise<MapData> { // asked: a chat to show even if it is old
   const rows = new Map((from.rows ?? await chatRows(ctx)).map((r) => [r.id, r]));
@@ -559,6 +588,12 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     const p = parentOf(id);
     if (p && !ids.has(p) && (names[p] || transcriptOf(ctx, p))) ids.add(p);
   }
+  // machines, containers and processes are the owner's to turn on (config.json `machines`/`devices`)
+  const store_ = from.hosts === undefined && ctx.claudeDir && (ctx.hosts?.machines || ctx.hosts?.devices) ? hostStore(ctx) : null;
+  // who holds a device or waits for it is on the map, open or not
+  for (const d of (from.hosts === undefined ? store_?.peek() : from.hosts)?.states?.values() ?? []) {
+    for (const id of [d.holder, ...d.queue]) if (id && !ids.has(id) && transcriptOf(ctx, id)) ids.add(id);
+  }
   const traffic = new Map<string, number>();
   for (const e of edges) for (const id of [e.from, e.to]) traffic.set(id, (traffic.get(id) ?? 0) + 1);
   const titles = await loadTitles(ctx.titlesFile), autoTitles = await loadAutoTitles(ctx.autoTitlesFile);
@@ -567,46 +602,74 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   const paths = circlePaths(ctx.circles), defs = readRoots(paths.roots);
   const circleFor = circleResolver(ctx, defs, (id) => rows.get(id)?.cwd, from.records);
   const tail = from.tail ?? ((id: string) => get(id)?.tail(TAIL_LINES) ?? null);
-  const weigh = (o: Omit<MapObject, "weight">): MapObject => ({ ...o, weight: weightOf({ status: o.status, direct: o.direct, idleMs: o.at === undefined ? 0 : now - o.at, events: traffic.get(o.id) }) });
+  const weigh = (o: Stacked): MapObject => ({ ...o, weight: o.weight ?? weightOf({ status: o.status as MapObject["status"], direct: o.direct, idleMs: o.at === undefined ? 0 : now - o.at, events: traffic.get(o.id) }) }) as MapObject;
   const scans: Promise<void>[] = [];
-  const chats = await Promise.all([...ids].map(async (id): Promise<{ object: MapObject; circle: string }> => {
+  const chats = await Promise.all([...ids].map(async (id): Promise<{ object: MapObject; circle: string; named: Omit<Parameters<typeof mapLabel>[0], "typed"> }> => {
     const row = rows.get(id), found = transcriptOf(ctx, id);
     if (found) {
-      const reading = Promise.all([scanned.scan(id, found.path), store.scan(id, found.path)]).then(() => {});
+      const reading = Promise.all([scanned.scan(id, found.path, defs), store.scan(id, found.path)]).then(() => {});
       if (firstLook(found.path)) scans.push(reading);
     }
     // last activity as the conversations list has it: the page marks a result nobody has read with it
     let at: number | undefined;
     if (found) try { const st = statSync(found.path); at = Date.now() - st.mtimeMs < RECENT_MS ? await lastActivityMs(found.path, st.size, st.mtimeMs) : st.mtimeMs; }
     catch (e) { console.error(`[chat-map] activity not read: ${found.path}`, (e as Error).message); }
-    const circle = await circleFor(id), provider = row?.provider ?? chatProvider(id);
+    const provider = row?.provider ?? chatProvider(id);
     const name = row?.name ?? names[id] ?? `${provider}-${id.slice(0, 8)}`;
-    const title = row?.title ?? cleanTitle((found ? pickTitle(id, await convMeta(found.path), titles, autoTitles, provider) : titles[id]) ?? name);
+    const meta = found ? await convMeta(found.path) : null;
+    const title = row?.title ?? cleanTitle((meta ? pickTitle(id, meta, titles, autoTitles, provider) : titles[id]) ?? name);
     const model = row ? row.model : modelChoices?.[id] ?? (found ? closedModel(found.path) : "");
     const lines = row && tails ? tail(id) : null, phase = lines ? PHASE_LABELS[lines.phase] : undefined;
-    return { circle, object: weigh({
-      id, kind: "chat", label: mapLabel(id, name, title), icon: provider, ...(model ? { sub: familyLabel(model) } : {}), group: hubId(circle),
+    return { circle: HOME_ID, named: { id, provider, meta, titles, autos: autoTitles, title, agent: names[id] }, object: weigh({
+      id, kind: "chat", label: title, icon: provider, ...(model ? { sub: familyLabel(model) } : {}),
       status: row?.waiting ? "waiting" : row?.busy ? "busy" : row ? "idle" : "off",
       open: { chat: id }, ...(store.has(id) ? { direct: true } : {}), ...(at ? { at } : {}),
       ...(lines ? { detail: { lines: lines.lines, ...(lines.ops?.some(Boolean) ? { ops: lines.ops } : {}), ...(phase ? { rows: [{ label: phase, value: lines.detail }] } : {}) } } : {}),
     }) };
   }));
   const objects = chats.map((c) => c.object);
+  // the subagents of the open chats
+  const running: string[] = [];
+  for (const id of rows.keys()) {
+    const found = transcriptOf(ctx, id);
+    if (!found) continue;
+    running.push(id);
+    const first = inner.read(id, found.path);
+    if (first && firstLook(`inner ${found.path}`)) scans.push(first);
+  }
   if (scans.length) await Promise.race([Promise.all(scans), new Promise((done) => setTimeout(done, ARTIFACT_WAIT))]);
-  for (const { object } of chats) if (!object.direct && store.has(object.id)) Object.assign(object, weigh({ ...object, direct: true }));
+  // filed once the transcripts are read: where a chat worked is in them
+  for (const c of chats) { c.circle = await circleFor(c.object.id); c.object.group = hubId(c.circle); c.object.label = mapLabel({ ...c.named, typed: store.has(c.object.id) }); }
+  for (const { object } of chats) if (!object.direct && store.has(object.id)) Object.assign(object, weigh({ ...object, direct: true, weight: undefined }));
+  // each is drawn as a chat, in its parent's project, wired to its parent
+  const agents = running.flatMap((chat) => inner.list(chat, now).map((a) => ({ ...a, chat, id: `sub:${chat}:${a.agent}` })));
+  const spawnLinks: MapLink[] = [], spoke: MapData["events"] = [];
+  for (const a of agents) {
+    const parent = objects.find((o) => o.id === a.chat)!, ended = a.endedAt !== undefined;
+    objects.push(weigh({
+      id: a.id, kind: "chat", label: a.label, icon: parent.icon, ...(a.model ? { sub: familyLabel(a.model) } : {}), group: parent.group,
+      status: ended ? "off" : "busy", inner: true, open: { chat: a.chat, spawned: a.key }, at: a.at, ...(ended ? { dim: true } : {}),
+      ...(tails ? { detail: { lines: a.lines, ...(a.ops.some(Boolean) ? { ops: a.ops } : {}) } } : {}),
+    }));
+    spawnLinks.push({ from: a.chat, to: a.id, kind: "parent" });
+    spoke.push({ ts: a.startedAt, from: a.chat, to: a.id, kind: "message" }, ...(ended ? [{ ts: a.endedAt!, from: a.id, to: a.chat, kind: "message" }] : []));
+  }
   const writes = chats.flatMap(({ object: chat }) => scanned.list(chat.id).map((m) => {
     const id = `art:${chat.id}:${m.key}`;
     objects.push(weigh({ id, kind: "artifact", label: m.artifact.title, sub: ARTIFACT_LABELS[m.artifact.kind], group: chat.group, at: m.at, ...(now - m.at > ARTIFACT_DIM_MS ? { dim: true } : {}), open: { chat: chat.id, artifact: m.key } }));
     return { ts: m.at, from: chat.id, to: id, kind: "write" };
   }));
   const past = new Map<string, PastChat[]>(), circles = new Set([...defs.map((d) => d.id), HOME_ID, ...chats.map((c) => c.circle)]);
-  for (const c of await pastChats(ctx, now, PAST_WAIT)) if (!ids.has(c.id)) past.set(c.circle, [...(past.get(c.circle) ?? []), c]);
+  const closed = await pastChats(ctx, now, PAST_WAIT), total = new Map(closed.total);
+  for (const c of closed.chats) {
+    if (ids.has(c.id)) total.set(c.circle, total.get(c.circle)! - 1); // open or talking: a chat of its own
+    else { const list = past.get(c.circle); if (list) list.push(c); else past.set(c.circle, [c]); }
+  }
   for (const [circle, list] of past) {
     circles.add(circle);
     for (const c of list.slice(0, PAST_SHOWN)) objects.push(weigh({ id: c.id, kind: "past-chat", label: c.title, icon: chatProvider(c.id), group: hubId(circle), status: "off", dim: true, open: { chat: c.id }, ...(store.has(c.id) ? { direct: true } : {}), at: c.mtime }));
     const rest = list.slice(PAST_SHOWN);
-    // the scan stops at a circle's cap, so a count that reaches it is a floor
-    if (rest.length) objects.push(weigh({ id: `past:${circle}`, kind: "past-stack", label: "Past chats", sub: list.length >= PAST_PER_CIRCLE + PAST_SPARE ? `${rest.length}+` : String(rest.length), group: hubId(circle), dim: true, detail: { lines: stackLines(rest.map((c) => c.title)) } }));
+    if (rest.length) objects.push(weigh({ id: `past:${circle}`, kind: "past-stack", label: "Past chats", group: hubId(circle), dim: true, ...stackOf(rest.map((c) => ({ id: c.id, label: c.title, at: Math.round(c.mtime), open: { chat: c.id } })), total.get(circle)! - PAST_SHOWN) }));
   }
   // one hub per repository: the first circle whose root is in it, listed projects before folders
   const wanted = [...circles].filter((c) => c !== HOME_ID).sort((a, b) => Number(a.startsWith("dir:")) - Number(b.startsWith("dir:")))
@@ -618,27 +681,34 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     const state = repos.peek(r.root);
     if (state && !seen.has(state.common)) { seen.add(state.common); byHub.set(hubId(r.circle), state); }
   }
-  const git = repoMap(byHub, chats.map((c) => ({ id: c.object.id, cwd: rows.get(c.object.id)?.cwd, touches: scanned.touches(c.object.id) })), now, MAP_WINDOW_MS);
+  const git = repoMap(byHub, [...chats.map((c) => ({ id: c.object.id, cwd: rows.get(c.object.id)?.cwd, touches: scanned.touches(c.object.id) })), ...agents.map((a) => ({ id: a.id, cwd: a.cwd ?? undefined, touches: a.touches }))], now, MAP_WINDOW_MS);
   objects.push(...git.objects.map(weigh));
   const notes = recentNotes(paths.memory, defs);
-  for (const circle of circles) for (const n of notes.get(circle) ?? []) {
-    objects.push(weigh({ id: `note:${n.file}`, kind: "note", label: n.name, group: hubId(circle), dim: true, ...(n.description ? { detail: { rows: [{ label: n.name, value: n.description }] } } : {}) }));
+  for (const circle of circles) {
+    const list = notes.get(circle) ?? [], rest = list.slice(NOTES_SHOWN);
+    for (const n of list.slice(0, NOTES_SHOWN)) objects.push(weigh({ id: `note:${n.file}`, kind: "note", label: n.label, group: hubId(circle), dim: true, ...(n.description ? { detail: { rows: [{ label: n.label, value: n.description }] } } : {}) }));
+    // drawn as the branch stack is: a window of names in the files layer
+    // a note is opened by nothing of its own: its id carries its file
+    if (rest.length) objects.push(weigh({ id: `notes:${circle}`, kind: "branch-stack", label: "Notes", group: hubId(circle), dim: true, ...stackOf(rest.map((n) => ({ id: `note:${n.file}`, label: n.label, at: n.at, ...(n.description ? { sub: n.description.slice(0, 80) } : {}) }))) }));
   }
   const hosted: MapLink[] = [];
-  // machines, containers and processes are the owner's to turn on (config.json `machines`/`devices`)
-  const store_ = from.hosts === undefined && ctx.claudeDir && (ctx.hosts?.machines || ctx.hosts?.devices) ? hostStore(ctx) : null;
   const probing = store_?.read().done;
   if (probing) await Promise.race([probing, new Promise((done) => setTimeout(done, HOST_WAIT))]);
   const snap = from.hosts === undefined ? store_?.peek() ?? null : from.hosts;
   if (snap) {
-    const roots = [...circles].flatMap((c) => { const info = c === HOME_ID ? null : circleInfo(c, defs, ctx.defaultCwd); return info ? [{ hub: hubId(c), root: info.root }] : []; });
-    const found = machineMap(snap, store_?.devices ?? [], roots, ids);
+    // every root of a listed project (a worktree folder is one), and the folder of a folder's own circle
+    const roots = [...circles].flatMap((c) => {
+      const all = c === HOME_ID ? [] : defs.find((d) => d.id === c)?.roots ?? [circleInfo(c, defs, ctx.defaultCwd)?.root ?? ""];
+      return all.filter(Boolean).map((root) => ({ hub: hubId(c), root }));
+    });
+    const labels = new Map(objects.filter((o) => o.kind === "chat").map((o) => [o.id, o.label]));
+    const found = machineMap(snap, store_?.devices ?? [], roots, ids, (id) => labels.get(id) ?? names[id]);
     hosted.push(...found.links);
     const inside = new Map<string, number>();
     for (const o of found.objects) if (o.group) inside.set(o.group, (inside.get(o.group) ?? 0) + 1);
     objects.push(...found.objects.map((o) => (o.group ? weigh(o) : { ...o, weight: weightOf({ status: o.status, members: inside.get(o.id) }) })));
   }
-  const links: MapLink[] = [...objects.filter((o) => o.group).map((o) => ({ from: o.group!, to: o.id, kind: "member" })), ...git.links, ...hosted];
+  const links: MapLink[] = [...objects.filter((o) => o.group).map((o) => ({ from: o.group!, to: o.id, kind: "member" })), ...git.links, ...hosted, ...spawnLinks];
   for (const o of objects) {
     if (o.kind === "artifact") { links.push({ from: o.open!.chat, to: o.id, kind: "made" }); continue; }
     const p = o.open ? parentOf(o.id) : null;
@@ -650,8 +720,13 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     const id = hubId(circle); // a recorded circle whose project left the list keeps its id as name
     objects.push({ id, kind: "project", label: circleInfo(circle, defs, ctx.defaultCwd)?.name ?? circle, weight: weightOf({ members: members.get(id) }) });
   }
+  const there = new Set(objects.map((o) => o.id));
+  const full = new Map<string, StackItem[]>();
+  for (const o of objects as Stacked[]) if (o.items) { full.set(o.id, o.items); o.items = o.items.slice(0, STACK_LINES); }
+  stackRows.set(ctx, full);
   const sent = edges.map(({ ts, from: a, to: b, kind }) => ({ ts, from: a, to: b, kind }));
-  return { objects, links, events: [...sent, ...thin([...writes, ...git.events].filter((w) => w.ts >= now - MAP_WINDOW_MS))], now };
+  sent.push(...(snap?.locks ?? []).filter((e) => e.ts >= now - MAP_WINDOW_MS && there.has(e.from) && there.has(e.to)));
+  return { objects, links, events: [...sent, ...thin([...spoke, ...writes, ...git.events].filter((w) => w.ts >= now - MAP_WINDOW_MS))], now };
 }
 // Every open page polls: those that ask alike within MAP_TTL_MS, or while one is being built, get one answer.
 const MAP_TTL_MS = 1000, MAP_KEYS = 8;
@@ -1770,6 +1845,10 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   if (req.method === "GET" && path === "/app/api/chat-map/artifact") {
     const q = new URL(req.url).searchParams, found = chatArtifact(q.get("chat") ?? "", q.get("id") ?? "");
     return jsonRes(found ?? { error: "Not found" }, ctx, req, found ? 200 : 404);
+  }
+  if (req.method === "GET" && path === "/app/api/chat-map/stack") {
+    const id = new URL(req.url).searchParams.get("id") ?? "", items = await chatMapStack(ctx, id);
+    return jsonRes(items ? { id, items } : { error: "Not found" }, ctx, req, items ? 200 : 404);
   }
   if (req.method === "GET" && path === "/app/api/chat-map") {
     const q = new URL(req.url).searchParams, focus = q.get("focus") ?? "";

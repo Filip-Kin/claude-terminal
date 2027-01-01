@@ -3,7 +3,7 @@ import { test, expect, afterAll } from "bun:test";
 import { mkdirSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpTracker } from "./tmpdirs";
-import { HOME_ID, circleContext, circleInfo, circleOf, circlePaths, dirCircle, noteCircle, parseRoots, readNotes, readRoots, recordStore, setCircleContext, stateRoots, type CircleSources } from "./circles";
+import { HOME_ID, circleContext, circleInfo, circleOf, circlePaths, dirCircle, noteCircle, noteLabel, parseRoots, readNotes, readRoots, recordStore, setCircleContext, stateRoots, type CircleSources } from "./circles";
 import { pendingContext } from "./provider-handoff";
 import { HIDDEN_STRIP, shortTitle } from "./user-rows";
 import { Conversation } from "./app-runner";
@@ -68,9 +68,56 @@ test("notes go to the project their file or name holds; parts and the index are 
   expect(files("claude-terminal")).toEqual(["x.md"]); // the longer id beats "claude"
   expect(files("fta-buddy")).toEqual(["project_ftabuddy_deploy.md"]);
   expect(files(HOME_ID)).toEqual(["personal_pets.md"]);
-  expect(notes.get(HOME_ID)![0]).toEqual({ file: "personal_pets.md", name: "pets", description: "about pets" });
+  expect(notes.get(HOME_ID)![0]).toEqual({ file: "personal_pets.md", name: "pets", description: "about pets", label: "pets", at: expect.any(Number) });
   expect(JSON.stringify([...notes])).not.toContain("SECRET");
   expect(noteCircle("a.md", "garage", defs)).toBe(HOME_ID);
+});
+
+test("a note's project: frontmatter, then its file name, then the roots its text names; else Home", () => {
+  const dir = tmp.dir("ct-notes2-");
+  const note = (file: string, head: string, body = "") => writeFileSync(join(dir, file), `---\n${head}\n---\n${body}`);
+  note("project_coc_bot.md", "name: project_coc_bot", "the wiki is at /p/plain/x");
+  note("project_cart.md", "name: cart\nproject: coc-bot");
+  note("project_voice.md", "name: voice", "source /p/FTA-Buddy/src, worktree /p/FTA-Buddy. Also /p/plain and /p/claude-extra");
+  note("project_pets.md", "name: pets", "/p/coc-botany");
+  const notes = readNotes(dir, defs), files = (id: string) => (notes.get(id) ?? []).map((n) => n.file).sort();
+  expect(files("coc-bot")).toEqual(["project_cart.md", "project_coc_bot.md"]);
+  expect(files("fta-buddy")).toEqual(["project_voice.md"]);
+  expect(files(HOME_ID)).toEqual(["project_pets.md"]);
+});
+
+test("a project note goes by its first word when one project alone starts with it", () => {
+  const d = parseRoots("/p/pit-podcast\n/p/pit-tech /r/project-rules/pit-podcast/CLAUDE.md\n/p/fim-av\n/p/coc-bot\n/p/coc-web\n");
+  expect(noteCircle("project_pit_cart_app.md", "cart", d)).toBe("pit-podcast");
+  expect(noteCircle("project_coc_war.md", "war", d)).toBe(HOME_ID); // two projects start with it
+  expect(noteCircle("project_fim_promotion.md", "promotion", d)).toBe(HOME_ID); // an organisation
+  expect(noteCircle("reference_pit_wall.md", "wall", d)).toBe(HOME_ID); // not a project note
+  expect(noteCircle("personal_pit.md", "pit", d)).toBe(HOME_ID);
+});
+
+test("a note is called by its name, never by its file name", () => {
+  writeFileSync(join(tmp.dir("ct-label-"), "x"), "");
+  expect(noteLabel("project_coc_bot.md", "project_coc_bot", "CoC ADB bot, GitHub Filip-Kin/coc-bot; multi-touch")).toBe("CoC ADB bot");
+  expect(noteLabel("project_airtrail.md", "project-airtrail", "flights")).toBe("flights");
+  expect(noteLabel("project_ad_awards.md", "project_ad_awards")).toBe("ad awards");
+  expect(noteLabel("project_ups.md", "cyberpower-ups-nut-ha", "CyberPower")).toBe("cyberpower-ups-nut-ha");
+  expect(noteLabel("project_voron.md", "Voron Trident 3D Printer")).toBe("Voron Trident 3D Printer");
+});
+
+test("the index hook of a note that shares its line", () => {
+  const dir = tmp.dir("ct-index-");
+  for (const file of ["project_a.md", "project_b.md"]) writeFileSync(join(dir, file), "no frontmatter");
+  writeFileSync(join(dir, "MEMORY.md"), "- project_a.md: First thing, port 1. Also project_b.md: second thing; more\n");
+  expect((readNotes(dir, defs).get(HOME_ID) ?? []).map((n) => n.label).sort()).toEqual(["First thing", "second thing"]);
+});
+
+test("a chat is filed under the project it worked in most, not the first it touched", async () => {
+  const roots = { a: ["/p/plain", "/p/claude-terminal"], t: ["/p/plain", "/p/claude-terminal"] };
+  const work: Record<string, Record<string, number>> = { a: { plain: 1, "claude-terminal": 12 }, t: { plain: 3, "claude-terminal": 3 } };
+  const s: CircleSources = { ...src({ roots, records: { r: "claude" } }), work: (id) => work[id] };
+  expect(await circleOf("a", s)).toBe("claude-terminal");
+  expect(await circleOf("t", s)).toBe("plain");
+  expect(await circleOf("r", { ...s, work: () => ({ plain: 9 }) })).toBe("claude"); // started on the map
 });
 
 test("every source is optional", () => {
