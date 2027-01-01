@@ -947,7 +947,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
     const paintHubs = hubs.flatMap((h): PaintHub[] => {
       const at = laid.hubs.get(h.id);
       return at ? [{ id: h.id, chars: h.label.length, x: at.x, y: at.y, r: at.r, far: at.far, top: at.y - hubSize(h).h / 2 + HUB_DISC / 2 + 4, count: (members.get(h.id) ?? []).filter((o) => !o.dim).length, weight: h.weight,
-        ring: h.load !== undefined, status: hubState.get(h.id)!.urgent, lively: active.has(h.id) || (members.get(h.id) ?? []).some((o) => active.has(o.id)), meters: !!h.detail?.rows?.length }] : [];
+        ring: h.load !== undefined, load: h.load, status: hubState.get(h.id)!.urgent, lively: active.has(h.id) || (members.get(h.id) ?? []).some((o) => active.has(o.id)), meters: !!h.detail?.rows?.length }] : [];
     });
     const groupOf = (id: string) => byId.get(id)?.group ?? id;
     const link = (a: string, b: string, alpha: number, tint: string, tie: boolean, back = false): PaintLink => {

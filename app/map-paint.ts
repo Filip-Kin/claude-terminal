@@ -14,7 +14,7 @@ import type { MapStatus } from "./map-model";
 // What there is to draw: fixed between two renders.
 // window: one now; morph: of a kind that can be
 export type PaintItem = Item & { chars: number; w: number; h: number; window: boolean; morph: boolean; disc: number; ring: boolean; dot?: number; circle?: number; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role };
-export type PaintHub = Disc & { far?: Point & { r: number }; lit?: number; chars: number; id: string; top: number; count: number; weight: number; status: MapStatus; lively: boolean; ring: boolean; meters: boolean };
+export type PaintHub = Disc & { far?: Point & { r: number }; lit?: number; chars: number; id: string; top: number; count: number; weight: number; status: MapStatus; lively: boolean; ring: boolean; meters: boolean; load?: number };
 export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean; until?: number }; // until: a message's wire, faded out by then
 export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string };
 export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; rest: boolean; ease: Ease; names?: ReadonlyMap<string, EndName>; hot?: string | null; selected?: ReadonlySet<string>; straight?: boolean; typing?: string | null }; // typing: the window written in, held open. // hot: the wire pointed at. now: the server's clock; at: the frame's; rest: the zoom stands
@@ -129,7 +129,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     // the border and the fill go as the circle grows past the screen: inside it is the project's own space
     const past = smooth(0.55, 1.5, (R * k) / Math.min(size.w, size.h));
     lights.push({ x: h.x, y, r: R, tint: tintVar(h.id), power: (h.status === "off" ? 0.05 : h.lively ? 0.2 : 0.1) * (1 - 0.6 * past) });
-    regions.push({ id: h.id, x: h.x, y, r: R, tint, fill: born * lerp(0.07, 0.015, past), line: born * lerp(h.status === "off" ? 0.22 : 0.5, 0.12, past), glow: born * (ring ? 0.8 : h.lively ? 0.4 : 0) * (1 - 0.7 * past), ...(ring ? { ring } : {}) });
+    regions.push({ id: h.id, x: h.x, y, r: R, tint, fill: born * lerp(0.07, 0.015, past), line: born * lerp(h.status === "off" ? 0.22 : 0.5, 0.12, past), glow: born * Math.max(ring ? 0.8 : h.lively ? 0.4 : 0, 0.9 * (h.load ?? 0)) * (1 - 0.7 * past), ...(ring ? { ring } : {}) });
     // the name is on the border, at the top: once that is off the screen it is pinned there
     const topY = (y - R - v.y) * k, inside = 1 - smooth(0.85, 1.1, Math.hypot(h.x - v.x - size.w / 2 / k, y - v.y - size.h / 2 / k) / R);
     const alpha = inside * smooth(-15, 15, 20 - topY);
