@@ -39,6 +39,7 @@ import { initPlugins, WidgetCard, PluginToolCard, isPluginTool, cachedPluginThem
 import { isUnread } from "./unread";
 const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
 const ChatMapOverlay = React.lazy(() => import("./chatmap"));
+import { sendOutcome, type SayApi } from "./map-say";
 
 marked.setOptions({ gfm: true, breaks: true });
 
@@ -1076,6 +1077,13 @@ class ConvManager {
     for (const id of want) { const s = this.ensure(id); if (!s.connected) { s.connect(true); void this.seed(s); } }
     for (const [id, s] of this.stores) { if (id !== activeId && s.connected && !want.has(id)) s.disconnect(); }
     this.evict(activeId);
+  }
+  // What a chat holds already, before something is added to a store nobody opened: else the cache would keep only that.
+  async fill(s: ConvStore) {
+    if (s.hydrated || s.items.length) return;
+    const cached = await offline.getConv(s.id).catch(() => null);
+    if (cached && !s.hydrated && !s.items.length) s.hydrate(cached.items, { busy: cached.busy, cwd: cached.cwd, cur: cached.cur });
+    else await this.seed(s);
   }
   private async seed(s: ConvStore) {
     if (s.hydrated || s.items.length) return;
@@ -3423,7 +3431,7 @@ function App() {
     const cid = newId();
     s!.addOptimisticUser(text, cid); // renders the turn, flips busy, sets sendState "sending"
     if (s!.id.startsWith("new-")) s!.effort = effortRef.current; // shown until the chat's own effort event
-    const body = { text, cid, resume: s!.id.startsWith("new-") ? undefined : s!.id, model: (s!.id.startsWith("new-") ? modelRef.current : s!.model) || undefined, effort: (s!.id.startsWith("new-") ? effortRef.current : s!.effort) || undefined, plan: s!.plan || undefined, cwd: cwdRef.current || undefined, voice: opts?.voice || undefined };
+    const body = { text, cid, resume: s!.id.startsWith("new-") ? undefined : s!.id, model: (s!.id.startsWith("new-") ? modelRef.current : s!.model) || undefined, effort: (s!.id.startsWith("new-") ? effortRef.current : s!.effort) || undefined, plan: s!.plan || undefined, cwd: (target && target !== activeStoreRef.current ? target.cwd : cwdRef.current) || undefined, voice: opts?.voice || undefined };
     const queue = async () => {
       await offline.enqueueSend(body); offline.requestBackgroundSync(); offline.queueCount().then(setQueued);
       // A chat STARTED offline has no server id yet, so it wouldn't show anywhere. Drop a local
@@ -4008,6 +4016,21 @@ function App() {
       return { id: String(r.id) };
     } catch (e) { console.error("[chatmap] not started:", e); return { error: (e as Error).message || "not sent" }; }
   }, []);
+  // A window on the map writes into its chat by the composer's own path (submitText), and stops it as Stop does.
+  const mapSay = useMemo<SayApi>(() => ({
+    send: async (chat, text) => {
+      const s = manager.ensure(chat);
+      await manager.fill(s);
+      const id = await submitText(text, { store: s });
+      markRead(chat, [{ sessionId: chat, title: "", cwd: null, mtime: Date.now() }]); // written here, so its result counts as unread
+      return sendOutcome(id, s.sendState, s.items[s.items.length - 1]);
+    },
+    stop: async (chat) => { manager.get(chat)?.setBusy(false); await api.interrupt(chat); },
+    ask: async (chat) => {
+      const meta = await api.convMeta(chat), d = await api.conversation(chat, meta.cur || undefined, true);
+      return d.pendingAsks?.[0]?.question ?? d.pendingWidgets?.[0]?.title ?? null;
+    },
+  }), [submitText]);
   const modelLabel = modelEntry?.label || prettyModel(model);
   // A built-in Claude model keeps the mark even when no list carries its row (a retired version).
   const modelIcon = modelEntry ? iconOf(modelEntry) : model.startsWith("claude-") ? CLAUDE_ICON : undefined;
@@ -4464,7 +4487,7 @@ function App() {
       <main className="main">
         {mapOpen && (
           <React.Suspense fallback={null}>
-            <ChatMapOverlay markOf={providerMark} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
+            <ChatMapOverlay markOf={providerMark} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
               onOpen={(id, mtime) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); setMapPeek(true); void loadConv(id); }} />
           </React.Suspense>
         )}

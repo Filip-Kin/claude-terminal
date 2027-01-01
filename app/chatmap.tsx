@@ -19,11 +19,12 @@ import { openness, BLOOM, FORM, HUB_DISC, READ, REST_MS, boost, roles } from "./
 import { BODY, FRAME, LABEL, createBuilt, levelOf, type Built } from "./map-built";
 import { shared } from "./map-share";
 import { EASE_MS, createEase } from "./map-ease";
+import { Say, SayContext, canSay, type SayApi, type SayHere } from "./map-say";
 import { ageOf, hubUnder, itemObject, matching, noteRows, tapAction, TAP_MS } from "./map-tap";
 import { LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
 import { WEIGHTS, type MapData, type MapEvent, type MapItem, type MapObject, type MapStatus } from "./map-model";
 
-const NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 450, SETTLE_MS = 450, ROW_K = 0.7, FAR_K = 0.09, NARROW_FAR_K = 0.07, FAILS = 3, READABLE_K = 0.055, PLACES = "ct-map-places-2", PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000, AGE_MS = 60_000, FADE_MS = 2000;
+const SENT_MS = 120_000, NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 450, SETTLE_MS = 450, ROW_K = 0.7, FAR_K = 0.09, NARROW_FAR_K = 0.07, FAILS = 3, READABLE_K = 0.055, PLACES = "ct-map-places-2", PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000, AGE_MS = 60_000, FADE_MS = 2000;
 
 // What the map was when it was last left (a chat opened from it, the list mode): it comes back as it was.
 type Kept = { data: MapData; view: View; laid: GraphLayout; size: Size; fitted: boolean; moved: boolean };
@@ -193,6 +194,9 @@ function ItemShell(props: NodeProps) {
 function ItemView({ object, status, label, pile, onTap, lit, into, found, level }: NodeProps & { level: number }) {
   const full = slotOf(object)!, slot = useParts(object.id);
   const window_ = full.shape === "window", rows = object.detail?.rows ?? [], drag = object.id;
+  const [sent, setSent] = useState<{ text: string; at: number }[]>([]);
+  const server = object.detail?.lines ?? [];
+  const unseen = sent.filter((m) => Date.now() - m.at < SENT_MS && !server.some((l) => l.includes(m.text.slice(0, 30))));
   const disc = (kindOf(object.kind).node?.disc ?? 0) * (object.inner ? INNER : 1) || full.disc || 44;
   const style = { zIndex: 1 + Math.round(object.weight * 10), ...tint(object.group ?? object.id), ...(into ? { "--mx": `${into.x}px`, "--my": `${into.y}px` } : {}) } as React.CSSProperties;
   return (
@@ -207,8 +211,9 @@ function ItemView({ object, status, label, pile, onTap, lit, into, found, level 
               <span className="cm-name">{object.label}</span>
               {object.sub && <span className="cm-model">{object.sub}</span>}
             </div>
-            {object.items?.length ? <Items stack={object.id} items={object.items} /> : <Lines lines={object.detail?.lines ?? []} ops={object.detail?.ops} />}
+            {object.items?.length ? <Items stack={object.id} items={object.items} /> : <Lines lines={unseen.length ? [...server, ...unseen.map((m) => m.text)] : server} ops={unseen.length ? [...server.map((_, i) => object.detail?.ops?.[i] ?? ""), ...unseen.map(() => "you")] : object.detail?.ops} />}
             <div className={"cm-phase" + (status === "waiting" ? " waiting" : "")}>{status === "waiting" ? "Waiting" : rows.map((r) => [r.label, r.value].filter(Boolean).join(" · ")).join("  ")}</div>
+            {canSay(object) && <Say chat={object.open!.chat} id={object.id} status={status} onSent={(text, ok) => setSent((s) => (ok ? [...s.slice(-4), { text, at: Date.now() }] : s.filter((m) => m.text !== text)))} />}
           </div>
         )}
         <span className="cm-face" data-el="face" data-drag={drag}>
@@ -330,6 +335,7 @@ type Props = {
   unread: (id: string, at: number) => boolean; // the sidebar's definition
   onView: (chat: string, artifact: string) => Promise<string | null>; // null: shown, else why not
   markOf: MarkOf;
+  say: SayApi;                            // the chat view's send and stop
   goTo: { id: string; n: number } | null; // a chat picked outside the map: fly to it
   query: string; enter: number;           // the search text; enter: fly to its first match
 };
@@ -342,7 +348,7 @@ const lastAwake = new Map<string, number>(); // when each object last had reason
 const pins = new Map<string, Point>(); // objects a person dragged, from their hub's centre: for the session
 const hubBox = (h: Disc, s: Size = { w: HUB_W, h: HUB_H }): Rect => ({ x: h.x - s.w / 2, y: h.y - s.h / 2, w: s.w, h: s.h });
 
-export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread, markOf, goTo, query, enter }: Props) {
+export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread, markOf, say, goTo, query, enter }: Props) {
   const [tails, setTails] = useState(false); // a window is open enough to be read
   const [asked, setAsked] = useState<string | null>(null); // a chat the map does not hold until it is asked for
   const { data: live, error, pull } = useMapData(tails, asked);
@@ -376,6 +382,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const title = useRef<HTMLDivElement>(null), titled = useRef<Here | null>(null);
   const tags = useRef<Tags>(null!), painted = useRef<Scene | null>(null), hot = useRef<string | null>(null);
   tags.current ??= createTags();
+  const typing = useRef<string | null>(null); // the window being written in: it is held open and in view
   const flown = useRef<{ wire: string; from: View; to: View } | null>(null); // the last jump along a wire
   // its strength follows the view as everything else does, written straight onto it
   const showTitle = useCallback(() => {
@@ -389,6 +396,19 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const moved = useRef(kept?.moved ?? false); // a person moved the view: until then it follows the whole map
   const restore = useRef(kept);
 
+  const saying = useRef(say);
+  saying.current = say;
+  const sayHere = useRef<SayHere | null>(null);
+  sayHere.current ??= {
+    send: (chat, text) => saying.current.send(chat, text), stop: (chat) => saying.current.stop(chat), ask: (chat) => saying.current.ask(chat),
+    focus: (id) => {
+      typing.current = id; dirty.current = true;
+      if (!id) return;
+      halt(); setNote(null); setComposer(null);
+      setTimeout(() => inViewRef.current(), 350); // once the keyboard is up
+    },
+  };
+  const inViewRef = useRef<() => void>(() => {});
   // #region camera: the world is moved on the element itself, so that a pan or a zoom renders nothing
   const show = useCallback((v: View) => {
     const world = worldRef.current;
@@ -421,7 +441,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     last.current = new Map([...items, ...hubs].map((o) => [o.id, { x: o.x, y: o.y }]));
     if (done >= 1) tween.current = null; else dirty.current = true;
     const { built, els } = stage.current!;
-    const out = paint({ ...base, items, hubs, now: serverNow(), at: now, rest: now - zoomed.current >= REST_MS, hot: hot.current }, view.current, els, fresh);
+    const out = paint({ ...base, items, hubs, now: serverNow(), at: now, rest: now - zoomed.current >= REST_MS, hot: hot.current, typing: typing.current }, view.current, els, fresh);
     painted.current = out.scene;
     tags.current.set(out.tags);
     if (base.ease.turn()) dirty.current = true;
@@ -460,6 +480,18 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     flight.current = requestAnimationFrame(step);
   }, [halt, show, size]);
   useEffect(() => halt, [halt]);
+  // the row written in stays above the on-screen keyboard: the view pans, the page does not scroll
+  const inView = useCallback(() => {
+    const id = typing.current, root = stageRef.current, row = id ? root?.querySelector<HTMLElement>(`.cm-slot[data-id="${CSS.escape(id)}"] .cm-say`) : null;
+    if (!row || !root) return;
+    const seen = window.visualViewport, foot = seen ? seen.offsetTop + seen.height : window.innerHeight, over = row.getBoundingClientRect().bottom - (foot - 8), v = view.current;
+    if (over > 1) { moved.current = true; show({ ...v, y: v.y + over / v.k }); }
+  }, [show]);
+  inViewRef.current = inView;
+  useEffect(() => {
+    window.visualViewport?.addEventListener("resize", inView);
+    return () => window.visualViewport?.removeEventListener("resize", inView);
+  }, [inView]);
   // a zoom about a screen point: what is under it stays, also while the projects round it make room
   const zoomOn = useCallback((v: View, p: Point, factor: number): View => {
     const out = zoomAt(v, p.x, p.y, factor, bounds.current?.min ?? K_MIN);
@@ -502,6 +534,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     const onWheel = (e: WheelEvent) => {
       if (keepsWheel(e)) return;
       e.preventDefault();
+      if (typing.current) return; // a zoom would close the window under the words
       halt(); setNote(null); setFocus(null); moved.current = true; // a zoom points at nothing: no dimming under it
       const r = (box ??= el.getBoundingClientRect()), step = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY, p = { x: e.clientX - r.left, y: e.clientY - r.top };
       show(zoomOn(view.current, p, Math.exp(-step * (e.ctrlKey ? 0.01 : 0.0015))));
@@ -514,6 +547,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
 
   // #region what is on the map
   const raw = data?.objects ?? NONE.objects, links = data?.links ?? NONE.links;
+  if (typing.current && data) lastAwake.set(typing.current, data.now);
   // asked each render: a read marker changes without new data, and a window closes by the clock
   const states = raw.map((o) => { const status = statusOf(o, unread); return { status, awake: awake({ ...o, status }, lastAwake, data?.now ?? 0) }; });
   const stateSig = states.map((s) => s.status + (s.awake ? "!" : "")).join();
@@ -608,7 +642,8 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     if (!laid.hubs.size) return;
     const back = restore.current;
     if (back) { restore.current = null; show(back.view); return; }
-    if (fitted.current !== tall || !moved.current) { fitted.current = tall; halt(); show(fitFirst()); }
+    // a keyboard coming up is not a new screen
+    if (!typing.current && (fitted.current !== tall || !moved.current)) { fitted.current = tall; halt(); show(fitFirst()); }
   }, [laid, size.w, size.h]);
   // the last of the map, for the way back
   const leave = useRef<() => void>(() => {});
@@ -624,14 +659,14 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     if (e.button !== 0) return;
     tapped.current = null;
     const el = e.target as Element;
-    if (el.closest("button")) return; // the "+" takes its own click
+    if (el.closest("button, .cm-say")) return; // the "+" and a window's input row take their own
     const list = el.closest(".cm-items");
     if (!gesture.current && list && list.scrollHeight > list.clientHeight) { // its own scroll: the map holds still
       const tap = el.closest("[data-tap]")?.getAttribute("data-tap");
       tapped.current = tap ? { tap, at: local(e) } : null;
       return;
     }
-    halt(); dismissed.current = !!note; setNote(null);
+    halt(); dismissed.current = !!note || !!typing.current; setNote(null); // the tap that leaves a row does nothing else
     clearTimeout(empty.current);
     e.currentTarget.setPointerCapture(e.pointerId);
     const p = local(e), g = gesture.current;
@@ -883,8 +918,9 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     // the app's own swipe (sidebar in and out) does not reach the map
     <Marks.Provider value={markOf}>
     <Stage.Provider value={stage.current}>
-    <div className={`cm-root${focus ? " focusing" : ""}`} role="region" aria-label="Map" onTouchStart={(e) => e.stopPropagation()}>
-      <div ref={stageRef} className="cm-stage" onPointerOver={hover} onPointerLeave={hover} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerEnd} onPointerCancel={onPointerEnd} onClick={onClick}>
+    <SayContext.Provider value={sayHere.current}>
+    <div className={`cm-root${focus ? " focusing" : ""}`} role="region" aria-label="Map" onScroll={(e) => { if (e.target === e.currentTarget) e.currentTarget.scrollTop = e.currentTarget.scrollLeft = 0; }} onTouchStart={(e) => e.stopPropagation()}>
+      <div ref={stageRef} className="cm-stage" onScroll={(e) => { if (e.target === e.currentTarget) e.currentTarget.scrollTop = e.currentTarget.scrollLeft = 0; }} onPointerOver={hover} onPointerLeave={hover} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerEnd} onPointerCancel={onPointerEnd} onClick={onClick}>
         <canvas ref={canvasRef} className="cm-fx" aria-hidden />
         <div ref={worldRef} className="cm-world">
           {itemNodes}
@@ -914,6 +950,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
       </div>
       {composing && <Composer key={composing.id} circle={kindOf(composing.kind).compose!(composing.id)} name={composing.label} now={serverNow()} start={onStart} onStarted={(id) => { setComposer(null); wanted.current = { id, n: 0, stay: true }; setWent((n) => n + 1); pull(); }} onClose={() => setComposer(null)} />}
     </div>
+    </SayContext.Provider>
     </Stage.Provider>
     </Marks.Provider>
   );

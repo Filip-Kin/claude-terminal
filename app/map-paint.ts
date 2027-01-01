@@ -17,12 +17,12 @@ export type PaintItem = Item & { chars: number; w: number; h: number; window: bo
 export type PaintHub = Disc & { far?: Point & { r: number }; lit?: number; chars: number; id: string; top: number; count: number; weight: number; status: MapStatus; lively: boolean; ring: boolean; meters: boolean };
 export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean; until?: number }; // until: a message's wire, faded out by then
 export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string };
-export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; rest: boolean; ease: Ease; names?: ReadonlyMap<string, EndName>; hot?: string | null }; // hot: the wire pointed at. now: the server's clock; at: the frame's; rest: the zoom stands
+export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; rest: boolean; ease: Ease; names?: ReadonlyMap<string, EndName>; hot?: string | null; typing?: string | null }; // typing: the window written in, held open. // hot: the wire pointed at. now: the server's clock; at: the frame's; rest: the zoom stands
 export type Painted = { scene: Scene; tails: boolean; here: Here | null; need: Map<string, Need>; spread: Map<string, number>; tags: Tag[] }; // spread: by hub, for a drag. tags: names at the ends of wires
 export type Here = { id: string; alpha: number }; // the project the screen is in, and how far its pinned name shows
 
 // #region elements
-type Parts = { slot: HTMLElement; face?: HTMLElement; disc?: HTMLElement; label?: HTMLElement; kind?: HTMLElement; frame?: HTMLElement; badge?: HTMLElement; hit?: HTMLElement; stk?: HTMLElement; rows?: HTMLElement; lines: HTMLElement[] };
+type Parts = { slot: HTMLElement; face?: HTMLElement; disc?: HTMLElement; label?: HTMLElement; kind?: HTMLElement; frame?: HTMLElement; say?: HTMLElement; badge?: HTMLElement; hit?: HTMLElement; stk?: HTMLElement; rows?: HTMLElement; lines: HTMLElement[] };
 export type Elements = Map<string, Parts>;
 export function partsOf(slot: HTMLElement): Parts {
   const parts: Parts = { slot, lines: [...slot.querySelectorAll<HTMLElement>(".cm-line")] };
@@ -166,8 +166,8 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const full = g * counter(i.disc * g, k, 18, 96), discScale = lerp(full * d.scale, lerp(DOT_PX / (i.disc * k), full, d.bloom), i.live), R0 = (i.disc * discScale) / 2;
     const own = lerp(R0, Math.min(W, H) / 2, f), rim = round.get(i.hub)!.r;
     round.set(i.id, { x: d.x, y: y, r: lerp(rim, own, d.alpha), alpha });
-    need.set(i.id, needOf(i, k * boost(hub.r), hub.early, f, off(d.x, y, Math.max(W, H) / 2)));
-    const p = els.get(i.id), shown = alpha >= 0.02 && seen(d.x, y, Math.max(W, H) / 2);
+    need.set(i.id, needOf(i, k * boost(hub.r), hub.early, f, input.typing === i.id ? 0 : off(d.x, y, Math.max(W, H) / 2)));
+    const p = els.get(i.id), shown = input.typing === i.id || (alpha >= 0.02 && seen(d.x, y, Math.max(W, H) / 2));
     if (shown) spots.set(i.id, { x: d.x, y: y }); // the canvas drifts only what is drawn
     put(p?.slot, "display", shown ? "" : "none");
     const ring = ringOf(i.id, i.status);
@@ -209,6 +209,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     if (p.frame) {
       put(p.frame, "transform", `scale(${g})`);
       fade(p.frame, smooth(0, 0.2, f));
+      put(p.say, "display", f > 0.9 || input.typing === i.id ? "" : "none"); // written in only when it is a window to read
       const inX = lerp(W / 2 - R0, 0, f) / g, inY = lerp(H / 2 - R0, 0, f) / g;
       put(p.frame, "clipPath", f >= 1 ? "" : `inset(${inY.toFixed(1)}px ${inX.toFixed(1)}px round ${lerp(R0 / g, 12, f).toFixed(1)}px)`);
       // the lines come in one by one, the newest first
