@@ -36,6 +36,7 @@ import { chatPlanEnv, recordSessionPlan, refreshExpiringPlans, isLoginPlan, logi
 import { bridgeMcp, type McpBridge } from "./mcp-bridge.ts";
 import { CHATS_PROMPT, chatsServer } from "./chats.ts";
 import { appNotices } from "./chat-notices.ts";
+import { projectIconsHost } from "./project-icons.ts";
 import { followLimits } from "./provider-ration.ts";
 import { makeUsageCache } from "./usage-cache.ts";
 import { chatRenamed, type Tokens } from "./self-usage.ts";
@@ -1714,6 +1715,21 @@ export class Conversation {
             if (!widgetSpec(args.plugin, args.widget)) return { content: [{ type: "text" as const, text: `No widget ${args.plugin}/${args.widget} in this app.` }], isError: true };
             const r = await this.requestWidget(args.plugin, args.widget, args.props || {}, args.title);
             return { content: [{ type: "text" as const, text: JSON.stringify(r) }] };
+          },
+        ),
+        tool(
+          "set_project_icon",
+          "Sets the icon the user's map shows for a project; use when the user asks for it.",
+          {
+            project: z.string().optional().describe("Project circle id (defaults to this chat's own project circle)"),
+            path: z.string().optional().describe("Path to an image file (png, jpeg, webp, svg, ico, max 1 MB)"),
+            emoji: z.string().optional().describe("Emoji to show as the project's icon"),
+            clear: z.boolean().optional().describe("Remove the custom icon override and fall back to automatic detection"),
+          },
+          async (args: { project?: string; path?: string; emoji?: string; clear?: boolean }) => {
+            const h = projectIconsHost();
+            const r = h ? await h.setIcon(this.id, this.cwd, args) : { error: "Icon not saved: project icons are off on this server" };
+            return "error" in r ? { content: [{ type: "text" as const, text: r.error }], isError: true } : { content: [{ type: "text" as const, text: r.text }] };
           },
         ),
       ],

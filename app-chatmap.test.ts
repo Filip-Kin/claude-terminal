@@ -9,11 +9,11 @@ const tmp = tmpTracker();
 afterAll(tmp.clean);
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
-type Obj = { icon?: string; sub?: string; id: string; kind: string; label: string; group?: string; status?: string; dim?: boolean; direct?: boolean; weight: number; open?: { chat: string }; detail?: { lines?: string[]; rows?: { label: string; value: string }[] } };
+type Obj = { icon?: string; image?: string; emoji?: string; sub?: string; id: string; kind: string; label: string; group?: string; status?: string; dim?: boolean; direct?: boolean; weight: number; open?: { chat: string }; detail?: { lines?: string[]; rows?: { label: string; value: string }[] } };
 type Map_ = { objects: Obj[]; links: { from: string; to: string; kind: string }[]; events: { from: string; to: string }[]; now: number };
 interface Result { noted: Map_; seen: Map_;
   map: Map_; open: Map_; asked: Map_; block: { id: string; cwd: string; block: string } | null; unknown: unknown;
-  kept: number; first: number; recent: number; polled: Map_; opened: { items: { id: string }[] }; none: number;
+  kept: number; first: number; recent: number; polled: Map_; withIcon: Map_; opened: { items: { id: string }[] }; none: number;
 }
 
 test("traffic window and ring cap; every edge end and parent is a node", async () => {
@@ -22,6 +22,7 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
   const memory = join(home, "memory"), state = join(home, "state");
   mkdirSync(memory, { recursive: true }); mkdirSync(state, { recursive: true });
   writeFileSync(join(home, "roots.txt"), `${proj} ${home}/project-rules/coc-bot/CLAUDE.md\n`);
+  writeFileSync(join(proj, ".claude-icon.svg"), `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/>${" ".repeat(80)}</svg>`);
   writeFileSync(join(memory, "project_coc_bot.md"), "---\nname: coc\ndescription: the bot\n---\nBODY");
   const projects = join(home, ".claude", "projects"), repo = join(projects, "-repo");
   mkdirSync(repo, { recursive: true });
@@ -61,6 +62,9 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
     const { appRoutes } = await import("./app-server");
     const get = (q) => appRoutes(new Request("http://x/app/api/chat-map" + q), "/app/api/chat-map" + q.split("?")[0], ctx);
     const polled = await (await get("")).json();
+    // wait briefly for background project-icon scan, then re-poll to verify image field on project object
+    await Bun.sleep(50);
+    const withIcon = await chatMap(ctx, now);
     const opened = await (await get("/stack?id=notes:home")).json(), none = (await get("/stack?id=notes:nope")).status;
     const notices = (await import("./chat-notices.ts")).initNotices({ file: h + "notices.json", user: "u", title: async () => "t", worker: async () => false, push: () => {} });
     const { notice } = await notices.raise("${id(4)}", { title: "done", body: "" });
@@ -70,7 +74,7 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
     const recent = chats.recentTraffic(now - 60_000).length;
     for (let i = 0; i < chats.TRAFFIC_MAX + 5; i++) log(now + i, "a", "b");
     const all = chats.recentTraffic(0);
-    await Bun.write(h + "out.json", JSON.stringify({ noted, seen, map, open, asked, block, unknown, recent, polled, opened, none, kept: all.length, first: all[0].ts - now }));
+    await Bun.write(h + "out.json", JSON.stringify({ noted, seen, map, open, asked, block, unknown, recent, polled, withIcon, opened, none, kept: all.length, first: all[0].ts - now }));
     process.exit(0);
   `;
   const p = Bun.spawn([process.execPath, "-e", script], { cwd: import.meta.dir, env: { ...process.env, HOME: home }, stdout: "ignore", stderr: "pipe" });
@@ -106,6 +110,8 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
   expect([0, 1, 2].map((n) => chats.get(id(n))?.group)).toEqual(Array(3).fill("project:coc-bot"));
   expect(of(r.map, "past-chat").map((o) => [o.id, o.group, o.label, o.dim])).toEqual([[id(4), "project:home", "chat 4", true]]);
   expect(of(r.map, "project").map((o) => [o.id, o.label])).toEqual([["project:coc-bot", "coc-bot"], ["project:home", "Home"]]);
+  expect(r.withIcon.objects.find((o) => o.id === "project:coc-bot")?.image).toMatch(/^\/app\/api\/project-icon\?project=coc-bot&v=[0-9a-f]+$/);
+  expect(r.withIcon.objects.find((o) => o.id === "project:home")?.image).toBeUndefined();
   expect(of(r.map, "note").filter((o) => o.group === "project:coc-bot")).toEqual([{ id: "note:project_coc_bot.md", kind: "note", label: "coc", group: "project:coc-bot", dim: true, weight: 0.1, detail: { rows: [{ label: "coc", value: "the bot" }] } }]);
   expect(JSON.stringify(r.map)).not.toContain("BODY");
   // the provider family is the glyph, the model family the small label

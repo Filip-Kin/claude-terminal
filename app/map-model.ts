@@ -7,6 +7,8 @@ export type MapItem = { id: string; label: string; sub?: string; at?: number; op
 export type MapObject = {
   id: string; kind: string; label: string; sub?: string;
   icon?: string;           // over the kind's own glyph (map-icons.tsx)
+  image?: string;          // custom icon image URL (e.g. a project's own icon)
+  emoji?: string;          // custom icon emoji
   group?: string;          // the hub object this one belongs to; a hub has none
   status?: MapStatus;
   load?: number;           // 0..1
