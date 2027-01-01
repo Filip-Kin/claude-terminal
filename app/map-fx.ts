@@ -13,7 +13,9 @@ export type Light = { x: number; y: number; r: number; tint: string; power: numb
 export type Halo = { id: string; x: number; y: number; rx: number; ry: number; tint: string; power: number; ring?: "waiting" | "ready" | "found" };
 export type Spark = { key: string; from: string; to: string; curve: Curve; born: number; tint: string; group?: string }; // born: performance.now(); group: its project, else the nearest light
 export type Cover = { id: string; x: number; y: number; w: number; h: number; form?: number }; // a window: wires pass under it; form: how much of one it is yet, 0 to 1 (none: all)
-export type Scene = { lights: Light[]; wires: Wire[]; halos: Halo[]; sparks: Spark[]; covers: Cover[]; spots: ReadonlyMap<string, Point> };
+// A project's border: a soft circle. fill and line: their strengths. glow: what asks or how loaded it is.
+export type Region = { id: string; x: number; y: number; r: number; tint: string; fill: number; line: number; glow: number; ring?: "waiting" | "ready" | "found" };
+export type Scene = { regions?: Region[]; lights: Light[]; wires: Wire[]; halos: Halo[]; sparks: Spark[]; covers: Cover[]; spots: ReadonlyMap<string, Point> };
 export type ViewNow = { x: number; y: number; k: number };
 
 const TRAVEL_S = 0.6, LINGER_S = 1.2, COMET = 0.34, BLOOM_S = 0.55, DRIFT_PX = 2.6, WINDOW_DRIFT = 0.35, SLOW_STEP_MS = 66, MARGIN_PX = 96, UNDER = 0.9, DUST = 150;
@@ -326,6 +328,17 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     }
     g.setTransform(1, 0, 0, 1, 0, 0); g.globalCompositeOperation = "destination-over"; // each thing goes behind what is drawn
     g.drawImage(ground, 0, 0, under.width, under.height);
+    // the regions behind all of it (drawn under: what is drawn first is on top)
+    toWorld(g, v, MARGIN_PX, res);
+    for (const o of scene.regions ?? []) {
+      if (!seen(o.x, o.y, o.r, o.r)) continue;
+      const mark = o.ring === "waiting" ? VIOLET : o.ring === "ready" ? "--accent" : o.ring === "found" ? "--text" : o.tint;
+      const circle = () => { g.beginPath(); g.arc(o.x, o.y, o.r, 0, 6.2832); };
+      circle(); g.strokeStyle = rgba(mark, o.line); g.lineWidth = (o.ring ? 2.4 : 1.4) * px; g.stroke();
+      if (o.glow > 0.01) { circle(); g.strokeStyle = rgba(mark, o.glow * 0.45); g.lineWidth = 9 * px; g.stroke(); }
+      circle(); g.fillStyle = rgba(o.tint, o.fill); g.fill();
+    }
+    g.setTransform(1, 0, 0, 1, 0, 0);
     if (dark && level === 0) {
       g.setTransform(res, 0, 0, res, 0, 0);
       const cx = v.x + size.w / 2 / v.k, cy = v.y + size.h / 2 / v.k, w = size.w + 2 * MARGIN_PX, h = size.h + 2 * MARGIN_PX;
@@ -578,8 +591,8 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
       if (!calm.matches) for (const el of world.querySelectorAll<HTMLElement>(".cm-load")) el.style.transition = "--load .9s ease-in-out";
       // the back canvas follows at once when something on it moved (a zoom), in its own time when only its light did
       const at = (n: number) => Math.round(n);
-      const where = `${next.wires.map((w) => [at(w.curve.a.x), at(w.curve.a.y), at(w.curve.b.x), at(w.curve.b.y)])};${next.halos.map((h) => [at(h.x), at(h.y)])};${next.covers.map((c) => [at(c.x), at(c.y), at(c.w), at(c.h)])};${next.lights.map((l) => [at(l.x), at(l.y), at(l.r)])}`;
-      const how = `${next.lights.map((l) => [l.tint, l.power])};${next.wires.map((w) => [w.tint, at(w.alphaA * 25), at(w.alphaB * 25), w.width, at((w.stub ?? 0) * 100)])};${next.halos.map((h) => [h.tint, at(h.power * 25), h.ring])};${next.covers.map((c) => at((c.form ?? 1) * 100))}`;
+      const where = `${(next.regions ?? []).map((o) => [at(o.x), at(o.y), at(o.r)])};${next.wires.map((w) => [at(w.curve.a.x), at(w.curve.a.y), at(w.curve.b.x), at(w.curve.b.y)])};${next.halos.map((h) => [at(h.x), at(h.y)])};${next.covers.map((c) => [at(c.x), at(c.y), at(c.w), at(c.h)])};${next.lights.map((l) => [at(l.x), at(l.y), at(l.r)])}`;
+      const how = `${(next.regions ?? []).map((o) => [o.tint, o.ring, at(o.fill * 100), at(o.line * 25), at(o.glow * 25)])};${next.lights.map((l) => [l.tint, l.power])};${next.wires.map((w) => [w.tint, at(w.alphaA * 25), at(w.alphaB * 25), w.width, at((w.stub ?? 0) * 100)])};${next.halos.map((h) => [h.tint, at(h.power * 25), h.ring])};${next.covers.map((c) => at((c.form ?? 1) * 100))}`;
       if (where !== places) { places = where; shifted = true; }
       if (how !== looks) { looks = how; dirty = true; }
       const v = view(), now = performance.now();

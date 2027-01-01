@@ -6,11 +6,11 @@
 // Objects, links and events only (map-model.ts); what a kind looks like and does is map-kinds.ts's to say.
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
-  hubSize, awake, between, boundsOf, neighbours, carryKeys, causeOf, clustersFor, fitRect, keepIn, layoutGraph, lookAt, readPlaces, savePlaces, slotOf, K_MIN, mostUrgent, newEvents,
+  hubSize, stackCount, awake, between, boundsOf, neighbours, carryKeys, causeOf, clustersFor, fitRect, keepIn, layoutGraph, lookAt, readPlaces, savePlaces, slotOf, K_MIN, mostUrgent, newEvents,
   statusOf, topLinks, wires, zoomAt, hubAt, slide, discRect, INNER, PAD,
   type Disc, type GraphLayout, type Point, type Rect, type Settled, type Size, type TailLine, type View,
 } from "./chatmap-layout";
-import { HUB_H, HUB_W, kindOf, linkOf, tintOf, type Look } from "./map-kinds";
+import { HUB_H, HUB_W, kindOf, linkOf, stackPlace, stackRadius, tintOf, type Look } from "./map-kinds";
 import { Glyph, hasGlyph } from "./map-icons";
 import { createFx, type Scene } from "./map-fx";
 import { flyEnd, hitWire, wireKey, HIT_MOUSE, HIT_TOUCH, type EndName, type Tag } from "./map-wires";
@@ -20,11 +20,11 @@ import { BODY, FRAME, LABEL, createBuilt, levelOf, type Built } from "./map-buil
 import { shared } from "./map-share";
 import { EASE_MS, createEase } from "./map-ease";
 import { Say, SayContext, canSay, type SayApi, type SayHere } from "./map-say";
-import { ageOf, hubUnder, itemObject, matching, noteRows, tapAction, TAP_MS } from "./map-tap";
+import { hubUnder, itemObject, matching, noteRows, tapAction, TAP_MS } from "./map-tap";
 import { LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
-import { WEIGHTS, type MapData, type MapEvent, type MapItem, type MapObject, type MapStatus } from "./map-model";
+import { WEIGHTS, type MapData, type MapEvent, type MapObject, type MapStatus } from "./map-model";
 
-const SENT_MS = 120_000, NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 450, SETTLE_MS = 450, ROW_K = 0.7, FAR_K = 0.09, NARROW_FAR_K = 0.07, FAILS = 3, READABLE_K = 0.055, PLACES = "ct-map-places-2", PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000, AGE_MS = 60_000, FADE_MS = 2000;
+const SENT_MS = 120_000, NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 450, SETTLE_MS = 450, ROW_K = 0.5, FAR_K = 0.09, NARROW_FAR_K = 0.07, FAILS = 3, READABLE_K = 0.055, PLACES = "ct-map-places-2", PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000, AGE_MS = 60_000, FADE_MS = 2000;
 
 // What the map was when it was last left (a chat opened from it, the list mode): it comes back as it was.
 type Kept = { data: MapData; view: View; laid: GraphLayout; size: Size; fitted: boolean; moved: boolean };
@@ -109,23 +109,6 @@ function Lines({ lines, ops }: { lines: string[]; ops?: string[] }) {
   return <div ref={box} className="cm-lines">{keyed.map((l, i) => <div key={l.key} className={ops?.[i] ? `cm-line ${ops[i]}` : "cm-line"}>{l.text}</div>)}</div>;
 }
 
-// A stack's window: what it holds, a row each, scrolled inside the window. Rows further down are built as the
-// list gets near them.
-const ROWS = 50;
-export function Items({ stack, items }: { stack: string; items: MapItem[] }) {
-  const [shown, setShown] = useState(ROWS);
-  return (
-    <div className="cm-items" onScroll={(e) => { const el = e.currentTarget; if (shown < items.length && el.scrollTop + el.clientHeight > el.scrollHeight - 100) setShown(shown + ROWS); }}>
-      {items.slice(0, shown).map((i) => (
-        <div key={i.id} className="cm-row" role="button" tabIndex={0} data-tap={`item:${stack}\t${i.id}`} title={i.label}>
-          <span className="cm-row-name">{i.label}</span>
-          <span className="cm-row-sub">{[i.sub, ageOf(i.at, serverNow())].filter(Boolean).join(" · ")}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
 const tint = (hub: string) => ({ "--tint": `var(--cm-p${tintOf(hub)})` });
 // One that is over stays as it was, faded out.
 function Pill({ status }: { status: MapStatus }) {
@@ -169,7 +152,7 @@ function leaveGhost(el: HTMLElement): void {
   ghost.animate([{ opacity: 0, offset: 1 }], { duration: EASE_MS, easing: "ease-in-out", fill: "forwards" }).finished.then(() => ghost.remove(), () => ghost.remove());
 }
 // The painter reads an object's parts again after each time it rendered.
-function useParts(id: string) {
+function useParts(id: string, _again?: number) {
   const { els, changed } = React.useContext(Stage), slot = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => { const el = slot.current; return () => { if (el) leaveGhost(el); }; }, []);
   useLayoutEffect(() => {
@@ -182,6 +165,32 @@ function useParts(id: string) {
   return slot;
 }
 
+// A stack: a ring in its project with its name and how many on it; zoomed into, its members are in it, the
+// newest in the middle and first to show. A server that lists no members has their titles only.
+function Stack({ object, found, onTap }: NodeProps) {
+  const { built } = React.useContext(Stage), id = object.id, key = id + "#n";
+  const shown = useSyncExternalStore(useCallback((changed: () => void) => built.watch(key, changed), [built, key]), () => built.get(key));
+  const slot = useParts(id, shown), R = stackRadius(stackCount(object)), of = kindOf(object.kind).of ?? "note";
+  const members: { id?: string; label: string; open?: MapObject["open"] }[] = object.items ?? [...(object.detail?.lines ?? [])].reverse().filter((l) => !/^\+\d+$/.test(l)).map((label) => ({ label }));
+  return (
+    <div ref={slot} data-id={id} data-drift={id} className={`cm-slot${found ? " found" : ""}`} style={{ zIndex: 1, ...tint(object.group ?? id) } as React.CSSProperties}>
+      <div className={"cm-item cm-stack" + (object.dim ? " dim" : "")} data-kind={object.kind}>
+        <div className="cm-ring" data-el="region" data-tap={"object:" + id} role="button" tabIndex={0} aria-label={object.label} style={{ width: 2 * R, height: 2 * R, left: -R, top: -R }} onKeyDown={(e) => { if (e.key === "Enter") onTap(id); }} />
+        <span className="cm-ring-name" data-el="label" data-tap={"object:" + id}>{object.label} <b>{object.sub}</b></span>
+        {members.slice(0, shown).map((m, i) => {
+          const p = stackPlace(i);
+          return (
+            <span key={m.id ?? i} className="cm-member" style={{ left: p.x, top: p.y }} title={m.label} {...(m.id ? { "data-tap": `item:${id}\t${m.id}`, role: "button", tabIndex: 0 } : {})}>
+              <span className="cm-member-dot"><Glyph name={kindOf(of).icon} /></span>
+              <span className="cm-member-name">{m.label}</span>
+            </span>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 type NodeProps = { object: MapObject; sig: string; status: MapStatus; label: string; pile: boolean; lit: boolean; onTap: (id: string) => void; into?: Point; found: boolean }; // into: the branch it was just merged into, from here
 // One object. A node and, where its kind opens into one, a window round it: the painter (map-paint.ts) places
 // both and shows as much of each as the zoom says. Only the parts the view needs are there (map-built.ts).
@@ -189,7 +198,8 @@ const Item = React.memo(ItemShell, (a, b) => a.sig === b.sig && a.object.id === 
 function ItemShell(props: NodeProps) {
   const { built } = React.useContext(Stage), id = props.object.id;
   const level = useSyncExternalStore(useCallback((changed: () => void) => built.watch(id, changed), [built, id]), () => built.get(id));
-  return level ? <ItemView {...props} level={level} /> : null;
+  if (!level) return null;
+  return slotOf(props.object)?.circle ? <Stack {...props} /> : <ItemView {...props} level={level} />;
 }
 function ItemView({ object, status, label, pile, onTap, lit, into, found, level }: NodeProps & { level: number }) {
   const full = slotOf(object)!, slot = useParts(object.id);
@@ -211,7 +221,7 @@ function ItemView({ object, status, label, pile, onTap, lit, into, found, level 
               <span className="cm-name">{object.label}</span>
               {object.sub && <span className="cm-model">{object.sub}</span>}
             </div>
-            {object.items?.length ? <Items stack={object.id} items={object.items} /> : <Lines lines={unseen.length ? [...server, ...unseen.map((m) => m.text)] : server} ops={unseen.length ? [...server.map((_, i) => object.detail?.ops?.[i] ?? ""), ...unseen.map(() => "you")] : object.detail?.ops} />}
+            {<Lines lines={unseen.length ? [...server, ...unseen.map((m) => m.text)] : server} ops={unseen.length ? [...server.map((_, i) => object.detail?.ops?.[i] ?? ""), ...unseen.map(() => "you")] : object.detail?.ops} />}
             <div className={"cm-phase" + (status === "waiting" ? " waiting" : "")}>{status === "waiting" ? "Waiting" : rows.map((r) => [r.label, r.value].filter(Boolean).join(" · ")).join("  ")}</div>
             {canSay(object) && <Say chat={object.open!.chat} id={object.id} status={status} onSent={(text, ok) => setSent((s) => (ok ? [...s.slice(-4), { text, at: Date.now() }] : s.filter((m) => m.text !== text)))} />}
           </div>
@@ -238,13 +248,10 @@ type HubProps = { object: MapObject; state: MapStatus; found: boolean; onZoom: (
 const Hub = React.memo(function Hub({ object: h, state, found, onZoom }: HubProps) {
   const slot = useParts(h.id);
   return (
-    <div ref={slot} data-id={h.id} data-drift={h.id} className={"cm-slot" + (found ? " found" : "")} style={{ zIndex: 15, ...tint(h.id) } as React.CSSProperties}>
-      <div className={`cm-item cm-node cm-hub ${state}`} data-tap={"hub:" + h.id} role="button" tabIndex={0} aria-label={h.label} onKeyDown={(e) => { if (e.key === "Enter") onZoom(h.id); }}>
-        <span className="cm-face" data-el="face">
-          <Disc_ object={h} size={HUB_DISC} load={h.load} />
-          <span className="cm-hit" data-el="hit" />
-        </span>
-        <span className="cm-label" data-el="label">
+    <div ref={slot} data-id={h.id} className={"cm-slot" + (found ? " found" : "")} style={{ zIndex: 15, ...tint(h.id) } as React.CSSProperties}>
+      <div className={`cm-item cm-hub ${state}`}>
+        <span className="cm-hit" data-el="hit" data-tap={"hub:" + h.id} />
+        <span className="cm-label" data-el="label" data-tap={"hub:" + h.id} role="button" tabIndex={0} aria-label={h.label} onKeyDown={(e) => { if (e.key === "Enter") onZoom(h.id); }}>
           <span className="cm-name">{h.label}</span>
           {kindOf(h.kind).rows && !!h.detail?.rows?.length && <span className="cm-rows" data-el="rows">{h.detail.rows.map((r) => <span key={r.label}>{r.label} <b>{r.value}</b></span>)}</span>}
         </span>
@@ -322,10 +329,18 @@ function Composer({ circle, name, now, start, onStarted, onClose }: { circle: st
 }
 // #endregion
 
-// A wheel over a list that has more to show scrolls it, not the map. A pinch (ctrl) is the map's.
-export function keepsWheel(e: Pick<WheelEvent, "ctrlKey" | "target">): boolean {
-  const list = (e.target as Element | null)?.closest?.(".cm-items");
-  return !e.ctrlKey && !!list && list.scrollHeight > list.clientHeight;
+// A project and something in it: the circle says that, no wire does.
+export function isMembership(byId: ReadonlyMap<string, Pick<MapObject, "group">>, a: string, b: string): boolean {
+  return byId.get(a)?.group === b || byId.get(b)?.group === a;
+}
+// The circle whose border the point is on, within `tol` px, while the circle is small enough to be tapped as one.
+export function borderAt(regions: readonly { id: string; x: number; y: number; r: number }[], v: View, size: Size, p: Point, tol: number): string | null {
+  let best: string | null = null, near = tol;
+  for (const o of regions) {
+    const R = o.r * v.k, d = Math.abs(Math.hypot(p.x - (o.x - v.x) * v.k, p.y - (o.y - v.y) * v.k) - R);
+    if (d <= near && R < Math.min(size.w, size.h) / 2) { near = d; best = o.id; }
+  }
+  return best;
 }
 
 // What the pointers are doing: one drags the scene or an object, two pinch.
@@ -447,6 +462,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     tags.current.set(out.tags);
     if (base.ease.turn()) dirty.current = true;
     for (const [id, need] of out.need) built.set(id, levelOf(built.get(id), need)); // what renders for it paints again
+    for (const [id, n] of out.inside) built.set(id + "#n", n);
     spread.current = out.spread;
     fx.current.scene(out.scene);
     setTails(out.tails);
@@ -533,7 +549,6 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     const watch = new ResizeObserver(() => { box = null; });
     watch.observe(el);
     const onWheel = (e: WheelEvent) => {
-      if (keepsWheel(e)) return;
       e.preventDefault();
       if (typing.current) return; // a zoom would close the window under the words
       halt(); setNote(null); setFocus(null); moved.current = true; // a zoom points at nothing: no dimming under it
@@ -612,17 +627,13 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     const h = laid.hubs.get(hub);
     if (!h) return null;
     const o = object ? byId.get(object) : undefined, p = object ? laid.at.get(object) : undefined, l = o ? slotOf(o) : null;
+    if (o && p && l?.circle) return fitClear({ ...p, w: l.w, h: l.h }, 0.5, 1.4);
     if (o && p && l) {
       const open = (l.shape === "window" ? FORM[1] : Math.max(READ, BLOOM[roleOf.get(o.id)?.role ?? "member"][1])) / boost(h.r);
       return fitClear({ ...p, w: l.w, h: l.h }, open, Math.max(open, 1.1));
     }
-    // the project and its chats; what surrounds them may reach off the screen
-    const near = (members.get(hub) ?? []).flatMap((m) => { const at = laid.at.get(m.id), slot = slotOf(m); return at && slot && roleOf.get(m.id)?.role !== "satellite" ? [{ ...at, w: slot.w, h: slot.h }] : []; });
-    const rect = near.length ? boundsOf([hubBox(h, hubSize(byId.get(hub)!)), ...near]) : clusterRect(hub), open = READ / boost(h.r);
-    // at rest the chats are whole nodes: a tap on a project does not stop halfway into their windows
-    const v = fitClear(rect, open, Math.max(open, FORM[0] / boost(h.r)));
-    // more than fits keeps the hub in the middle
-    return rect.h * v.k > size.h || rect.w * v.k > size.w ? fitRect(hubBox(h, hubSize(byId.get(hub)!)), size, v.k, v.k) : v;
+    // the project's circle in the view, no further out than what is in it is out
+    return fitClear(discRect(h), BLOOM.member[1] / boost(h.r), READ / boost(h.r) * 2);
   };
   const zoomTo = (hub: string, object?: string) => {
     const v = target(hub, object);
@@ -668,12 +679,6 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     tapped.current = null;
     const el = e.target as Element;
     if (el.closest("button, .cm-say")) return; // the "+" and a window's input row take their own
-    const list = el.closest(".cm-items");
-    if (!gesture.current && list && list.scrollHeight > list.clientHeight) { // its own scroll: the map holds still
-      const tap = el.closest("[data-tap]")?.getAttribute("data-tap");
-      tapped.current = tap ? { tap, at: local(e) } : null;
-      return;
-    }
     halt(); dismissed.current = !!note || !!typing.current; setNote(null); // the tap that leaves a row does nothing else
     clearTimeout(empty.current);
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -734,6 +739,8 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     // a wire under the finger: after every object, before the empty space
     const wire = !dismissed.current && t - downAt.current < TAP_MS ? wireAt(p, e.pointerType === "mouse" ? HIT_MOUSE : HIT_TOUCH) : null;
     if (wire) { lastTap.current = null; tapped.current = { tap: "wire:" + wireKey(wire), at: p }; return; }
+    const border = !dismissed.current && t - downAt.current < TAP_MS ? borderAt(painted.current?.regions ?? [], view.current, size, p, e.pointerType === "mouse" ? HIT_MOUSE : HIT_TOUCH) : null;
+    if (border) { lastTap.current = null; tapped.current = { tap: "hub:" + border, at: p }; return; }
     if (last && t - last.t < DOUBLE_MS && Math.hypot(p.x - last.x, p.y - last.y) < DOUBLE_PX) { lastTap.current = null; moved.current = false; fly(fitAll()); return; }
     lastTap.current = { t, x: p.x, y: p.y };
     if (t - downAt.current >= TAP_MS || dismissed.current) return; // the tap that closes a note does nothing else
@@ -742,7 +749,8 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   };
   // A tap on empty space: a new chat where it was. An open, empty box moves there or closes.
   const compose = (at: Point) => {
-    const can = hubsAt(view.current.k).filter(([id]) => { const o = byId.get(id); return o && kindOf(o.kind).compose; });
+    const circles = new Map(painted.current?.regions?.map((o) => [o.id, o]) ?? []);
+    const can = hubsAt(view.current.k).map(([id, h]): [string, Disc] => [id, circles.get(id) ?? h]).filter(([id]) => { const o = byId.get(id); return o && kindOf(o.kind).compose; });
     const home = can.find(([id]) => id === HOME_HUB)?.[0] ?? null, to = hubUnder(at, can, home);
     setComposer((open) => (!open ? to : draftText(open) ? open : open === to ? null : to));
   };
@@ -865,8 +873,8 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
       const look = o.group ? lookAt(o) : null, c = o.group ? centre(o.id) : null, kind = kindOf(o.kind);
       if (!look || !c) return [];
       const window_ = look.shape === "window", r = roleOf.get(o.id)!, full = slotOf(o)!;
-      return [{ o, look, id: o.id, hub: o.group!, chars: o.label.length, role: r.role, from: r.from, live: (!!o.open || !!o.inner) && o.kind === "chat" && o.status !== "off" && !o.dim, x: c.x, y: c.y, w: full.w, h: full.h, window: window_, morph: full.shape === "window",
-        ring: o.load !== undefined, disc: (kind.node?.disc ?? 0) * (o.inner ? INNER : 1) || look.disc || 44, grow: look.grow[0] + (look.grow[1] - look.grow[0]) * o.weight, weight: o.weight, dim: !!o.dim, status: o.status }];
+      return [{ o, look, id: o.id, hub: o.group!, chars: o.label.length, role: r.role, from: r.from, live: (!!o.open || !!o.inner) && o.kind === "chat" && !o.dim && (o.status === "busy" || o.status === "waiting" || o.status === "ready"), x: c.x, y: c.y, w: full.w, h: full.h, window: window_, morph: full.shape === "window",
+        ring: o.load !== undefined, circle: look.circle ? look.w / 2 : undefined, disc: (kind.node?.disc ?? 0) * (o.inner ? INNER : 1) || look.disc || 44, grow: look.grow[0] + (look.grow[1] - look.grow[0]) * o.weight, weight: o.weight, dim: !!o.dim, status: o.status }];
     });
     const piles = new Set(items.filter((i) => i.from && (i.role === "worker" || i.role === "deep")).map((i) => i.from!));
     // a branch just merged: how far it is from the branch that took it
@@ -887,11 +895,12 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
       return { a, b, tie, back, tint, alpha: !focus ? alpha : on ? 0.9 : alpha * 0.15, width: on ? 2 : 1.1, cross: groupOf(a) !== groupOf(b), focused: on || marked.has(a) || marked.has(b) };
     };
     // each object's line to what holds it, and any stronger tie
-    const known = links.filter((l) => byId.has(l.from) && byId.has(l.to)), top = topLinks(known);
+    const known = links.filter((l) => byId.has(l.from) && byId.has(l.to) && !isMembership(byId, l.from, l.to)), top = topLinks(known);
     const ties = [...new Set([...known.filter((l) => !byId.get(l.from)!.group && !byId.get(l.to)!.group), ...top.values(), ...known.filter((l) => !linkOf(l.kind).faint)])];
     const paintLinks: PaintLink[] = ties.map((l) => link(l.from, l.to, (linkOf(l.kind).faint ? 0.1 : 0.18) * (active.has(l.from) || active.has(l.to) ? 2 : 1), `--cm-p${tintOf(groupOf(l.to))}`, true));
     // a message's wire stays a minute, then only shows while one of its ends is pointed at
     for (const m of wires(data?.events ?? [])) {
+      if (isMembership(byId, m.a, m.b)) continue;
       const held = serverNow() - m.ts < HELD_MS;
       if (held || m.a === focus || m.b === focus) paintLinks.push({ ...link(m.a, m.b, 0.14, "--accent", false, m.back), ...(held ? { until: m.ts + HELD_MS } : {}) });
     }

@@ -6,7 +6,7 @@ export type Shape = "node" | "window";
 // One anatomy for every object: a round node (glyph, name, kind label, rings), or a window with its lines.
 // w, h: the place the layout keeps for it. disc: the node's width. grow: the share of its size it is drawn
 // at, from weight 0 to 1.
-export type Look = { shape: Shape; w: number; h: number; disc: number; grow: [number, number]; gap?: number; always?: boolean }; // gap: room kept around it. always: a window also while idle
+export type Look = { shape: Shape; w: number; h: number; disc: number; grow: [number, number]; gap?: number; always?: boolean; circle?: boolean }; // circle: a ring that what it holds appears in // gap: room kept around it. always: a window also while idle
 export type Kind = {
   node?: Look; full?: Look;            // zoomed out and fully open; a node alone stays one, a full alone comes later
   satellite?: boolean;                 // surroundings: comes out of its project after the chats do
@@ -26,6 +26,15 @@ export const AGENT_W = 170, AGENT_H = 116, LEAF_W = 130, LEAF_H = 92;
 // A window is only for what matters now (chatmap-layout.ts lookAt): else the object stays a node.
 const hub: Look = { shape: "node", w: HUB_W, h: HUB_H, disc: 84, grow: [0.85, 1] };
 const leaf: Look = { shape: "node", w: LEAF_W, h: LEAF_H, disc: 44, grow: [0.7, 1] };
+// A stack is a smaller circle in its project. How big goes by how many it holds (`stackLook`).
+const stack: Look = { shape: "node", circle: true, w: 300, h: 300, disc: 44, grow: [1, 1], gap: 30 };
+export const STACK_MOST = 200, STACK_STEP = 66; // members drawn at most, and how far apart they stand
+export const stackRadius = (n: number): number => Math.round(Math.max(130, STACK_STEP * 0.62 * Math.sqrt(Math.min(n, STACK_MOST) + 0.7) + 60));
+// Where member `i` of a stack stands, from its centre: a sunflower, the first in the middle.
+export const stackPlace = (i: number): { x: number; y: number } => {
+  const r = STACK_STEP * 0.62 * Math.sqrt(i + 0.3), t = i * 2.399963;
+  return { x: Math.cos(t) * r, y: Math.sin(t) * r };
+};
 export const KINDS: Record<string, Kind> = {
   project: { node: hub, full: hub, tap: "zoom", icon: "project", compose: (id) => id.slice(id.indexOf(":") + 1) },
   // a window holds text: it grows little, else a quiet chat could not be read
@@ -35,15 +44,15 @@ export const KINDS: Record<string, Kind> = {
     bySub: { Page: "artifact-html", Component: "artifact-html", Script: "artifact-html", Image: "artifact-image", Diagram: "artifact-chart", Document: "artifact-file" }, title: "Artifact" },
   branch: { satellite: true, layer: "files", node: { ...leaf, disc: 40 }, full: { ...leaf, disc: 40 }, tap: "info", icon: "branch", bySub: { Worktree: "worktree" } },
   // the branches not shown on their own: a count, and their names once there is room
-  "branch-stack": { of: "branch", satellite: true, layer: "files", node: { ...leaf, disc: 40 }, full: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "stack" },
-  "past-stack": { of: "past-chat", satellite: true, layer: "agents", full: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "stack" },
+  "branch-stack": { of: "branch", satellite: true, layer: "files", node: { ...leaf, disc: 40 }, full: stack, tap: "zoom", icon: "stack" },
+  "past-stack": { of: "past-chat", satellite: true, layer: "agents", full: stack, tap: "zoom", icon: "stack" },
   machine: { layer: "machines", node: hub, full: hub, tap: "zoom", icon: "generic", rows: true },
   network: { layer: "machines", node: hub, full: hub, tap: "zoom", icon: "network" },
   container: { satellite: true, layer: "machines", full: { ...leaf, disc: 36 }, tap: "info", icon: "container", title: "Container" },
-  "container-stack": { of: "container", satellite: true, layer: "machines", full: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "stack" },
+  "container-stack": { of: "container", satellite: true, layer: "machines", full: stack, tap: "zoom", icon: "stack" },
   process: { satellite: true, layer: "machines", full: { ...leaf, disc: 32 }, tap: "info", icon: "process", title: "Process" },
   "process-stack": { satellite: true, layer: "machines", full: { ...leaf, disc: 32 }, tap: "info", icon: "stack", title: "Processes" },
-  "note-stack": { of: "note", satellite: true, layer: "files", full: { shape: "window", w: CARD_W, h: CARD_H + 40, disc: 0, grow: [1, 1], gap: 40, always: true }, tap: "zoom", icon: "stack" },
+  "note-stack": { of: "note", satellite: true, layer: "files", full: stack, tap: "zoom", icon: "stack" },
   device: { layer: "machines", node: { ...leaf, disc: 40 }, full: { ...leaf, disc: 40 }, tap: "info", icon: "device", title: "Device" },
   note: { satellite: true, layer: "files", full: leaf, tap: "info", icon: "note", title: "Note" },
 };

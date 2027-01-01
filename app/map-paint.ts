@@ -1,28 +1,30 @@
 // One frame of the map: where everything is drawn at this zoom (map-zoom.ts), written straight onto the
 // elements (transforms, opacity and clipping only, so a zoom lays nothing out and renders nothing), and the
 // same places handed to the canvas for wires and light.
-import { openness, BLOOM, DOT_PX, FORM, HUB, HUB_DISC, KIND, METERS, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, narrowOpen, restBy, smooth, unfold, type Disc, type Item, type Role } from "./map-zoom";
+import { openness, BLOOM, DOT_PX, FORM, KIND, METERS, NAME, STUB, boost, counter, curveBetween, lerp, narrowOpen, restBy, smooth, unfold, type Disc, type Item, type Role } from "./map-zoom";
 import { tintOf } from "./map-kinds";
 import { clearOf, nameSize, type Box } from "./map-labels";
 import { BODY, FRAME, LABEL, type Need } from "./map-built";
 import { createTrail, type Ease, type Trail } from "./map-ease";
 import { edgeTags, endTags, wireKey, type EndName, type Tag } from "./map-wires";
-import type { Cover, Halo, Light, Scene, Spark, Wire } from "./map-fx";
+import type { Cover, Halo, Light, Region, Scene, Spark, Wire } from "./map-fx";
 import { hubAt, type Point, type Size, type View } from "./chatmap-layout";
 import type { MapStatus } from "./map-model";
 
 // What there is to draw: fixed between two renders.
 // window: one now; morph: of a kind that can be
-export type PaintItem = Item & { chars: number; w: number; h: number; window: boolean; morph: boolean; disc: number; ring: boolean; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role };
+export type PaintItem = Item & { chars: number; w: number; h: number; window: boolean; morph: boolean; disc: number; ring: boolean; circle?: number; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role };
 export type PaintHub = Disc & { far?: Point & { r: number }; lit?: number; chars: number; id: string; top: number; count: number; weight: number; status: MapStatus; lively: boolean; ring: boolean; meters: boolean };
 export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean; until?: number }; // until: a message's wire, faded out by then
 export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string };
 export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; rest: boolean; ease: Ease; names?: ReadonlyMap<string, EndName>; hot?: string | null; typing?: string | null }; // typing: the window written in, held open. // hot: the wire pointed at. now: the server's clock; at: the frame's; rest: the zoom stands
-export type Painted = { scene: Scene; tails: boolean; here: Here | null; need: Map<string, Need>; spread: Map<string, number>; tags: Tag[] }; // spread: by hub, for a drag. tags: names at the ends of wires
+export type Painted = { scene: Scene; tails: boolean; here: Here | null; need: Map<string, Need>; spread: Map<string, number>; tags: Tag[]; inside: Map<string, number> }; // inside: how many of each stack's members show. spread: by hub, for a drag. tags: names at the ends of wires
 export type Here = { id: string; alpha: number }; // the project the screen is in, and how far its pinned name shows
 
+// How many of a stack's members there is room for at this zoom: a handful, then dozens.
+export const stackShown = (ke: number): number => (ke < 0.27 ? 0 : [6, 12, 24, 48, 96, 200].filter((n) => ke >= 0.34 * Math.cbrt(n / 6)).pop() ?? 3);
 // #region elements
-type Parts = { slot: HTMLElement; face?: HTMLElement; disc?: HTMLElement; label?: HTMLElement; kind?: HTMLElement; frame?: HTMLElement; say?: HTMLElement; badge?: HTMLElement; hit?: HTMLElement; stk?: HTMLElement; rows?: HTMLElement; lines: HTMLElement[] };
+type Parts = { slot: HTMLElement; face?: HTMLElement; disc?: HTMLElement; label?: HTMLElement; kind?: HTMLElement; frame?: HTMLElement; say?: HTMLElement; region?: HTMLElement; badge?: HTMLElement; hit?: HTMLElement; stk?: HTMLElement; rows?: HTMLElement; lines: HTMLElement[] };
 export type Elements = Map<string, Parts>;
 export function partsOf(slot: HTMLElement): Parts {
   const parts: Parts = { slot, lines: [...slot.querySelectorAll<HTMLElement>(".cm-line")] };
@@ -87,20 +89,22 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     return { ...i, live: eased(i.id + "\nl", i.live ? 1 : 0), ramp: [eased(i.id + "\na", ramp[0]), eased(i.id + "\nb", ramp[1])] as const,
       grow: eased(i.id + "\ng", i.grow), win: eased(i.id + "\nw", i.window ? 1 : 0), born: ease.to(i.id + "\nn", 1, now, seenBefore ? 0 : 1) };
   });
+  // a project's circle: far out as big as it matters, on the way in its own room
+  const t = openness(k);
   const discs = new Map(here_.hubs.map((h) => {
-    // from far out one that works or asks stands out by its size
     const calls = h.lively || h.status === "waiting" || h.status === "ready";
-    const d = hubDisc(eased(h.id + "\nf", farPx(h.count) * (0.7 + 0.3 * h.weight) * (calls ? 1.35 : 1)), eased(h.id + "\ng", 0.85 + 0.15 * h.weight), k, h.r);
+    const far = eased(h.id + "\nf", Math.min(1.05, 0.62 + 0.3 * h.weight + (calls ? 0.22 : 0)));
+    const R = (h.lit ?? h.r) * lerp(far, 1, t);
     const open = narrow ? narrowOpen((h.r * k) / size.w) : { early: 1, spread: 1 };
-    return [h.id, { ...h, ...open, y: lerp(h.y, h.top, smooth(...HUB, k * boost(h.r))), rim: d / 2, centre: h.y }];
+    return [h.id, { ...h, early: open.early, spread: 1, R, rim: 6 / k, centre: h.y }];
   })), drawn = unfold(items, discs, k);
   const badge = counter(11, k, 10, 16); // a status badge stays readable at every zoom
-  const spots = new Map<string, Point>(), lights: Light[] = [], halos: Halo[] = [], wires: Wire[] = [], sparks: Spark[] = [], covers: Cover[] = [];
+  const regions: Region[] = [], spots = new Map<string, Point>(), lights: Light[] = [], halos: Halo[] = [], wires: Wire[] = [], sparks: Spark[] = [], covers: Cover[] = [];
   const round = new Map<string, { x: number; y: number; r: number; alpha: number }>(); // where a wire ends on each
   const seen = (x: number, y: number, reach: number) => (x + reach - v.x) * k > -80 && (x - reach - v.x) * k < size.w + 80 && (y + reach - v.y) * k > -80 && (y - reach - v.y) * k < size.h + 80;
   // how far off the screen, in screens
   const off = (x: number, y: number, reach: number) => Math.max(0, (v.x - x - reach) * k / size.w, (x - reach - v.x) * k / size.w - 1, (v.y - y - reach) * k / size.h, (y - reach - v.y) * k / size.h - 1);
-  const need = new Map<string, Need>();
+  const need = new Map<string, Need>(), inside = new Map<string, number>();
   const held = new Map<string, number>(); // what is still inside the one it comes out of
   for (const i of items) if (i.from && (i.role === "worker" || i.role === "deep")) held.set(i.from, Math.max(held.get(i.from) ?? 0, 1 - (drawn.get(i.id)?.bloom ?? 1)));
   // Names wait for all places. A project that asks or works is named first; then the other projects, where
@@ -118,42 +122,38 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   const pinned: Here[] = [];
 
   for (const h of here_.hubs) {
-    const ke = k * boost(h.r), s = smooth(...HUB, ke), { y, rim } = discs.get(h.id)!, d = rim * 2;
+    const ke = k * boost(h.r), R = discs.get(h.id)!.R, y = h.y;
     const born = ease.to(h.id + "\nn", 1, now, seenBefore ? 0 : 1);
-    round.set(h.id, { x: h.x, y, r: d / 2, alpha: born });
-    spots.set(h.id, { x: h.x, y });
+    round.set(h.id, { x: h.x, y, r: R, alpha: born });
     const tint = h.status === "waiting" ? "#a78bfa" : tintVar(h.id), ring = ringOf(h.id, h.status);
-    lights.push({ x: h.x, y: h.y, r: h.lit ?? h.r, tint: tintVar(h.id), power: h.status === "off" ? 0.07 : h.lively ? 0.24 : 0.14 });
-    halos.push({ id: h.id, x: h.x, y, rx: d * 1.05, ry: d * 1.05, tint, power: h.status === "off" ? 0.12 : h.lively ? 0.6 : 0.36, ...(ring ? { ring } : {}) });
-    // the project's name stays at the top of the screen while its own is off it: it comes with the hub's
-    // opening, with the middle of the screen going into the hub, and with its own name leaving the screen
-    const sx = (h.x - v.x) * k, sy = (y - v.y) * k, gone = Math.max(-sx, sx - size.w, 30 - sy, sy - size.h);
-    const inside = 1 - smooth(0.8, 1.1, Math.hypot(h.x - v.x - size.w / 2 / k, h.y - v.y - size.h / 2 / k) / (h.lit ?? h.r));
-    const alpha = s * inside * smooth(-30, 30, gone);
+    // the border and the fill go as the circle grows past the screen: inside it is the project's own space
+    const past = smooth(0.55, 1.5, (R * k) / Math.min(size.w, size.h));
+    lights.push({ x: h.x, y, r: R, tint: tintVar(h.id), power: (h.status === "off" ? 0.05 : h.lively ? 0.2 : 0.1) * (1 - 0.6 * past) });
+    regions.push({ id: h.id, x: h.x, y, r: R, tint, fill: born * lerp(0.07, 0.015, past), line: born * lerp(h.status === "off" ? 0.22 : 0.5, 0.12, past), glow: born * (ring ? 0.8 : h.lively ? 0.4 : 0) * (1 - 0.7 * past), ...(ring ? { ring } : {}) });
+    // the name is on the border, at the top: once that is off the screen it is pinned there
+    const topY = (y - R - v.y) * k, inside = 1 - smooth(0.85, 1.1, Math.hypot(h.x - v.x - size.w / 2 / k, y - v.y - size.h / 2 / k) / R);
+    const alpha = inside * smooth(-25, 25, 40 - topY);
     if (alpha > 0) pinned.push({ id: h.id, alpha });
-    const p = els.get(h.id), shown = seen(h.x, h.y, h.lit ?? h.r);
+    const p = els.get(h.id), shown = seen(h.x, y, R + 60 / k);
     put(p?.slot, "display", shown ? "" : "none");
     if (!p || !shown) continue;
-    const ls = counter(14, k, 12, 16);
+    const ls = counter(14, k, 12, 16), name = nameSize(h.chars, 14), top = y - R - (name.h * ls) / 2;
     put(p.slot, "transform", at(h.x, y, 1));
     put(p.slot, "opacity", born > 0.995 ? "" : num(born));
-    put(p.face, "transform", at(0, 0, d / HUB_DISC));
-    const under = (d / 2) * (h.ring ? 1.33 : 1) + 5 * ls, name = nameSize(h.chars, 14);
-    put(p.label, "transform", at(0, under, ls));
-    hubTaken.push({ ...boxAt(h.x, y - d / 2, d * k, d * k, born), of: h.id });
-    if (h.status === "waiting" || h.status === "ready") hubTaken.push(badgeAt(h.x, y - d / 2 - 4 * badge, born, h.id));
+    put(p.label, "transform", at(0, -R - (name.h * ls) / 2, ls));
+    const pill = top - y - 2 * badge;
+    if (h.status === "waiting" || h.status === "ready") hubTaken.push(badgeAt(h.x, y + pill, born, h.id));
     if (p.label) {
       const asks = h.status === "waiting" || h.status === "ready" || h.status === "busy";
-      const box = { ...boxAt(h.x, y + under, name.w * 1.08 * ls * k, name.h * ls * k, born), of: h.id };
+      const box = { ...boxAt(h.x, top, name.w * 1.08 * ls * k, name.h * ls * k, born), of: h.id };
       // of two quiet ones the fuller wins
       (asks ? urgent : quiet).push({ el: p.label, shows: 1, box, key: h.id + "\nc", rank: `${h.status === "waiting" ? 0 : h.status === "ready" ? 1 : h.lively ? 2 : 3}${String(1e6 - h.count).padStart(7, "0")}${h.id}` });
     }
-    put(p.badge, "transform", at(0, -d / 2 - 4 * badge, badge));
+    put(p.badge, "transform", at(0, pill, badge));
     const meters = smooth(...METERS, ke);
     fade(p.rows, meters);
-    // a machine's numbers under its name are in the way of other names too
-    if (h.meters && meters > 0.02) hubTaken.push({ ...boxAt(h.x, y + under + name.h * ls, 160 * ls * k, 34 * ls * k, born * meters), of: h.id });
-    if (p.hit) { put(p.hit, "display", narrow && d * k < 40 ? "" : "none"); put(p.hit, "transform", at(0, 0, u)); }
+    if (h.meters && meters > 0.02) hubTaken.push({ ...boxAt(h.x, top + name.h * ls, 160 * ls * k, 34 * ls * k, born * meters), of: h.id });
+    if (p.hit) { put(p.hit, "display", narrow ? "" : "none"); put(p.hit, "transform", at(0, -R - (name.h * ls) / 2, u)); }
   }
   // two projects at once: the one further in, fading through nothing where they are even
   pinned.sort((a, b) => b.alpha - a.alpha);
@@ -164,8 +164,10 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     if (!hub) continue;
     const alpha = d.alpha * born, g = i.grow, W = i.w * g, H = i.h * g, f = i.morph ? Math.min(1, Math.max(0, d.form + eased(i.id + "\ns", restBy(d.form, input.rest)))) * i.win : 0, y = d.y - 10 * (1 - i.win) * d.bloom; // a node stands a little above the middle of its window
     const full = g * counter(i.disc * g, k, 18, 96), discScale = lerp(full * d.scale, lerp(DOT_PX / (i.disc * k), full, d.bloom), i.live), R0 = (i.disc * discScale) / 2;
-    const own = lerp(R0, Math.min(W, H) / 2, f), rim = round.get(i.hub)!.r;
-    round.set(i.id, { x: d.x, y: y, r: lerp(rim, own, d.alpha), alpha });
+    const own = i.circle ?? lerp(R0, Math.min(W, H) / 2, f), outer = round.get(i.hub)!;
+    // what is still folded away is reached at its project's border
+    const inW = Math.min(1, d.alpha);
+    round.set(i.id, { x: lerp(outer.x, d.x, inW), y: lerp(outer.y, y, inW), r: lerp(outer.r, own, inW), alpha });
     need.set(i.id, needOf(i, k * boost(hub.r), hub.early, f, input.typing === i.id ? 0 : off(d.x, y, Math.max(W, H) / 2)));
     const p = els.get(i.id), shown = input.typing === i.id || (alpha >= 0.02 && seen(d.x, y, Math.max(W, H) / 2));
     if (shown) spots.set(i.id, { x: d.x, y: y }); // the canvas drifts only what is drawn
@@ -177,6 +179,19 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
         const power = (input.active.has(i.id) ? 0.55 : 0.12 + i.weight * 0.25) * lerp(1, 0.6, f) * alpha;
         halos.push({ id: i.id, x: d.x, y: y, rx: lerp(R0 * 2.3, i.w * 0.75, f), ry: lerp(R0 * 2.3, i.h * 0.8, f), tint: i.status === "waiting" ? "#a78bfa" : tintVar(i.hub), power, ...(ring ? { ring } : {}) });
       }
+    }
+    if (i.circle) { // a stack: its ring, and as many of its members as there is room for
+      const out = alpha >= 0.02 && seen(d.x, y, i.circle);
+      if (out) spots.set(i.id, { x: d.x, y });
+      put(p?.slot, "display", out ? "" : "none");
+      need.set(i.id, { build: out && d.bloom > 0.02 ? BODY : 0, keep: out ? BODY : 0 });
+      inside.set(i.id, out ? stackShown(k * boost(hub.r)) : 0);
+      if (!p || !out) continue;
+      put(p.slot, "transform", at(d.x, y, Math.max(0.05, d.scale)));
+      put(p.slot, "opacity", alpha > 0.995 ? "" : num(alpha));
+      put(p.label, "transform", at(0, -i.circle - 9 * counter(12, k, 11, 15), counter(12, k, 11, 15)));
+      taken.push({ ...boxAt(d.x, y - i.circle - 18 * counter(12, k, 11, 15), 150 * counter(12, k, 11, 15) * k, 20 * counter(12, k, 11, 15) * k, alpha), of: i.id });
+      continue;
     }
     if (!p || !shown) continue;
     if (i.window && k * boost(hub.r) > FORM[0] * 0.7) tails = true; // asked before the windows open: their lines are there when they do
@@ -244,7 +259,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const a = round.get(l.a), b = round.get(l.b);
     if (!a || !b || Math.hypot(a.x - b.x, a.y - b.y) < 1) continue;
     // a tie shows as far as what it holds is out; a message goes to wherever its end is drawn
-    const alpha = l.alpha * (l.tie ? Math.min(a.alpha, b.alpha) : 1) * (l.until && !l.focused ? Math.max(0, Math.min(1, (l.until - input.now) / input.held)) : 1);
+    const alpha = l.alpha * (l.tie && !l.cross ? Math.min(a.alpha, b.alpha) : 1) * (l.until && !l.focused ? Math.max(0, Math.min(1, (l.until - input.now) / input.held)) : 1);
     if (alpha <= 0.005) continue;
     const q = curveBetween(a, b, a.r, b.r, l.tie ? 0.06 : 0.14);
     const curve = l.back ? { a: q.b, c: q.c, b: q.a } : q, from = l.back ? l.b : l.a, to = l.back ? l.a : l.b;
@@ -263,9 +278,11 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   for (const s of input.sparks) {
     const a = round.get(s.from), b = round.get(s.to);
     if (!a || !b) continue;
-    const together = Math.hypot(a.x - b.x, a.y - b.y) < 1; // both folded into one place: a ripple round it
-    const curve = together ? { a, b: a, c: a } : curveBetween(a, b, a.r, b.r, 0.14);
-    sparks.push({ key: s.key, group: s.group, from: s.from, to: together ? s.from : s.to, curve, born: s.born, tint: s.tint }); // a spark lights its whole wire
+    // both folded into one place, or between a project and what is in it (no wire there): a ripple on the member
+    const own = s.from === s.group || s.to === s.group, one = own && s.from === s.group ? s.to : s.from, o = round.get(one)!;
+    const together = own || Math.hypot(a.x - b.x, a.y - b.y) < 1;
+    const curve = together ? { a: o, b: o, c: o } : curveBetween(a, b, a.r, b.r, 0.14);
+    sparks.push({ key: s.key, group: s.group, from: together ? one : s.from, to: together ? one : s.to, curve, born: s.born, tint: s.tint }); // a spark lights its whole wire
   }
   // the names where wires leave the screen, and both names of the wire pointed at, which also lights
   const nameOf = (id: string) => input.names?.get(id);
@@ -277,5 +294,5 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   const tags = trails.tags(now, offered, new Set()).map(({ value, share }) => (share >= 1 ? value : { ...value, alpha: value.alpha * share }));
   if (hot) wires[wires.indexOf(hot)] = { ...hot, alphaA: 0.9, alphaB: 0.9, width: hot.width * 2, stub: 0 };
   ease.keep((key) => { const cut = key.indexOf("\n"), id = key.slice(0, cut); return SORTS.includes(id) ? true : need.has(id) || discs.has(id); });
-  return { scene: { lights: shownLights, wires, halos: shownHalos, sparks, covers, spots }, tails, here, tags, need, spread: new Map([...discs].map(([id, d]) => [id, d.spread])) };
+  return { inside, scene: { regions, lights: shownLights, wires, halos: shownHalos, sparks, covers, spots }, tails, here, tags, need, spread: new Map([...discs].map(([id, d]) => [id, d.spread])) };
 }

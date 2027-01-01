@@ -1,7 +1,7 @@
 // The chat map's geometry (app/chatmap.tsx): the force-directed cluster and the view (pan and zoom). It
 // works on objects and links (map-model.ts); what a kind looks like is map-kinds.ts's to say, what a zoom
 // does to it map-zoom.ts's.
-import { kindOf, linkOf, HUB_H, HUB_W, PANEL_H, PANEL_W, type Look } from "./map-kinds";
+import { kindOf, linkOf, stackRadius, HUB_H, HUB_W, PANEL_H, PANEL_W, type Look } from "./map-kinds";
 import type { MapEvent, MapLink, MapObject, MapStatus } from "./map-model";
 export type Point = { x: number; y: number };
 export type View = { x: number; y: number; k: number }; // x, y: the scene point at the top left of the screen
@@ -43,8 +43,9 @@ const touches = (a: Dot, b: Dot) => Math.abs(b.x - a.x) < (a.w + b.w) / 2 && Mat
 // One project: its hub at 0,0. Every link is a spring, so what has more links sits nearer the middle.
 // `from`: where the bodies were, so a change moves little. A pinned body stays.
 // The place a hub itself takes; one with meters takes their panel too.
+// A hub is a region, not a thing in it: only the numbers of a machine take room at its middle.
 export const hubSize = (o: Pick<MapObject, "kind" | "detail">): Size =>
-  (kindOf(o.kind).rows && o.detail?.rows?.length ? { w: PANEL_W, h: PANEL_H } : { w: HUB_W, h: HUB_H });
+  (kindOf(o.kind).rows && o.detail?.rows?.length ? { w: PANEL_W, h: PANEL_H } : { w: 60, h: 60 });
 export function settleCluster(hub: string, bodies: Body[], springs: Spring[] = [], from: ReadonlyMap<string, Point> = new Map(), size: Size = { w: HUB_W, h: HUB_H }): { at: Map<string, Point>; r: number } {
   const index = new Map([[hub, 0], ...bodies.map((b, i): [string, number] => [b.key, i + 1])]);
   const ties = springs.flatMap(([a, b]) => { const i = index.get(a), j = index.get(b); return i !== undefined && j !== undefined && i !== j ? [[i, j] as const] : []; });
@@ -89,14 +90,14 @@ export function settleCluster(hub: string, bodies: Body[], springs: Spring[] = [
 }
 
 export const HUB_GAP = 90;
-export type HubIn = { id: string; r: number; members: Point[]; rank?: number }; // members: centres, from the hub. rank: who is placed first, else r
+export type HubIn = { id: string; r: number; members: Point[] }; // members: centres, from the hub
 // The projects on the plane: those that have a place first, then by size. Each takes the free
 // place nearest to where it was (`from`), else to the middle, in the screen's shape. No two overlap, and
 // every member stays nearer its own hub than any other.
 export function settleHubs(items: HubIn[], aspect: number, from: ReadonlyMap<string, Point> = new Map()): Map<string, Point> {
   const a = clamp(aspect, 0.4, 2.5), out = new Map<string, Point>(), placed: (HubIn & Point)[] = [];
   const own = (p: HubIn & Point, other: Point) => p.members.every((m) => Math.hypot(m.x, m.y) < Math.hypot(p.x + m.x - other.x, p.y + m.y - other.y));
-  const order = [...items].sort((p, q) => Number(from.has(q.id)) - Number(from.has(p.id)) || (q.rank ?? q.r) - (p.rank ?? p.r) || p.id.localeCompare(q.id));
+  const order = [...items].sort((p, q) => Number(from.has(q.id)) - Number(from.has(p.id)) || q.r - p.r || p.id.localeCompare(q.id));
   for (const c of order) {
     const free = (x: number, y: number) => placed.every((p) => {
       const d = Math.hypot(p.x - x, p.y - y);
@@ -170,11 +171,15 @@ export const attention = (status: MapStatus | undefined): boolean => status === 
 // turning quiet or busy moves nothing.
 export const INNER = 0.8; // a subagent inside a chat is drawn this much smaller
 const sized = (o: Pick<MapObject, "inner">, l: Look | null): Look | null => (l && o.inner ? { ...l, w: l.w * INNER, h: l.h * INNER, disc: l.disc * INNER, ...(l.gap ? { gap: l.gap * INNER } : {}) } : l);
-export const slotOf = (o: Pick<MapObject, "kind" | "inner">): Look | null => { const k = kindOf(o.kind); return sized(o, k.full ?? k.node ?? null); };
+type Sized = Pick<MapObject, "kind" | "inner" | "sub" | "items" | "detail">;
+// how many a stack holds: what the server says, else what it lists
+export const stackCount = (o: Pick<MapObject, "sub" | "items" | "detail">): number => parseInt(o.sub ?? "", 10) || o.items?.length || o.detail?.lines?.length || 0;
+const filled = (o: Sized, l: Look | null): Look | null => (l?.circle ? { ...l, w: 2 * stackRadius(stackCount(o)), h: 2 * stackRadius(stackCount(o)) } : l);
+export const slotOf = (o: Sized): Look | null => { const k = kindOf(o.kind); return filled(o, sized(o, k.full ?? k.node ?? null)); };
 // How an object is drawn fully open. A window only while it matters.
-export function lookAt(o: Pick<MapObject, "kind" | "inner"> & { awake?: boolean }): Look | null {
+export function lookAt(o: Sized & { awake?: boolean }): Look | null {
   const k = kindOf(o.kind), look = k.full ?? k.node ?? null;
-  return sized(o, look?.shape === "window" && !look.always && o.awake === false && k.node ? k.node : look);
+  return filled(o, sized(o, look?.shape === "window" && !look.always && o.awake === false && k.node ? k.node : look));
 }
 export const AWAKE_MS = 10 * 60_000;
 // Does it deserve a window now: it works, waits or has a result, or a person writes to it and it is open. Once
@@ -235,14 +240,14 @@ const R_STEP = 100; // a project's radius grows in steps, so a small change move
 export function layoutGraph(clusters: Cluster[], aspect: number, prev?: GraphLayout, settled?: Settled): GraphLayout {
   const parts = clusters.map((c) => {
     const sig = settled ? sigOf(c) : "", had = settled?.get(c.id);
-    if (had && had.sig === sig) return { ...c, at: had.at, r: had.r };
+    if (had && had.sig === sig) return { ...c, at: had.at, r: Math.max(had.r, farRadius(c.id)) };
     const s = settleCluster(c.id, prev ? held(c, prev) : c.bodies, c.springs, new Map(), c.hub), r = Math.max(220, Math.ceil(s.r / R_STEP) * R_STEP);
     settled?.set(c.id, { sig, at: s.at, r });
-    return { ...c, at: s.at, r };
+    return { ...c, at: s.at, r: Math.max(r, farRadius(c.id)) }; // a region only ever grows as it is gone into
   });
   // a project stays where it was far out for as long as that place is free; its open place follows from that
   const from = new Map(parts.flatMap((p): [string, Point][] => { const h = prev?.hubs.get(p.id)?.far; return h ? [[p.id, { x: h.x / FAR_WIDE, y: h.y }]] : []; }));
-  const narrow = settleHubs(parts.map((p) => ({ id: p.id, r: farRadius(p.id), members: [], rank: p.r })), aspect / FAR_WIDE, from);
+  const narrow = settleHubs(parts.map((p) => ({ id: p.id, r: farRadius(p.id), members: [] })), aspect / FAR_WIDE, from);
   const far = new Map([...narrow].map(([id, q]): [string, Point] => [id, { x: q.x * FAR_WIDE, y: q.y }]));
   const spots = spreadHubs(parts.map((p) => ({ id: p.id, r: p.r, members: [...p.at.values()] })), far);
   const out: GraphLayout = { hubs: new Map(), at: new Map() };
