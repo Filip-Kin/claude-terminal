@@ -53,7 +53,8 @@ export function roles(objects: readonly (Pick<MapObject, "id" | "group" | "kind"
     const chain = [o.id];
     for (let p = parent.get(o.id); p && !chain.includes(p); p = parent.get(p)) chain.push(p);
     const asks = o.status === "busy" || attention(o.status);
-    const role: Role = kindOf(o.kind).satellite && !asks ? "satellite" : chain.length > 2 ? "deep" : chain.length > 1 ? "worker" : "member";
+    const look = kindOf(o.kind); // a stack is part of what is in a project: out when it is gone into
+    const role: Role = look.satellite && !asks && !look.full?.circle ? "satellite" : chain.length > 2 ? "deep" : chain.length > 1 ? "worker" : "member";
     return [[o.id, { role, from: parent.get(o.id) ?? made.get(o.id)?.from ?? null }] as const];
   }));
 }

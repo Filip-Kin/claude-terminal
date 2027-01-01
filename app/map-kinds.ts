@@ -28,7 +28,7 @@ const hub: Look = { shape: "node", w: HUB_W, h: HUB_H, disc: 84, grow: [0.85, 1]
 const leaf: Look = { shape: "node", w: LEAF_W, h: LEAF_H, disc: 44, grow: [0.7, 1] };
 // A stack is a smaller circle in its project. How big goes by how many it holds (`stackLook`).
 const stack: Look = { shape: "node", circle: true, w: 300, h: 300, disc: 44, grow: [1, 1], gap: 30 };
-export const STACK_MOST = 200, STACK_STEP = 66; // members drawn at most, and how far apart they stand
+export const STACK_MOST = 96, STACK_STEP = 58; // members drawn at most, and how far apart they stand
 export const stackRadius = (n: number): number => Math.round(Math.max(130, STACK_STEP * 0.62 * Math.sqrt(Math.min(n, STACK_MOST) + 0.7) + 60));
 // Where member `i` of a stack stands, from its centre: a sunflower, the first in the middle.
 export const stackPlace = (i: number): { x: number; y: number } => {

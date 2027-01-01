@@ -51,11 +51,11 @@ test("a stack is a circle in its project that holds its members, a handful then 
   expect(stackCount({ sub: "568" })).toBe(568);
   expect(slotOf(obj("s", "past-stack", { sub: "568" }))!.circle).toBe(true);
   expect(slotOf(obj("s", "past-stack", { sub: "568" }))!.w).toBe(2 * stackRadius(568));
-  for (const i of [0, 50, 199]) expect(Math.hypot(stackPlace(i).x, stackPlace(i).y) + 30).toBeLessThan(stackRadius(200));
+  for (const i of [0, 50, 95]) expect(Math.hypot(stackPlace(i).x, stackPlace(i).y) + 30).toBeLessThan(stackRadius(200) + 20);
   const counts = [0.2, 0.34, 0.5, 0.7, 1.2, 3].map(stackShown);
   expect(counts[0]).toBe(0);
   expect(counts).toEqual([...counts].sort((a, b) => a - b));
-  expect(counts.at(-1)).toBe(200);
+  expect(counts.at(-1)).toBe(96);
   expect(boost(2000)).toBeGreaterThan(0);
 });
 

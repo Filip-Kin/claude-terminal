@@ -1118,11 +1118,11 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-ask { flex: none; max-height: 44px; margin: 0 8px 6px; overflow: hidden; font-size: 11px; line-height: 14px; color: #a78bfa; }
 .cm-line.you { color: var(--accent); }
 /* a stack: a ring in its project, its members in it */
-.cm-ring { position: absolute; border-radius: 50%; box-sizing: border-box; border: 2px solid color-mix(in srgb, var(--tint) 45%, transparent); background: color-mix(in srgb, var(--tint) 5%, transparent); cursor: pointer; }
+.cm-ring { position: absolute; pointer-events: auto; border-radius: 50%; box-sizing: border-box; border: 2px solid color-mix(in srgb, var(--tint) 45%, transparent); background: color-mix(in srgb, var(--tint) 5%, transparent); cursor: pointer; }
 .cm-stack.dim .cm-ring { border-style: dashed; border-color: color-mix(in srgb, var(--tint) 28%, transparent); }
-.cm-ring-name { position: absolute; left: -110px; top: 0; width: 220px; text-align: center; white-space: nowrap; font-size: 12px; transform-origin: 50% 0; color: var(--text-2); cursor: pointer; }
+.cm-ring-name { position: absolute; pointer-events: auto; left: -110px; top: 0; width: 220px; text-align: center; white-space: nowrap; font-size: 12px; transform-origin: 50% 0; color: var(--text-2); cursor: pointer; }
 .cm-ring-name b { color: var(--text); }
-.cm-member { position: absolute; width: 62px; margin: -14px 0 0 -31px; display: flex; flex-direction: column; align-items: center; gap: 2px; cursor: pointer; animation: cm-in .3s ease-out; }
+.cm-member { position: absolute; pointer-events: auto; width: 62px; margin: -14px 0 0 -31px; display: flex; flex-direction: column; align-items: center; gap: 2px; cursor: pointer; animation: cm-in .3s ease-out; }
 .cm-member-dot { display: flex; align-items: center; justify-content: center; width: 24px; height: 24px; border-radius: 50%; border: 1px solid var(--tint); background: var(--cm-disc); color: var(--tint); }
 .cm-member-dot > * { width: 60%; height: 60%; }
 .cm-member-name { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 9px; color: var(--text-2); }
@@ -1196,3 +1196,4 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-hub .cm-label { top: -10px; }
 .cm-hub .cm-label > .cm-name { padding: 2px 9px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--tint) 55%, transparent); background: var(--bg); cursor: pointer; }
 .cm-hub .cm-hit { position: absolute; left: -45px; top: -22px; width: 90px; height: 44px; pointer-events: auto; }
+.cm-item.cm-stack.dim { opacity: 1; }

@@ -627,13 +627,13 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     const h = laid.hubs.get(hub);
     if (!h) return null;
     const o = object ? byId.get(object) : undefined, p = object ? laid.at.get(object) : undefined, l = o ? slotOf(o) : null;
-    if (o && p && l?.circle) return fitClear({ ...p, w: l.w, h: l.h }, 0.5, 1.4);
+    if (o && p && l?.circle) return fitClear({ x: p.x, y: p.y - 70, w: l.w, h: l.h + 70 }, 0.5, 1.6); // with its name
     if (o && p && l) {
       const open = (l.shape === "window" ? FORM[1] : Math.max(READ, BLOOM[roleOf.get(o.id)?.role ?? "member"][1])) / boost(h.r);
       return fitClear({ ...p, w: l.w, h: l.h }, open, Math.max(open, 1.1));
     }
     // the project's circle in the view, no further out than what is in it is out
-    return fitClear(discRect(h), BLOOM.member[1] / boost(h.r), READ / boost(h.r) * 2);
+    return fitClear(discRect(h), BLOOM.satellite[1] * 0.85 / boost(h.r), READ / boost(h.r) * 2);
   };
   const zoomTo = (hub: string, object?: string) => {
     const v = target(hub, object);

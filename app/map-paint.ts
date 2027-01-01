@@ -22,7 +22,7 @@ export type Painted = { scene: Scene; tails: boolean; here: Here | null; need: M
 export type Here = { id: string; alpha: number }; // the project the screen is in, and how far its pinned name shows
 
 // How many of a stack's members there is room for at this zoom: a handful, then dozens.
-export const stackShown = (ke: number): number => (ke < 0.27 ? 0 : [6, 12, 24, 48, 96, 200].filter((n) => ke >= 0.34 * Math.cbrt(n / 6)).pop() ?? 3);
+export const stackShown = (ke: number): number => (ke < 0.27 ? 0 : [6, 12, 24, 48, 96].filter((n) => ke >= 0.34 * Math.cbrt(n / 6)).pop() ?? 3);
 // #region elements
 type Parts = { slot: HTMLElement; face?: HTMLElement; disc?: HTMLElement; label?: HTMLElement; kind?: HTMLElement; frame?: HTMLElement; say?: HTMLElement; region?: HTMLElement; badge?: HTMLElement; hit?: HTMLElement; stk?: HTMLElement; rows?: HTMLElement; lines: HTMLElement[] };
 export type Elements = Map<string, Parts>;
@@ -104,7 +104,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   const seen = (x: number, y: number, reach: number) => (x + reach - v.x) * k > -80 && (x - reach - v.x) * k < size.w + 80 && (y + reach - v.y) * k > -80 && (y - reach - v.y) * k < size.h + 80;
   // how far off the screen, in screens
   const off = (x: number, y: number, reach: number) => Math.max(0, (v.x - x - reach) * k / size.w, (x - reach - v.x) * k / size.w - 1, (v.y - y - reach) * k / size.h, (y - reach - v.y) * k / size.h - 1);
-  const need = new Map<string, Need>(), inside = new Map<string, number>();
+  const need = new Map<string, Need>(), inside = new Map<string, number>(), border = new Map<string, { x: number; y: number; r: number; alpha: number }>();
   const held = new Map<string, number>(); // what is still inside the one it comes out of
   for (const i of items) if (i.from && (i.role === "worker" || i.role === "deep")) held.set(i.from, Math.max(held.get(i.from) ?? 0, 1 - (drawn.get(i.id)?.bloom ?? 1)));
   // Names wait for all places. A project that asks or works is named first; then the other projects, where
@@ -132,7 +132,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     regions.push({ id: h.id, x: h.x, y, r: R, tint, fill: born * lerp(0.07, 0.015, past), line: born * lerp(h.status === "off" ? 0.22 : 0.5, 0.12, past), glow: born * (ring ? 0.8 : h.lively ? 0.4 : 0) * (1 - 0.7 * past), ...(ring ? { ring } : {}) });
     // the name is on the border, at the top: once that is off the screen it is pinned there
     const topY = (y - R - v.y) * k, inside = 1 - smooth(0.85, 1.1, Math.hypot(h.x - v.x - size.w / 2 / k, y - v.y - size.h / 2 / k) / R);
-    const alpha = inside * smooth(-25, 25, 40 - topY);
+    const alpha = inside * smooth(-15, 15, 20 - topY);
     if (alpha > 0) pinned.push({ id: h.id, alpha });
     const p = els.get(h.id), shown = seen(h.x, y, R + 60 / k);
     put(p?.slot, "display", shown ? "" : "none");
@@ -147,7 +147,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
       const asks = h.status === "waiting" || h.status === "ready" || h.status === "busy";
       const box = { ...boxAt(h.x, top, name.w * 1.08 * ls * k, name.h * ls * k, born), of: h.id };
       // of two quiet ones the fuller wins
-      (asks ? urgent : quiet).push({ el: p.label, shows: 1, box, key: h.id + "\nc", rank: `${h.status === "waiting" ? 0 : h.status === "ready" ? 1 : h.lively ? 2 : 3}${String(1e6 - h.count).padStart(7, "0")}${h.id}` });
+      (asks ? urgent : quiet).push({ el: p.label, shows: 1 - alpha, box, key: h.id + "\nc", rank: `${h.status === "waiting" ? 0 : h.status === "ready" ? 1 : h.lively ? 2 : 3}${String(1e6 - h.count).padStart(7, "0")}${h.id}` });
     }
     put(p.badge, "transform", at(0, pill, badge));
     const meters = smooth(...METERS, ke);
@@ -165,9 +165,10 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const alpha = d.alpha * born, g = i.grow, W = i.w * g, H = i.h * g, f = i.morph ? Math.min(1, Math.max(0, d.form + eased(i.id + "\ns", restBy(d.form, input.rest)))) * i.win : 0, y = d.y - 10 * (1 - i.win) * d.bloom; // a node stands a little above the middle of its window
     const full = g * counter(i.disc * g, k, 18, 96), discScale = lerp(full * d.scale, lerp(DOT_PX / (i.disc * k), full, d.bloom), i.live), R0 = (i.disc * discScale) / 2;
     const own = i.circle ?? lerp(R0, Math.min(W, H) / 2, f), outer = round.get(i.hub)!;
-    // what is still folded away is reached at its project's border
     const inW = Math.min(1, d.alpha);
     round.set(i.id, { x: lerp(outer.x, d.x, inW), y: lerp(outer.y, y, inW), r: lerp(outer.r, own, inW), alpha });
+    // a wire from outside reaches what is not yet out at its project's border
+    border.set(i.id, { x: lerp(outer.x, d.x, d.bloom), y: lerp(outer.y, y, d.bloom), r: lerp(outer.r, own, d.bloom), alpha });
     need.set(i.id, needOf(i, k * boost(hub.r), hub.early, f, input.typing === i.id ? 0 : off(d.x, y, Math.max(W, H) / 2)));
     const p = els.get(i.id), shown = input.typing === i.id || (alpha >= 0.02 && seen(d.x, y, Math.max(W, H) / 2));
     if (shown) spots.set(i.id, { x: d.x, y: y }); // the canvas drifts only what is drawn
@@ -256,7 +257,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   for (const l of input.links) {
     const key = `${l.a}\t${l.b}\t${l.tie}`;
     linked.add(key);
-    const a = round.get(l.a), b = round.get(l.b);
+    const a = (l.cross ? border.get(l.a) : undefined) ?? round.get(l.a), b = (l.cross ? border.get(l.b) : undefined) ?? round.get(l.b);
     if (!a || !b || Math.hypot(a.x - b.x, a.y - b.y) < 1) continue;
     // a tie shows as far as what it holds is out; a message goes to wherever its end is drawn
     const alpha = l.alpha * (l.tie && !l.cross ? Math.min(a.alpha, b.alpha) : 1) * (l.until && !l.focused ? Math.max(0, Math.min(1, (l.until - input.now) / input.held)) : 1);
