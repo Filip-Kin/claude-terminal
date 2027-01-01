@@ -122,6 +122,9 @@ test("after a restart the chat goes on with the lock of its dead copy, another c
   expect(acquire(s, null, copyOf("b", "9"), 1, living)).toStartWith("Queued");
   expect(acquire(s, null, copyOf("a", "2"), 2, living)).toStartWith("Lock renewed");
   expect(s.lock?.copy).toBe("2");
+  // the keeper that the dead copy started goes on renewing for the chat
+  expect(acquire(s, null, copyOf("a", "1"), 3, living)).toStartWith("Lock renewed");
+  expect(s.lock?.copy).toBe("2");
   expect(release(s, null, "a", 3, "2", living)).toBe("Lock released.");
   expect(s.lock?.owner).toBe("b");
 });

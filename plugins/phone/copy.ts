@@ -28,6 +28,6 @@ export function alive(copy: string): boolean {
 }
 
 // Another process of the same chat has it. A dead one has nothing: its chat goes on with the lock. Others still wait for
-// its end, for a closed chat can have a bot run on the phone.
+// its end, for a closed chat can have a bot run on the phone. A job whose Claude process has ended asks for its chat.
 export const otherCopy = (held: { owner: string; copy?: string } | null | undefined, owner: string, copy?: string, living = alive): boolean =>
-  held?.owner === owner && !!held.copy && !!copy && held.copy !== copy && living(held.copy);
+  held?.owner === owner && !!held.copy && !!copy && held.copy !== copy && living(held.copy) && living(copy);

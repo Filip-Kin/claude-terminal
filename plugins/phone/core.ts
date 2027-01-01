@@ -93,12 +93,12 @@ export function acquire(s: State, foreign: string | null, w: Waiter, now = Date.
   if (otherCopy(s.queue.find((q) => q.owner === w.owner), w.owner, w.copy, living)) return "Refused: another copy of this chat is in line.";
   if (!had && s.lock?.owner === w.owner) { // it was first in line: this answer says so, no message
     s.outbox.splice(sent);
-    s.lock.copy = w.copy ?? s.lock.copy;
+    if (w.copy && living(w.copy)) s.lock.copy = w.copy;
     return `Lock is yours until ${clock(s.lock.until)}.`;
   }
   if (s.lock?.owner === w.owner) {
     s.lock.until = now + w.minutes * 60_000;
-    s.lock.copy = w.copy ?? s.lock.copy;
+    if (w.copy && living(w.copy)) s.lock.copy = w.copy;
     return `Lock renewed until ${clock(s.lock.until)}.`;
   }
   const at = s.queue.findIndex((q) => q.owner === w.owner);
