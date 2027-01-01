@@ -8,7 +8,8 @@ import { stackLines, STACK_LINES, type MapObject } from "./app/map-model.ts";
 export type MapOpen = { chat: string; artifact?: string; spawned?: string };
 export type StackItem = { id: string; label: string; sub?: string; at?: number; open?: MapOpen };
 // inner: a subagent, which runs inside its parent chat and is no chat of the sidebar.
-export type Stacked = Omit<MapObject, "weight" | "open"> & { open?: MapOpen; items?: StackItem[]; inner?: boolean };
+// held, free: a device's; until (ms) and waiting (chats in its queue) too. weight: set where it is not worked out.
+export type Stacked = Omit<MapObject, "weight" | "open" | "status"> & { status?: MapObject["status"] | "held" | "free"; weight?: number; open?: MapOpen; items?: StackItem[]; inner?: boolean; until?: number; waiting?: number };
 export const ITEMS_MAX = 200;
 // `total`: how many there are, where the list given is already cut.
 export function stackOf(items: readonly StackItem[], total = items.length): { sub: string; items: StackItem[]; detail: { lines: string[] } } {

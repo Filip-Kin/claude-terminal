@@ -13,9 +13,17 @@ import { behind, failed, limiter, ok, runCommand, stackOf, type Ran, type Stacke
 export type JsonValue = string | [string, string | number];
 export type JsonLoad = { load?: JsonValue; cpu?: JsonValue; mem?: JsonValue };
 export type MachineDef = { id: string; label?: string; icon?: string; probe?: { ssh?: string; url?: string; json?: JsonLoad } }; // no probe: this host
-export type DeviceDef = { id: string; label?: string; icon?: string; holder: string }; // holder prints a chat id, or nothing
+// Where a device's state is in a JSON file: the file, and a dot path for each value. `queue` is a list of the
+// chats waiting for it; `waiter` the path of the chat id in one of its entries (none: the entry is the id).
+export type DeviceFile = { file: string; holder: string; until?: string; note?: string; connected?: string; changed?: string; queue?: string; waiter?: string };
+// holder: a command that prints a chat id, or nothing; state: a file instead of a command. on: the machine it hangs off.
+export type DeviceDef = { id: string; label?: string; icon?: string; on?: string; holder?: string; state?: DeviceFile };
+// until, since: ms. holder "": free. changed: when `connected` last changed.
+export type DeviceState = { holder: string; until?: number; note?: string; connected?: boolean; changed?: number; queue: string[] };
+export type LockEvent = { ts: number; from: string; to: string; kind: "write" | "read" };
 export type MapHosts = { machines?: MachineDef[]; devices?: DeviceDef[] };
 
+const LOCKS_MS = 60 * 60_000, LOCKS_MAX = 50, DEVICE_WEIGHT = 0.9; // a device in use shows far out
 const TOP_STAYS_MS = 120_000, TOP_MAX = 8, TOP_PROCS = 5, PER_CHAT = 5, CONTAINERS_SHOWN = 8;
 // Period and deadline of each source, ms.
 export const EVERY = { local: 5000, containers: 15_000, ssh: 30_000, url: 15_000, holder: 5000, tailscale: 60_000 };
@@ -45,11 +53,29 @@ export function parseProc(text: string, at: number): Sample | null {
   return { at, busy, total, memUsed: memTotal - kb("MemAvailable"), memTotal, disk, net };
 }
 // The load a JSON answer states, each value 0..1; a path that leads to no number gives nothing.
+// The value at a dot path of parsed JSON; undefined: no such value.
+const pick = (body: unknown, path: string): unknown => {
+  let v = body;
+  for (const key of path.split(".")) v = v && typeof v === "object" && Object.hasOwn(v, key) ? (v as Record<string, unknown>)[key] : undefined;
+  return v;
+};
+// A device's state as its file says it at `now`: a lock past its time holds nothing.
+export function deviceState(body: unknown, spec: DeviceFile, now: number): DeviceState {
+  const value = (path: string | undefined) => (path ? pick(body, path) : undefined);
+  const text = (v: unknown) => (typeof v === "string" ? v.replace(/\s+/g, " ").trim().slice(0, 200) : "");
+  const time = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined);
+  const until = time(value(spec.until)), holder = until !== undefined && until <= now ? "" : text(value(spec.holder));
+  const note = text(value(spec.note)), connected = value(spec.connected), changed = time(value(spec.changed)), queue = value(spec.queue);
+  return {
+    holder, ...(holder && until !== undefined ? { until } : {}), ...(holder && note ? { note } : {}),
+    ...(typeof connected === "boolean" ? { connected } : {}), ...(changed === undefined ? {} : { changed }),
+    queue: Array.isArray(queue) ? queue.map((q) => text(spec.waiter ? pick(q, spec.waiter) : q)).filter(Boolean) : [],
+  };
+}
 export function jsonUsage(body: unknown, spec: JsonLoad): Usage {
   const at = (path: string | number): number | undefined => {
     if (typeof path === "number") return path;
-    let v = body;
-    for (const key of path.split(".")) v = v && typeof v === "object" && Object.hasOwn(v, key) ? (v as Record<string, unknown>)[key] : undefined;
+    const v = pick(body, path);
     return typeof v === "number" && Number.isFinite(v) ? v : undefined;
   };
   const out: Usage = {};
@@ -244,7 +270,7 @@ export function hostsOf(raw: MapHosts | undefined): Required<MapHosts> {
   const list = <T extends { id: string }>(v: unknown, ok: (x: T) => boolean): T[] => (Array.isArray(v) ? (v as T[]).filter((x) => x && typeof x.id === "string" && x.id && ok(x)) : []);
   return {
     machines: list<MachineDef>(raw?.machines, (m) => !m.probe?.ssh?.startsWith("-") && (!m.probe?.url || /^https?:\/\//i.test(m.probe.url))), // else ssh reads it as an option, or fetch a file
-    devices: list<DeviceDef>(raw?.devices, (d) => typeof d.holder === "string" && !!d.holder.trim()),
+    devices: list<DeviceDef>(raw?.devices, (d) => (typeof d.holder === "string" && !!d.holder.trim()) || (typeof d.state?.file === "string" && !!d.state.file && typeof d.state.holder === "string")),
   };
 }
 // #endregion
@@ -306,6 +332,8 @@ export type Snapshot = {
   containers: Container[];
   procs: Running[];
   held: Map<string, string>; // device -> chat
+  states?: Map<string, DeviceState>; // device -> what else is known of it
+  locks?: LockEvent[]; // holders that changed, the last hour
   tailscale: boolean;
   lan: { address: string; netmask: string } | null;
 };
@@ -394,9 +422,31 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
     counted = next;
     return boxes;
   }, clock, "map-machines containers");
+  const locks: LockEvent[] = [], last = new Map<string, string>();
+  // taken, released, handed on: a pulse between the device and the chat
+  const noted = (device: string, holder: string) => {
+    const before = last.get(device), to = `device:${device}`, ts = clock();
+    last.set(device, holder);
+    if (before === undefined || before === holder) return;
+    if (before) locks.push({ ts, from: to, to: before, kind: "read" });
+    if (holder) locks.push({ ts, from: holder, to, kind: "write" });
+    while (locks.length && (ts - locks[0].ts > LOCKS_MS || locks.length > LOCKS_MAX)) locks.shift();
+  };
+  const readDevice = async (d: DeviceDef): Promise<DeviceState> => {
+    if (d.state) {
+      const path = d.state.file.replace(/^(~|\$HOME)(?=\/)/, process.env.HOME ?? "");
+      let text = "{}";
+      // a file not there yet: nobody holds it. Anything else throws, and the last state stays.
+      try { text = await readFile(path, "utf8"); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+      return deviceState(JSON.parse(text), d.state, clock());
+    }
+    const r = await ask(`holder of ${d.id}`, ["sh", "-c", d.holder ?? ""], DEADLINE.holder); // the owner's own command from config.json
+    return { holder: r?.out.trim().split("\n")[0].slice(0, 80) ?? "", queue: [] };
+  };
   const holders = devices.map((d) => behind(EVERY.holder, async () => {
-    const r = await ask(`holder of ${d.id}`, ["sh", "-c", d.holder], DEADLINE.holder); // the owner's own command from config.json
-    return [d.id, r?.out.trim().split("\n")[0].slice(0, 80) ?? ""] as const;
+    const state = await readDevice(d);
+    noted(d.id, state.holder);
+    return [d.id, state] as const;
   }, clock, `map-machines holder ${d.id}`));
   const tailscale = behind(EVERY.tailscale, async () => {
     if (!Bun.which("tailscale")) return false;
@@ -413,7 +463,8 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
       machines: [{ def: here, up: true, use: host.use }, ...remote.map((def, i) => remotes[i].get() ?? { def, up: null, use: {} })],
       containers: list.get() ?? [],
       procs: host.procs, lan: host.lan, tailscale: tailscale.get() ?? false,
-      held: new Map(holders.flatMap((h) => { const v = h.get(); return v?.[1] ? [[v[0], v[1]] as [string, string]] : []; })),
+      held: new Map(holders.flatMap((h) => { const v = h.get(); return v?.[1].holder ? [[v[0], v[1].holder] as [string, string]] : []; })),
+      states: new Map(holders.flatMap((h) => { const v = h.get(); return v ? [v] : []; })), locks: [...locks],
     };
   };
   // Starts the reads that are due. `done`: only on the first ask and shortly after, for a first picture.
@@ -464,9 +515,19 @@ export function machineMap(snap: Snapshot, devices: readonly DeviceDef[], roots:
     if (chat) out.links.push({ from: chat, to: `process:${p.pid}`, kind: "runs" });
   }
   for (const d of devices) {
-    const chat = snap.held.get(d.id);
-    out.objects.push({ id: `device:${d.id}`, kind: "device", label: d.label || d.id, icon: d.icon, group: local });
-    if (chat && chats.has(chat)) out.links.push({ from: chat, to: `device:${d.id}`, kind: "holds" });
+    const state = snap.states?.get(d.id), holder = snap.held.get(d.id), queue = state?.queue ?? [], off = state?.connected === false, id = `device:${d.id}`;
+    const nameOf = (chat: string) => chatName(chat) ?? chat.slice(0, 8);
+    const rows = ([["Holder", holder && nameOf(holder)], ["Note", holder && state?.note], ["Until", holder && state?.until && clockTime(state.until).slice(11)],
+      ["Queue", queue.map(nameOf).join(", ")], ["Connected since", state?.connected && state.changed && clockTime(state.changed).slice(11)]] as const)
+      .flatMap(([label, value]) => (value ? [{ label, value }] : []));
+    out.objects.push({
+      id, kind: "device", label: d.label || d.id, icon: d.icon, group: d.on && snap.machines.some((m) => m.def.id === d.on) ? `machine:${d.on}` : local,
+      status: off ? "off" : holder ? "held" : "free", ...(off ? { dim: true } : {}), ...(holder ? { sub: nameOf(holder) } : {}),
+      ...(holder && state?.until ? { until: state.until } : {}), waiting: queue.length, ...(holder || queue.length ? { weight: DEVICE_WEIGHT } : {}),
+      ...(rows.length ? { detail: { rows } } : {}),
+    });
+    if (holder && chats.has(holder)) out.links.push({ from: holder, to: id, kind: "holds" });
+    for (const chat of queue) if (chats.has(chat)) out.links.push({ from: chat, to: id, kind: "waits" });
   }
   const wire = (id: string, label: string, icon: string, members: Machine[]) => {
     out.objects.push({ id, kind: "network", label, icon });

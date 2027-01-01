@@ -45,7 +45,7 @@ import { repoStore, type RepoState } from "./map-git.ts";
 import { repoMap, thin } from "./map-repos.ts";
 import { machineMap, machineStore, type MapHosts, type Snapshot } from "./map-machines.ts";
 import { UNTITLED } from "./app/artifact-parse.ts";
-import { ITEMS_MAX, stackOf } from "./map-run.ts";
+import { ITEMS_MAX, stackOf, type Stacked } from "./map-run.ts";
 import { innerStore } from "./map-inner.ts";
 import { weightOf, type MapData, type MapLink, type MapObject } from "./app/map-model.ts";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
@@ -582,6 +582,12 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     const p = parentOf(id);
     if (p && !ids.has(p) && (names[p] || transcriptOf(ctx, p))) ids.add(p);
   }
+  // machines, containers and processes are the owner's to turn on (config.json `machines`/`devices`)
+  const store_ = from.hosts === undefined && ctx.claudeDir && (ctx.hosts?.machines || ctx.hosts?.devices) ? hostStore(ctx) : null;
+  // who holds a device or waits for it is on the map, open or not
+  for (const d of (from.hosts === undefined ? store_?.peek() : from.hosts)?.states?.values() ?? []) {
+    for (const id of [d.holder, ...d.queue]) if (id && !ids.has(id) && transcriptOf(ctx, id)) ids.add(id);
+  }
   const traffic = new Map<string, number>();
   for (const e of edges) for (const id of [e.from, e.to]) traffic.set(id, (traffic.get(id) ?? 0) + 1);
   const titles = await loadTitles(ctx.titlesFile), autoTitles = await loadAutoTitles(ctx.autoTitlesFile);
@@ -590,7 +596,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   const paths = circlePaths(ctx.circles), defs = readRoots(paths.roots);
   const circleFor = circleResolver(ctx, defs, (id) => rows.get(id)?.cwd, from.records);
   const tail = from.tail ?? ((id: string) => get(id)?.tail(TAIL_LINES) ?? null);
-  const weigh = (o: Omit<MapObject, "weight">): MapObject => ({ ...o, weight: weightOf({ status: o.status, direct: o.direct, idleMs: o.at === undefined ? 0 : now - o.at, events: traffic.get(o.id) }) });
+  const weigh = (o: Stacked): MapObject => ({ ...o, weight: o.weight ?? weightOf({ status: o.status as MapObject["status"], direct: o.direct, idleMs: o.at === undefined ? 0 : now - o.at, events: traffic.get(o.id) }) }) as MapObject;
   const scans: Promise<void>[] = [];
   const chats = await Promise.all([...ids].map(async (id): Promise<{ object: MapObject; circle: string; named: Omit<Parameters<typeof mapLabel>[0], "typed"> }> => {
     const row = rows.get(id), found = transcriptOf(ctx, id);
@@ -680,8 +686,6 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     if (rest.length) objects.push(weigh({ id: `notes:${circle}`, kind: "branch-stack", label: "Notes", group: hubId(circle), dim: true, ...stackOf(rest.map((n) => ({ id: `note:${n.file}`, label: n.label, at: n.at, ...(n.description ? { sub: n.description.slice(0, 80) } : {}) }))) }));
   }
   const hosted: MapLink[] = [];
-  // machines, containers and processes are the owner's to turn on (config.json `machines`/`devices`)
-  const store_ = from.hosts === undefined && ctx.claudeDir && (ctx.hosts?.machines || ctx.hosts?.devices) ? hostStore(ctx) : null;
   const probing = store_?.read().done;
   if (probing) await Promise.race([probing, new Promise((done) => setTimeout(done, HOST_WAIT))]);
   const snap = from.hosts === undefined ? store_?.peek() ?? null : from.hosts;
@@ -692,7 +696,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
       return all.filter(Boolean).map((root) => ({ hub: hubId(c), root }));
     });
     const labels = new Map(objects.filter((o) => o.kind === "chat").map((o) => [o.id, o.label]));
-    const found = machineMap(snap, store_?.devices ?? [], roots, ids, (id) => labels.get(id));
+    const found = machineMap(snap, store_?.devices ?? [], roots, ids, (id) => labels.get(id) ?? names[id]);
     hosted.push(...found.links);
     const inside = new Map<string, number>();
     for (const o of found.objects) if (o.group) inside.set(o.group, (inside.get(o.group) ?? 0) + 1);
@@ -710,7 +714,9 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     const id = hubId(circle); // a recorded circle whose project left the list keeps its id as name
     objects.push({ id, kind: "project", label: circleInfo(circle, defs, ctx.defaultCwd)?.name ?? circle, weight: weightOf({ members: members.get(id) }) });
   }
+  const there = new Set(objects.map((o) => o.id));
   const sent = edges.map(({ ts, from: a, to: b, kind }) => ({ ts, from: a, to: b, kind }));
+  sent.push(...(snap?.locks ?? []).filter((e) => e.ts >= now - MAP_WINDOW_MS && there.has(e.from) && there.has(e.to)));
   return { objects, links, events: [...sent, ...thin([...spoke, ...writes, ...git.events].filter((w) => w.ts >= now - MAP_WINDOW_MS))], now };
 }
 // Every open page polls: those that ask alike within MAP_TTL_MS, or while one is being built, get one answer.

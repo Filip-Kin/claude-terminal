@@ -1,5 +1,11 @@
-import { test, expect } from "bun:test";
-import { hostsOf, hubOfContainer, hubOfDir, lanOf, machineMap, machineStore, ownedProcs, parseContainers, parseProc, parseStat, programOf, scrubbed, described, sameSubnet, usage, usageRows, type Snapshot } from "./map-machines";
+import { test, expect, afterAll } from "bun:test";
+import { writeFileSync } from "fs";
+import { join } from "path";
+import { tmpTracker } from "./tmpdirs";
+
+const tmp = tmpTracker();
+afterAll(tmp.clean);
+import { hostsOf, hubOfContainer, hubOfDir, lanOf, machineMap, machineStore, ownedProcs, parseContainers, parseProc, parseStat, deviceState, programOf, scrubbed, described, sameSubnet, usage, usageRows, type Snapshot } from "./map-machines";
 
 const proc = (busy: number, idle: number, disk: number, rx: number) => `cpu  ${busy} 0 0 ${idle} 0 0 0 0\nMemTotal: 1000 kB\nMemAvailable: 250 kB\n   8 0 sda 1 0 ${disk} 0 1 0 0 0\n   8 1 sda1 1 0 999 0 1 0 999 0\n  eth0: ${rx} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n    lo: 500 0 0 0 0 0 0 0 500 0 0 0 0 0 0 0\n`;
 
@@ -96,3 +102,25 @@ test("a stack sends every member as a row, newest first, with the true total", (
   const stack = machineMap(snap, [], [], new Set()).objects.find((o) => o.kind === "container-stack")!;
   expect([stack.sub, stack.items!.length, stack.items![0].id, stack.detail!.lines![0]]).toEqual(["222", 200, "container:c8", "+214"]);
 });
+
+test("a held device with two waiting: held, one holds wire, two waits wires, heavy, on its machine", async () => {
+  const dir = tmp.dir("ct-dev-"), file = join(dir, "state.json"), soon = Date.now() + 600_000;
+  const spec = { file, holder: "lock.owner", until: "lock.until", note: "lock.note", connected: "connected", changed: "changedAt", queue: "queue", waiter: "owner" };
+  const body = { connected: true, changedAt: 1000, lock: { owner: "a", note: "war map", until: soon }, queue: [{ owner: "b" }, { owner: "c" }], subs: [{ chat: "d" }] };
+  expect(deviceState(body, spec, soon + 1)).toEqual({ holder: "", connected: true, changed: 1000, queue: ["b", "c"] }); // past its time
+  writeFileSync(file, JSON.stringify(body));
+  let t = Date.now();
+  const store = machineStore({ machines: [{ id: "nas" }, { id: "laptop", probe: { url: "http://127.0.0.1:1/x" } }], devices: [{ id: "phone", on: "laptop", state: spec }] }, { sessionsDir: "/nonexistent", clock: () => t });
+  await store.read().done;
+  const of = () => machineMap(store.peek()!, store.devices, [], new Set(["a", "b", "c"]), (id) => "chat " + id);
+  const phone = of().objects.find((o) => o.id === "device:phone")!;
+  expect(phone).toMatchObject({ status: "held", sub: "chat a", waiting: 2, until: soon, weight: 0.9, group: "machine:laptop" });
+  expect(phone.detail!.rows!.map((r) => r.label)).toEqual(["Holder", "Note", "Until", "Queue", "Connected since"]);
+  expect(of().links.filter((l) => l.to === "device:phone").map((l) => `${l.from}:${l.kind}`)).toEqual(["a:holds", "b:waits", "c:waits"]);
+  writeFileSync(file, JSON.stringify({ ...body, connected: false, lock: { owner: "b", until: soon }, queue: [] }));
+  t += 6000;
+  store.read();
+  await Bun.sleep(100);
+  expect(store.peek()!.locks).toEqual([{ ts: t, from: "device:phone", to: "a", kind: "read" }, { ts: t, from: "b", to: "device:phone", kind: "write" }]);
+  expect(of().objects.find((o) => o.id === "device:phone")).toMatchObject({ status: "off", dim: true, waiting: 0 });
+}, 20_000);
