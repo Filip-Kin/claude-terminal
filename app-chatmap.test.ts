@@ -9,7 +9,7 @@ const tmp = tmpTracker();
 afterAll(tmp.clean);
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
-type Obj = { icon?: string; image?: string; emoji?: string; sub?: string; id: string; kind: string; label: string; group?: string; status?: string; dim?: boolean; direct?: boolean; weight: number; open?: { chat: string }; detail?: { lines?: string[]; rows?: { label: string; value: string }[] } };
+type Obj = { icon?: string; image?: string; color?: string; sub?: string; id: string; kind: string; label: string; group?: string; status?: string; dim?: boolean; direct?: boolean; weight: number; open?: { chat: string }; detail?: { lines?: string[]; rows?: { label: string; value: string }[] } };
 type Map_ = { objects: Obj[]; links: { from: string; to: string; kind: string }[]; events: { from: string; to: string }[]; now: number };
 interface Result { noted: Map_; seen: Map_;
   map: Map_; open: Map_; asked: Map_; block: { id: string; cwd: string; block: string } | null; unknown: unknown;

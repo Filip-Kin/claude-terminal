@@ -1058,8 +1058,8 @@ body.theme-light .sc-deal-high { background: rgba(192, 57, 43, .12); color: var(
 .term-view .xterm .xterm-viewport, .term-view .xterm .xterm-scrollable-element { background-color: var(--panel) !important; }
 
 /* #region chat map (app/chatmap.tsx) */
-.cm-root { --cm-disc: #241e1a; --cm-p0: #e08a6d; --cm-p1: #d8a94a; --cm-p2: #7fb77e; --cm-p3: #5fb3ad; --cm-p4: #7aa7d9; --cm-p5: #b79cf5; --cm-p6: #d98cb0; }
-body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a7014; --cm-p2: #3f7d46; --cm-p3: #22807a; --cm-p4: #3a6da8; --cm-p5: #7451c4; --cm-p6: #a84a78; }
+.cm-root { --cm-disc: #241e1a; --cm-s: 58%; --cm-l: 68%; --cm-p0: #e08a6d; --cm-p1: #d8a94a; --cm-p2: #7fb77e; --cm-p3: #5fb3ad; --cm-p4: #7aa7d9; --cm-p5: #b79cf5; --cm-p6: #d98cb0; --cm-c-red: #e57373; --cm-c-coral: #e08a6d; --cm-c-orange: #e39a55; --cm-c-amber: #d8a94a; --cm-c-lime: #a6c462; --cm-c-green: #7fb77e; --cm-c-teal: #5fb3ad; --cm-c-cyan: #5cb5cf; --cm-c-blue: #7aa7d9; --cm-c-indigo: #8e95e8; --cm-c-violet: #b79cf5; --cm-c-pink: #d98cb0; }
+body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-s: 52%; --cm-l: 43%; --cm-p0: #c25a3c; --cm-p1: #9a7014; --cm-p2: #3f7d46; --cm-p3: #22807a; --cm-p4: #3a6da8; --cm-p5: #7451c4; --cm-p6: #a84a78; --cm-c-red: #c24242; --cm-c-coral: #c25a3c; --cm-c-orange: #b8641c; --cm-c-amber: #9a7014; --cm-c-lime: #5f851e; --cm-c-green: #3f7d46; --cm-c-teal: #22807a; --cm-c-cyan: #1c7b99; --cm-c-blue: #3a6da8; --cm-c-indigo: #4b55b8; --cm-c-violet: #7451c4; --cm-c-pink: #a84a78; }
 .cm-root { position: absolute; inset: 0; z-index: 8; overflow: hidden; background: var(--bg); color: var(--text); user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
 .cm-stage { position: absolute; inset: 0; overflow: hidden; touch-action: none; cursor: grab; }
 .cm-stage:active { cursor: grabbing; }
@@ -1069,12 +1069,7 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-slot { position: absolute; left: 0; top: 0; }
 .cm-glyph { display: block; width: 56%; height: 56%; }
 .cm-icon-probe { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; }
-.cm-icon-plate { display: flex; align-items: center; justify-content: center; width: 74%; height: 74%; border-radius: 50%; overflow: hidden; background: rgba(235, 232, 226, .38); }
-body.theme-light .cm-icon-plate { background: rgba(36, 30, 26, .08); }
-.cm-icon-img { display: block; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
-.cm-emoji { display: flex; align-items: center; justify-content: center; width: 74%; height: 74%; font-size: 48px; line-height: 1; pointer-events: none; }
-.cm-slot.cm-icon-drop .cm-hub .cm-face > .cm-disc, .cm-slot.cm-icon-drop .cm-hub .cm-label > .cm-name { outline: 2px dashed var(--accent); outline-offset: 4px; }
-.cm-icon-err { position: absolute; top: calc(56px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); z-index: 30; max-width: calc(100% - 32px); padding: 6px 12px; border-radius: 999px; background: var(--bg-2); border: 1px solid var(--danger); color: var(--danger); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cm-icon-mask { display: block; width: 60%; height: 60%; background-color: currentColor; -webkit-mask-size: contain; mask-size: contain; -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat; -webkit-mask-position: center; mask-position: center; pointer-events: none; }
 /* a project's soft colour; tapping it starts a chat there */
 /* one anatomy: a disc with a glyph in a coloured ring, a load ring round it, the name under it. An object is a
    point (cm-slot): map-paint.ts puts it there and places its parts round it as far as the zoom says */

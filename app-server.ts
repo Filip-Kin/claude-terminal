@@ -6,7 +6,7 @@
 // or null to let server.ts keep matching its own routes.
 
 import { addMapPlaces, readMapPlaces, seenOnMap } from "./map-places.ts";
-import { clearProjectIcon, handleProjectIconRoute, projectIconFields, projectIconsFile, projectIconStore, setProjectIconEmoji, setProjectIconFromPath, setProjectIconsHost } from "./project-icons.ts";
+import { clearProjectLook, handleProjectIconRoute, projectIconFields, projectIconsFile, projectIconStore, setProjectColor, setProjectIconFromPath, setProjectIconSvg, setProjectIconsHost } from "./project-icons.ts";
 import { browserRoute } from "./browser.ts";
 import { terminalRoute } from "./terminal.ts";
 import { compareVersions } from "./app/updates.ts";
@@ -1003,7 +1003,7 @@ function registerChats(ctx: AppCtx) {
     refusal: (c) => messageRefusal(c.providerId(), c.model ?? "", c.planChoice)?.body.error ?? null,
   });
   setProjectIconsHost({
-    setIcon: async (convId, cwd, args) => {
+    setLook: async (convId, cwd, args) => {
       try {
         const paths = circlePaths(ctx.circles), defs = readRoots(paths.roots);
         let circleId = args.project?.trim();
@@ -1012,23 +1012,30 @@ function registerChats(ctx: AppCtx) {
           circleId = await circleFor(convId);
         }
         const file = iconsFile(ctx);
-        if (!file) return { error: "Icon not saved: icons store unavailable" };
+        if (!file) return { error: "Look not saved: icons store unavailable" };
         if (args.clear) {
-          const r = clearProjectIcon(file, circleId);
+          const r = clearProjectLook(file, circleId);
           polls.get(ctx)?.clear();
-          return { ok: true, text: r.cleared ? `Cleared icon for ${r.project}` : `No custom icon set for ${r.project}` };
+          return { ok: true, text: r.cleared ? `Cleared look for ${r.project}` : `No custom look set for ${r.project}` };
         }
-        if (args.emoji !== undefined) {
-          const r = setProjectIconEmoji(file, circleId, args.emoji);
-          polls.get(ctx)?.clear();
-          return { ok: true, text: `Set icon for ${r.project} to ${r.emoji}` };
+        if (args.path !== undefined && args.svg !== undefined) {
+          return { error: "Provide either path or svg, not both" };
         }
+        const parts: string[] = [];
         if (args.path !== undefined) {
           const r = setProjectIconFromPath(file, circleId, args.path, cwd || ctx.defaultCwd);
-          polls.get(ctx)?.clear();
-          return { ok: true, text: `Set icon for ${r.project} (${r.image})` };
+          parts.push(`icon ${r.image}`);
+        } else if (args.svg !== undefined) {
+          const r = setProjectIconSvg(file, circleId, args.svg);
+          parts.push(`svg icon ${r.image}`);
         }
-        return { error: "Provide path, emoji, or clear: true" };
+        if (args.color !== undefined) {
+          const r = setProjectColor(file, circleId, args.color);
+          parts.push(`color ${r.color}`);
+        }
+        if (!parts.length) return { error: "Provide path, svg, color, or clear: true" };
+        polls.get(ctx)?.clear();
+        return { ok: true, text: `Updated ${circleId.replace(/^project:/, "")}: ${parts.join(", ")}` };
       } catch (e) {
         return { error: e instanceof Error ? e.message : String(e) };
       }
@@ -2060,14 +2067,13 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       return jsonRes(addMapPlaces(placesFile(ctx), b.places), ctx, req);
     } catch (e) { console.error("[map-places]", e); return jsonRes({ error: "Places not saved" }, ctx, req, 500); }
   }
-  if (path === "/app/api/project-icon" || path === "/app/api/project-icon/clear") {
+  if (req.method === "GET" && path === "/app/api/project-icon") {
     const defs = readRoots(circlePaths(ctx.circles).roots);
     const res = await handleProjectIconRoute(req, path, {
       store: projectIcons,
       overridesFile: iconsFile(ctx),
       resolveRoot: (circle) => (circle === HOME_ID ? null : circleInfo(circle, defs, ctx.defaultCwd)?.root ?? null),
       cors: ctx.cors(req),
-      onChange: () => polls.get(ctx)?.clear(),
     });
     if (res) return res;
   }

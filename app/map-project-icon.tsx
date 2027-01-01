@@ -1,74 +1,112 @@
-// Project custom icon renderer (lazy load, decode-once URL cache, zero-flicker fallback to generic glyph)
-// and drag-and-drop image upload onto project hubs.
+// Monochrome project icon renderer: loads the project's icon lazily, builds a 128px alpha silhouette
+// mask once per URL (cached in memory), and tints it with `currentColor` (`var(--tint)`).
+// While loading, on error, or when the mask is unusable (< 3% or > 85% covered), draws the generic glyph.
 import React, { useEffect, useRef, useState } from "react";
 import { Glyph } from "./map-icons";
+import { buildMonochromeMask, MASK_SIZE } from "./map-icon-mask";
 
-const MAX_ICON_BYTES = 1024 * 1024;
 const CACHE_MAX = 250;
-const ERROR_CLEAR_MS = 5000;
-const ALLOWED_MIME = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/webp",
-  "image/svg+xml",
-  "image/x-icon",
-  "image/vnd.microsoft.icon",
-]);
-const ALLOWED_EXT = /\.(?:png|jpe?g|webp|svg|ico)$/i;
 
-// #region decode-once URL cache
-type Status = "loading" | "ready" | "error";
-type Entry = { status: Status; img?: HTMLImageElement; listeners: Set<() => void> };
-const imageCache = new Map<string, Entry>();
+// #region decode-and-mask-once URL cache
+type Status = "loading" | "ready" | "unusable";
+type Entry = { status: Status; maskUrl?: string; listeners: Set<() => void> };
+const maskCache = new Map<string, Entry>();
 
 export function cachedIconStatus(url: string): Status | undefined {
-  return imageCache.get(url)?.status;
+  return maskCache.get(url)?.status;
 }
 
 export function clearIconCache(): void {
-  imageCache.clear();
+  maskCache.clear();
 }
 
-function loadIconImage(url: string): Entry {
-  const existing = imageCache.get(url);
+function rasterizeToMaskUrl(img: HTMLImageElement): string | null {
+  const nw = img.naturalWidth || MASK_SIZE;
+  const nh = img.naturalHeight || MASK_SIZE;
+  if (nw <= 0 || nh <= 0) return null;
+
+  const canvas = document.createElement("canvas");
+  canvas.width = MASK_SIZE;
+  canvas.height = MASK_SIZE;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return null;
+
+  // Aspect-preserving contain draw centered in MASK_SIZE x MASK_SIZE
+  const scale = Math.min(MASK_SIZE / nw, MASK_SIZE / nh);
+  const dw = nw * scale;
+  const dh = nh * scale;
+  const dx = (MASK_SIZE - dw) / 2;
+  const dy = (MASK_SIZE - dh) / 2;
+  ctx.clearRect(0, 0, MASK_SIZE, MASK_SIZE);
+  ctx.drawImage(img, dx, dy, dw, dh);
+
+  let data: ImageData;
+  try {
+    data = ctx.getImageData(0, 0, MASK_SIZE, MASK_SIZE);
+  } catch (e) {
+    console.warn("[project-icons] canvas read failed:", e);
+    return null;
+  }
+
+  const masked = buildMonochromeMask(data.data, MASK_SIZE, MASK_SIZE);
+  if (!masked) return null;
+
+  const out = new ImageData(masked.rgba, masked.width, masked.height);
+  ctx.putImageData(out, 0, 0);
+  return canvas.toDataURL("image/png");
+}
+
+function loadIconMask(url: string): Entry {
+  const existing = maskCache.get(url);
   if (existing) return existing;
-  if (imageCache.size >= CACHE_MAX) {
-    const oldest = imageCache.keys().next().value;
-    if (oldest) imageCache.delete(oldest);
+  if (maskCache.size >= CACHE_MAX) {
+    const oldest = maskCache.keys().next().value;
+    if (oldest) maskCache.delete(oldest);
   }
   const entry: Entry = { status: "loading", listeners: new Set() };
-  imageCache.set(url, entry);
+  maskCache.set(url, entry);
 
-  const finish = (ok: boolean) => {
+  const finish = (maskUrl: string | null) => {
     if (entry.status !== "loading") return;
-    entry.status = ok ? "ready" : "error";
-    if (!ok) {
-      console.warn("[project-icons] image failed:", url);
-      entry.img = undefined;
+    if (maskUrl) {
+      entry.status = "ready";
+      entry.maskUrl = maskUrl;
+    } else {
+      entry.status = "unusable";
     }
     const pending = [...entry.listeners];
     entry.listeners.clear();
     for (const fn of pending) fn();
   };
 
-  if (typeof Image === "undefined") return entry;
+  if (typeof Image === "undefined" || typeof document === "undefined") return entry;
   const img = new Image();
   img.decoding = "async";
-  entry.img = img;
-  img.onload = () => {
-    if (typeof img.decode === "function") {
-      img.decode().then(() => finish(true), () => finish(img.naturalWidth > 0));
-    } else {
-      finish(true);
+  const process = () => {
+    try {
+      finish(rasterizeToMaskUrl(img));
+    } catch (e) {
+      console.warn("[project-icons] mask failed:", url, e);
+      finish(null);
     }
   };
-  img.onerror = () => finish(false);
+  img.onload = () => {
+    if (typeof img.decode === "function") {
+      img.decode().then(process, process);
+    } else {
+      process();
+    }
+  };
+  img.onerror = () => {
+    console.warn("[project-icons] image failed:", url);
+    finish(null);
+  };
   img.src = url;
   if (img.complete && img.naturalWidth > 0) {
     if (typeof img.decode === "function") {
-      img.decode().then(() => finish(true), () => finish(true));
+      img.decode().then(process, process);
     } else {
-      finish(true);
+      process();
     }
   }
   return entry;
@@ -76,28 +114,32 @@ function loadIconImage(url: string): Entry {
 // #endregion
 
 // #region ProjectIcon component
-export function ProjectIcon({ image, emoji, fallback }: { image?: string; emoji?: string; fallback: string }) {
-  const [status, setStatus] = useState<Status>(() => (image ? imageCache.get(image)?.status ?? "loading" : "loading"));
+export function ProjectIcon({ image, fallback }: { image?: string; fallback: string }) {
+  const hit0 = image ? maskCache.get(image) : undefined;
+  const [state, setState] = useState<{ status: Status; maskUrl?: string }>(() => ({
+    status: hit0?.status ?? "loading",
+    maskUrl: hit0?.maskUrl,
+  }));
   const probeRef = useRef<HTMLSpanElement>(null);
 
   useEffect(() => {
     if (!image) return;
-    const hit = imageCache.get(image);
-    if (hit?.status === "ready" || hit?.status === "error") {
-      setStatus(hit.status);
+    const hit = maskCache.get(image);
+    if (hit && hit.status !== "loading") {
+      setState({ status: hit.status, maskUrl: hit.maskUrl });
       return;
     }
-    setStatus("loading");
+    setState({ status: "loading" });
     let dead = false;
     let entry: Entry | null = null;
     const onDone = () => {
-      if (!dead && entry) setStatus(entry.status);
+      if (!dead && entry) setState({ status: entry.status, maskUrl: entry.maskUrl });
     };
     const begin = () => {
       if (dead || entry) return;
-      entry = loadIconImage(image);
+      entry = loadIconMask(image);
       if (entry.status !== "loading") {
-        setStatus(entry.status);
+        setState({ status: entry.status, maskUrl: entry.maskUrl });
       } else {
         entry.listeners.add(onDone);
       }
@@ -128,138 +170,22 @@ export function ProjectIcon({ image, emoji, fallback }: { image?: string; emoji?
     };
   }, [image]);
 
-  if (image) {
-    if (status === "ready") {
-      return (
-        <span className="cm-icon-plate">
-          <img className="cm-icon-img" src={image} alt="" draggable={false} decoding="async" />
-        </span>
-      );
-    }
+  if (image && state.status === "ready" && state.maskUrl) {
+    return (
+      <span
+        className="cm-icon-mask"
+        style={{ WebkitMaskImage: `url("${state.maskUrl}")`, maskImage: `url("${state.maskUrl}")` }}
+        aria-hidden="true"
+      />
+    );
+  }
+  if (image && state.status === "loading") {
     return (
       <span ref={probeRef} className="cm-icon-probe">
         <Glyph name={fallback} />
       </span>
     );
   }
-  if (emoji) {
-    return <span className="cm-emoji" aria-hidden="true">{emoji}</span>;
-  }
   return <Glyph name={fallback} />;
-}
-// #endregion
-
-// #region drag-and-drop project icon upload
-export function validateDroppedIcon(file: Pick<File, "name" | "size" | "type">): string | null {
-  if (file.size === 0) return "Icon not saved: empty file";
-  if (file.size > MAX_ICON_BYTES) return "Icon not saved: file over 1 MB";
-  const mime = (file.type || "").toLowerCase();
-  if (mime && ALLOWED_MIME.has(mime)) return null;
-  if (!mime && ALLOWED_EXT.test(file.name || "")) return null;
-  if (ALLOWED_EXT.test(file.name || "")) return null;
-  return "Icon not saved: unsupported image type";
-}
-
-function projectSlotUnder(target: EventTarget | null): { slot: Element; projectId: string } | null {
-  const el = target instanceof Element ? target : null;
-  if (!el || el.closest(".cm-composer")) return null;
-  const slot = el.closest(".cm-slot");
-  if (!slot || slot.querySelector("[data-chat]") || !slot.querySelector(".cm-hub")) return null;
-  const id = slot.getAttribute("data-id") ?? "";
-  if (!id.startsWith("project:")) return null;
-  return { slot, projectId: id.slice("project:".length) };
-}
-
-export function useProjectIconDrop(
-  stageRef: React.RefObject<HTMLElement | null>,
-  onUploaded: () => void,
-): string | null {
-  const [error, setError] = useState<string | null>(null);
-  const uploadedRef = useRef(onUploaded);
-  uploadedRef.current = onUploaded;
-  const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-
-  const showError = (msg: string) => {
-    setError(msg);
-    clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => setError(null), ERROR_CLEAR_MS);
-  };
-
-  useEffect(() => () => clearTimeout(timerRef.current), []);
-
-  useEffect(() => {
-    const stage = stageRef.current;
-    if (!stage) return;
-    let lit: Element | null = null;
-    const light = (el: Element | null) => {
-      if (el === lit) return;
-      lit?.classList.remove("cm-icon-drop");
-      el?.classList.add("cm-icon-drop");
-      lit = el;
-    };
-    const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes("Files");
-
-    const onOver = (e: DragEvent) => {
-      if (!hasFiles(e)) { light(null); return; }
-      const hit = projectSlotUnder(e.target);
-      light(hit?.slot ?? null);
-      if (!hit) return;
-      e.preventDefault();
-      e.stopPropagation();
-      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
-    };
-
-    const onDrop = (e: DragEvent) => {
-      const hit = hasFiles(e) ? projectSlotUnder(e.target) : null;
-      light(null);
-      if (!hit) return;
-      e.preventDefault();
-      e.stopPropagation();
-      const file = e.dataTransfer?.files?.[0];
-      if (!file) return;
-      const err = validateDroppedIcon(file);
-      if (err) { showError(err); return; }
-      void (async () => {
-        try {
-          const r = await fetch(`/app/api/project-icon?project=${encodeURIComponent(hit.projectId)}`, {
-            method: "POST",
-            headers: file.type ? { "Content-Type": file.type } : undefined,
-            body: file,
-          });
-          if (!r.ok) {
-            let msg = "Icon not saved";
-            try {
-              const j = (await r.json()) as { error?: unknown };
-              if (typeof j?.error === "string" && j.error) msg = j.error;
-            } catch { /* non-JSON error */ }
-            console.error("[project-icons] upload failed:", hit.projectId, r.status, msg);
-            showError(msg);
-            return;
-          }
-          setError(null);
-          uploadedRef.current();
-        } catch (ex) {
-          console.error("[project-icons] upload failed:", hit.projectId, ex);
-          showError("Icon not saved");
-        }
-      })();
-    };
-
-    const onLeave = (e: DragEvent) => {
-      if (!e.relatedTarget || (e.relatedTarget instanceof Node && !stage.contains(e.relatedTarget))) light(null);
-    };
-
-    stage.addEventListener("dragover", onOver);
-    stage.addEventListener("drop", onDrop);
-    stage.addEventListener("dragleave", onLeave);
-    return () => {
-      light(null);
-      stage.removeEventListener("dragover", onOver);
-      stage.removeEventListener("drop", onDrop);
-      stage.removeEventListener("dragleave", onLeave);
-    };
-  }, [stageRef]);
-
-  return error;
 }
 // #endregion

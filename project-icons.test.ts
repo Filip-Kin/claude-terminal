@@ -1,20 +1,25 @@
 // Unit tests for project-icons.ts: candidate order, size limits, path safety (manifest traversal,
-// absolute paths, symlinks out of project), cache & non-blocking background scan, overrides,
-// HTTP routes (auth 403, types, limits, SVG sandbox CSP, clear), MCP set_project_icon tool, and chat-map fields.
+// absolute paths, symlinks out of project), cache & non-blocking background scan, inline SVG sanitizer,
+// color validation, overrides, read-only GET route (auth 403, SVG CSP sandbox, no POST upload routes),
+// chat-map fields, and set_project_look MCP tool.
 import { test, expect, afterAll } from "bun:test";
-import { mkdirSync, symlinkSync, writeFileSync, readFileSync, existsSync, chmodSync, utimesSync } from "fs";
+import { mkdirSync, symlinkSync, writeFileSync, readFileSync, existsSync } from "fs";
 import { join } from "path";
 import { tmpTracker } from "./tmpdirs";
 import {
   findProjectIcon,
   projectIconStore,
   setProjectIconImage,
-  setProjectIconEmoji,
-  clearProjectIcon,
+  setProjectIconSvg,
+  setProjectColor,
+  clearProjectLook,
   readOverrides,
   sniffImage,
-  handleProjectIconRoute,
+  sanitizeInlineSvg,
+  normalizeProjectColor,
+  PROJECT_COLORS,
   MAX_ICON_BYTES,
+  MAX_INLINE_SVG_BYTES,
   MIN_ICON_BYTES,
   RESCAN_MS,
 } from "./project-icons";
@@ -22,7 +27,6 @@ import {
 const tmp = tmpTracker();
 afterAll(tmp.clean);
 
-// Minimal valid image bytes >= 100 bytes
 function makePng(extraBytes = 120): Uint8Array {
   const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
   const out = new Uint8Array(sig.length + extraBytes);
@@ -66,9 +70,40 @@ test("sniffImage identifies png, jpg, webp, ico, svg and rejects non-images", ()
   expect(sniffImage(new Uint8Array([1, 2]))).toBeNull();
 });
 
+test("sanitizeInlineSvg accepts safe inline SVG (incl. local #id refs) and rejects unsafe markup or > 20 KB", () => {
+  const good = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><defs><clipPath id="c"><circle cx="12" cy="12" r="10"/></clipPath></defs><path d="M4 12h16" clip-path="url(#c)"/><use href="#c"/></svg>';
+  expect(sanitizeInlineSvg(good).byteLength).toBe(good.length);
+
+  expect(() => sanitizeInlineSvg('<svg><script>alert(1)</script></svg>')).toThrow(/forbidden SVG element/i);
+  expect(() => sanitizeInlineSvg('<svg><foreignObject><div>x</div></foreignObject></svg>')).toThrow(/forbidden SVG element/i);
+  expect(() => sanitizeInlineSvg('<svg onload="alert(1)"><circle r="5"/></svg>')).toThrow(/event attribute/i);
+  expect(() => sanitizeInlineSvg('<svg><image href="https://evil.example/a.png"/></svg>')).toThrow(/external SVG href/i);
+  expect(() => sanitizeInlineSvg('<svg><use xlink:href="http://evil.example/a.svg#x"/></svg>')).toThrow(/external SVG href/i);
+  expect(() => sanitizeInlineSvg('<svg><path fill="url(https://evil.example/g)"/></svg>')).toThrow(/external SVG url/i);
+  expect(() => sanitizeInlineSvg('<svg><style>@import "https://evil.example/a.css";</style></svg>')).toThrow(/@import/i);
+  expect(() => sanitizeInlineSvg('<svg>' + 'a'.repeat(MAX_INLINE_SVG_BYTES + 1) + '</svg>')).toThrow(/over 20 KB/i);
+  expect(() => sanitizeInlineSvg('<div>not svg</div>')).toThrow(/not an SVG/i);
+});
+
+test("normalizeProjectColor accepts 12 named colors and hues 0-359, rejects free hex and unknown names", () => {
+  expect(PROJECT_COLORS.length).toBe(12);
+  for (const name of PROJECT_COLORS) {
+    expect(normalizeProjectColor(name)).toBe(name);
+    expect(normalizeProjectColor(name.toUpperCase())).toBe(name);
+  }
+  expect(normalizeProjectColor("0")).toBe("0");
+  expect(normalizeProjectColor("215")).toBe("215");
+  expect(normalizeProjectColor("359")).toBe("359");
+  expect(normalizeProjectColor("#ff0000")).toBeNull();
+  expect(normalizeProjectColor("#abc")).toBeNull();
+  expect(normalizeProjectColor("360")).toBeNull();
+  expect(normalizeProjectColor("-5")).toBeNull();
+  expect(normalizeProjectColor("rgb(1,2,3)")).toBeNull();
+  expect(normalizeProjectColor("chartreuse")).toBeNull();
+});
+
 test("candidate priority order: .claude-icon > root icon/logo > public/* > other asset dirs > manifest > android > ios", () => {
   const dir = tmp.dir("ct-ico-order-");
-  // Seed lowest priority first, verify each higher tier wins
   const iosLarge = writeRel(dir, "Assets.xcassets/AppIcon.appiconset/icon-1024.png", makePng(500));
   writeRel(dir, "Assets.xcassets/AppIcon.appiconset/icon-60.png", makePng(150));
   expect(findProjectIcon(dir)?.path).toBe(iosLarge);
@@ -132,15 +167,14 @@ test("skips node_modules, .git, dist, build, .venv, target and respects max dept
   writeRel(dir, ".git/mipmap-xxxhdpi/ic_launcher.png", makePng());
   writeRel(dir, ".venv/mipmap-xxxhdpi/ic_launcher.png", makePng());
   writeRel(dir, "target/mipmap-xxxhdpi/ic_launcher.png", makePng());
-  // Depth 4 is beyond max depth 3
   writeRel(dir, "a/b/c/mipmap-xxxhdpi/ic_launcher.png", makePng());
   expect(findProjectIcon(dir)).toBeNull();
 });
 
 test("size limits: ignores files under 100 bytes and over 1 MB", () => {
   const dir = tmp.dir("ct-ico-size-");
-  writeRel(dir, ".claude-icon.png", makePng(MIN_ICON_BYTES - 20)); // < 100 B
-  writeRel(dir, "icon.png", makePng(MAX_ICON_BYTES + 10)); // > 1 MB
+  writeRel(dir, ".claude-icon.png", makePng(MIN_ICON_BYTES - 20));
+  writeRel(dir, "icon.png", makePng(MAX_ICON_BYTES + 10));
   expect(findProjectIcon(dir)).toBeNull();
   const good = writeRel(dir, "logo.png", makePng(200));
   expect(findProjectIcon(dir)?.path).toBe(good);
@@ -151,11 +185,9 @@ test("path safety: manifest traversal (../../etc/passwd), absolute path, and sym
   const outsideIcon = writeRel(outside, "secret.png", makePng(200));
   const dir = tmp.dir("ct-ico-safe-");
 
-  // 1. Direct symlink at root pointing outside project
   symlinkSync(outsideIcon, join(dir, ".claude-icon.png"));
   expect(findProjectIcon(dir)).toBeNull();
 
-  // 2. Manifest pointing to ../../etc/passwd, an absolute path outside project, and a symlink escaping project
   symlinkSync(outsideIcon, join(dir, "escape-link.png"));
   writeRel(dir, "manifest.json", JSON.stringify({
     icons: [
@@ -167,7 +199,6 @@ test("path safety: manifest traversal (../../etc/passwd), absolute path, and sym
   }));
   expect(findProjectIcon(dir)).toBeNull();
 
-  // 3. Valid web-root-relative path inside public/ works
   const safeIcon = writeRel(dir, "public/imgs/brand.png", makePng(200));
   writeRel(dir, "public/manifest.json", JSON.stringify({
     icons: [{ src: "/imgs/brand.png", sizes: "256x256" }],
@@ -182,7 +213,6 @@ test("cache: read() is non-blocking, caches for 10 min, rescans after RESCAN_MS,
   let calls = 0;
   const store = projectIconStore(() => now, (root) => { calls++; return findProjectIcon(root); });
 
-  // First read returns undefined immediately and schedules background scan
   expect(store.read(dir)).toBeUndefined();
   expect(calls).toBe(0);
   await store.settled(dir);
@@ -190,21 +220,18 @@ test("cache: read() is non-blocking, caches for 10 min, rescans after RESCAN_MS,
   const first = store.read(dir);
   expect(first?.path).toBe(join(dir, "icon.png"));
 
-  // Within 10 minutes: no rescan
   now += RESCAN_MS - 1000;
   expect(store.read(dir)?.hash).toBe(first?.hash);
   await store.settled(dir);
   expect(calls).toBe(1);
 
-  // After 10 minutes: rescans in background and picks up updated mtime/file
   writeRel(dir, ".claude-icon.svg", makeSvg(120));
   now += 2000;
-  expect(store.read(dir)?.path).toBe(join(dir, "icon.png")); // still returns old cached value immediately
+  expect(store.read(dir)?.path).toBe(join(dir, "icon.png"));
   await store.settled(dir);
   expect(calls).toBe(2);
   expect(store.read(dir)?.path).toBe(join(dir, ".claude-icon.svg"));
 
-  // Unreadable folder: error logged at most once
   const errs: unknown[][] = [];
   const origErr = console.error;
   console.error = (...a: unknown[]) => { errs.push(a); };
@@ -225,29 +252,37 @@ test("cache: read() is non-blocking, caches for 10 min, rescans after RESCAN_MS,
   }
 });
 
-test("overrides: image and emoji persist atomically, win over auto icon, and clear cleans up", () => {
+test("overrides: image, svg, and color persist atomically, merge independently, and clear cleans up", () => {
   const dir = tmp.dir("ct-ico-over-");
   const file = join(dir, "claude-app-project-icons.json");
   const r1 = setProjectIconImage(file, "project:my-app", makePng(200));
   expect(r1.project).toBe("my-app");
-  expect(r1.image).toContain("/app/api/project-icon?project=my-app&v=");
   const stored1 = readOverrides(file)["my-app"]?.file;
   expect(stored1).toBeTruthy();
   expect(existsSync(join(dir, "claude-app-project-icons", stored1!))).toBe(true);
 
-  // Switch to emoji: old stored image is removed
-  const r2 = setProjectIconEmoji(file, "my-app", "🚀");
-  expect(r2).toEqual({ project: "my-app", emoji: "🚀" });
-  expect(readOverrides(file)["my-app"]).toEqual({ emoji: "🚀" });
-  expect(existsSync(join(dir, "claude-app-project-icons", stored1!))).toBe(false);
+  // Setting color keeps stored file
+  const c1 = setProjectColor(file, "my-app", "teal");
+  expect(c1).toEqual({ project: "my-app", color: "teal" });
+  expect(readOverrides(file)["my-app"]).toEqual({ file: stored1, color: "teal" });
 
-  // Clear removes entry
-  const r3 = clearProjectIcon(file, "project:my-app");
+  // Setting inline SVG replaces stored file while keeping color
+  const s1 = setProjectIconSvg(file, "my-app", '<svg viewBox="0 0 24 24"><path d="M4 12h16"/></svg>');
+  expect(s1.mime).toBe("image/svg+xml");
+  const stored2 = readOverrides(file)["my-app"]?.file;
+  expect(stored2).not.toBe(stored1);
+  expect(readOverrides(file)["my-app"]?.color).toBe("teal");
+  expect(existsSync(join(dir, "claude-app-project-icons", stored1!))).toBe(false);
+  expect(existsSync(join(dir, "claude-app-project-icons", stored2!))).toBe(true);
+
+  // Clear removes both file and color
+  const r3 = clearProjectLook(file, "project:my-app");
   expect(r3).toEqual({ project: "my-app", cleared: true });
   expect(readOverrides(file)["my-app"]).toBeUndefined();
+  expect(existsSync(join(dir, "claude-app-project-icons", stored2!))).toBe(false);
 });
 
-test("routes, auth 403, SVG CSP sandbox, limits, chat-map fields, and set_project_icon tool (isolated HOME)", async () => {
+test("read-only GET route, auth 403, no POST route, SVG CSP sandbox, chat-map fields, and set_project_look tool (isolated HOME)", async () => {
   const home = tmp.dir("ct-ico-srv-");
   const proj = tmp.dir("ct-ico-proj-");
   const imgFile = join(proj, "custom-badge.svg");
@@ -282,12 +317,12 @@ test("routes, auth 403, SVG CSP sandbox, limits, chat-map fields, and set_projec
     });
     const ctx = makeCtx(true), denied = makeCtx(false);
 
-    // 1. Auth 403 on GET / POST / clear
+    // 1. Auth 403 on GET; POST upload route is gone (404/null)
     const s403Get = (await appRoutes(new Request("http://x/app/api/project-icon?project=demo-proj"), "/app/api/project-icon", denied)).status;
-    const s403Post = (await appRoutes(new Request("http://x/app/api/project-icon?project=demo-proj", { method: "POST", body: new Uint8Array(10) }), "/app/api/project-icon", denied)).status;
-    const s403Clear = (await appRoutes(new Request("http://x/app/api/project-icon/clear", { method: "POST", body: JSON.stringify({ project: "demo-proj" }) }), "/app/api/project-icon/clear", denied)).status;
+    const postRes = await appRoutes(new Request("http://x/app/api/project-icon?project=demo-proj", { method: "POST", body: new Uint8Array(10) }), "/app/api/project-icon", ctx);
+    const clearPostRes = await appRoutes(new Request("http://x/app/api/project-icon/clear", { method: "POST", body: JSON.stringify({ project: "demo-proj" }) }), "/app/api/project-icon/clear", ctx);
 
-    // 2. Auto icon served via GET and present on chat-map once background scan finishes
+    // 2. Auto icon served via GET and present on chat-map
     const autoRes = await appRoutes(new Request("http://x/app/api/project-icon?project=demo-proj"), "/app/api/project-icon", ctx);
     const autoMeta = {
       status: autoRes.status,
@@ -299,20 +334,17 @@ test("routes, auth 403, SVG CSP sandbox, limits, chat-map fields, and set_projec
     const mapAuto = await chatMap(ctx, Date.now());
     const projAuto = mapAuto.objects.find((o) => o.id === "project:demo-proj");
 
-    // 3. Reject > 1 MB (413) and bad type (400)
-    const big = new Uint8Array(${MAX_ICON_BYTES + 10});
-    big.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-    const bigRes = await appRoutes(new Request("http://x/app/api/project-icon?project=demo-proj", { method: "POST", body: big }), "/app/api/project-icon", ctx);
-    const badRes = await appRoutes(new Request("http://x/app/api/project-icon?project=demo-proj", { method: "POST", body: "not an image" }), "/app/api/project-icon", ctx);
-
-    // 4. Upload SVG via multipart/form-data -> served with CSP: sandbox
-    const svgText = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/>' + ' '.repeat(80) + '</svg>';
-    const fd = new FormData();
-    fd.append("project", "demo-proj");
-    fd.append("file", new File([svgText], "icon.svg", { type: "image/svg+xml" }));
-    const upRes = await appRoutes(new Request("http://x/app/api/project-icon", { method: "POST", body: fd }), "/app/api/project-icon", ctx);
-    const upJson = await upRes.json();
-    const svgGet = await appRoutes(new Request("http://x" + upJson.image), "/app/api/project-icon", ctx);
+    // 3. set_project_look tool: inline SVG + named color, served with CSP: sandbox
+    const host = projectIconsHost();
+    const tBadSvg = await host.setLook("${cid}", ${JSON.stringify(proj)}, { svg: "<svg><script>x</script></svg>" });
+    const tBadColor = await host.setLook("${cid}", ${JSON.stringify(proj)}, { color: "#ff0000" });
+    const tSvgColor = await host.setLook("${cid}", ${JSON.stringify(proj)}, {
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>',
+      color: "teal",
+    });
+    const mapSvg = await chatMap(ctx, Date.now());
+    const projSvg = mapSvg.objects.find((o) => o.id === "project:demo-proj");
+    const svgGet = await appRoutes(new Request("http://x" + projSvg.image), "/app/api/project-icon", ctx);
     const svgMeta = {
       status: svgGet.status,
       ct: svgGet.headers.get("content-type"),
@@ -320,31 +352,24 @@ test("routes, auth 403, SVG CSP sandbox, limits, chat-map fields, and set_projec
       nosniff: svgGet.headers.get("x-content-type-options"),
     };
 
-    // 5. MCP tool set_project_icon (default project circle = demo-proj): emoji, then path, then clear
-    const host = projectIconsHost();
-    const tEmoji = await host.setIcon("${cid}", ${JSON.stringify(proj)}, { emoji: "🤖" });
-    const mapEmoji = await chatMap(ctx, Date.now());
-    const projEmoji = mapEmoji.objects.find((o) => o.id === "project:demo-proj");
+    // 4. set_project_look with numeric hue + path
+    const tHue = await host.setLook("${cid}", ${JSON.stringify(proj)}, { path: "custom-badge.svg", color: "215" });
+    const mapHue = await chatMap(ctx, Date.now());
+    const projHue = mapHue.objects.find((o) => o.id === "project:demo-proj");
 
-    const tPath = await host.setIcon("${cid}", ${JSON.stringify(proj)}, { path: "custom-badge.svg" });
-    const mapPath = await chatMap(ctx, Date.now());
-    const projPath = mapPath.objects.find((o) => o.id === "project:demo-proj");
-
-    // 6. Clear override via POST /app/api/project-icon/clear -> falls back to auto icon
-    const clearRes = await appRoutes(new Request("http://x/app/api/project-icon/clear", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ project: "demo-proj" }) }), "/app/api/project-icon/clear", ctx);
+    // 5. set_project_look with clear: true reverts to auto icon and drops color
+    const tClear = await host.setLook("${cid}", ${JSON.stringify(proj)}, { clear: true });
     const mapCleared = await chatMap(ctx, Date.now());
     const projCleared = mapCleared.objects.find((o) => o.id === "project:demo-proj");
 
-    // 7. Path parameter from client is ignored / cannot serve arbitrary files
+    // 6. Client path query parameter is ignored
     const evilGet = await appRoutes(new Request("http://x/app/api/project-icon?project=home&path=/etc/passwd"), "/app/api/project-icon", ctx);
 
     await Bun.write(h + "out.json", JSON.stringify({
-      s403Get, s403Post, s403Clear, autoMeta, projAuto,
-      bigStatus: bigRes.status, bigBody: await bigRes.json(),
-      badStatus: badRes.status, badBody: await badRes.json(),
-      upStatus: upRes.status, upJson, svgMeta,
-      tEmoji, projEmoji, tPath, projPath,
-      clearStatus: clearRes.status, projCleared,
+      s403Get, postNull: postRes === null || postRes.status === 404, clearNull: clearPostRes === null || clearPostRes.status === 404,
+      autoMeta, projAuto,
+      tBadSvg, tBadColor, tSvgColor, projSvg, svgMeta,
+      tHue, projHue, tClear, projCleared,
       evilStatus: evilGet.status,
     }));
     process.exit(0);
@@ -360,7 +385,9 @@ test("routes, auth 403, SVG CSP sandbox, limits, chat-map fields, and set_projec
   if (await p.exited) throw new Error(err);
   const r = await Bun.file(join(home, ".claude", "out.json")).json();
 
-  expect([r.s403Get, r.s403Post, r.s403Clear]).toEqual([403, 403, 403]);
+  expect(r.s403Get).toBe(403);
+  expect(r.postNull).toBe(true);
+  expect(r.clearNull).toBe(true);
   expect(r.autoMeta).toMatchObject({
     status: 200,
     ct: "image/png",
@@ -369,34 +396,33 @@ test("routes, auth 403, SVG CSP sandbox, limits, chat-map fields, and set_projec
   });
   expect(r.autoMeta.len).toBeGreaterThan(200);
   expect(r.projAuto.image).toMatch(/^\/app\/api\/project-icon\?project=demo-proj&v=[0-9a-f]+$/);
-  expect(r.bigStatus).toBe(413);
-  expect(r.bigBody.error).toBe("Icon not saved: file over 1 MB");
-  expect(r.badStatus).toBe(400);
-  expect(r.badBody.error).toBe("Icon not saved: unsupported image type");
-  expect(r.upStatus).toBe(200);
+  expect(r.projAuto.color).toBeUndefined();
+  expect(r.tBadSvg.error).toContain("forbidden SVG element");
+  expect(r.tBadColor.error).toContain("hue 0-359");
+  expect(r.tSvgColor).toMatchObject({ ok: true });
+  expect(r.projSvg.color).toBe("teal");
+  expect(r.projSvg.image).toMatch(/^\/app\/api\/project-icon\?project=demo-proj&v=[0-9a-f]+$/);
   expect(r.svgMeta).toEqual({
     status: 200,
     ct: "image/svg+xml",
     csp: "sandbox",
     nosniff: "nosniff",
   });
-  expect(r.tEmoji).toMatchObject({ ok: true });
-  expect(r.projEmoji.emoji).toBe("🤖");
-  expect(r.projEmoji.image).toBeUndefined();
-  expect(r.tPath).toMatchObject({ ok: true });
-  expect(r.projPath.image).toMatch(/^\/app\/api\/project-icon\?project=demo-proj&v=[0-9a-f]+$/);
-  expect(r.projPath.emoji).toBeUndefined();
-  expect(r.clearStatus).toBe(200);
+  expect(r.tHue).toMatchObject({ ok: true });
+  expect(r.projHue.color).toBe("215");
+  expect(r.tClear).toMatchObject({ ok: true });
   expect(r.projCleared.image).toBe(r.projAuto.image);
+  expect(r.projCleared.color).toBeUndefined();
   expect(r.evilStatus).toBe(404);
 }, 30_000);
 
-test("set_project_icon is in app-ui MCP server and OWN_TOOLS needs no approval card", async () => {
+test("set_project_look is in app-ui MCP server and OWN_TOOLS needs no approval card", async () => {
   const { needsApproval } = await import("./plugins.ts");
-  expect(needsApproval({ id: "t1", name: "mcp__app-ui__set_project_icon", input: { emoji: "🔧" }, kind: "other" }, "/tmp")).toBe(false);
+  expect(needsApproval({ id: "t1", name: "mcp__app-ui__set_project_look", input: { color: "teal" }, kind: "other" }, "/tmp")).toBe(false);
   const { CHATS_PROMPT } = await import("./chats.ts");
-  expect(CHATS_PROMPT).toContain("mcp__app-ui__set_project_icon");
+  expect(CHATS_PROMPT).toContain("mcp__app-ui__set_project_look");
+  expect(CHATS_PROMPT).not.toContain("mcp__app-ui__set_project_icon");
   const runnerSrc = readFileSync(join(import.meta.dir, "app-runner.ts"), "utf8");
-  expect(runnerSrc).toContain('"set_project_icon"');
+  expect(runnerSrc).toContain('"set_project_look"');
+  expect(runnerSrc).not.toContain('"set_project_icon"');
 });
-
