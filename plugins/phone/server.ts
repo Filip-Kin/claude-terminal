@@ -2,6 +2,7 @@ import type { PluginCtx } from "../../plugins";
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { acquire, clampMin, DEFAULT_MIN, drivesPhone, foreignLock, MAX_MIN, mutate, read, release, summary, type Msg, type Settings } from "./core.ts";
+import { otherCopy } from "./copy.ts";
 import { startWatch } from "./watch.ts";
 
 const g = globalThis as { __phoneWatch?: () => void };
@@ -40,12 +41,14 @@ export default function (ctx: PluginCtx) {
     return "Unsubscribed.";
   }));
   ctx.tool("phone_lock", `Take the phone, or a place in line for it. Queued: end your turn, a message arrives when it is yours. Call it again while you hold it to renew. Default ${DEFAULT_MIN} minutes, at most ${MAX_MIN}.`, { minutes: z.number().optional(), note: note.describe("What you will do on the phone") }, (a, call) =>
-    mutate(dir, (s, f) => acquire(s, f, { owner: call.conversationId, wake: true, minutes: clampMin(a.minutes), note: String(a.note ?? "") })));
-  ctx.tool("phone_unlock", "Give the phone up (or leave the line). The next chat gets it.", {}, (_a, call) => mutate(dir, (s, f) => release(s, f, call.conversationId)));
+    mutate(dir, (s, f) => acquire(s, f, { owner: call.conversationId, wake: true, minutes: clampMin(a.minutes), note: String(a.note ?? ""), copy: call.run })));
+  ctx.tool("phone_unlock", "Give the phone up (or leave the line). The next chat gets it.", {}, (_a, call) => mutate(dir, (s, f) => release(s, f, call.conversationId, Date.now(), call.run)));
 
-  ctx.hooks.preToolUse("^Bash$", (ev) => {
+  ctx.hooks.preToolUse("^Bash$", (ev, call) => {
     const lock = read(dir).lock;
-    if (!lock || lock.owner === ev.conversationId || lock.until <= Date.now() || !drivesPhone(String(ev.input.command ?? ""), settings)) return;
+    if (!lock || lock.until <= Date.now() || !drivesPhone(String(ev.input.command ?? ""), settings)) return;
+    if (otherCopy(lock, ev.conversationId, call.run)) return { decision: "deny", reason: "Phone locked by another copy of this chat." };
+    if (lock.owner === ev.conversationId) return;
     return { decision: "deny", reason: `Phone locked by ${lock.owner}. Call phone_lock to get in line.` };
   });
 

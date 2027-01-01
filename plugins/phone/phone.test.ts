@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync, readFileSync, existsSync } from "fs";
+import { copyFileSync, mkdtempSync, writeFileSync, readFileSync, existsSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import { alive, myCopy } from "./copy.ts";
 import { acquire, advance, drivesPhone, empty, mutate, parseTrack, presence, release, type Waiter } from "./core.ts";
 
 const w = (owner: string, wake = true): Waiter => ({ owner, wake, minutes: 15, note: "" });
+const copyOf = (owner: string, copy?: string): Waiter => ({ ...w(owner), copy });
 const on = () => ({ ...empty(), connected: true });
 const set = { laptop: "me@10.0.0.2", serial: "ABC123" };
 
@@ -88,4 +90,71 @@ test("an unknown flag prints the usage and takes nothing", () => {
   expect(run("lock", "--minutes")).toBe(2);
   expect(run("lock", "now")).toBe(2);
   expect(existsSync(join(dir, "state.json"))).toBe(false);
+});
+
+test("a second copy of a chat is refused, the holder renews and unlocks", () => {
+  const s = on(), living = () => true;
+  expect(acquire(s, null, copyOf("a", "1"), 0, living)).toStartWith("Lock is yours");
+  expect(acquire(s, null, copyOf("a", "2"), 1, living)).toStartWith("Refused: held by another copy of this chat until");
+  expect(release(s, null, "a", 1, "2", living)).toStartWith("Refused");
+  expect(s.lock?.copy).toBe("1");
+  expect(s.queue).toEqual([]);
+  expect(acquire(s, null, copyOf("a", "1"), 2, living)).toStartWith("Lock renewed");
+  // the bot and a timer have no copy: they renew for their chat, and the holder stays known
+  expect(acquire(s, null, copyOf("a"), 3, living)).toStartWith("Lock renewed");
+  expect(s.lock?.copy).toBe("1");
+  expect(release(s, null, "a", 4, "1", living)).toBe("Lock released.");
+});
+
+test("a second copy does not take the first one's place in line", () => {
+  const s = on(), living = () => true;
+  acquire(s, null, copyOf("b", "9"), 0, living);
+  acquire(s, null, copyOf("a", "1"), 0, living);
+  expect(acquire(s, null, copyOf("a", "2"), 1, living)).toBe("Refused: another copy of this chat is in line.");
+  expect(release(s, null, "a", 1, "2", living)).toStartWith("Refused");
+  release(s, null, "b", 2, "9", living);
+  expect([s.lock?.owner, s.lock?.copy]).toEqual(["a", "1"]);
+});
+
+test("after a restart the chat goes on with the lock of its dead copy, another chat waits", () => {
+  const s = on(), living = (c: string) => c !== "1";
+  acquire(s, null, copyOf("a", "1"), 0, living);
+  expect(acquire(s, null, copyOf("b", "9"), 1, living)).toStartWith("Queued");
+  expect(acquire(s, null, copyOf("a", "2"), 2, living)).toStartWith("Lock renewed");
+  expect(s.lock?.copy).toBe("2");
+  // the keeper that the dead copy started goes on renewing for the chat
+  expect(acquire(s, null, copyOf("a", "1"), 3, living)).toStartWith("Lock renewed");
+  expect(s.lock?.copy).toBe("2");
+  expect(release(s, null, "a", 3, "2", living)).toBe("Lock released.");
+  expect(s.lock?.owner).toBe("b");
+});
+
+test("two real processes named claude, one chat, the command itself", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "phone-")), bin = join(dir, "claude"), cmd = `bun ${join(import.meta.dir, "phone.ts")}`;
+  copyFileSync("/bin/bash", bin);
+  writeFileSync(join(dir, "state.json"), JSON.stringify(on()));
+  for (const run of [undefined, "r"]) { // found by the process above, and by the app's CT_RUN
+    const start = (n: string) => Bun.spawn([bin, "-c", `while read -r l; do $PHONE $l; echo "rc $?"; done; true`], { env: { PATH: process.env.PATH, HOME: dir, PHONE: cmd, PHONE_STATE: dir, PHONE_LEGACY: join(dir, "legacy"), CLAUDE_CODE_SESSION_ID: "chat", ...(run ? { CT_RUN: run + n } : {}) }, stdin: "pipe", stdout: "pipe" });
+    const talk = (p: ReturnType<typeof start>) => {
+      const r = p.stdout.getReader(), dec = new TextDecoder();
+      return async (line: string) => { p.stdin.write(line + "\n"); p.stdin.flush(); let out = ""; while (!/rc \d+\n$/.test(out)) out += dec.decode((await r.read()).value); return out; };
+    };
+    const one = start("1"), two = start("2"), a = talk(one), b = talk(two);
+    expect(await a("lock")).toContain("Lock is yours");
+    const no = await b("lock");
+    expect(no).toContain("Refused: held by another copy of this chat");
+    expect(no).toContain("rc 1");
+    expect(await b("unlock")).toContain("Refused");
+    expect(await a("lock")).toContain("Lock renewed");
+    one.kill(9); await one.exited;
+    expect(await b("lock")).toContain("Lock renewed");
+    expect(await b("unlock")).toContain("Lock released");
+    two.kill(9); await two.exited;
+  }
+}, 20_000);
+
+test("a dead copy is not alive, and a shell without Claude above it has none", () => {
+  expect(alive("pid:1:0")).toBe(false);
+  expect(alive("no-such-run")).toBe(false);
+  expect(myCopy({}, "1")).toBeUndefined();
 });

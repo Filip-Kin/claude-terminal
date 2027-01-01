@@ -1835,7 +1835,8 @@ export class Conversation {
     this.askServer = this.makeAskServer(); // cache so a live setMcpServers can re-include it
     this.chatsServer = chatsServer(this);
     this.terminal = terminalReady() ? { terminal: terminalServer(this) } : {};
-    const pluginBind = { conversationId: this.id, cwd: this.cwd, requestWidget: (p: string, w: string, props: Record<string, unknown>, title?: string) => this.requestWidget(p, w, props, title) };
+    const run = this.provider ? undefined : crypto.randomUUID(); // names this process to the plug-ins: CT_RUN in its environment
+    const pluginBind = { conversationId: this.id, run, cwd: this.cwd, requestWidget: (p: string, w: string, props: Record<string, unknown>, title?: string) => this.requestWidget(p, w, props, title) };
     this.pluginServers = pluginMcpServers(pluginBind);
     const hooks = pluginHooks(pluginBind); // plug-in pre/post tool hooks (an approval gate shows a widget and waits)
     // Persisted MCP servers (managed from the Settings panel) connect alongside the always-present
@@ -1911,7 +1912,7 @@ export class Conversation {
         cwd: this.cwd,
         // Replace Claude Code's bare "Continue from where you left off." with a prompt that says a
         // restart interrupted the turn and to pick the work back up (see RESUME_PROMPT).
-        env: { ...process.env, ...chatPlanEnv(this.plan), CLAUDE_CODE_RESUME_PROMPT: RESUME_PROMPT, ...spawn.env, [CHAT_ENV]: this.id },
+        env: { ...process.env, ...chatPlanEnv(this.plan), CLAUDE_CODE_RESUME_PROMPT: RESUME_PROMPT, ...spawn.env, [CHAT_ENV]: this.id, CT_RUN: run },
         ...(spawn.extraArgs ? { extraArgs: spawn.extraArgs } : {}),
         ...(this.model ? { model: this.model } : {}),
         ...(effort ? { effort } : {}),
