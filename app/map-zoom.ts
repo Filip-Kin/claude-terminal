@@ -32,7 +32,9 @@ export const restBy = (form: number, rest: boolean): number => (rest ? Math.roun
 // folded away: zoomed out it is a dot on a short spoke round its project.
 export type Item = { id: string; hub: string; from: string | null; role: Role; x: number; y: number; live?: boolean | number; ramp?: Ramp }; // live, ramp: in between while the painter eases a change of them
 export type Drawn = { x: number; y: number; bloom: number; alpha: number; scale: number; form: number };
-export type Disc = { x: number; y: number; r: number; rim?: number }; // rim: the radius its disc is drawn at now
+// rim: the radius its disc is drawn at now. early: how much sooner what is in it comes out; spread: how much
+// further from it that stands; centre: the y of its layout centre, where `y` is where its disc is now
+export type Disc = { x: number; y: number; r: number; rim?: number; early?: number; spread?: number; centre?: number };
 export const SPOKE_PX = 14, DOT_PX = 10; // how far off its project a dot stands, and how big it is, on screen
 
 // When each object comes out and from what: its depth in the tree of folding links within its project (the
@@ -61,14 +63,15 @@ export function unfold(items: readonly Item[], hubs: ReadonlyMap<string, Disc>, 
     const hub = hubs.get(i.hub) ?? { x: 0, y: 0, r: 0 }, up = i.from ? byId.get(i.from) : undefined;
     seen.add(i.id);
     const source = up && !seen.has(up.id) ? place(up, seen) : null;
-    const at = source ?? hub, ke = k * boost(hub.r), bloom = smooth(...(i.ramp ?? BLOOM[i.role]), ke), live = Number(i.live ?? 0);
+    const at = source ?? hub, ke = k * boost(hub.r), bloom = smooth(...(i.ramp ?? BLOOM[i.role]), ke * (hub.early ?? 1)), live = Number(i.live ?? 0);
+    const wide = hub.spread ?? 1, cy = hub.centre ?? hub.y, tx = hub.x + (i.x - hub.x) * wide, ty = cy + (i.y - cy) * wide;
     let start: { x: number; y: number } = at;
     if (live) { // just outside the disc, on the side it will be: above and below are the badge and the name
       const dx = i.x - hub.x, turn = Math.atan2(i.y - hub.y, Math.abs(dx)) * 0.3, out = (hub.rim ?? 0) + SPOKE_PX / k;
       start = { x: lerp(at.x, hub.x + (dx < 0 ? -1 : 1) * Math.cos(turn) * out, live), y: lerp(at.y, hub.y + Math.sin(turn) * out, live) };
     }
     const d: Drawn = {
-      x: lerp(start.x, i.x, bloom), y: lerp(start.y, i.y, bloom), bloom,
+      x: lerp(start.x, tx, bloom), y: lerp(start.y, ty, bloom), bloom,
       alpha: lerp(smooth(0.04, 0.5, bloom), 1, live), scale: lerp(0.3, 1, bloom), form: smooth(...FORM, ke),
     };
     out.set(i.id, d);
@@ -77,6 +80,12 @@ export function unfold(items: readonly Item[], hubs: ReadonlyMap<string, Disc>, 
   for (const i of items) place(i, new Set());
   return out;
 }
+
+// On a narrow screen a project fills the width long before its members stand apart: they come out sooner and
+// stand further out, by how much of the width the project's radius takes (`share`). Both are gone by the zoom
+// at which names are read, so places there are the layout's.
+export const narrowOpen = (share: number): { early: number; spread: number } =>
+  ({ early: 1 + 0.6 * smooth(0.2, 0.45, share), spread: 1 + 0.6 * smooth(0.2, 0.5, share) * (1 - smooth(0.7, 1.9, share)) });
 
 // The world width of a project's disc: `farPx` on screen while it stands for the whole project, then HUB_DISC.
 export const hubDisc = (farPx: number, grow: number, k: number, r: number): number => lerp(farPx / k, HUB_DISC * grow, smooth(...HUB, k * boost(r)));

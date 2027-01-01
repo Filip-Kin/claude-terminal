@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { BLOOM, FORM, HUB, boost, restBy, counter, curveBetween, farPx, hubDisc, smooth, unfold, type Item, type Role } from "./map-zoom";
+import { BLOOM, FORM, HUB, boost, restBy, narrowOpen, counter, curveBetween, farPx, hubDisc, smooth, unfold, type Item, type Role } from "./map-zoom";
 
 const sweep = Array.from({ length: 4000 }, (_, i) => 0.02 * Math.pow(150, i / 3999)); // 0.02 .. 3, even by ratio
 
@@ -62,4 +62,15 @@ test("zoomed out an open chat is a dot just off its project; it travels from the
 test("at rest a half open window goes to the nearer end; while the zoom moves it is left to it", () => {
   for (const form of [0, 0.2, 0.49, 0.5, 0.8, 1]) expect([0, 1]).toContain(form + restBy(form, true));
   expect([0.2 + restBy(0.2, true), 0.8 + restBy(0.8, true), 0.3 + restBy(0.3, false)]).toEqual([0, 1, 0.3]);
+});
+
+test("on a narrow screen members come out sooner and further, never go back in while zooming in, and rest in place", () => {
+  let last = 0, before = narrowOpen(0);
+  for (let share = 0.01; share < 3; share += 0.01) {
+    const now = narrowOpen(share), out = share * now.spread; // how far from the hub a member stands on screen
+    expect(out).toBeGreaterThan(last);
+    expect(Math.abs(now.spread - before.spread) + Math.abs(now.early - before.early)).toBeLessThan(0.1);
+    last = out; before = now;
+  }
+  expect([narrowOpen(0.1), narrowOpen(2).spread]).toEqual([{ early: 1, spread: 1 }, 1]);
 });
