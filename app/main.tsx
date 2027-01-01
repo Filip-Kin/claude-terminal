@@ -48,9 +48,10 @@ const ChatMapOverlay = React.lazy(() => import("./chatmap"));
 import { loadDraft, onDraft, pastedImages, saveDraft, setAttached } from "./composer-store";
 import { MapComposer, useMapDrop, type PanelAt } from "./map-composer";
 import { rowPick } from "./map-row";
+import { createReadPusher } from "./reads";
 import { choosePlan, needsSignIn, renewedSignin } from "./pick";
 import { intoList, mayScrollList } from "./map-focus";
-import { askScroll, openAskAt, writing } from "./map-ask";
+import { answersAsk, askScroll, openAskAt, writing } from "./map-ask";
 import { sendOutcome, type SayApi } from "./map-say";
 import { opensChat } from "./landing";
 import { createNav, type Entry } from "./nav";
@@ -2734,12 +2735,13 @@ function App() {
   // always saw the PREVIOUS list. After a turn finished, refreshConvs brought the new mtime, this
   // marked read against the old one, and the conversation you were sat in looked unread the moment
   // you navigated away, clearing only when you came back.
+  const [readPusher] = useState(() => createReadPusher((reads) => api.pushReads(reads)));
   const markRead = useCallback((id: string | null, list?: Conv[]) => {
     if (!id || id.startsWith("pending-")) return;
     const conv = (list ?? convsRef.current).find((c) => c.sessionId === id);
     const mark = conv ? Math.max(conv.mtime, lastReadRef.current[id] || 0) : (lastReadRef.current[id] || Date.now());
     lastReadRef.current[id] = mark; saveLastRead(lastReadRef.current); setReadTick((t) => t + 1);
-    void api.pushReads({ [id]: mark }).catch(() => { /* offline: local marker holds; a later syncReads reconciles */ });
+    readPusher.push(id, mark);
     // Tell the service worker what is now read so it can dismiss any tray notification whose
     // conversations have all been read. A "conversation finished" notification otherwise sat there
     // until tapped, even though you had already opened and read it.
@@ -3089,6 +3091,7 @@ function App() {
     if (listIn.current !== list) { listIn.current = list; forceBottom.current = true; landAsk.current = list && "chat" in list ? Date.now() + ASK_LAND_MS : 0; } // the list moved into or out of the panel
     // Written in: the view is left where it is, whatever arrives (a switch of chat still goes to its end).
     const open = items[openAskAt(items)], ask = open?.kind === "ask" ? open.askId : open?.kind === "widget" ? open.widgetId : null;
+    if (typingNow && ask && !(ask in typedOver.current) && draftStartRef.current < (askSeenRef.current[ask] ?? Date.now())) typedOver.current[ask] = null; // it came while the box was written in
     if (typingNow && !forceBottom.current) { if (ask && !heldAsk.current) heldAsk.current = ask; return; }
     if (heldAsk.current) { if (ask) landAsk.current = Date.now() + ASK_LAND_MS; heldAsk.current = null; } // sent or cleared
     // The composer opens on the question its chat waits on. The card may come after the list does (the
@@ -3325,7 +3328,7 @@ function App() {
     const s = manager.ensure(id);
     setActiveStore(s); activeStoreRef.current = s;
     activeIdRef.current = id;
-    if (switching) setInput(loadDraft(id)); // swap the composer to this conversation's saved draft
+    if (switching) restoreDraft(id); // swap the composer to this conversation's saved draft
     if (!resync) {
       setSearch(""); setSearchHits([]); setSearchTitles([]); // opening a result clears the search so the full list is back
       stopReadAloud(); setReading(null); // don't keep reading a message from the conversation you just left
@@ -3647,7 +3650,7 @@ function App() {
     // out as a normal (queued) message and the card stays open for them to answer.
     const askStore = activeStoreRef.current;
     const openAsk = live.length ? undefined : (askStore?.items.find((it) => it.kind === "ask" && it.answered === undefined && !it.approval) as Extract<Item, { kind: "ask" }> | undefined);
-    const typedForAsk = !!openAsk && draftStartRef.current >= (askSeenRef.current[openAsk.askId] ?? 0);
+    const typedForAsk = !!openAsk && answersAsk(draftStartRef.current, askSeenRef.current[openAsk.askId] ?? 0, openAsk.askId in typedOver.current, typedOver.current[openAsk.askId] ?? null);
     if (askStore && openAsk && typedForAsk) {
       askStore.answerAsk(openAsk.askId, raw);
       void deliverAsk(askStore, openAsk.askId, raw);
@@ -3893,6 +3896,10 @@ function App() {
   const askSeenRef = useRef<Record<string, number>>({});
   useEffect(() => { if (pendingAsk && askSeenRef.current[pendingAsk.askId] == null) askSeenRef.current[pendingAsk.askId] = Date.now(); }, [pendingAsk]);
   const draftStartRef = useRef(0);
+  const typedOver = useRef<Record<string, number | null>>({}); // questions that came over typed text, and when each was tapped
+  const tapAsk = () => { for (const id in typedOver.current) typedOver.current[id] = Date.now(); if (draftStartRef.current) draftStartRef.current = Date.now(); };
+  // a draft brought back was begun before whatever question stands now
+  const restoreDraft = (key: string | null) => { const text = loadDraft(key); draftStartRef.current = text.trim() ? 1 : 0; setInput(text); };
   useEffect(() => { if (!input.trim()) draftStartRef.current = 0; else if (!draftStartRef.current) draftStartRef.current = Date.now(); }, [input]);
 
   const closeChatSettings = useCallback(() => setChatSettings(false), []);
@@ -3957,7 +3964,7 @@ function App() {
       s.model = r.model; s.fromStart = true; s.setBusy(true); s.connect(false);
       activeStoreRef.current?.flushCache();
       setActiveStore(s); activeStoreRef.current = s; activeIdRef.current = r.id;
-      setEditing(null); setEditError(null); clearChips(); setInput(loadDraft(r.id)); setDrawer(false);
+      setEditing(null); setEditError(null); clearChips(); restoreDraft(r.id); setDrawer(false);
       nav.swap(r.id);
       trail.resume(); setAtBottom(true);
       refreshConvs();
@@ -4171,7 +4178,7 @@ function App() {
     setSide(null); setMapSpawned(null); setDrawer(false); setMenuOpen(false); setEffortMenuOpen(false); setPlanMenuOpen(false);
     setMapPanel(p);
     if ("chat" in p) {
-      setInput(loadDraft(p.chat));
+      restoreDraft(p.chat);
       void loadConv(p.chat, undefined, { panel: true });
       return;
     }
@@ -4180,14 +4187,14 @@ function App() {
     activeStoreRef.current?.flushCache();
     setActiveStore(null); activeStoreRef.current = null; activeIdRef.current = null;
     setEditing(null); setEditError(null); cwdRef.current = defaultCwd;
-    setInput(loadDraft("circle:" + p.circle));
+    restoreDraft("circle:" + p.circle);
   };
   const dropPanel = () => {
     setMapPanel(null);
     if (!newCircle.current) return;
     swapChips(draftId(), null);
     newCircle.current = null;
-    setInput(loadDraft(activeIdRef.current));
+    restoreDraft(activeIdRef.current);
   };
   // the step that opened it is undone; a panel turned to other chats since is shut where it is
   const closePanel = () => { const at = nav.current(); if (at?.panel && at.opened) history.back(); else { nav.unpanel(); dropPanel(); } };
@@ -4531,7 +4538,7 @@ function App() {
 
   // The message list and the box: in the chat view, or in the composer over the map.
   const thread = (
-    <div className="scroll" ref={scrollRef} onScroll={onThreadScroll} {...trail.handlers}>
+    <div className="scroll" onPointerDownCapture={(e) => { if ((e.target as Element).closest("[data-open-ask]")) tapAsk(); }} ref={scrollRef} onScroll={onThreadScroll} {...trail.handlers}>
       {items.length === 0 && !heldHere ? (
         <div className="empty">
           <h2>What can I help with?</h2>
@@ -4552,7 +4559,7 @@ function App() {
   const composer = (
     <div className="composer-wrap">
       {!atBottom && items.length > 0 && (
-        <button className="jump-latest" onClick={jumpToLatest} title="Jump to latest" aria-label="Jump to latest">
+        <button className={"jump-latest" + (pendingAsk ? " inline" : "")} onClick={jumpToLatest} title="Jump to latest" aria-label="Jump to latest">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 5v14M6 13l6 6 6-6" /></svg>
         </button>
       )}
@@ -4560,7 +4567,7 @@ function App() {
       {todos && <TodoChecklist todos={todos} />}
       {typingNow && pendingAsk && (
         // the bar over the box: a press keeps the focus, the click goes to the card
-        <button type="button" className="ask-bar" onPointerDown={(e) => e.preventDefault()} onClick={() => { heldAsk.current = null; taRef.current?.blur(); setBoxFocused(false); landAsk.current = Date.now() + ASK_LAND_MS; setAskTap((n) => n + 1); }}>Question</button>
+        <button type="button" className="ask-bar" onPointerDown={(e) => e.preventDefault()} onClick={() => { tapAsk(); heldAsk.current = null; taRef.current?.blur(); setBoxFocused(false); landAsk.current = Date.now() + ASK_LAND_MS; setAskTap((n) => n + 1); }}>Question</button>
       )}
       {modelError && (
         <div className="edit-banner error" role="alert">
@@ -4591,7 +4598,7 @@ function App() {
             ))}
           </div>
         )}
-        <textarea ref={taRef} value={input} onChange={onInput} onKeyDown={onKey} onFocus={() => setBoxFocused(true)} onBlur={() => setBoxFocused(false)} onPaste={onPaste} rows={1} placeholder={pendingAsk && !pendingAsk.approval ? "Answer the question above…" : panelOn && mapPanel && "circle" in mapPanel ? "Message" : `Reply to ${roleLabel || "Claude"}...`} />
+        <textarea ref={taRef} value={input} onChange={onInput} onKeyDown={onKey} onFocus={() => setBoxFocused(true)} onBlur={() => setBoxFocused(false)} onPaste={onPaste} rows={1} placeholder={pendingAsk && !pendingAsk.approval && !(pendingAsk.askId in typedOver.current) ? "Answer the question above…" : panelOn && mapPanel && "circle" in mapPanel ? "Message" : `Reply to ${roleLabel || "Claude"}...`} />
         <div className="composer-actions">
           {/* Photo/gallery picker: accept=image/* makes Android/iOS open the photo library (with a
               camera option), not the file browser. The paperclip stays for any-file attachments. */}

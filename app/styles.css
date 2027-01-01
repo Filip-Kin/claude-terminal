@@ -448,6 +448,7 @@ body.theme-light .md pre { background: #f3eee7; }
   box-shadow: 0 4px 14px rgba(0,0,0,.35); opacity: .96;
 }
 .jump-latest:hover { background: var(--bg-3); }
+.jump-latest.inline { position: static; transform: none; margin: 0 auto 6px; } /* a question stands there: it takes a line of its own */
 .composer-wrap { position: relative; padding: 10px 20px calc(14px + env(safe-area-inset-bottom)); }
 .composer {
   max-width: 760px; margin: 0 auto; background: var(--bg-2); border: 1px solid var(--line);
@@ -1224,7 +1225,9 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 /* what an object leaves behind as it fades out (chatmap.tsx): still */
 .cm-ghost, .cm-ghost * { animation: none !important; transition: none !important; }
 /* a phone's top bar lies over the map: it fades out under the pills, so that nothing runs between them */
-@media (max-width: 640px) { .cm-root::before { content: ""; position: absolute; left: 0; right: 0; top: 0; z-index: 1; height: calc(84px + env(safe-area-inset-top)); pointer-events: none; background: linear-gradient(var(--bg) calc(50px + env(safe-area-inset-top)), transparent); } }
+/* names fade under the controls along the top */
+.cm-root::before { content: ""; position: absolute; left: 0; right: 0; top: 0; z-index: 1; height: calc(64px + env(safe-area-inset-top)); pointer-events: none; background: linear-gradient(var(--bg) calc(22px + env(safe-area-inset-top)), transparent); }
+@media (max-width: 640px) { .cm-root::before { height: calc(62px + env(safe-area-inset-top)); background: linear-gradient(var(--bg) calc(38px + env(safe-area-inset-top)), transparent); } }
 @media (max-width: 640px) {
   .cm-root .cm-menu { width: 40px; height: 40px; }
   .cm-root .cm-layers button { min-height: 40px; padding: 0 12px; }
@@ -1367,3 +1370,10 @@ a.chat-chip, .md a.chat-chip { text-decoration: none; color: inherit; background
 .chat-chip .conv-status:not(.thinking, .waiting, .unread) { display: none; }
 .chat-miss { position: fixed; left: 50%; bottom: 96px; transform: translateX(-50%); z-index: 1000; padding: 8px 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg, #222); color: var(--text, inherit); font-size: 13px; white-space: nowrap; }
 /* #endregion */
+/* what is picked is read: at full strength, its name in full */
+.cm-slot.picked .cm-item, .cm-slot.picked .cm-item.dim { opacity: 1; }
+.cm-slot.picked .cm-label .cm-name { white-space: normal; overflow: visible; text-align: center; }
+.cm-member.picked { z-index: 2; }
+.cm-member.picked .cm-member-name { white-space: normal; overflow: visible; width: 150px; max-width: none; text-align: center; color: var(--text); }
+.cm-line, .cm-ask { text-wrap: pretty; }
+.cm-slot.bare .cm-dials-icon { left: 125px; top: 125px; width: 150px; height: 150px; }

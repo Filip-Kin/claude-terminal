@@ -44,8 +44,8 @@ test("a machine that does not answer has its tracks and nothing in them", () => 
 });
 
 // how wide a hub's mark is on the screen at `k`
-const across = (dials: boolean, k: number, narrow: boolean) => {
-  const hub: PaintHub = { id: "x", x: 0, y: 0, r: 500, chars: 4, top: 0, count: 6, weight: 0.5, status: "idle", lively: false, ring: false, dials };
+const across = (dials: boolean, k: number, narrow: boolean, count = 40) => {
+  const hub: PaintHub = { id: "x", x: 0, y: 0, r: 500, chars: 4, top: 0, count, weight: 0.5, status: "idle", lively: false, ring: false, dials };
   return 2 * arrange({ hubs: [hub], items: [], size: { w: narrow ? 412 : 1440, h: 900 }, narrow }, k).hubs[0].markR * k;
 };
 
@@ -53,6 +53,8 @@ test("far out a machine is exactly as big as a project with the same in it", () 
   for (const narrow of [false, true]) for (const k of [0.02, 0.035, 0.056, 0.09]) {
     expect(across(true, k, narrow)).toBeCloseTo(across(false, k, narrow), 6);
     expect(across(true, k, narrow)).toBeLessThan(SHOW.numbers[0]); // arcs alone
+    // and with next to nothing in it, no smaller than an idle project of a few things
+    for (const few of [0, 1, 3]) expect(across(true, k, narrow, few)).toBeGreaterThanOrEqual(across(false, k, narrow, 6));
   }
 });
 

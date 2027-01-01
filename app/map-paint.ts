@@ -101,6 +101,12 @@ export function pushApart(discs: readonly (Point & { id: string; r: number })[],
   }
   return out;
 }
+// A mark's size from far out. A machine is no smaller than a project of a few things, so it is read as one.
+export const MACHINE_FAR = farPx(6);
+export function markPx(h: Pick<PaintHub, "count" | "weight" | "lively" | "status" | "dials">): number {
+  const own = farPx(h.count) * (0.7 + 0.3 * h.weight) * (h.lively || h.status === "waiting" || h.status === "ready" ? 1.35 : 1);
+  return h.dials ? Math.max(own, MACHINE_FAR) : own;
+}
 const MARK_MOST = 0.55; // of a hub's far room: no mark grows into its neighbour's
 // How big an item is drawn: its dot, its window or its ring, out to where it reaches.
 function extent(i: PaintItem, d: Drawn, k: number, ke: number): number {
@@ -114,9 +120,8 @@ function extent(i: PaintItem, d: Drawn, k: number, ke: number): number {
 export function arrange(input: Pick<PaintInput, "items" | "hubs" | "size" | "narrow" | "keep">, k: number): Arranged {
   const held = input.keep && input.keep.k === k ? input.keep : null;
   const marks = new Map<string, Circle>(input.hubs.map((h) => {
-    const calls = h.lively || h.status === "waiting" || h.status === "ready";
     // one rule for a project and a machine: size says how much is there. No least size on the screen
-    let markR = Math.min(hubDisc(h.px ?? farPx(h.count) * (0.7 + 0.3 * h.weight) * (calls ? 1.35 : 1), h.g ?? 0.85 + 0.15 * h.weight, k, h.r, h.dials ? 2 * DIAL_R : HUB_DISC) / 2, MARK_MOST * farRadius(h.id));
+    let markR = Math.min(hubDisc(h.px ?? markPx(h), h.g ?? 0.85 + 0.15 * h.weight, k, h.r, h.dials ? 2 * DIAL_R : HUB_DISC) / 2, MARK_MOST * farRadius(h.id));
     markR = Math.max(markR, held?.rim.get(h.id) ?? 0);
     const early = input.narrow ? narrowOpen((h.r * k) / input.size.w).early : 1;
     return [h.id, { ...h, markR, R: markR, born: 0, early, live: 0 }];
@@ -168,8 +173,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
       grow: eased(i.id + "\ng", i.grow), win: eased(i.id + "\nw", i.window ? 1 : 0), born: ease.to(i.id + "\nn", 1, now, seenBefore ? 0 : 1) };
   });
   const sized = input.hubs.map((h) => {
-    const calls = h.lively || h.status === "waiting" || h.status === "ready";
-    return { ...h, px: eased(h.id + "\nf", farPx(h.count) * (0.7 + 0.3 * h.weight) * (calls ? 1.35 : 1)), g: eased(h.id + "\ng", 0.85 + 0.15 * h.weight) };
+    return { ...h, px: eased(h.id + "\nf", markPx(h)), g: eased(h.id + "\ng", 0.85 + 0.15 * h.weight) };
   });
   const keep = input.keep;
   // a push is gone to gently
@@ -243,6 +247,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
       put(p.face, "transform", at(0, 0, markR / DIAL_R));
       const across = d * k;
       fade(p.nums, smooth(...SHOW.numbers, across));
+      p.slot.classList.toggle("bare", across < SHOW.numbers[0]); // too small for numbers: its icon fills it
       p.slot.classList.toggle("named", across >= SHOW.names[0]); // each number takes its name in front of it, in the same line of text
       fade(p.io, smooth(...SHOW.io, across));
     } else {
@@ -284,7 +289,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const d = drawn.get(i.id)!, born = Math.min(fresh.get(i.id) ?? 1, i.born), hub = discs.get(i.hub);
     if (!hub) continue;
     // the window written in stays open at any zoom: closed, it would take the box and its words away
-    const alpha = d.alpha * born, g = i.grow, W = i.w * g, H = i.h * g, f = !i.morph ? 0 : input.typing === i.id ? 1 : Math.min(1, Math.max(0, d.form + eased(i.id + "\ns", restBy(d.form, input.rest)))) * i.win, y = d.y - 10 * (1 - i.win) * d.bloom; // a node stands a little above the middle of its window
+    const alpha = (input.selected?.has(i.id) ? 1 : d.alpha) * born, g = i.grow, W = i.w * g, H = i.h * g, f = !i.morph ? 0 : input.typing === i.id ? 1 : Math.min(1, Math.max(0, d.form + eased(i.id + "\ns", restBy(d.form, input.rest)))) * i.win, y = d.y - 10 * (1 - i.win) * d.bloom; // a node stands a little above the middle of its window
     const full = g * counter(i.disc * g, k, 18, 96), discScale = lerp(full * d.scale, lerp((i.dot ?? DOT_PX) / (i.disc * k), full, d.bloom), i.live), R0 = (i.disc * discScale) / 2;
     const ringR = i.circle ? stackDrawn(i.circle, k * boost(hub.r)) : 0;
     const own = ringR || lerp(R0, Math.min(W, H) / 2, f), outer = round.get(i.hub)!;
