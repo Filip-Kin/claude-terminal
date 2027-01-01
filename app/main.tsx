@@ -42,6 +42,7 @@ const ChatMapOverlay = React.lazy(() => import("./chatmap"));
 import { sendOutcome, type SayApi } from "./map-say";
 import { opensChat } from "./landing";
 import { createNav } from "./nav";
+import { SpawnSheet, useSpawnedList, type SpawnedEntry } from "./spawnview";
 import type { View } from "./chatmap-layout";
 
 marked.setOptions({ gfm: true, breaks: true });
@@ -1105,6 +1106,12 @@ const nav = createNav(history);
 // #endregion
 
 // #region small components
+// A subagent tapped on the map: its transcript, in the chat view's spawned-work sheet.
+const NO_LOCAL: SpawnedEntry[] = [];
+function MapSpawned({ chat, agent, onClose, onOpenConversation }: { chat: string; agent: string; onClose: () => void; onOpenConversation: (id: string) => void }) {
+  const { list, loading, err, reload } = useSpawnedList(chat, NO_LOCAL, true);
+  return <SpawnSheet sessionId={chat} list={list} loading={loading} err={err} onReload={reload} openKey={agent} onClose={onClose} onOpenConversation={onOpenConversation} />;
+}
 // Rough token estimate for a tool (its call args + returned result). The SDK doesn't attribute
 // tokens per tool, but tool RESULTS are what fill the context, so ~chars/4 gives a useful sense of
 // which tools are expensive. Clearly labelled "~".
@@ -2240,6 +2247,8 @@ function App() {
   const mapOpen = !chatShown;
   const [mapFit, setMapFit] = useState(0); // Map pressed on the map: everything in view
   const mapView = useRef<View | null>(null); // where the map stands now
+  const [mapSpawned, setMapSpawned] = useState<{ chat: string; agent: string } | null>(null);
+  const closeSpawned = useCallback(() => setMapSpawned(null), []);
   const [mapAt, setMapAt] = useState<{ view: View; n: number } | null>(null); // where Back or Forward puts it
   // Over the map a chat row in the sidebar shows the chat there first; the same row again opens it.
   const [mapGo, setMapGo] = useState<{ id: string; n: number } | null>(null);
@@ -4142,6 +4151,8 @@ function App() {
   const popRef = useRef<() => void>(() => {});
   popRef.current = () => {
     const e = nav.current() ?? { chat: new URLSearchParams(location.search).get("c") };
+    const shown = e.chat === null ? !chatShownRef.current : chatShownRef.current && (e.chat || null) === activeIdRef.current;
+    if (shown && !e.view) return;
     setDrawer(false);
     if (e.chat === null) {
       setChatShown(false);
@@ -4514,10 +4525,11 @@ function App() {
       <main className="main">
         {mapOpen && (
           <React.Suspense fallback={null}>
-            <ChatMapOverlay markOf={providerMark} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} fit={mapFit} viewRef={mapView} at={mapAt} onJump={(from, to) => nav.jump(from, to)} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
+            <ChatMapOverlay onSpawned={(chat, agent) => setMapSpawned({ chat, agent })} markOf={providerMark} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} fit={mapFit} viewRef={mapView} at={mapAt} onJump={(from, to) => nav.jump(from, to)} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
               onOpen={(id, mtime) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); nav.open(id, mapView.current); setChatShown(true); void loadConv(id); }} />
           </React.Suspense>
         )}
+        {mapSpawned && <MapSpawned chat={mapSpawned.chat} agent={mapSpawned.agent} onClose={closeSpawned} onOpenConversation={(id) => { nav.open(id, mapView.current); setChatShown(true); void loadConv(id); }} />}
         {noPlan ? null : ownPlanLabel !== null ? <PlanLimitsBar name={ownPlanLabel} u={planUsage} /> : <><UsageNotesBar /><RationBar fableSelected={fableSelected} own={null} /></>}
         <div className="topbar">
           <button className="icon-btn" onClick={() => setDrawer((d) => !d)} aria-label="Menu">

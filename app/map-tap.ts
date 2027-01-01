@@ -25,19 +25,23 @@ export function noteRows(o: Pick<MapObject, "label" | "sub" | "detail">): { labe
 }
 export type TapAction =
   | { do: "open"; chat: string; at?: number }
+  | { do: "spawned"; chat: string; key: string } // a subagent's own transcript, never a chat of the sidebar
   | { do: "view"; chat: string; artifact: string; label: string }
   | { do: "info"; rows: { label: string; value: string }[] }
   | { do: "zoom" };
 // What a tap on an object does: one answer for an object on the map and for a row in a stack.
 export function tapAction(o: Pick<MapObject, "kind" | "label" | "sub" | "detail" | "open" | "at">): TapAction {
   const what = kindOf(o.kind).tap;
+  if (o.open?.spawned) return { do: "spawned", chat: o.open.chat, key: o.open.spawned };
   if (what === "open" && o.open) return { do: "open", chat: o.open.chat, at: o.at };
   if (what === "view" && o.open?.artifact) return { do: "view", chat: o.open.chat, artifact: o.open.artifact, label: o.label };
   return what === "info" ? { do: "info", rows: noteRows(o) } : { do: "zoom" };
 }
+// The kind of what a stack holds. The notes' stack is sent as a branch stack, so that older pages draw it.
+export const holdsKind = (stack: Pick<MapObject, "kind"> & { id?: string }): string | undefined => (stack.id?.startsWith("notes:") ? "note" : kindOf(stack.kind).of);
 // A stack's row as the object it would be on the map.
-export function itemObject(stack: Pick<MapObject, "kind">, item: MapItem): Pick<MapObject, "kind" | "label" | "sub" | "detail" | "open" | "at"> {
-  return { kind: kindOf(stack.kind).of ?? (item.open ? "past-chat" : "note"), label: item.label, sub: item.sub, open: item.open, at: item.at };
+export function itemObject(stack: Pick<MapObject, "kind"> & { id?: string }, item: MapItem): Pick<MapObject, "kind" | "label" | "sub" | "detail" | "open" | "at"> {
+  return { kind: holdsKind(stack) ?? (item.open ? "past-chat" : "note"), label: item.label, sub: item.sub, open: item.open, at: item.at };
 }
 // "5m", "3h", "12d": how long ago, as short as it can be said.
 export function ageOf(at: number | undefined, now: number): string {

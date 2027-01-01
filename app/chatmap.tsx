@@ -21,7 +21,7 @@ import { BODY, FRAME, LABEL, createBuilt, levelOf, type Built } from "./map-buil
 import { shared } from "./map-share";
 import { EASE_MS, createEase } from "./map-ease";
 import { Say, SayContext, canSay, type SayApi, type SayHere } from "./map-say";
-import { hubUnder, itemObject, matching, noteRows, tapAction, TAP_MS } from "./map-tap";
+import { holdsKind, hubUnder, itemObject, matching, noteRows, tapAction, TAP_MS } from "./map-tap";
 import { inUse, LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
 import { WEIGHTS, type MapData, type MapEvent, type MapObject, type MapStatus } from "./map-model";
 
@@ -98,6 +98,7 @@ function usePulses(data: MapData | null): Pulse[] {
 function Lines({ lines, ops }: { lines: string[]; ops?: string[] }) {
   const kept = useRef<TailLine[]>([]), box = useRef<HTMLDivElement>(null), had = useRef<Set<number> | null>(null);
   const keyed = useMemo(() => (kept.current = carryKeys(kept.current, lines)), [lines.join("\n")]);
+  const typed = !!ops?.some((o) => o === "think" || o === "tool"); // a server that says what each line is
   useLayoutEffect(() => {
     const before = had.current;
     had.current = new Set(keyed.map((l) => l.key));
@@ -107,7 +108,7 @@ function Lines({ lines, ops }: { lines: string[]; ops?: string[] }) {
     const up = els.reduce((sum, el, i) => sum + (added[i] ? el.offsetHeight : 0), 0);
     els.forEach((el, i) => el.animate([{ translate: `0 ${up}px`, ...(added[i] ? { opacity: 0 } : {}), offset: 0 }], { duration: EASE_MS, easing: "ease-out" }));
   }, [keyed]);
-  return <div ref={box} className="cm-lines">{keyed.map((l, i) => <div key={l.key} className={ops?.[i] ? `cm-line ${ops[i]}` : "cm-line"}>{l.text}</div>)}</div>;
+  return <div ref={box} className="cm-lines">{keyed.map((l, i) => <div key={l.key} className={ops?.[i] ? `cm-line ${ops[i]}` : typed ? "cm-line reply" : "cm-line"}>{l.text}</div>)}</div>;
 }
 
 const tint = (hub: string) => ({ "--tint": `var(--cm-p${tintOf(hub)})` });
@@ -187,7 +188,7 @@ function useParts(id: string, _again?: number) {
 function Stack({ object, found, picked, onTap }: NodeProps) {
   const { built } = React.useContext(Stage), id = object.id, key = id + "#n";
   const shown = useSyncExternalStore(useCallback((changed: () => void) => built.watch(key, changed), [built, key]), () => built.get(key));
-  const slot = useParts(id, shown), R = stackRadius(stackCount(object)), of = kindOf(object.kind).of ?? "note";
+  const slot = useParts(id, shown), R = stackRadius(stackCount(object)), of = holdsKind(object) ?? "note";
   const members: { id?: string; label: string; open?: MapObject["open"] }[] = object.items ?? [...(object.detail?.lines ?? [])].reverse().filter((l) => !/^\+\d+$/.test(l)).map((label) => ({ label }));
   return (
     <div ref={slot} data-id={id} data-drift={id} className={`cm-slot${picked ? " picked" : ""}${found ? " found" : ""}`} style={{ zIndex: 1, ...tint(object.group ?? id) } as React.CSSProperties}>
@@ -371,6 +372,7 @@ type Props = {
   unread: (id: string, at: number) => boolean; // the sidebar's definition
   onView: (chat: string, artifact: string) => Promise<string | null>; // null: shown, else why not
   markOf: MarkOf;
+  onSpawned: (chat: string, key: string) => void; // a subagent's transcript, in the panel the chat view has for it
   fit: number;                            // counts presses of the Map button on the map
   viewRef: React.MutableRefObject<View | null>; // where the map stands, for the history
   at: { view: View; n: number } | null;   // where Back or Forward puts it
@@ -388,7 +390,7 @@ const lastAwake = new Map<string, number>(); // when each object last had reason
 const pins = new Map<string, Point>(); // objects a person dragged, from their hub's centre: for the session
 const hubBox = (h: Disc, s: Size = { w: HUB_W, h: HUB_H }): Rect => ({ x: h.x - s.w / 2, y: h.y - s.h / 2, w: s.w, h: s.h });
 
-export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread, markOf, say, fit, goTo, query, enter, viewRef, at, onJump }: Props) {
+export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpawned, unread, markOf, say, fit, goTo, query, enter, viewRef, at, onJump }: Props) {
   const [tails, setTails] = useState(false); // a window is open enough to be read
   const [asked, setAsked] = useState<string | null>(null); // a chat the map does not hold until it is asked for
   const { data: live, error, pull } = useMapData(tails, asked);
@@ -833,6 +835,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   // false: nothing to open or show, only to go to
   const act = (a: ReturnType<typeof tapAction>, at: Point): boolean => {
     if (a.do === "open") onOpen(a.chat, a.at);
+    else if (a.do === "spawned") onSpawned(a.chat, a.key);
     else if (a.do === "view") void onView(a.chat, a.artifact).then((why) => { if (why) setNote({ rows: [{ label: a.label, value: why }], ...at }); });
     else if (a.do === "info") setNote({ rows: a.rows, ...at });
     return a.do !== "zoom";

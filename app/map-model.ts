@@ -3,7 +3,7 @@
 // `kind` from the server and an entry in app/map-kinds.ts; nothing else.
 export type MapStatus = "busy" | "waiting" | "ready" | "idle" | "off" | "held" | "free"; // held, free: a device
 // One row of a stack's window: something not shown on its own. `open`: as on an object.
-export type MapItem = { id: string; label: string; sub?: string; at?: number; open?: { chat: string; artifact?: string } };
+export type MapItem = { id: string; label: string; sub?: string; at?: number; open?: { chat: string; artifact?: string; spawned?: string } }; // a long list may come with its first few only
 export type MapObject = {
   id: string; kind: string; label: string; sub?: string;
   icon?: string;           // over the kind's own glyph (map-icons.tsx)
@@ -17,7 +17,7 @@ export type MapObject = {
   at?: number;             // last activity, ms
   direct?: boolean;        // a person writes to it: its result is "ready" until it is read
   inner?: boolean;         // a subagent running inside its parent chat: drawn as a chat, smaller; nothing is written to it
-  open?: { chat: string; artifact?: string }; // artifact: one the chat wrote, by its key
+  open?: { chat: string; artifact?: string; spawned?: string }; // artifact: one the chat wrote, by its key. spawned: a subagent's transcript in it
   items?: MapItem[];      // a stack: what it holds, newest first
   detail?: { lines?: string[]; ops?: string[]; rows?: { label: string; value: string }[] };
 };

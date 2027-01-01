@@ -1130,6 +1130,9 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 /* what a search or the sidebar points at */
 .cm-slot.found .cm-name { color: var(--accent); }
 .cm-slot.found .cm-frame { border-color: var(--accent); }
+.cm-line.think, .cm-line.think:last-child { color: color-mix(in srgb, var(--text) 80%, var(--text-2)); }
+.cm-line.reply { color: var(--text); }
+.cm-line.tool, .cm-line.tool:last-child { color: var(--text-3); font-size: 9px; line-height: 11px; }
 .cm-line.write { color: var(--accent); }
 .cm-line.read { color: var(--cm-p4); }
 .cm-phase { flex: none; height: 17px; padding: 0 8px; font: 11px/16px var(--mono); color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
