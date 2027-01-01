@@ -24,3 +24,11 @@ export function sameAnswer(last: Pick<Answer, "body"> | null, text: string): Ans
   const body = at ? text.slice(0, at.index) + text.slice(at.index + at[0].length) : text;
   return { body, text, now: at ? Number(at[1]) : 0, same: !!at && last?.body === body };
 }
+
+// What the page holds after an answer. `held` itself (no new object, no render) unless the answer says
+// something else, or the places every device shares moved (the layout is then worked out again). The
+// server's clock alone is never a change.
+export function nextData(held: MapData | null, said: MapData | null, placesMoved: boolean): MapData {
+  const next = said ? shared(held, said) : held!;
+  return next === held && placesMoved ? { ...next } : next;
+}

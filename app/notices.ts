@@ -2,6 +2,7 @@
 // here: intake() and its friends are pure, the store below is what reads the server.
 import { useSyncExternalStore } from "react";
 import type { Notice, PushPrefs } from "../chat-notices.ts";
+import { same } from "./same.ts";
 
 export type { Notice, PushPrefs };
 export type Held = Notice & { gone?: boolean }; // gone: too old for a toast on this device
@@ -77,8 +78,7 @@ export async function pullNotices(): Promise<void> {
       a = await call(`/app/api/notices?since=${store.tray.since}`);
     }
     const r = intake(store.tray, a, onScreen(), Date.now());
-    set({ tray: r.tray, push: a.push });
-    save();
+    if (!same(store.tray, r.tray) || !same(store.push, a.push)) { set({ tray: r.tray, push: a.push }); save(); }
     ack(r.ack);
   } catch (e) { console.error("[notices] not read:", e); }
   finally { pulling = false; }

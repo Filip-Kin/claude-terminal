@@ -25,6 +25,7 @@
 // Styles are injected from here under the `sv-` prefix (verified unused elsewhere in app/), reusing
 // the styles.css variables. Nothing here imports main.tsx or agents.tsx: the data flows in as props.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { kept } from "./same";
 import { marked } from "marked";
 
 // #region the shape we consume
@@ -368,7 +369,7 @@ export function useSpawnedList(sessionId: string | null, local: SpawnedEntry[], 
         const r = await fetchSpawnedList(sessionId);
         if (!live) return;
         fails.current = 0;
-        setRemote(r); setErr(null);
+        setRemote((had) => kept(had, r)); setErr(null);
       } catch (e: unknown) {
         if (!live) return;
         const se = isSpawnErr(e) ? e : { code: "bad" as SpawnErrCode, message: String(e) };

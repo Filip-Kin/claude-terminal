@@ -256,6 +256,19 @@ export function layoutGraph(clusters: Cluster[], aspect: number, prev?: GraphLay
   return out;
 }
 
+// Whether a new layout has anything to slide or fade in on the screen at zoom `k`: a place that moved by a
+// pixel, or one that is new in a hub whose members show (`open`).
+export function relaid(was: GraphLayout, now: GraphLayout, k: number, open: ReadonlySet<string>, objects: readonly { id: string; group?: string }[]): boolean {
+  const moved = (a: Point, b: Point) => Math.abs(a.x - b.x) * k > 1 || Math.abs(a.y - b.y) * k > 1;
+  for (const [id, h] of now.hubs) { const p = was.hubs.get(id); if (!p || moved(p, h)) return true; }
+  const group = new Map(objects.map((o) => [o.id, o.group]));
+  for (const [id, q] of now.at) {
+    const p = was.at.get(id);
+    if (p ? moved(p, q) : open.has(group.get(id) ?? "")) return true;
+  }
+  return false;
+}
+
 // #region places kept
 // The layout as text, with what was kept before for things that are not there now.
 export function savePlaces(now: GraphLayout, before?: GraphLayout): string {

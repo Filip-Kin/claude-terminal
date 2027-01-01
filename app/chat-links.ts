@@ -114,9 +114,10 @@ export const chatByName = (name: string): string | null => matcher.names.get(nam
 export function setChats(list: LinkedChat[]): void {
   const next = new Map(list.map((c) => [c.id, c]));
   const sig = list.map((c) => `${c.id}\t${c.title}\t${c.name}\t${c.provider}`).sort().join("\n"), same = sig === signature;
+  const moved = next.size !== chats.size || list.some((c) => chats.get(c.id)?.mtime !== c.mtime); // what is drawn besides the names
   chats = next;
   if (!same) { signature = sig; matcher = buildMatcher(next.values()); }
-  changed();
+  if (!same || moved) changed();
 }
 export function setChatLook(next: typeof look): void { look = next; changed(); }
 export const chipLook = (id: string): { title?: string; status: ChipStatus; icon?: string } => {

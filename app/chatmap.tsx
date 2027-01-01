@@ -6,7 +6,7 @@
 // Objects, links and events only (map-model.ts); what a kind looks like and does is map-kinds.ts's to say.
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
-  hubSize, stackCount, awake, between, fitScene, boundsOf, neighbours, carryKeys, causeOf, clustersFor, fitRect, keepIn, layoutGraph, lookAt, readPlaces, savePlaces, LAYOUT_ASPECT, slotOf, K_MIN, mostUrgent, newEvents,
+  hubSize, stackCount, awake, AWAKE_MS, relaid, between, fitScene, boundsOf, neighbours, carryKeys, causeOf, clustersFor, fitRect, keepIn, layoutGraph, lookAt, readPlaces, savePlaces, LAYOUT_ASPECT, slotOf, K_MIN, mostUrgent, newEvents,
   statusOf, topLinks, wires, zoomAt, slide, discRect, farRadius, INNER, PAD,
   type Disc, type GraphLayout, type Point, type Rect, type Settled, type Size, type TailLine, type View,
 } from "./chatmap-layout";
@@ -24,7 +24,8 @@ import { sideOf, tapEmpty, tapObject } from "./map-select";
 import { partsOf, paint, arrange, createKeep, type Elements, type Here, type PaintHub, type PaintInput, type PaintItem, type PaintLink, type PaintSpark } from "./map-paint";
 import { BLOOM, FORM, HUB_DISC, READ, REST_MS, boost, roles } from "./map-zoom";
 import { BODY, FRAME, LABEL, createBuilt, levelOf, type Built } from "./map-built";
-import { sameAnswer, shared, type Answer } from "./map-share";
+import { nextData, sameAnswer, type Answer } from "./map-share";
+import { kept, same } from "./same";
 import { onlyPan, panned } from "./map-pan";
 import { EASE_MS, createEase } from "./map-ease";
 import { Say, SayContext, PanelOpen, canSay, Expand, type SayApi, type SayHere } from "./map-say";
@@ -45,7 +46,7 @@ import { CardContext, CardFace, type CardEnv } from "./map-pinned.tsx";
 import { WEIGHTS, type MapData, type MapEvent, type MapItem, type MapObject, type MapStatus } from "./map-model";
 
 const TOP_BAR = 52, PILL_ROOM = 40; // the controls along the top; a pill over its window
-const SENT_MS = 120_000, NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, DOUBLE_MS = 350, DOUBLE_PX = 30, FLY_MS = 450, FLY_LEAST = 0.3, FLY_MOST = 2.4, SETTLE_MS = 450, ROW_K = 0.5, DEVICE_DOT = 22, FAR_K = 0.09, NARROW_FAR_K = 0.07, FAILS = 3, PLACES = "ct-map-places-3", PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000, AGE_MS = 60_000, FADE_MS = 2000;
+const SENT_MS = 120_000, NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, DOUBLE_MS = 350, DOUBLE_PX = 30, FLY_MS = 450, FLY_LEAST = 0.3, FLY_MOST = 2.4, SETTLE_MS = 450, ROW_K = 0.5, DEVICE_DOT = 22, FAR_K = 0.09, NARROW_FAR_K = 0.07, FAILS = 3, PLACES = "ct-map-places-3", PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000, FADE_MS = 2000;
 
 // the map as it is at a zoom, worked out once for each that is asked for
 const arrangements = new WeakMap<PaintInput, Map<number, ReturnType<typeof arrange>>>();
@@ -96,14 +97,14 @@ function useMapData(tails: boolean, asked: string | null): { data: MapData | nul
         failed = 0;
         setError(null);
         // an answer that says what the last one said is not read again
-        const { shared: told, ...j }: MapData & { shared?: Shared } = answer.same && had ? { ...had, now: answer.now } : (JSON.parse(answer.text) as MapData & { shared?: Shared });
+        const { shared: told, ...j }: Partial<MapData> & { shared?: Shared } = answer.same && had ? {} : (JSON.parse(answer.text) as MapData & { shared?: Shared });
         const moved_ = !!told && told.v !== sharedPlaces?.v;
         if (told) sharedPlaces = told;
         last = answer;
         clock.server = answer.now; clock.at = performance.now();
-        // what ages by the clock alone (a window of a quiet chat) is looked at again now and then
-        const next = answer.same && had ? had : shared(had, j), out = next === had && j.now - had.now > AGE_MS ? { ...next, now: j.now } : next;
-        if (out !== had || moved_) { had = out === had ? { ...out } : out; setData(had); }
+        // what ages by the clock alone is timed where it is drawn (a window of a quiet chat)
+        const out = nextData(had, answer.same && had ? null : (j as MapData), moved_);
+        if (out !== had) { had = out; setData(had); }
       } catch (e) {
         console.error("[chatmap] not loaded:", e);
         if (!dead && ++failed >= FAILS) setError((e as Error).message);
@@ -247,7 +248,7 @@ function Stack({ object, status, found, picked, onTap, member, hubColor }: NodeP
   const shown = useSyncExternalStore(useCallback((changed: () => void) => built.watch(key, changed), [built, key]), () => built.get(key));
   const slot = useParts(id, shown), R = stackRadius(stackCount(object)), of = holdsKind(object) ?? "note";
   const [all, setAll] = useState<MapItem[] | null>(null), open = (shown > 8 || picked) && stackCount(object) > (object.items?.length ?? 0); // more than the poll carries
-  useEffect(() => { if (!open) return; const stop = watchStack(id, (items) => { setAll(items); lists.set(id, items); }); return () => { stop(); lists.delete(id); setAll(null); }; }, [id, open]);
+  useEffect(() => { if (!open) return; const stop = watchStack(id, (items) => { setAll((had) => kept(had, items)); lists.set(id, items); }); return () => { stop(); lists.delete(id); setAll(null); }; }, [id, open]);
   const members: { id?: string; label: string; open?: MapObject["open"] }[] = all ?? object.items ?? [...(object.detail?.lines ?? [])].reverse().filter((l) => !/^\+\d+$/.test(l)).map((label) => ({ label }));
   return (
     <div ref={slot} data-id={id} className={`cm-slot${picked ? " picked" : ""}${found ? " found" : ""}`} style={{ zIndex: 1, ...tint(object.group ?? id, hubColor) } as React.CSSProperties}>
@@ -367,6 +368,9 @@ function Dials({ object }: { object: MapObject }) {
 
 // A project's own node, at every zoom.
 type HubProps = { object: MapObject; state: MapStatus; noticed: boolean; found: boolean; picked: boolean; onZoom: (id: string) => void };
+// Rendered again only when something it draws says something else: a new object with the same words is not that.
+const HUB_DRAWS = ["kind", "label", "sub", "icon", "image", "color", "load", "detail", "dim"] as const;
+export const sameHub = (a: HubProps, b: HubProps): boolean => a.state === b.state && a.noticed === b.noticed && a.found === b.found && a.picked === b.picked && HUB_DRAWS.every((k) => same(a.object[k], b.object[k]));
 const Hub = React.memo(function Hub({ object: h, state, noticed, found, picked, onZoom }: HubProps) {
   const slot = useParts(h.id);
   return (
@@ -383,7 +387,7 @@ const Hub = React.memo(function Hub({ object: h, state, noticed, found, picked, 
       </div>
     </div>
   );
-}, (a, b) => a.state === b.state && a.noticed === b.noticed && a.found === b.found && a.picked === b.picked && a.object.label === b.object.label && a.object.sub === b.object.sub && a.object.icon === b.object.icon && a.object.image === b.object.image && a.object.color === b.object.color && a.object.kind === b.object.kind && a.object.load === b.object.load && a.object.detail === b.object.detail && a.object.dim === b.object.dim);
+}, sameHub);
 // #endregion
 
 // What a tap on a thing with nothing to open says about it. All of it is on the screen: the card is moved
@@ -513,6 +517,7 @@ type Props = {
   onRead: (chats: { chat: string; at: number }[]) => void; // seen here: what the sidebar then shows as read
   onView: (chat: string, artifact: string) => Promise<string | null>; // null: shown, else why not
   markOf: MarkOf;
+  readTick: number;                       // counts changes of what is read: `unread` is asked again
   onSpawned: (chat: string, key: string) => void; // a subagent's transcript, in the panel the chat view has for it
   fit: number;                            // counts presses of the Map button on the map
   viewRef: React.MutableRefObject<View | null>; // where the map stands, for the history
@@ -534,7 +539,7 @@ const lastAwake = new Map<string, number>(); // when each object last had reason
 const pins = new Map<string, Point>(); // objects a person dragged, from their hub's centre: for the session
 let asking: ReadonlyMap<string, Asking> = new Map(); // outlives the map: coming back to it ripples nothing again
 
-export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpawned, unread, onRead, markOf, say, fit, goTo, onFocus, panel, onCompose, query, enter, viewRef, at, onJump }: Props) {
+function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpawned, unread, onRead, markOf, say, fit, goTo, onFocus, panel, onCompose, query, enter, viewRef, at, onJump }: Props) {
   const [tails, setTails] = useState(false); // a window is open enough to be read
   const [asked, setAsked] = useState<string | null>(null); // a chat the map does not hold until it is asked for
   const { data: live, error, pull } = useMapData(tails, asked);
@@ -792,7 +797,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   const select = useCallback((id: string | null, row: string | null = null, byPerson = true) => { if (id) readRef.current(id); tell.current(id, row, byPerson); picked.current = id; pickedMember.current = row; setSelected(id); setMember(row); dirty.current = true; }, []);
   // #region what is on the map
   const raw = data?.objects ?? NONE.objects, links = data?.links ?? NONE.links;
-  if (typing.current && data) lastAwake.set(typing.current, data.now);
+  if (typing.current && data) lastAwake.set(typing.current, serverNow());
   // asked each render: a read marker changes without new data, and a window closes by the clock
   const noticedSig = useNoticed();
   const noticedChats = useMemo(() => new Map(noticedSig.split(" ").map((x) => x.split(":") as [string, string])), [noticedSig]);
@@ -800,7 +805,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     // a notice nobody has seen asks for the person as a question does; a stack asks for what is folded in it
     const own = statusOf(o, unread), chat = chatOf(o), held = o.items?.flatMap((m) => (m.open && !m.open.artifact ? [m.open.chat] : []));
     const { status, noticed } = askOf(own, chat ? [chat] : o.kind === "past-stack" ? held ?? [] : [], noticedChats);
-    return { status, noticed, under: status !== own ? own : undefined, awake: awake({ ...o, status }, lastAwake, data?.now ?? 0) };
+    return { status, noticed, under: status !== own ? own : undefined, awake: awake({ ...o, status }, lastAwake, serverNow()) };
   });
   const stateSig = states.map((s) => s.status + (s.under ?? "") + (s.noticed ? "n" : "") + (s.awake ? "!" : "")).join();
   const { objects, byId, hubs, members, hubState } = useMemo(() => {
@@ -818,9 +823,18 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     }));
     return { objects, byId, hubs, members, hubState };
   }, [raw, stateSig]);
+  // a window closes by the clock: one timer for the next one due, none while none is
+  const [, setAged] = useState(0);
+  useEffect(() => {
+    const now = serverNow();
+    const due = Math.min(...objects.flatMap((o) => { const t = o.awake ? lastAwake.get(o.id) : undefined; return t !== undefined && t + AWAKE_MS > now ? [t + AWAKE_MS] : []; }));
+    if (!Number.isFinite(due)) return;
+    const timer = setTimeout(() => setAged((n) => n + 1), due - now + 50);
+    return () => clearTimeout(timer);
+  }, [objects, data]);
   // picking a finished chat reads it (the pill goes with it)
   readRef.current = (id) => { if (byId.get(id)?.group) { const seen = readsOf(objects, id); if (seen.length) onRead(seen); } };
-  asking = useMemo(() => track(asking, [...objects.filter((o) => o.group), ...hubs.map((h) => ({ id: h.id, status: hubState.get(h.id)!.urgent, noticed: hubState.get(h.id)!.noticed }))], data?.now ?? 0, performance.now()), [objects, hubState]);
+  asking = useMemo(() => track(asking, [...objects.filter((o) => o.group), ...hubs.map((h) => ({ id: h.id, status: hubState.get(h.id)!.urgent, noticed: hubState.get(h.id)!.noticed }))], serverNow(), performance.now()), [objects, hubState]);
   // #endregion
 
   // #region layout: one, everything at its open size. Zoom never re-runs it, nor does a layer toggle (what is
@@ -848,7 +862,8 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     const beside = cardSides(out.hubs, sharedPlaces, all.filter((o) => o.card));
     cardSide.current = beside.sides;
     if (sharedPlaces) void sendPlaces({ ...unsent(out, sharedPlaces, all, new Set(pins.keys())), ...beside.unsent }, () => setSent_((n) => n + 1));
-    if (shown.current) tween.current = { from: last.current, began: performance.now() };
+    // frames are spent sliding only for what moved by a pixel, or came into a circle that shows its members
+    if (shown.current && relaid(shown.current, out, view.current.k, new Set(all.flatMap((o) => (o.group && stage.current!.built.get(o.id) ? [o.group] : []))), all)) tween.current = { from: last.current, began: performance.now() };
     return (shown.current = out);
   }, [shape, pinned, placesV, sent]);
   const fitted = useRef<boolean | null>(kept?.fitted ?? null); // the screen's shape the view was last fitted to
@@ -932,7 +947,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     const id = nextOf(queueOf(objects, hub, want, asking), visited.current?.hub === hub ? visited.current.id : null);
     if (!id) return false;
     visited.current = { hub, id };
-    if (data) lastAwake.set(id, data.now);
+    if (data) lastAwake.set(id, serverNow());
     if (want === "ready") { const done = readsOf(objects, hub); if (done.length) onRead(done); }
     select(id); setNote(null); setFound(null);
     zoomTo(hub, id);
@@ -1085,7 +1100,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     onJump(v, flown.current.to, chatFocus(o));
     hot.current = null;
     select(o.id);
-    lastAwake.set(o.id, data!.now);
+    lastAwake.set(o.id, serverNow());
     moved.current = true; fly(to); setFound(o.id);
   };
   const openObject = (id: string, at: Point) => {
@@ -1195,12 +1210,12 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
       const held = (m: MapItem) => m.open?.chat === want.id && !m.open.artifact, stack = objects.find((x) => x.items?.some(held)), item = stack?.items?.find(held);
       if (!stack || !item) { if (asked !== want.id) setAsked(want.id); return; }
       wanted.current = null;
-      lastAwake.set(stack.id, data.now);
+      lastAwake.set(stack.id, serverNow());
       if (want.id) zoomTo(stack.group ?? "", stack.id); select(null, `${stack.id}\t${item.id}`, !want.quiet);
       return;
     }
     wanted.current = null;
-    lastAwake.set(o.id, data.now); // shown as a window or card while looked at
+    lastAwake.set(o.id, serverNow()); // shown as a window or card while looked at
     if (want.stay) reveal(o.id); else if (o.group) { zoomTo(o.group, o.id); select(o.id, null, !want.quiet); } else if (goAsking(o.id)) return; else zoomTo(o.id);
     setFound(o.id);
   }, [went, data, laid]);
@@ -1236,7 +1251,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     const piles = new Set(items.filter((i) => i.from && (i.role === "worker" || i.role === "deep")).map((i) => i.from!));
     // a branch just merged: how far it is from the branch that took it
     const mergedInto = new Map((data?.events ?? []).flatMap((e): [string, Point][] => {
-      const a = e.kind === "merge" && data!.now - e.ts < MERGE_SHOWN_MS ? centre(e.from) : null, b = a ? centre(e.to) : null;
+      const a = e.kind === "merge" && serverNow() - e.ts < MERGE_SHOWN_MS ? centre(e.from) : null, b = a ? centre(e.to) : null;
       return a && b ? [[e.from, { x: b.x - a.x, y: b.y - a.y }]] : [];
     }));
     const active = new Set(objects.filter((o) => o.status === "busy" || o.status === "waiting").map((o) => o.id)); // their wires are brighter
@@ -1321,7 +1336,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
       const mine = (o: MapObject["open"]) => o?.chat === panel.chat && !o.artifact && !o.spawned;
       const o = objects.find((x) => !x.card && mine(x.open)) ?? objects.find((x) => x.items?.some((m) => mine(m.open)));
       if (o) {
-        lastAwake.set(o.id, data.now);
+        lastAwake.set(o.id, serverNow());
         const row = mine(o.open) ? undefined : o.items?.find((m) => mine(m.open));
         if (row) select(null, `${o.id}\t${row.id}`, false); else if (picked.current !== o.id) select(o.id, null, false);
         const dot = row ? root.querySelector(`.cm-member[data-chat="${CSS.escape(panel.chat)}"]`) : null;
@@ -1398,3 +1413,24 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     </Marks.Provider>
   );
 }
+
+// #region rendered only for what it shows
+// The page round the map renders for its own reasons (a poll, a keystroke, a streaming chat): the map renders
+// only when a value it draws from is another one. What it calls is handed through to the newest.
+type Calls = Pick<Props, "onMenu" | "onStart" | "onPanel" | "onRead" | "onView" | "onSpawned" | "unread" | "say" | "onFocus" | "onCompose" | "onJump">;
+export function calling(now: () => Calls): Calls {
+  return {
+    onMenu: () => now().onMenu(), onStart: (...a) => now().onStart(...a), onPanel: (...a) => now().onPanel(...a), onRead: (a) => now().onRead(a),
+    onView: (...a) => now().onView(...a), onSpawned: (...a) => now().onSpawned(...a), unread: (...a) => now().unread(...a), onFocus: (...a) => now().onFocus(...a),
+    onCompose: (...a) => now().onCompose(...a), onJump: (...a) => now().onJump(...a),
+    say: { send: (...a) => now().say.send(...a), stop: (a) => now().say.stop(a), ask: (a) => now().say.ask(a), compose: (...a) => now().say.compose(...a) },
+  };
+}
+const MapView = React.memo(ChatMapOverlay);
+export default function ChatMap(props: Props) {
+  const latest = useRef(props);
+  latest.current = props;
+  const [calls] = useState(() => calling(() => latest.current));
+  return <MapView {...props} {...calls} />;
+}
+// #endregion

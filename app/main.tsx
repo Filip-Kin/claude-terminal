@@ -18,7 +18,7 @@ import { AssistantContent, ArtifactViewer, FileCard, LightboxHost, openLightbox,
 import { isAgentTool, AgentToolCard, SpawnedWork, registerTranscriptRenderer, isSpawnTabTool, SpawnTabButton, setOpenConversation } from "./agents";
 import { toolDisplay } from "./toollabels";
 import { extractShopCards, ShopGallery } from "./shopcards";
-import { keepSame } from "./same";
+import { keepSame, kept, same } from "./same";
 import { settleHeld } from "./held";
 import { chunkStarts, chunkOf, ChunkCache } from "./thread-chunks";
 import { isTodoTool, latestTodos, TodoChecklist } from "./todos";
@@ -1601,7 +1601,7 @@ function usePlanUsage(plan: string | null, provider?: string, model?: string, as
     // "pending" (no reading yet) or "refreshing" (a newer one is on its way): ask again soon, else every 30 s
     const pull = () => { clearTimeout(timer); return fetch("/app/api/plan/usage?" + q).then((r) => r.json()).catch(() => ({ error: "Plan limits unavailable" })).then((d: PlanUsage) => {
       if (!live) return;
-      setU(d); clearTimeout(timer); timer = setTimeout(pull, d.pending || d.refreshing ? 4000 : 30000);
+      setU((had) => kept(had, d)); clearTimeout(timer); timer = setTimeout(pull, d.pending || d.refreshing ? 4000 : 30000);
     }); };
     pullRef.current = () => void pull();
     void pull();
@@ -1632,7 +1632,7 @@ function RationBar({ fableSelected, own }: { fableSelected: boolean; own: string
   const [s, setS] = useState<RationState | null>(null);
   useEffect(() => {
     // A failed poll keeps the last good state; only an explicit empty answer clears it.
-    const pull = () => api.ration().then((d) => { if (d?.tracks) setS(d); else if (d?.active === false) setS(null); }).catch(() => {});
+    const pull = () => api.ration().then((d) => { if (d?.tracks) setS((had) => kept(had, d)); else if (d?.active === false) setS(null); }).catch(() => {});
     pull();
     const t = setInterval(pull, 30000);
     return () => clearInterval(t);
@@ -1649,9 +1649,8 @@ function RationBar({ fableSelected, own }: { fableSelected: boolean; own: string
 
 // #region usage notes bar (shared plan only, text from public/usage-notes.json)
 function UsageNotesBar() {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => { const t = setInterval(() => setNow(Date.now()), 60000); return () => clearInterval(t); }, []);
-  const line = usageNotesLine(usageNotes, now);
+  const [line, setLine] = useState(() => usageNotesLine(usageNotes, Date.now()));
+  useEffect(() => { const t = setInterval(() => setLine(usageNotesLine(usageNotes, Date.now())), 60000); return () => clearInterval(t); }, []);
   if (!line) return null;
   return (
     <div className="ration-bars">
@@ -2458,7 +2457,7 @@ function App() {
     };
   }, [menuOpen, planMenuOpen, effortMenuOpen]);
   useEffect(() => {
-    const pull = () => api.plan().then((d) => { if (d?.plans) setPlanInfo(d); }).catch(() => {});
+    const pull = () => api.plan().then((d) => { if (d?.plans) setPlanInfo((had) => kept(had, d)); }).catch(() => {});
     pull();
     const t = setInterval(pull, 30000);
     return () => clearInterval(t);
@@ -2645,7 +2644,7 @@ function App() {
         const list: Conv[] = d.conversations || [];
         const favs: Conv[] = d.favorites || [];
         const merged = dedupeConvs([...favs, ...list]).sort((a, b) => b.mtime - a.mtime); // most-recent first
-        setConvs(merged); offline.cacheList(merged);
+        setConvs((had) => kept(had, merged)); offline.cacheList(merged);
         nextOffsetRef.current = typeof d.nextOffset === "number" ? d.nextOffset : list.length;
         setHasMore(!!d.hasMore);
         if (!prewarmedRef.current && merged.length) { prewarmedRef.current = true; setTimeout(() => prewarmCache(merged), 1500); }
@@ -2672,10 +2671,10 @@ function App() {
     api.reads().then((d) => {
       const srv: Record<string, number> = d.reads || {};
       const local = lastReadRef.current;
-      let localAhead: Record<string, number> | null = null;
-      for (const [id, t] of Object.entries(srv)) if ((t as number) > (local[id] || 0)) local[id] = t as number;
+      let localAhead: Record<string, number> | null = null, news = false;
+      for (const [id, t] of Object.entries(srv)) if ((t as number) > (local[id] || 0)) { local[id] = t as number; news = true; }
       for (const [id, t] of Object.entries(local)) if (t > (srv[id] || 0)) (localAhead ??= {})[id] = t;
-      saveLastRead(local); setReadTick((x) => x + 1);
+      saveLastRead(local); if (news) setReadTick((x) => x + 1);
       if (localAhead) void api.pushReads(localAhead).catch(() => {}); // push markers the server hasn't got
     }).catch(() => { /* offline: local map holds */ });
   }, []);
@@ -2692,6 +2691,7 @@ function App() {
   }, []);
   const refreshContext = useCallback((id: string | null) => {
     if (!id || id.startsWith("pending-")) { setContext(null); return; }
+    const show = (next: { percentage: number; total: number; max: number; estimated?: boolean } | null) => setContext((had) => kept(had, next));
     // The stream reports context on every assistant message (and replay on every result), so a
     // conversation that has said anything has an exact figure already. No round trip, no jumping
     // between an estimate and the truth.
@@ -2700,20 +2700,20 @@ function App() {
       if (s.ctx.max) ctxMaxSet(id, s.ctx.max);
       const max = s.ctx.max || ctxMaxGet(id);
       activeCtxMax = max;
-      setContext({ percentage: Math.min(100, (s.ctx.used / max) * 100), total: s.ctx.used, max, estimated: false });
+      show({ percentage: Math.min(100, (s.ctx.used / max) * 100), total: s.ctx.used, max, estimated: false });
       return;
     }
     api.context(id).then((d) => {
-      if (d?.available) { ctxMaxSet(id, d.max); activeCtxMax = d.max; setContext({ percentage: d.percentage, total: d.total, max: d.max, estimated: false }); return; }
+      if (d?.available) { ctxMaxSet(id, d.max); activeCtxMax = d.max; show({ percentage: d.percentage, total: d.total, max: d.max, estimated: false }); return; }
       const max = ctxMaxGet(id); // THIS conversation's window (from when it was last live), not a global
       activeCtxMax = max;
       // Not live in memory: use the REAL context from the last committed turn's usage (stamped on
       // assistant items during replay), so a reopened conversation shows its true last-message context.
       let realCtx = 0;
       for (let k = itemsRef.current.length - 1; k >= 0; k--) { const t = itemsRef.current[k]; if (t.kind === "assistant" && t.usage) { realCtx = t.usage.context; break; } }
-      if (realCtx > 0) { setContext({ percentage: Math.min(100, (realCtx / max) * 100), total: realCtx, max, estimated: false }); return; }
+      if (realCtx > 0) { show({ percentage: Math.min(100, (realCtx / max) * 100), total: realCtx, max, estimated: false }); return; }
       const est = estimateContextTokens(itemsRef.current); // last resort (no usage recorded yet)
-      setContext(est > 0 ? { percentage: Math.min(100, (est / max) * 100), total: est, max, estimated: true } : null);
+      show(est > 0 ? { percentage: Math.min(100, (est / max) * 100), total: est, max, estimated: true } : null);
     }).catch(() => { /* keep the last value on a transient error */ });
   }, []);
   const doCompact = useCallback(async () => {
@@ -2736,7 +2736,8 @@ function App() {
   const refreshQueue = useCallback(async () => {
     const q = await offline.getQueue();
     setQueued(q.length);
-    setQueuedIds(new Set(q.map((it: any) => it.body?.resume).filter(Boolean)));
+    const ids = new Set<string>(q.flatMap((it) => (it.body?.resume ? [String(it.body.resume)] : [])));
+    setQueuedIds((had) => kept(had, ids));
   }, []);
   // Mark a conversation read. Store the conversation's OWN mtime (the NAS file clock, same source the
   // unread check compares against) — NOT Date.now(), whose phone clock can lag the NAS and leave the
@@ -2818,9 +2819,10 @@ function App() {
   // second pull picks it up without waiting a whole interval.
   useEffect(() => {
     const pull = () => api.usage().then((d) => {
-      setUsage5h(d?.available ? { output5h: d.output5h, url: d.url } : null);
+      const five = d?.available ? { output5h: d.output5h, url: d.url } : null;
+      setUsage5h((had) => kept(had, five));
       const s = d?.subscription?.available ? d.subscription : null;
-      setSubscription(s);
+      setSubscription((had) => kept(had, s));
       // Warn the person currently using the app when the SHARED 5h session limit is high and the
       // box is contended. activeUsers is null on a guest sidecar (no DB) -> treat as contended so
       // guests still see it. Shows once per episode; re-arms when the condition clears.
@@ -2830,7 +2832,8 @@ function App() {
       const u = s?.fiveHour?.utilization;
       if (typeof u === "number" && u >= warnPct && contended) {
         if (!limitDismissed.current) {
-          setLimitToast({ left: Math.max(0, 100 - Math.round(u)), resetIn: fmtResetIn(s!.fiveHour!.resetsAt), n: n ?? 0 });
+          const toast = { left: Math.max(0, 100 - Math.round(u)), resetIn: fmtResetIn(s!.fiveHour!.resetsAt), n: n ?? 0 };
+          setLimitToast((had) => kept(had, toast));
         }
       } else {
         limitDismissed.current = false;
@@ -2845,7 +2848,7 @@ function App() {
     const pull = () => {
       if (navigator.onLine) api.statuses()
         .then((d) => {
-          setStatuses(d?.statuses || {}); netMiss.current = 0; setReachable(true); // a real response = link works
+          setStatuses((had) => kept(had, d?.statuses || {})); netMiss.current = 0; setReachable(true); // a real response = link works
           // A conversation live on the server that this client's sidebar has never seen is a new chat
           // started on another device. Pull the list ONCE so it appears without a manual refresh.
           const known = new Set(convsRef.current.map((c) => c.sessionId));
@@ -4225,10 +4228,10 @@ function App() {
   }, [models]);
   // The line under a held message (what it waits for and what it will run on, from the picks as they
   // are now) and under one that was held (what it ran on). The plan is named only to a person with one.
-  const providerMark = (provider: string): React.ReactNode => {
+  const providerMark = useCallback((provider: string): React.ReactNode => { // one function while the models are the same: the map draws by it
     const svg = provider === "claude" ? CLAUDE_ICON : [...models, ...moreModels].find((m) => m.provider === provider)?.icon;
     return svg ? <ModelIcon svg={svg} /> : null;
-  };
+  }, [models, moreModels]);
   const shortModel = (id: string) => {
     const all = [...models, ...moreModels], entry = all.find((m) => runsModel(m, canonicalModelId(id, all)));
     if (entry?.provider) return [entry.label, entry.efforts?.find((e) => e.model === id)?.label].filter(Boolean).join(" ");
@@ -4981,7 +4984,7 @@ function App() {
       <main className="main">
         {mapOpen && (
           <React.Suspense fallback={null}>
-            <ChatMapOverlay onSpawned={(chat, agent) => setMapSpawned({ chat, agent })} markOf={providerMark} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} onFocus={focusChat} panel={panelOn ? mapPanel : null} onCompose={(circle, name, files) => composeRef.current({ circle, name }, files)} fit={mapFit} viewRef={mapView} at={mapAt} onJump={(from, to, chat) => nav.jump(from, to, chat)} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)} onRead={(chats) => { for (const c of chats) markRead(c.chat, [{ sessionId: c.chat, title: "", cwd: null, mtime: c.at }]); }}
+            <ChatMapOverlay onSpawned={(chat, agent) => setMapSpawned({ chat, agent })} markOf={providerMark} readTick={readTick} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} onFocus={focusChat} panel={panelOn ? mapPanel : null} onCompose={(circle, name, files) => composeRef.current({ circle, name }, files)} fit={mapFit} viewRef={mapView} at={mapAt} onJump={(from, to, chat) => nav.jump(from, to, chat)} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)} onRead={(chats) => { for (const c of chats) markRead(c.chat, [{ sessionId: c.chat, title: "", cwd: null, mtime: c.at }]); }}
               onPanel={(id, mtime, name) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); composeRef.current({ chat: id, name }); }} />
           </React.Suspense>
         )}

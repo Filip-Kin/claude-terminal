@@ -32,6 +32,8 @@ const res = await Bun.build({
   entrypoints: [join(APP, "main.tsx")],
   outdir: ASSETS,
   minify: true,
+  // Production mode for React and every dependency, and the production JSX runtime (jsx, not jsxDEV).
+  define: { "process.env.NODE_ENV": JSON.stringify("production") },
   target: "browser",
   naming: "[name]-[hash].[ext]",
   splitting: true, // wrapped.tsx loads on demand, as its own chunk
