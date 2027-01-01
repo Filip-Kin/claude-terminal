@@ -59,6 +59,7 @@ function needOf(i: PaintItem, ke: number, sooner: number, f: number, off: number
   return { build: at(1.2, 0.5), keep: at(1.5, 0.6) };
 }
 // A style is written only when it changes.
+const isCustom = (prop: string): prop is `--${string}` => prop.startsWith("--");
 const written = new WeakMap<HTMLElement, Record<string, string>>();
 function put(el: HTMLElement | undefined, prop: "transform" | "opacity" | "display" | "clipPath" | "pointerEvents" | "width" | "height" | "left" | "top" | "padding" | "gap" | "--bare" | "--open" | "--mk-r" | "--mk-a" | "--mk-w" | "--mk-d", value: string): void {
   if (!el) return;
@@ -66,7 +67,7 @@ function put(el: HTMLElement | undefined, prop: "transform" | "opacity" | "displ
   if (!had) written.set(el, (had = {}));
   if (had[prop] === value) return;
   had[prop] = value;
-  if (prop.startsWith("--")) el.style.setProperty(prop, value); else el.style[prop] = value;
+  if (isCustom(prop)) el.style.setProperty(prop, value); else el.style[prop] = value;
 }
 const num = (v: number) => v.toFixed(3);
 // The size of a hub's name in its own px. Read from the page once for each: it does not change with the view.
@@ -506,6 +507,8 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
         y = Math.max(h / 2 + 4, Math.min(foot - h / 2 - 4, y));
       }
       fits = !covered({ x0: x - w / 2, y0: y - h / 2, x1: x + w / 2, y1: y + h / 2 }, clear, others, 1);
+      // beside a project that is mostly off the screen it would show as a slice at the side: its mark instead
+      if (!inView && s.home < 0.5 && (x - w / 2 < 0 || x + w / 2 > size.w)) fits = false;
     }
     // it goes over between card and mark in a moment, from where it last had room
     const fit = ease.toward(i.id + "\nfit", fits ? 1 : 0, now);

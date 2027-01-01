@@ -1415,12 +1415,15 @@ a.chat-chip, .md a.chat-chip { text-decoration: none; color: inherit; background
 .cm-slot.cm-short .cm-card { justify-content: center; line-height: 1.15; }
 .cm-slot.cm-short .cm-card .cc-title { flex: 0 1 auto; }
 .cm-slot.cm-short .cm-card .cc-status { margin-top: 0; }
-.cm-slot.cm-short .cm-card .cc-status .cc-title { flex: 1 1 0; -webkit-line-clamp: 2; line-clamp: 2; }
-.cm-slot.cm-short .cm-card .cc-bar { flex-basis: 5px; margin-top: 1px; }
+.cm-slot.cm-short .cm-card .cc-status .cc-title { display: -webkit-box; white-space: normal; flex: 1 1 0; -webkit-line-clamp: 2; line-clamp: 2; }
+.cm-slot.cm-short .cm-card .cc-bar { flex-basis: 4px; margin: 0; }
+/* three lines of a progress card in 40 px: nothing of the title is cut */
+.cm-slot.cm-short .cm-card.k-progress { padding-block: 2px !important; gap: 1px !important; }
+.cm-slot.cm-short .cm-card.k-progress .cc-title { flex: 0 0 auto; line-height: 14px; }
+.cm-slot.cm-short .cm-card.k-progress .cc-row { line-height: 14px; }
 /* the tiny form: the same letters in the least room */
 .cm-slot.cm-tiny .cm-card { gap: 1px; line-height: 1.1; }
 .cm-slot.cm-tiny .cm-card .cc-status { gap: 5px; }
-.cm-slot.cm-tiny .cm-card .cc-row { line-height: 1.1; }
 .cc-bar { flex: 0 0 6px; margin-top: 3px; border-radius: 3px; background: var(--line); overflow: hidden; }
 .cc-bar span { display: block; height: 100%; background: var(--tint); transform-origin: 0 50%; transition: transform .5s ease; }
 .cc-row { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; min-width: 0; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
