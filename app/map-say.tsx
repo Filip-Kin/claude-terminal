@@ -1,6 +1,6 @@
 // The input row of a chat window on the map. It sends nothing itself: the page gives it the chat view's own
 // send and stop (main.tsx).
-import React, { useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import React, { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { MapObject } from "./map-model";
 import { attachedCount, loadDraft, onAttached, onDraft, draftKey, pastedImages, saveDraft } from "./composer-store";
 
@@ -28,7 +28,15 @@ export function sendOutcome(id: string | null, state: string | null, last: { kin
   return { error: (why ?? "not sent").replace(/\s+/g, " ") };
 }
 
-export function Say({ chat, id, status, onSent }: { chat: string; id: string; status: string; onSent: (text: string, ok: boolean) => void }) { // ok false: not taken after all
+// With the panel open, that is the one place to type: no window has a box of its own then. The draft is the
+// chat's, so it is in the panel, and back in the window when the panel shuts.
+export const PanelOpen = createContext(false);
+type SayProps = { chat: string; id: string; status: string; onSent: (text: string, ok: boolean) => void }; // ok false: not taken after all
+export function Say(props: SayProps) {
+  const panel = useContext(PanelOpen);
+  return <QuickBox key={panel ? "panel" : "own"} {...props} panel={panel} />; // anew: a box that goes gives the focus back
+}
+function QuickBox({ chat, id, status, onSent, panel }: SayProps & { panel: boolean }) {
   const api = useContext(SayContext);
   const [text, setText] = useState(() => loadDraft(chat)); // the chat view's own draft
   useEffect(() => onDraft((key, v, by) => { if (by === "app" && key === draftKey(chat)) setText(v); }), [chat]);
@@ -66,6 +74,7 @@ export function Say({ chat, id, status, onSent }: { chat: string; id: string; st
   // a question is answered in the composer: the window, tapped as any window, opens it. While this box is
   // written in it stays as it is, and the question is a bar over it.
   if (waiting && !focused) return question ? <div className="cm-ask" data-chat={chat}>{question}</div> : null;
+  if (panel) return null;
   return (
     <>
       {waiting && <button type="button" className="cm-askbar" onPointerDown={(e) => e.preventDefault()} onClick={() => expand()}>Question</button>}

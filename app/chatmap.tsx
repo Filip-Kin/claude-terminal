@@ -23,7 +23,7 @@ import { BLOOM, FORM, HUB_DISC, READ, REST_MS, boost, roles } from "./map-zoom";
 import { BODY, FRAME, LABEL, createBuilt, levelOf, type Built } from "./map-built";
 import { shared } from "./map-share";
 import { EASE_MS, createEase } from "./map-ease";
-import { Say, SayContext, canSay, Expand, type SayApi, type SayHere } from "./map-say";
+import { Say, SayContext, PanelOpen, canSay, Expand, type SayApi, type SayHere } from "./map-say";
 import { loadDraft, pastedImages, saveDraft } from "./composer-store";
 import { panToSee } from "./map-composer";
 import type { PanelAt } from "./map-composer";
@@ -1274,6 +1274,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     <Marks.Provider value={markOf}>
     <Stage.Provider value={stage.current}>
     <SayContext.Provider value={sayHere.current}>
+    <PanelOpen.Provider value={!!panel}>
     <div className={`cm-root${focus || selected ? " focusing" : ""}`} role="region" aria-label="Map" onScroll={(e) => { if (e.target === e.currentTarget) e.currentTarget.scrollTop = e.currentTarget.scrollLeft = 0; }} onTouchStart={(e) => e.stopPropagation()}>
       <div ref={stageRef} className="cm-stage" onScroll={(e) => { if (e.target === e.currentTarget) e.currentTarget.scrollTop = e.currentTarget.scrollLeft = 0; }} onPointerOver={hover} onPointerLeave={hover} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerEnd} onPointerCancel={onPointerEnd} onClick={onClick}>
         <canvas ref={canvasRef} className="cm-fx" aria-hidden />
@@ -1301,6 +1302,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
       </div>
       {composing && <Composer key={composing.id} circle={kindOf(composing.kind).compose!(composing.id)} name={composing.label} now={serverNow()} start={onStart} onStarted={(id) => { setComposer(null); wanted.current = { id, n: 0, stay: true }; setWent((n) => n + 1); pull(); }} onClose={() => setComposer(null)} onExpand={(files) => { setComposer(null); onCompose(kindOf(composing.kind).compose!(composing.id), composing.label, files); }} />}
     </div>
+    </PanelOpen.Provider>
     </SayContext.Provider>
     </Stage.Provider>
     </Marks.Provider>
