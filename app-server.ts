@@ -49,7 +49,7 @@ import { machineMap, machineStore, type MapHosts, type Snapshot } from "./map-ma
 import { UNTITLED } from "./app/artifact-parse.ts";
 import { ITEMS_MAX, stackOf, type StackItem, type Stacked } from "./map-run.ts";
 import { innerStore } from "./map-inner.ts";
-import { STACK_LINES, weightOf, type MapData, type MapLink, type MapObject } from "./app/map-model.ts";
+import { STACK_LINES, weightOf, type MapData, type MapEvent, type MapLink, type MapObject } from "./app/map-model.ts";
 import { newState, readAppended, type ReadState } from "./transcript-lines";
 import { backgroundIndex, type BackgroundIndex, type IndexedChat, savedReads, type SavedRead } from "./search-index";
 import { metaLine } from "./chat-meta";
@@ -726,7 +726,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   const full = new Map<string, StackItem[]>();
   for (const o of objects as Stacked[]) if (o.items) { full.set(o.id, o.items); o.items = o.items.slice(0, STACK_LINES); }
   stackRows.set(ctx, full);
-  const sent = edges.map(({ ts, from: a, to: b, kind }) => ({ ts, from: a, to: b, kind }));
+  const sent: MapEvent[] = edges.map(({ ts, from: a, to: b, kind }) => ({ ts, from: a, to: b, kind }));
   sent.push(...(snap?.locks ?? []).filter((e) => e.ts >= now - MAP_WINDOW_MS && there.has(e.from) && there.has(e.to)));
   return { objects, links, events: [...sent, ...thin([...spoke, ...writes, ...git.events].filter((w) => w.ts >= now - MAP_WINDOW_MS))], now };
 }

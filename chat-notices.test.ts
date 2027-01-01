@@ -129,7 +129,7 @@ if (!process.env.CT_NOTICES_CHILD) {
     expect(calls).toEqual(["Sent"]);
     expect(first.notices.map((n) => [n.kind, n.chat])).toEqual([["notice", c.id], ["question", c.id]]);
     expect(first.watched).toEqual([c.id]);
-    const ask = c.log.find((e) => e.t === "ask") as { askId: string };
+    const ask = (c as unknown as { log: { t: string; askId: string }[] }).log.find((e) => e.t === "ask")!; // log is private
     expect(c.answerAsk(ask.askId, "Yes")).toBe(true);
     await until(() => notices.since(0).notices.length === 3);
     const next = (await (await route(`/app/api/notices?since=${first.seq}`)).json()) as Got;
