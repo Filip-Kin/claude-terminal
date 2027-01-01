@@ -637,26 +637,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   // #endregion
 
   // #region scene: what the painter has to draw
-  // where an object is, drawn or dragged, as a centre
-  const centre = (id: string): Point | null => {
-    const o = byId.get(id), p = drag?.id === id ? drag : laid.at.get(id), l = o ? slotOf(o) : null;
-    return p && l ? { x: p.x + l.w / 2, y: p.y + l.h / 2 } : null;
-  };
-  const items = objects.flatMap((o): (PaintItem & { o: typeof o; look: Look })[] => {
-    const look = o.group ? lookAt(o) : null, c = o.group ? centre(o.id) : null, kind = kindOf(o.kind);
-    if (!look || !c) return [];
-    const window_ = look.shape === "window", r = roleOf.get(o.id)!, full = slotOf(o)!;
-    return [{ o, look, id: o.id, hub: o.group!, chars: o.label.length, role: r.role, from: r.from, live: !!o.open && o.kind === "chat" && o.status !== "off" && !o.dim, x: c.x, y: c.y, w: full.w, h: full.h, window: window_, morph: full.shape === "window",
-      ring: o.load !== undefined, disc: kind.node?.disc || look.disc || 44, grow: look.grow[0] + (look.grow[1] - look.grow[0]) * o.weight, weight: o.weight, dim: !!o.dim, status: o.status }];
-  });
-  const piles = new Set(items.filter((i) => i.from && (i.role === "worker" || i.role === "deep")).map((i) => i.from!));
-  // a branch just merged: how far it is from the branch that took it
-  const mergedInto = new Map((data?.events ?? []).flatMap((e): [string, Point][] => {
-    const a = e.kind === "merge" && data!.now - e.ts < MERGE_SHOWN_MS ? centre(e.from) : null, b = a ? centre(e.to) : null;
-    return a && b ? [[e.from, { x: b.x - a.x, y: b.y - a.y }]] : [];
-  }));
   const composing = composer ? byId.get(composer) : undefined;
-  const lit = focus ? neighbours(focus, [...links.filter((l) => !linkOf(l.kind).faint), ...(data?.events ?? [])]) : null;
   const hover = (e: React.PointerEvent) => {
     if (e.pointerType !== "mouse" || gesture.current) return;
     if (e.type === "pointerleave") { setFocus(null); return; } // off the map: everything readable again
@@ -664,7 +645,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     setFocus(tap?.startsWith("object:") ? tap.slice("object:".length) : null);
   };
   // #region going to an object named from outside
-  const hits = matching(objects, query);
+  const hits = useMemo(() => matching(objects, query), [objects, query]);
   const wanted = useRef<{ id: string; n: number; stay?: boolean } | null>(null) /* stay: the zoom is left, the view only moves to show it */, took = useRef({ go: 0, enter });
   const [went, setWent] = useState(0);
   useEffect(() => {
@@ -692,39 +673,70 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     const t = setTimeout(() => setFound(null), FOUND_MS);
     return () => clearTimeout(t);
   }, [found]);
-  const marked = new Set([...hits, ...(found ? [found] : [])]);
+  const markedSig = [...hits, ...(found ? [found] : [])].join();
   // #endregion
 
-  // #region light: what the canvas draws under the nodes, and the painter's input
-  const active = new Set(objects.filter((o) => o.status === "busy" || o.status === "waiting").map((o) => o.id)); // their wires are brighter
-  for (const p of pulses) { active.add(p.event.from); active.add(p.event.to); }
-  const paintHubs = hubs.flatMap((h): PaintHub[] => {
-    const at = laid.hubs.get(h.id);
-    return at ? [{ id: h.id, chars: h.label.length, x: at.x, y: at.y, r: at.r, top: at.y - hubSize(h).h / 2 + HUB_DISC / 2 + 4, count: (members.get(h.id) ?? []).filter((o) => !o.dim).length, weight: h.weight,
-      ring: h.load !== undefined, status: hubState.get(h.id)!.urgent, lively: active.has(h.id) || (members.get(h.id) ?? []).some((o) => active.has(o.id)), meters: !!h.detail?.rows?.length }] : [];
-  });
-  const groupOf = (id: string) => byId.get(id)?.group ?? id;
-  const link = (a: string, b: string, alpha: number, tint: string, tie: boolean, back = false): PaintLink => {
-    const on = a === focus || b === focus;
-    return { a, b, tie, back, tint, alpha: !focus ? alpha : on ? 0.9 : alpha * 0.15, width: on ? 2 : 1.1, cross: groupOf(a) !== groupOf(b), focused: on || marked.has(a) || marked.has(b) };
-  };
-  // each object's line to what holds it, and any stronger tie
-  const known = links.filter((l) => byId.has(l.from) && byId.has(l.to)), top = topLinks(known);
-  const ties = [...new Set([...known.filter((l) => !byId.get(l.from)!.group && !byId.get(l.to)!.group), ...top.values(), ...known.filter((l) => !linkOf(l.kind).faint)])];
-  const paintLinks: PaintLink[] = ties.map((l) => link(l.from, l.to, (linkOf(l.kind).faint ? 0.1 : 0.18) * (active.has(l.from) || active.has(l.to) ? 2 : 1), `--cm-p${tintOf(groupOf(l.to))}`, true));
-  // a message's wire stays a minute, then only shows while one of its ends is pointed at
-  for (const m of wires(data?.events ?? [])) {
-    const held = serverNow() - m.ts < HELD_MS;
-    if (held || m.a === focus || m.b === focus) paintLinks.push({ ...link(m.a, m.b, 0.14, "--accent", false, m.back), ...(held ? { until: m.ts + HELD_MS } : {}) });
-  }
-  const tintOfKind: Record<string, string> = { read: "--cm-p4", merge: "--cm-p2", write: "--accent" };
-  const paintSparks = pulses.map((p): PaintSpark => ({ key: p.key, group: groupOf(p.event.from), from: p.event.from, to: p.event.to, born: p.born, tint: tintOfKind[p.event.kind] ?? "--accent" }));
+  // #region light: what the canvas draws under the nodes, and the painter's input. Worked out again only when
+  // something in it changed: a render of the page around the map costs the map next to nothing
+  const { input: next, itemNodes } = useMemo(() => {
+    const marked = new Set([...hits, ...(found ? [found] : [])]);
+    const lit = focus ? neighbours(focus, [...links.filter((l) => !linkOf(l.kind).faint), ...(data?.events ?? [])]) : null;
+    // where an object is, drawn or dragged, as a centre
+    const centre = (id: string): Point | null => {
+      const o = byId.get(id), p = drag?.id === id ? drag : laid.at.get(id), l = o ? slotOf(o) : null;
+      return p && l ? { x: p.x + l.w / 2, y: p.y + l.h / 2 } : null;
+    };
+    const items = objects.flatMap((o): (PaintItem & { o: typeof o; look: Look })[] => {
+      const look = o.group ? lookAt(o) : null, c = o.group ? centre(o.id) : null, kind = kindOf(o.kind);
+      if (!look || !c) return [];
+      const window_ = look.shape === "window", r = roleOf.get(o.id)!, full = slotOf(o)!;
+      return [{ o, look, id: o.id, hub: o.group!, chars: o.label.length, role: r.role, from: r.from, live: !!o.open && o.kind === "chat" && o.status !== "off" && !o.dim, x: c.x, y: c.y, w: full.w, h: full.h, window: window_, morph: full.shape === "window",
+        ring: o.load !== undefined, disc: kind.node?.disc || look.disc || 44, grow: look.grow[0] + (look.grow[1] - look.grow[0]) * o.weight, weight: o.weight, dim: !!o.dim, status: o.status }];
+    });
+    const piles = new Set(items.filter((i) => i.from && (i.role === "worker" || i.role === "deep")).map((i) => i.from!));
+    // a branch just merged: how far it is from the branch that took it
+    const mergedInto = new Map((data?.events ?? []).flatMap((e): [string, Point][] => {
+      const a = e.kind === "merge" && data!.now - e.ts < MERGE_SHOWN_MS ? centre(e.from) : null, b = a ? centre(e.to) : null;
+      return a && b ? [[e.from, { x: b.x - a.x, y: b.y - a.y }]] : [];
+    }));
+    const active = new Set(objects.filter((o) => o.status === "busy" || o.status === "waiting").map((o) => o.id)); // their wires are brighter
+    for (const p of pulses) { active.add(p.event.from); active.add(p.event.to); }
+    const paintHubs = hubs.flatMap((h): PaintHub[] => {
+      const at = laid.hubs.get(h.id);
+      return at ? [{ id: h.id, chars: h.label.length, x: at.x, y: at.y, r: at.r, top: at.y - hubSize(h).h / 2 + HUB_DISC / 2 + 4, count: (members.get(h.id) ?? []).filter((o) => !o.dim).length, weight: h.weight,
+        ring: h.load !== undefined, status: hubState.get(h.id)!.urgent, lively: active.has(h.id) || (members.get(h.id) ?? []).some((o) => active.has(o.id)), meters: !!h.detail?.rows?.length }] : [];
+    });
+    const groupOf = (id: string) => byId.get(id)?.group ?? id;
+    const link = (a: string, b: string, alpha: number, tint: string, tie: boolean, back = false): PaintLink => {
+      const on = a === focus || b === focus;
+      return { a, b, tie, back, tint, alpha: !focus ? alpha : on ? 0.9 : alpha * 0.15, width: on ? 2 : 1.1, cross: groupOf(a) !== groupOf(b), focused: on || marked.has(a) || marked.has(b) };
+    };
+    // each object's line to what holds it, and any stronger tie
+    const known = links.filter((l) => byId.has(l.from) && byId.has(l.to)), top = topLinks(known);
+    const ties = [...new Set([...known.filter((l) => !byId.get(l.from)!.group && !byId.get(l.to)!.group), ...top.values(), ...known.filter((l) => !linkOf(l.kind).faint)])];
+    const paintLinks: PaintLink[] = ties.map((l) => link(l.from, l.to, (linkOf(l.kind).faint ? 0.1 : 0.18) * (active.has(l.from) || active.has(l.to) ? 2 : 1), `--cm-p${tintOf(groupOf(l.to))}`, true));
+    // a message's wire stays a minute, then only shows while one of its ends is pointed at
+    for (const m of wires(data?.events ?? [])) {
+      const held = serverNow() - m.ts < HELD_MS;
+      if (held || m.a === focus || m.b === focus) paintLinks.push({ ...link(m.a, m.b, 0.14, "--accent", false, m.back), ...(held ? { until: m.ts + HELD_MS } : {}) });
+    }
+    const tintOfKind: Record<string, string> = { read: "--cm-p4", merge: "--cm-p2", write: "--accent" };
+    const paintSparks = pulses.map((p): PaintSpark => ({ key: p.key, group: groupOf(p.event.from), from: p.event.from, to: p.event.to, born: p.born, tint: tintOfKind[p.event.kind] ?? "--accent" }));
+    // the objects' own elements: the same ones while nothing of theirs changed, so a render stops at them
+    const itemNodes = items.map(({ o }) => {
+      const into = mergedInto.get(o.id), flags = [piles.has(o.id), !!lit?.has(o.id), marked.has(o.id)] as const;
+      return <Item key={o.id} object={o} status={o.status} label={o.sub ?? kindOf(o.kind).title ?? ""} pile={flags[0]} lit={flags[1]} found={flags[2]} into={into} onTap={onTap}
+        sig={`${o.sig}|${flags.map(Number).join("")}|${into ? `${into.x},${into.y}` : ""}`} />;
+    });
+    const input: PaintInput = { items, hubs: paintHubs, links: paintLinks, sparks: paintSparks, marked, active, size, narrow: size.w <= NARROW, now: 0, held: HELD_MS, at: 0, rest: false, ease: ease.current };
+    return { input, itemNodes };
+  }, [objects, links, laid, drag, focus, markedSig, pulses, data?.events, size]);
   useLayoutEffect(() => {
     const first = !input.current;
-    input.current = { items, hubs: paintHubs, links: paintLinks, sparks: paintSparks, marked, active, size, narrow: size.w <= NARROW, now: 0, held: HELD_MS, at: 0, rest: false, ease: ease.current };
+    input.current = next;
     dirty.current = true; // placed by the loop, before the next picture
     if (first) frame(performance.now());
-  });
+  }, [next]);
   // a message's wire fades with the clock, with nothing else to draw it again
   useEffect(() => {
     const t = setInterval(() => { if (input.current?.links.some((l) => l.until && l.until > serverNow() - FADE_MS)) dirty.current = true; }, FADE_MS);
@@ -732,17 +744,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   }, []);
   // #endregion
 
-  // #endregion
-
-  // the objects' own elements: the same ones while nothing of theirs changed, so a render stops at them
-  const litSig = lit ? [...lit].join() : "", markedSig = [...marked].join();
-  const mergedSig = [...mergedInto].map(([id, p]) => `${id}:${p.x}:${p.y}`).join(), pileSig = [...piles].join();
-  const itemNodes = useMemo(() => items.map(({ o }) => {
-    const into = mergedInto.get(o.id), flags = [piles.has(o.id), !!lit?.has(o.id), marked.has(o.id)] as const;
-    return <Item key={o.id} object={o} status={o.status} label={o.sub ?? kindOf(o.kind).title ?? ""} pile={flags[0]} lit={flags[1]} found={flags[2]} into={into} onTap={onTap}
-      sig={`${o.sig}|${flags.map(Number).join("")}|${into ? `${into.x},${into.y}` : ""}`} />;
-  }), [objects, laid, litSig, markedSig, mergedSig, pileSig]);
-  const hubNodes = useMemo(() => hubs.map((h) => (laid.hubs.has(h.id) ? <Hub key={h.id} object={h} state={hubState.get(h.id)!.urgent} found={marked.has(h.id)} onZoom={onZoom} /> : null)), [objects, laid, markedSig]);
+  const hubNodes = useMemo(() => hubs.map((h) => (laid.hubs.has(h.id) ? <Hub key={h.id} object={h} state={hubState.get(h.id)!.urgent} found={next.marked.has(h.id)} onZoom={onZoom} /> : null)), [objects, laid, markedSig]);
   return (
     // the app's own swipe (sidebar in and out) does not reach the map
     <Marks.Provider value={markOf}>
