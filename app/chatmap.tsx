@@ -14,6 +14,7 @@ import { HUB_H, HUB_W, kindOf, linkOf, stackPlace, stackRadius, tintOf, type Loo
 import { Glyph, hasGlyph } from "./map-icons";
 import { createFx, type Scene } from "./map-fx";
 import { flyEnd, hitWire, wireKey, HIT_MOUSE, HIT_TOUCH, type Along, type EndName } from "./map-wires";
+import { watchStack } from "./map-stack";
 import { sideOf, tapEmpty, tapObject } from "./map-select";
 import { partsOf, paint, type Elements, type Here, type PaintHub, type PaintInput, type PaintItem, type PaintLink, type PaintSpark } from "./map-paint";
 import { openness, BLOOM, FORM, HUB_DISC, READ, REST_MS, boost, roles } from "./map-zoom";
@@ -23,7 +24,7 @@ import { EASE_MS, createEase } from "./map-ease";
 import { Say, SayContext, canSay, type SayApi, type SayHere } from "./map-say";
 import { holdsKind, hubUnder, itemObject, matching, noteRows, tapAction, TAP_MS } from "./map-tap";
 import { inUse, LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
-import { WEIGHTS, type MapData, type MapEvent, type MapObject, type MapStatus } from "./map-model";
+import { WEIGHTS, type MapData, type MapEvent, type MapItem, type MapObject, type MapStatus } from "./map-model";
 
 const SENT_MS = 120_000, NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 450, SETTLE_MS = 450, ROW_K = 0.5, DEVICE_DOT = 22, FAR_K = 0.09, NARROW_FAR_K = 0.07, FAILS = 3, READABLE_K = 0.055, PLACES = "ct-map-places-2", PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000, AGE_MS = 60_000, FADE_MS = 2000;
 
@@ -183,13 +184,16 @@ function useParts(id: string, _again?: number) {
   return slot;
 }
 
+const lists = new Map<string, MapItem[]>(); // the whole list of each stack that is open (map-stack.ts)
 // A stack: a ring in its project with its name and how many on it; zoomed into, its members are in it, the
 // newest in the middle and first to show. A server that lists no members has their titles only.
 function Stack({ object, found, picked, onTap }: NodeProps) {
   const { built } = React.useContext(Stage), id = object.id, key = id + "#n";
   const shown = useSyncExternalStore(useCallback((changed: () => void) => built.watch(key, changed), [built, key]), () => built.get(key));
   const slot = useParts(id, shown), R = stackRadius(stackCount(object)), of = holdsKind(object) ?? "note";
-  const members: { id?: string; label: string; open?: MapObject["open"] }[] = object.items ?? [...(object.detail?.lines ?? [])].reverse().filter((l) => !/^\+\d+$/.test(l)).map((label) => ({ label }));
+  const [all, setAll] = useState<MapItem[] | null>(null), open = (shown > 8 || picked) && stackCount(object) > (object.items?.length ?? 0); // more than the poll carries
+  useEffect(() => { if (!open) return; const stop = watchStack(id, (items) => { setAll(items); lists.set(id, items); }); return () => { stop(); lists.delete(id); setAll(null); }; }, [id, open]);
+  const members: { id?: string; label: string; open?: MapObject["open"] }[] = all ?? object.items ?? [...(object.detail?.lines ?? [])].reverse().filter((l) => !/^\+\d+$/.test(l)).map((label) => ({ label }));
   return (
     <div ref={slot} data-id={id} data-drift={id} className={`cm-slot${picked ? " picked" : ""}${found ? " found" : ""}`} style={{ zIndex: 1, ...tint(object.group ?? id) } as React.CSSProperties}>
       <div className={"cm-item cm-stack" + (object.dim ? " dim" : "")} data-kind={object.kind}>
@@ -842,7 +846,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
   };
   // a row of a stack's window; from too far to read it, the tap goes to the window instead
   const openItem = (key: string, at: Point) => {
-    const [stack, item] = key.split("\t"), o = byId.get(stack), row = o?.items?.find((i) => i.id === item);
+    const [stack, item] = key.split("\t"), o = byId.get(stack), row = (lists.get(stack) ?? o?.items)?.find((i) => i.id === item);
     if (!o || !row) return;
     if (view.current.k < ROW_K) openObject(stack, at); else act(tapAction(itemObject(o, row)), at);
   };
