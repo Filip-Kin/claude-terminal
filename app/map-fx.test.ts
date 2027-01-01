@@ -89,7 +89,7 @@ test("a wire becomes two stubs without a step, by zoom and by length", () => {
 const real = { window: globalThis.window, document: globalThis.document, raf: globalThis.requestAnimationFrame, caf: globalThis.cancelAnimationFrame,
   st: globalThis.setTimeout, ct: globalThis.clearTimeout, now: performance.now.bind(performance), style: globalThis.getComputedStyle, css: globalThis.CSS, mo: globalThis.MutationObserver };
 function page(gpu: boolean) {
-  let clock = 10_000, ids = 0, draws = 0;
+  let clock = 10_000, ids = 0, draws = 0, frameMs = 16;
   const due = new Map<number, { at: number; run: (now: number) => void }>();
   const later = (run: (now: number) => void, ms: number) => { due.set(++ids, { at: clock + ms, run }); return ids; };
   const context = () => new Proxy({ fillStyle: "" } as Record<string, unknown>, { get: (o, k: string) => k in o ? o[k]
@@ -103,7 +103,7 @@ function page(gpu: boolean) {
   Object.assign(globalThis, {
     window: { matchMedia: () => quiet, devicePixelRatio: 1 },
     document: { createElement: element, hidden: false, documentElement: {}, addEventListener() {}, removeEventListener() {} },
-    requestAnimationFrame: (f: (now: number) => void) => later(f, 16), cancelAnimationFrame: (id: number) => due.delete(id),
+    requestAnimationFrame: (f: (now: number) => void) => later(f, frameMs), cancelAnimationFrame: (id: number) => due.delete(id),
     setTimeout: (f: () => void, ms: number) => later(f, ms), clearTimeout: (id: number) => due.delete(id),
     getComputedStyle: () => ({ getPropertyValue: () => "#101010" }), CSS: { registerProperty() {} }, MutationObserver: class { observe() {} disconnect() {} },
   });
@@ -120,7 +120,7 @@ function page(gpu: boolean) {
     }
     clock = end;
   };
-  return { fx, canvas, view, run, pending: () => due.size, draws: () => draws, now: () => clock };
+  return { fx, canvas, view, run, pending: () => due.size, draws: () => draws, now: () => clock, slow: (ms: number) => { frameMs = ms; } };
 }
 afterEach(() => {
   Object.assign(globalThis, { window: real.window, document: real.document, requestAnimationFrame: real.raf, cancelAnimationFrame: real.caf,
@@ -169,6 +169,18 @@ test("with a GPU the drift steps a few times a second, and the front is left alo
   expect(p.canvas.dataset.fx).toBeUndefined(); // an idle page is never measured, so it never steps down
   p.fx.stop();
   expect(p.pending()).toBe(0);
+});
+
+test("slow frames while sparks fly still step the quality down", () => {
+  const p = page(true);
+  p.slow(40);
+  for (let i = 0; i < 12; i++) { // a pulse every half second, past the warm-up
+    p.fx.scene({ ...still, sparks: [{ key: `s${i}`, from: "a", to: "b", curve, born: p.now(), tint: "#a00" }] });
+    p.run(500);
+  }
+  expect(p.canvas.dataset.fx).toStartWith("level ");
+  expect(p.canvas.dataset.fx).not.toStartWith("level 0");
+  p.fx.stop();
 });
 
 test("ripples stand still on a weak machine, and move slowly on a strong one", () => {
