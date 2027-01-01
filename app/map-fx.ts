@@ -7,11 +7,11 @@
 import type { Point } from "./chatmap-layout";
 
 export type Curve = { a: Point; c: Point; b: Point };
-export type Wire = { from: string; to: string; curve: Curve; tint: string; alphaA: number; alphaB: number; width: number; stub?: boolean }; // stub: only its two ends when long
+export type Wire = { from: string; to: string; curve: Curve; tint: string; alphaA: number; alphaB: number; width: number; stub?: number }; // stub: 0 the whole wire, 1 only its two ends when long
 export type Light = { x: number; y: number; r: number; tint: string; power: number };
 export type Halo = { id: string; x: number; y: number; rx: number; ry: number; tint: string; power: number; ring?: "waiting" | "ready" | "found" };
-export type Spark = { key: string; from: string; to: string; curve: Curve; born: number; tint: string; stub?: boolean; group?: string }; // born: performance.now(); group: its project, else the nearest light
-export type Cover = { id: string; x: number; y: number; w: number; h: number }; // a window: wires pass under it
+export type Spark = { key: string; from: string; to: string; curve: Curve; born: number; tint: string; group?: string }; // born: performance.now(); group: its project, else the nearest light
+export type Cover = { id: string; x: number; y: number; w: number; h: number; form?: number }; // a window: wires pass under it; form: how much of one it is yet, 0 to 1 (none: all)
 export type Scene = { lights: Light[]; wires: Wire[]; halos: Halo[]; sparks: Spark[]; covers: Cover[]; spots: ReadonlyMap<string, Point> };
 export type ViewNow = { x: number; y: number; k: number };
 
@@ -39,11 +39,19 @@ export function segment(q: Curve, u0: number, u1: number): Curve {
   const a = along(q, u0), b = along(q, u1);
   return { a, b, c: mix(mix(q.a, q.c, u0), mix(q.c, q.b, u0), u1) };
 }
-// How much of each end a long wire keeps as a stub of `len`; 0.5: all of it, it is short enough.
-export function stubOf(q: Curve, len: number): number {
-  const length = (Math.hypot(q.b.x - q.a.x, q.b.y - q.a.y) + Math.hypot(q.c.x - q.a.x, q.c.y - q.a.y) + Math.hypot(q.b.x - q.c.x, q.b.y - q.c.y)) / 2;
-  return length > len * 2.5 ? len / length : 0.5;
+const lengthOf = (q: Curve) => (Math.hypot(q.b.x - q.a.x, q.b.y - q.a.y) + Math.hypot(q.c.x - q.a.x, q.c.y - q.a.y) + Math.hypot(q.b.x - q.c.x, q.b.y - q.c.y)) / 2;
+// How much of each end a long wire keeps as a stub of `len`; 0.5: all of it.
+export const stubOf = (q: Curve, len: number): number => Math.min(0.5, len / lengthOf(q));
+// A wire `stub` of the way (0 to 1) to being two stubs, `lenA` and `lenB` long: the opacity along it, from `a` at
+// one end to `b` at the other, and how much of its glow is left. Its middle fades and its ends draw back. A wire
+// under two stubs long stays whole, one over three goes all the way.
+export function stubStops(q: Curve, lenA: number, lenB: number, stub: number, a: number, b: number): { stops: [number, number][]; glow: number } {
+  const s = Math.max(0, Math.min(1, stub)) * Math.max(0, Math.min(1, lengthOf(q) / Math.max(lenA, lenB) - 2));
+  const lerp = (from: number, to: number) => from + (to - from) * s, mid = (a + b) * 0.38 * (1 - s);
+  return { stops: [[0, lerp(a * 1.15, a * 0.45)], [lerp(0.5, stubOf(q, lenA)), mid], [1 - lerp(0.5, stubOf(q, lenB)), mid], [1, lerp(b * 1.15, b * 0.45)]], glow: 1 - s };
 }
+// 0 below `from`, 1 above `to`, eased between.
+const ramp = (from: number, to: number, x: number) => { const t = Math.max(0, Math.min(1, (x - from) / (to - from))); return t * t * (3 - 2 * t); };
 export function hashOf(id: string): number {
   let h = 0;
   for (let i = 0; i < id.length; i++) h = (Math.imul(h, 31) + id.charCodeAt(i)) >>> 0;
@@ -186,6 +194,13 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     sprites.set(tint, s);
     return s;
   };
+  const formOf = (id: string) => { const c = covers.get(id); return c ? c.form ?? 1 : 0; };
+  const mixed = (from: number, to: number, u: number) => from + (to - from) * u;
+  // the outline `out` pixels off a window, as round as a node while it is barely one
+  const frameOf = (g: CanvasRenderingContext2D, c: Cover, d: Point, out: number, px: number) => {
+    const form = c.form ?? 1;
+    g.roundRect(c.x + d.x - out * px, c.y + d.y - out * px, c.w + 2 * out * px, c.h + 2 * out * px, mixed(Math.min(c.w, c.h) / 2, 12, form) + out * px);
+  };
   const stamp = (g: CanvasRenderingContext2D, tint: string, x: number, y: number, rx: number, ry: number, alpha: number) => {
     if (alpha <= 0.004) return;
     g.globalAlpha = Math.min(1, alpha); g.drawImage(sprite(tint), x - rx, y - ry, rx * 2, ry * 2); g.globalAlpha = 1;
@@ -219,7 +234,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     const px = 1 / v.k, still = calm.matches, fixed = still || level > 1; // px: one screen pixel, in world units
     const off = (id: string): Point => {
       if (fixed || !id) return { x: 0, y: 0 };
-      const d = driftOf(id, t, covers.has(id) ? DRIFT_PX * WINDOW_DRIFT : DRIFT_PX); // a window's text stays readable
+      const d = driftOf(id, t, DRIFT_PX * mixed(1, WINDOW_DRIFT, formOf(id))); // a window's text stays readable
       return { x: d.x * px, y: d.y * px };
     };
     const m = MARGIN_PX * px;
@@ -241,10 +256,10 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     const px = 1 / v.k;
     g.globalCompositeOperation = "destination-out";
     for (const c of scene.covers) {
-      const d = off(c.id);
+      const d = off(c.id), solid = ramp(0, 0.2, c.form ?? 1); // as soon as the window itself is solid
       if (!seen(c.x + c.w / 2, c.y + c.h / 2, c.w / 2, c.h / 2)) continue;
       for (const [out, alpha] of level ? [[0, UNDER]] : [[13, 0.3], [6, 0.45], [0, UNDER]]) { // the soft edge costs two fills more a window
-        g.fillStyle = `rgba(0,0,0,${alpha})`; g.beginPath(); g.roundRect(c.x + d.x - out * px, c.y + d.y - out * px, c.w + 2 * out * px, c.h + 2 * out * px, 12 + out * px); g.fill();
+        g.fillStyle = `rgba(0,0,0,${(alpha * solid).toFixed(3)})`; g.beginPath(); frameOf(g, c, d, out, px); g.fill();
       }
     }
   };
@@ -252,7 +267,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
   // how long an end of a stubbed wire is: what a window hides of it is added, or a loose piece is left
   const stubLength = (id: string, px: number) => {
     const c = covers.get(id);
-    return STUB_PX * px + (c ? Math.min(c.w, c.h) / 2 : 0);
+    return STUB_PX * px + (c ? (Math.min(c.w, c.h) / 2) * (c.form ?? 1) : 0);
   };
 
   // #region layer: dust, project light and the wires at rest
@@ -267,18 +282,10 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
       if (!onScreen(q)) continue;
       const ink = (a: number) => Math.min(dark ? 0.72 : 0.82, a * (dark ? 2.3 : 3.2)), a = ink(w.alphaA), b = ink(w.alphaB);
       const wide = w.width * (dark ? 1.35 : 1.45) * px;
-      const cuts = w.stub ? [stubOf(q, stubLength(w.from, px)), stubOf(q, stubLength(w.to, px))] : [0.5, 0.5];
-      if (cuts[0] < 0.5 && cuts[1] < 0.5) { // each end points off towards the other, fading out
-        for (const [u0, u1, alpha, near] of [[0, cuts[0], a * 0.45, q.a], [1 - cuts[1], 1, b * 0.45, q.b]] as const) {
-          const part = segment(q, u0, u1), far = near === q.a ? part.b : part.a;
-          stroke(g, part, fade(g, near, far, [[0, rgba(w.tint, alpha)], [1, rgba(w.tint, 0)]]), wide);
-        }
-        continue;
-      }
-      const top = Math.max(a, b);
-      if (level < 2) stroke(g, q, rgba(w.tint, top * (dark ? 0.17 : 0.12)), wide * 4.5); // its glow
-      // bright where it leaves its ends, faint in between
-      stroke(g, q, fade(g, q.a, q.b, [[0, rgba(w.tint, a * 1.15)], [0.5, rgba(w.tint, (a + b) * 0.38)], [1, rgba(w.tint, b * 1.15)]]), wide);
+      const { stops, glow } = stubStops(q, stubLength(w.from, px), stubLength(w.to, px), w.stub ?? 0, a, b);
+      if (level < 2 && glow > 0.01) stroke(g, q, rgba(w.tint, Math.max(a, b) * (dark ? 0.17 : 0.12) * glow), wide * 4.5); // its glow
+      // bright where it leaves its ends, faint in between, or gone there
+      stroke(g, q, fade(g, q.a, q.b, stops.map(([u, alpha]) => [u, rgba(w.tint, alpha)])), wide);
     }
     wipe(g, v, off, seen);
     // the light goes behind them, from its own small canvas: a screen full of soft pools costs little there
@@ -300,15 +307,15 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     }
     // and one under every object in it
     for (const h of scene.halos) {
-      const d = off(h.id), window_ = covers.has(h.id), rx = window_ ? h.rx * 1.25 : Math.max(h.rx * 2.1, 46 * px), ry = window_ ? h.ry * 1.3 : Math.max(h.ry * 2.1, 46 * px);
-      if (seen(h.x, h.y, rx, ry)) stamp(f, h.tint, h.x + d.x, h.y + d.y, rx, ry, (0.05 + h.power * (window_ ? 0.06 : 0.14)) * lamp * (v.k > 0.8 ? 0.6 : 1));
+      const d = off(h.id), form = formOf(h.id), rx = mixed(Math.max(h.rx * 2.1, 46 * px), h.rx * 1.25, form), ry = mixed(Math.max(h.ry * 2.1, 46 * px), h.ry * 1.3, form);
+      if (seen(h.x, h.y, rx, ry)) stamp(f, h.tint, h.x + d.x, h.y + d.y, rx, ry, (0.05 + h.power * mixed(0.14, 0.06, form)) * lamp * mixed(1, 0.6, ramp(0.65, 0.95, v.k)));
     }
     for (const h of scene.halos) { // the glow of each node, close round it
       const d = off(h.id), x = h.x + d.x, y = h.y + d.y;
       if (!seen(x, y, h.rx * 2, h.ry * 2)) continue;
       const breath = fixed ? 0 : breathOf(h.id, t), swell = 1 + 0.12 * breath, soft = lamp * (dark ? 1 : 1.35);
       stamp(f, h.tint, x, y, h.rx * swell, h.ry * swell, h.power * (1 + 0.22 * breath) * soft);
-      if (!covers.has(h.id)) stamp(f, h.tint, x, y, h.rx * 0.68 * swell, h.ry * 0.68 * swell, h.power * 0.5 * soft);
+      stamp(f, h.tint, x, y, h.rx * 0.68 * swell, h.ry * 0.68 * swell, h.power * 0.5 * soft * (1 - formOf(h.id)));
     }
     g.setTransform(1, 0, 0, 1, 0, 0); g.globalCompositeOperation = "destination-over"; // each thing goes behind what is drawn
     g.drawImage(ground, 0, 0, under.width, under.height);
@@ -378,41 +385,30 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
       const q = moved(s.curve, s.from, s.to);
       live.push({ s, q, key: s.from < s.to ? `${s.from} ${s.to}` : `${s.to} ${s.from}`, group: s.group ?? groupOf(s.curve.b, scene.lights), born: s.born / 1000 });
     }
-    const partsOf = (s: Spark, q: Curve) => { const cut = s.stub ? stubOf(q, Math.max(stubLength(s.from, px), stubLength(s.to, px))) : 0.5; return { cut, parts: cut < 0.5 ? [segment(q, 0, cut), segment(q, 1 - cut, 1)] : [q] }; };
     const afterglow = new Map(litOf(live, t).map((w) => [w.key, w.glow]));
     for (const { s, q, key } of live) { // the wire a spark ran on glows on for a while
       const glow = afterglow.get(key);
       if (glow === undefined) continue;
       afterglow.delete(key); // once, however many ran on it
       if (!onScreen(q)) continue;
-      const { cut, parts } = partsOf(s, q);
-      parts.forEach((part, i) => {
-        if (cut >= 0.5) {
-          stroke(g, part, rgba(s.tint, (dark ? 0.14 : 0.16) * glow), 9 * px);
-          stroke(g, part, rgba(s.tint, (dark ? 0.6 : 0.8) * glow), 2.2 * px);
-          return;
-        }
-        const [near, far] = i ? [part.b, part.a] : [part.a, part.b]; // a floating piece of wire reads as dirt
-        stroke(g, part, fade(g, near, far, [[0, rgba(s.tint, 0.4 * glow)], [1, rgba(s.tint, 0)]]), 1.4 * px);
-      });
+      stroke(g, q, rgba(s.tint, (dark ? 0.14 : 0.16) * glow), 9 * px);
+      stroke(g, q, rgba(s.tint, (dark ? 0.6 : 0.8) * glow), 2.2 * px);
     }
     for (const { s, q } of live) {
       const at = sparkAt((now - s.born) / 1000)!;
       if (at.head === null || !onScreen(q)) continue;
-      const { cut, parts } = partsOf(s, q);
-      if (still) { for (const part of parts) stroke(g, part, rgba(s.tint, 0.6), 1.8 * px); continue; }
-      const head = at.head, seenAt = (u: number) => cut >= 0.5 || u <= cut || u >= 1 - cut;
+      if (still) { stroke(g, q, rgba(s.tint, 0.6), 1.8 * px); continue; }
+      const head = at.head;
       const from = Math.max(0, head - COMET), tip = along(q, head);
-      if (cut >= 0.5 && head > 0.01) { // the wire lights from its start to the head
+      if (head > 0.01) { // the wire lights from its start to the head
         const lit = segment(q, 0, head);
         stroke(g, lit, fade(g, lit.a, lit.b, [[0, rgba(s.tint, dark ? 0.1 : 0.25)], [1, rgba(s.tint, dark ? 0.7 : 0.95)]]), 2.4 * px);
       }
-      if (seenAt(head) && seenAt(from) && head - from > 0.005) {
+      if (head - from > 0.005) {
         const tail = along(q, from);
         if (level < 2) comet(g, q, from, head, 8.5 * scale * px, fade(g, tail, tip, [[0, rgba(s.tint, 0)], [1, rgba(s.tint, 0.32)]]));
         comet(g, q, from, head, 4 * scale * px, fade(g, tail, tip, [[0, rgba(s.tint, 0)], [0.55, rgba(s.tint, dark ? 0.7 : 0.9)], [1, dark ? pale(s.tint, 0.55) : rgba(s.tint, 1)]]));
       }
-      if (!seenAt(head)) continue;
       stamp(g, s.tint, tip.x, tip.y, 26 * scale * px, 26 * scale * px, dark ? 1 : 0.7);
       g.beginPath(); g.arc(tip.x, tip.y, 4 * scale * px, 0, 6.2832); g.fillStyle = dark ? pale(s.tint, 0.88) : rgba(s.tint, 1); g.fill();
     }
@@ -425,7 +421,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
       // the outline `out` pixels off the node or the window
       const around = (out: number) => {
         g.beginPath();
-        if (box) g.roundRect(box.x + d.x - out * px, box.y + d.y - out * px, box.w + 2 * out * px, box.h + 2 * out * px, 12 + out * px);
+        if (box) frameOf(g, box, d, out, px);
         else g.ellipse(x, y, h.rx / 2.2 + out * px, h.ry / 2.2 + out * px, 0, 0, 6.2832);
       };
       if (h.ring === "ready") { // a steady warm ring, a soft light going round it
@@ -449,14 +445,16 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
       const since = (now - s.born) / 1000 - TRAVEL_S;
       if (still || since < 0 || since > BLOOM_S) continue;
       const f = since / BLOOM_S, e = 1 - (1 - f) ** 3, box = covers.get(s.to), d = off(s.to), r = (10 + e * 20) * scale * px;
+      const form = formOf(s.to); // a window takes the bloom as a frame, a node as a ring, and in between some of both
       if (box) {
-        const out = (2 + e * 12) * px;
-        g.beginPath(); g.roundRect(box.x + d.x - out, box.y + d.y - out, box.w + 2 * out, box.h + 2 * out, 12 + out);
-        g.strokeStyle = rgba(s.tint, 0.16 * (1 - f)); g.lineWidth = 10 * px; g.stroke();
-        g.strokeStyle = rgba(s.tint, 0.7 * (1 - f)); g.lineWidth = 1.6 * px; g.stroke();
-      } else if (seen(q.b.x, q.b.y, r * 2, r * 2) && !s.stub) {
-        stamp(g, s.tint, q.b.x, q.b.y, r * 1.7, r * 1.7, 0.75 * (1 - f) ** 2);
-        g.beginPath(); g.arc(q.b.x, q.b.y, r, 0, 6.2832); g.strokeStyle = rgba(s.tint, 0.6 * (1 - f) ** 2); g.lineWidth = 1.5 * px; g.stroke();
+        g.beginPath(); frameOf(g, box, d, 2 + e * 12, px);
+        g.strokeStyle = rgba(s.tint, 0.16 * (1 - f) * form); g.lineWidth = 10 * px; g.stroke();
+        g.strokeStyle = rgba(s.tint, 0.7 * (1 - f) * form); g.lineWidth = 1.6 * px; g.stroke();
+      }
+      if (form < 1 && seen(q.b.x, q.b.y, r * 2, r * 2)) {
+        const fade_ = (1 - f) ** 2 * (1 - form);
+        stamp(g, s.tint, q.b.x, q.b.y, r * 1.7, r * 1.7, 0.75 * fade_);
+        g.beginPath(); g.arc(q.b.x, q.b.y, r, 0, 6.2832); g.strokeStyle = rgba(s.tint, 0.6 * fade_); g.lineWidth = 1.5 * px; g.stroke();
       }
     }
     for (const s of scene.sparks) {
@@ -541,7 +539,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
       // the back canvas follows at once when something on it moved (a zoom), in its own time when only its light did
       const at = (n: number) => Math.round(n);
       const where = `${next.wires.map((w) => [at(w.curve.a.x), at(w.curve.a.y), at(w.curve.b.x), at(w.curve.b.y)])};${next.halos.map((h) => [at(h.x), at(h.y)])};${next.covers.map((c) => [at(c.x), at(c.y), at(c.w), at(c.h)])};${next.lights.map((l) => [at(l.x), at(l.y), at(l.r)])}`;
-      const how = `${next.lights.map((l) => [l.tint, l.power])};${next.wires.map((w) => [w.tint, at(w.alphaA * 25), at(w.alphaB * 25), w.width, w.stub])};${next.halos.map((h) => [h.tint, at(h.power * 25), h.ring])}`;
+      const how = `${next.lights.map((l) => [l.tint, l.power])};${next.wires.map((w) => [w.tint, at(w.alphaA * 25), at(w.alphaB * 25), w.width, at((w.stub ?? 0) * 100)])};${next.halos.map((h) => [h.tint, at(h.power * 25), h.ring])};${next.covers.map((c) => at((c.form ?? 1) * 100))}`;
       if (where !== places) { places = where; shifted = true; }
       if (how !== looks) { looks = how; dirty = true; }
       const v = view(), now = performance.now();

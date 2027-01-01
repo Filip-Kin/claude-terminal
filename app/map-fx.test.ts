@@ -1,5 +1,5 @@
 import { test, expect, afterEach } from "bun:test";
-import { along, breathOf, driftOf, dustAt, groupOf, inkOf, paceAfter, litOf, parseCurve, segment, sparkAt, stubOf, createFx, nextWake, type Scene } from "./map-fx";
+import { along, breathOf, driftOf, dustAt, groupOf, inkOf, paceAfter, litOf, parseCurve, segment, sparkAt, stubOf, stubStops, createFx, nextWake, type Scene } from "./map-fx";
 
 test("a wire's path, a point on it, a spark's life and a slow small drift", () => {
   const q = parseCurve("M0 0Q50 100 100 0")!;
@@ -66,6 +66,23 @@ test("a slow machine steps down, a fast one stays; paper gets darker strokes", (
   expect(r).toBeLessThan(224);
   expect(r - b).toBeGreaterThan(80); // saturated
   expect(g).toBeLessThan(138);
+});
+
+test("a wire becomes two stubs without a step, by zoom and by length", () => {
+  const q = parseCurve("M0 0Q500 0 1000 0")!;
+  const whole = stubStops(q, 100, 100, 0, 0.4, 0.2), stubs = stubStops(q, 100, 100, 1, 0.4, 0.2);
+  expect(whole.stops.map(([u]) => u)).toEqual([0, 0.5, 0.5, 1]);
+  expect(whole.stops[1][1]).toBeCloseTo(0.228);
+  stubs.stops.flat().forEach((v, i) => expect(v).toBeCloseTo([0, 0.18, 0.1, 0, 0.9, 0, 1, 0.09][i]));
+  expect([whole.glow, stubs.glow]).toEqual([1, 0]);
+  const near = (x: ReturnType<typeof stubStops>, y: ReturnType<typeof stubStops>) => {
+    expect(Math.abs(x.glow - y.glow)).toBeLessThan(0.05);
+    x.stops.forEach(([u, a], i) => { expect(Math.abs(u - y.stops[i][0])).toBeLessThan(0.02); expect(Math.abs(a - y.stops[i][1])).toBeLessThan(0.02); });
+  };
+  for (let i = 0; i < 100; i++) near(stubStops(q, 100, 100, i / 100, 0.4, 0.2), stubStops(q, 100, 100, (i + 1) / 100, 0.4, 0.2));
+  // stubs that grow against the wire (a zoom out): from all the way apart back to whole
+  for (let len = 100; len < 700; len += 2) near(stubStops(q, len, len, 1, 0.4, 0.2), stubStops(q, len + 2, len + 2, 1, 0.4, 0.2));
+  expect(stubStops(q, 600, 600, 1, 0.4, 0.2)).toEqual(whole); // too short to part
 });
 
 // #region the loop, on a stand-in page: a clock, frames, timers and canvases that count what is drawn

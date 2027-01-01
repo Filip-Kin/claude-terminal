@@ -138,8 +138,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const curve = l.back ? { a: q.b, c: q.c, b: q.a } : q, from = l.back ? l.b : l.a, to = l.back ? l.a : l.b;
     const cut = l.cross && !l.focused ? stub : 0; // zoomed into a project, a wire to another draws back to its ends
     const dim = 1 - 0.5 * cut;
-    for (const [share, short] of [[1 - cut, false], [cut, true]] as const)
-      if (share > 0.01) wires.push({ from, to, curve, tint: l.tint, alphaA: alpha * share * dim, alphaB: alpha * share * dim, width: l.width, stub: short });
+    wires.push({ from, to, curve, tint: l.tint, alphaA: alpha * dim, alphaB: alpha * dim, width: l.width, stub: cut });
   }
   for (const s of input.sparks) {
     const a = round.get(s.from), b = round.get(s.to);
