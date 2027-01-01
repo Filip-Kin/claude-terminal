@@ -1330,9 +1330,16 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-s: 52%; --cm-l: 43%; --cm-p
 
 /* #region map composer: the chat view's messages and box beside the chat map (map-composer.tsx) */
 .mc-panel { position: relative; flex: 0 0 420px; min-width: 0; display: flex; flex-direction: column; background: var(--bg); border-left: 1px solid var(--line); }
-.mc-head { flex: none; display: flex; align-items: center; gap: 8px; padding: calc(6px + env(safe-area-inset-top)) 8px 6px 14px; border-bottom: 1px solid var(--line-2); }
+.mc-head { flex: none; display: flex; align-items: center; gap: 4px; padding: calc(6px + env(safe-area-inset-top)) 8px 6px 14px; border-bottom: 1px solid var(--line-2); }
 .mc-title { min-width: 0; font-size: 14px; font-weight: 600; color: var(--text); }
 .mc-head .topbar-title-input { padding: 4px 8px; }
+/* the panel is narrow: the title has all the width that is left, and Rename comes over its end when pointed at */
+@media (hover: hover) {
+  .mc-head .topbar-title { position: relative; }
+  .mc-head .rename-btn { position: absolute; right: 0; top: 50%; translate: 0 -50%; background: var(--bg); }
+  .mc-head .rename-btn:hover { background: var(--bg-3); }
+  .mc-head .rename-btn:focus-visible { opacity: 1; }
+}
 .mc-head .icon-btn.browser-btn, .mc-head .icon-btn.terminal-btn { margin-left: 0; }
 .mc-model { flex: none; max-width: 40%; font-size: 12px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mc-close { flex: none; width: 36px; height: 36px; border: 0; border-radius: 8px; background: none; color: var(--text-2); font-size: 22px; line-height: 1; }
