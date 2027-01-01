@@ -77,11 +77,13 @@ export function NoticeToasts({ open, onOpen }: { open: string | null; onOpen: (c
     const place = () => {
       const el = stack.current, map = document.querySelector(".cm-root");
       if (!el) return;
-      const above = document.querySelector(map ? ".cm-layers" : ".topbar")?.getBoundingClientRect().bottom;
+      // a panel over the page keeps its header, and the close button in it, clear
+      const heads = [...document.querySelectorAll(".sv-head, .ct-av-head, .plugin-dock-head")].map((h) => h.getBoundingClientRect().bottom);
+      const above = Math.max(document.querySelector(map ? ".cm-layers" : ".topbar")?.getBoundingClientRect().bottom ?? 0, ...heads);
       const below = document.querySelector(map ? ".cm-composer" : ".composer-wrap")?.getBoundingClientRect().top ?? window.innerHeight;
       if (!above) return;
       el.style.setProperty("--nt-top", `${above + 8}px`);
-      el.style.setProperty("--nt-room", `${below - above - 16}px`);
+      el.style.setProperty("--nt-room", `${(below > above ? below : window.innerHeight) - above - 16}px`);
     };
     place();
     const later = setTimeout(place, 600); // the map loads after the switch to it

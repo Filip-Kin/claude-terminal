@@ -4200,7 +4200,7 @@ function App() {
     setChatShown(true);
     void loadConv(id, find);
   };
-  const openNotice = (id: string) => { mapPicked.current = id; pickChat(id); setDrawer(false); }; // the chat itself, also from the map
+  const openNotice = (id: string) => { mapPicked.current = id; setMapSpawned(null); pickChat(id); setDrawer(false); }; // the chat itself, also from the map
   const renderConv = (c: Conv, depth = 0, pill: React.ReactNode = null) => {
     const nest = depth ? " nested" : "";
     const indent = depth ? ({ "--depth": Math.min(depth, 3) } as React.CSSProperties) : undefined;
