@@ -798,11 +798,15 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   // The whole map, everything still inside its project: what the first sight shows and what Fit goes back to.
   // The map spreads as it is zoomed out (the dials keep their size), so the zoom is looked for with that.
   const fits = useRef<{ laid: GraphLayout; w: number; h: number; view: View } | null>(null);
+  const drawnFrom = useRef<GraphLayout | null>(null); // the layout the painter's input was made from
   const fitAll = (): View => {
     const had = fits.current;
     if (had && had.laid === laid && had.w === size.w && had.h === size.h) return had.view;
-    const { top, h } = inset(), found = fitScene(world, { w: size.w, h }, farK), view_ = { ...found, y: found.y - top / found.k };
-    if (input.current) fits.current = { laid, w: size.w, h: size.h, view: view_ };
+    // While a new layout renders, the painter still has the one before (at first: nothing at all): the far
+    // places stand in, and nothing is kept.
+    const ready = drawnFrom.current === laid, { top, h } = inset();
+    const found = fitScene(ready ? world : () => world(0), { w: size.w, h }, farK), view_ = { ...found, y: found.y - top / found.k };
+    if (ready) fits.current = { laid, w: size.w, h: size.h, view: view_ };
     return view_;
   };
   // no further out than the whole scene, and never so far off it that the screen is empty
@@ -1148,6 +1152,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   useLayoutEffect(() => {
     const first = !input.current;
     input.current = next;
+    drawnFrom.current = laid;
     dirty.current = true; // placed by the loop, before the next picture
     if (first) frame(performance.now());
   }, [next]);
@@ -1169,8 +1174,12 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     const root = stageRef.current;
     if (!ready || !root || !data) return;
     moved.current = true; halt();
-    const shownOf = (id: string): Element | undefined => [".cm-frame", ".cm-face > *"].map((q) => root.querySelector(`.cm-slot[data-id="${CSS.escape(id)}"] ${q}`)).find((e): e is Element => !!e?.getBoundingClientRect().width);
-    let el: Element | null | undefined;
+    // what shows of an object: its window, else its node and the name under it
+    const shownOf = (id: string): Element[] => {
+      const of = (q: string) => [...root.querySelectorAll(`.cm-slot[data-id="${CSS.escape(id)}"] ${q}`)].filter((e) => e.getBoundingClientRect().width), frame = of(".cm-frame");
+      return frame.length ? frame : of(":is(.cm-face > *, .cm-label > .cm-name)");
+    };
+    let el: Element[] = [];
     if ("chat" in panel) {
       const mine = (o: MapObject["open"]) => o?.chat === panel.chat && !o.artifact && !o.spawned;
       const o = objects.find((x) => mine(x.open)) ?? objects.find((x) => x.items?.some((m) => mine(m.open)));
@@ -1178,16 +1187,21 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
         lastAwake.set(o.id, data.now);
         const row = mine(o.open) ? undefined : o.items?.find((m) => mine(m.open));
         if (row) select(null, `${o.id}\t${row.id}`); else if (picked.current !== o.id) select(o.id);
-        el = (row ? root.querySelector(`.cm-member[data-chat="${CSS.escape(panel.chat)}"]`) : null) ?? shownOf(o.id);
+        const dot = row ? root.querySelector(`.cm-member[data-chat="${CSS.escape(panel.chat)}"]`) : null;
+        el = dot ? [dot] : shownOf(o.id);
       }
     } else {
       const hub = hubs.find((h) => kindOf(h.kind).compose?.(h.id) === panel.circle);
       if (hub) el = shownOf(hub.id);
     }
-    const before = el?.getBoundingClientRect();
+    const around = () => {
+      const all = el.map((e) => e.getBoundingClientRect()).filter((r) => r.width);
+      return all.length ? { left: Math.min(...all.map((r) => r.left)), top: Math.min(...all.map((r) => r.top)), right: Math.max(...all.map((r) => r.right)), bottom: Math.max(...all.map((r) => r.bottom)) } : null;
+    };
+    const before = around();
     const t = setTimeout(() => {
-      const now = el?.getBoundingClientRect(), r = now?.width ? now : before, sheet = document.querySelector<HTMLElement>(".mc-panel");
-      if (!r?.width) return;
+      const r = around() ?? before, sheet = document.querySelector<HTMLElement>(".mc-panel");
+      if (!r) return;
       const box = root.getBoundingClientRect(), foot = sheet && getComputedStyle(sheet).position === "fixed" ? sheet.getBoundingClientRect().top : box.bottom;
       if (r.right <= box.right - 8 && r.bottom <= foot - 8) return; // already clear of it
       const d = panToSee(r, { left: box.left + 8, right: box.right - 8, top: box.top + 56, bottom: foot - 8 }), v = view.current;

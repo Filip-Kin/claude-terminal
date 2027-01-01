@@ -130,3 +130,8 @@ test("the composer's room is no new screen: the map's shape is the window's, not
   expect(map).toContain("const tall = window.innerHeight > window.innerWidth;");
   expect(map).not.toContain("tall = size.h > size.w");
 });
+
+test("the first fit is not worked out from the input of the layout before (at first: an empty one)", () => {
+  expect(map).toContain("const ready = drawnFrom.current === laid");
+  expect(map.indexOf("drawnFrom.current = laid")).toBeLessThan(map.indexOf("show(fitAll())"));
+});
