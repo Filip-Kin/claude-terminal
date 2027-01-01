@@ -1185,6 +1185,9 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-slot.picked .cm-face > .cm-disc, .cm-slot.picked .cm-frame, .cm-slot.picked .cm-ring, .cm-slot.picked .cm-label > .cm-name { box-shadow: 0 0 0 2px var(--text), 0 0 18px 4px color-mix(in srgb, var(--tint) 80%, transparent); }
 /* quiet by default: a wire is at full strength when something runs on it, or its object is pointed at */
 .cm-root.focusing .cm-slot:not(.lit) .cm-item:not(.cm-hub) { opacity: .34; }
+/* a window that steps back stays solid: only what is in it fades, so no wire or wire's name shows through it */
+.cm-root.focusing .cm-slot:not(.lit) .cm-item:not(.cm-hub):has(> .cm-frame) { opacity: 1; }
+.cm-root.focusing .cm-slot:not(.lit) .cm-frame > * { opacity: .34; }
 #cm-arrow path { fill: var(--accent); }
 .cm-mark { display: flex; width: 56%; height: 56%; }
 .cm-mark .model-icon { flex: 1; width: 100%; height: 100%; }
