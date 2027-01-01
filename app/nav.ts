@@ -2,8 +2,9 @@
 // something pushes one; a map that is only moved about pushes none. The address stays shareable: a chat's
 // names the chat, /app is the map.
 import type { View } from "./chatmap-layout";
+import type { PanelAt } from "./map-composer";
 
-export type Entry = { chat: string | null; view?: View }; // chat: null the map, "" a chat not started yet
+export type Entry = { chat: string | null; view?: View; panel?: PanelAt }; // chat: null the map, "" a chat not started yet; panel: the composer open over the map
 type Log = Pick<History, "state" | "pushState" | "replaceState">;
 const urlOf = (chat: string | null): string => (chat ? `/app?c=${chat}` : "/app");
 
@@ -26,7 +27,9 @@ export function createNav(log: Log) {
     // the chat on screen changed its id (a new one got one, an edit forked): no move, and never over the map
     swap(chat: string): void { if (current()?.chat !== null) replace({ chat }); },
     // a jump across the map (along a wire): Back returns
-    jump(from: View, to: View): void { replace({ chat: null, view: from }); push({ chat: null, view: to }); },
+    jump(from: View, to: View): void { const panel = current()?.panel; replace({ chat: null, view: from, panel }); push({ chat: null, view: to, panel }); },
+    // the composer over the map: one entry, so Back closes it first; another chat in it takes the same entry
+    panel(panel: PanelAt): void { (current()?.panel ? replace : push)({ chat: null, panel }); },
   };
 }
 export type Nav = ReturnType<typeof createNav>;

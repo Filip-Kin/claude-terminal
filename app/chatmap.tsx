@@ -21,7 +21,9 @@ import { openness, BLOOM, FORM, HUB_DISC, READ, REST_MS, boost, roles } from "./
 import { BODY, FRAME, LABEL, createBuilt, levelOf, type Built } from "./map-built";
 import { shared } from "./map-share";
 import { EASE_MS, createEase } from "./map-ease";
-import { Say, SayContext, canSay, type SayApi, type SayHere } from "./map-say";
+import { Say, SayContext, canSay, Expand, type SayApi, type SayHere } from "./map-say";
+import { loadDraft, pastedImages, saveDraft } from "./composer-store";
+import { panToSee } from "./map-composer";
 import { WatchBell } from "./notices.tsx";
 import { useNoticed } from "./notices.ts";
 import { holdsKind, hubUnder, itemObject, matching, noteRows, tapAction, TAP_MS, titleOpens, chatOf, askOf, onlyNoticed } from "./map-tap";
@@ -344,16 +346,15 @@ const WireNames = React.memo(function WireNames({ tags }: { tags: Tags }) {
 // #region composer
 // `now`: the server's clock, so a result of this chat counts as unread from here.
 export type StartInCircle = (text: string, circle: string, now: number) => Promise<{ id: string } | { error: string }>;
-let draft = { circle: "", text: "" }; // kept when the map is left on the way to a chat
-const draftText = (hub: string) => (hub.endsWith(":" + draft.circle) ? draft.text.trim() : "");
+const draftText = (hub: string) => loadDraft("circle:" + hub.slice(hub.indexOf(":") + 1)).trim(); // kept when the map is left, and shared with the composer beside the map
 
-function Composer({ circle, name, now, start, onStarted, onClose }: { circle: string; name: string; now: number; start: StartInCircle; onStarted: (id: string) => void; onClose: () => void }) {
-  const [text, setText] = useState(draft.circle === circle ? draft.text : "");
+function Composer({ circle, name, now, start, onStarted, onClose, onExpand }: { onExpand: (files?: File[]) => void; circle: string; name: string; now: number; start: StartInCircle; onStarted: (id: string) => void; onClose: () => void }) {
+  const [text, setText] = useState(() => loadDraft("circle:" + circle));
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const box = useRef<HTMLTextAreaElement>(null);
   useEffect(() => { box.current?.focus(); }, [circle]);
-  const write = (value: string) => { setText(value); draft = { circle, text: value }; };
+  const write = (value: string) => { setText(value); saveDraft("circle:" + circle, value, "map"); };
   const send = async () => {
     if (sending || !text.trim()) return;
     setSending(true); setError(null);
@@ -365,9 +366,10 @@ function Composer({ circle, name, now, start, onStarted, onClose }: { circle: st
     <form className="cm-composer" aria-label="New chat" onSubmit={(e) => { e.preventDefault(); void send(); }}>
       <div className="cm-composer-head">
         <span>New chat · {name}</span>
+        <button type="button" className="cm-expand" onClick={() => onExpand()} aria-label="Composer" title="Composer"><Expand /></button>
         <button type="button" onClick={onClose} aria-label="Close" title="Close">×</button>
       </div>
-      <textarea ref={box} rows={4} value={text} aria-label="Message" onChange={(e) => write(e.target.value)}
+      <textarea ref={box} onPaste={(e) => { const add = pastedImages(e.clipboardData); if (add.length) { e.preventDefault(); onExpand(add); } }} onDragOver={(e) => e.preventDefault()} onDrop={(e) => { if (e.dataTransfer.files.length) { e.preventDefault(); onExpand(Array.from(e.dataTransfer.files)); } }} rows={4} value={text} aria-label="Message" onChange={(e) => write(e.target.value)}
         onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !matchMedia("(pointer: coarse)").matches) { e.preventDefault(); void send(); } }} />
       <div className="cm-composer-foot">
         <span className="cm-composer-err">{error && `Start failed: ${error}`}</span>
@@ -409,6 +411,8 @@ type Props = {
   say: SayApi;                            // the chat view's send and stop
   goTo: { id: string; n: number } | null; // a chat picked outside the map: fly to it
   query: string; enter: number;           // the search text; enter: fly to its first match
+  panel: string | null;                   // the chat open in the composer beside the map
+  onCompose: (circle: string, name: string, files?: File[]) => void; // a new chat's box, opened in full
 };
 const NONE: Pick<MapData, "objects" | "links"> = { objects: [], links: [] };
 // one number for one answer's object: what did not change keeps it (map-share.ts)
@@ -419,7 +423,7 @@ const lastAwake = new Map<string, number>(); // when each object last had reason
 const pins = new Map<string, Point>(); // objects a person dragged, from their hub's centre: for the session
 const hubBox = (h: Disc, s: Size = { w: HUB_W, h: HUB_H }): Rect => ({ x: h.x - s.w / 2, y: h.y - s.h / 2, w: s.w, h: s.h });
 
-export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpawned, unread, markOf, say, fit, goTo, query, enter, viewRef, at, onJump }: Props) {
+export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpawned, unread, markOf, say, fit, goTo, panel, onCompose, query, enter, viewRef, at, onJump }: Props) {
   const [tails, setTails] = useState(false); // a window is open enough to be read
   const [asked, setAsked] = useState<string | null>(null); // a chat the map does not hold until it is asked for
   const { data: live, error, pull } = useMapData(tails, asked);
@@ -475,7 +479,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
   saying.current = say;
   const sayHere = useRef<SayHere | null>(null);
   sayHere.current ??= {
-    send: (chat, text) => saying.current.send(chat, text), stop: (chat) => saying.current.stop(chat), ask: (chat) => saying.current.ask(chat),
+    send: (chat, text) => saying.current.send(chat, text), stop: (chat) => saying.current.stop(chat), ask: (chat) => saying.current.ask(chat), compose: (chat, files) => saying.current.compose(chat, files),
     focus: (id) => {
       typing.current = id; dirty.current = true;
       if (!id) return;
@@ -938,7 +942,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
   };
   // #region going to an object named from outside
   const hits = useMemo(() => matching(objects, query), [objects, query]);
-  const wanted = useRef<{ id: string; n: number; stay?: boolean } | null>(null) /* stay: the zoom is left, the view only moves to show it */, took = useRef({ go: 0, enter });
+  const wanted = useRef<{ id: string; n: number; stay?: boolean; pick?: boolean } | null>(null) /* stay: the zoom is left, the view only moves to show it */, took = useRef({ go: 0, enter });
   const [went, setWent] = useState(0);
   useEffect(() => {
     if (!goTo || goTo.n === took.current.go) return;
@@ -957,6 +961,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
     if (!o) { if (asked !== want.id) setAsked(want.id); return; }
     wanted.current = null;
     lastAwake.set(o.id, data.now); // shown as a window or card while looked at
+    if (want.pick) select(o.id);
     if (want.stay) reveal(o.id); else if (o.group) zoomTo(o.group, o.id); else zoomTo(o.id);
     setFound(o.id);
   }, [went, data, laid]);
@@ -965,6 +970,20 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
     const t = setTimeout(() => setFound(null), FOUND_MS);
     return () => clearTimeout(t);
   }, [found]);
+  // The chat written to beside the map is selected and stays where it can be seen.
+  useEffect(() => {
+    if (!panel) return;
+    moved.current = true; // the map keeps its zoom as its room changes
+    const show_ = setTimeout(() => { wanted.current = { id: panel, n: 0, stay: true, pick: true }; setWent((n) => n + 1); }, 60);
+    const clear = setTimeout(() => {
+      const root = stageRef.current, el = root?.querySelector(`[data-chat="${CSS.escape(panel)}"]`)?.closest(".cm-frame");
+      const sheet = document.querySelector<HTMLElement>(".mc-panel"), box = root?.getBoundingClientRect();
+      if (!el || !box || !sheet || getComputedStyle(sheet).position !== "fixed") return;
+      const d = panToSee(el.getBoundingClientRect(), { left: box.left + 8, right: box.right - 8, top: box.top + 56, bottom: sheet.getBoundingClientRect().top - 8 }), v = view.current;
+      if (d.x || d.y) fly({ ...v, x: v.x + d.x / v.k, y: v.y + d.y / v.k });
+    }, 800);
+    return () => { clearTimeout(show_); clearTimeout(clear); };
+  }, [panel]);
   const markedSig = [...hits, ...(found ? [found] : [])].join();
   // #endregion
 
@@ -1074,7 +1093,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
         </button>
         {LAYERS.map((l) => <button key={l.id} type="button" className={hidden.has(l.id) ? "" : "on"} aria-pressed={!hidden.has(l.id)} onClick={() => toggle(l.id)}>{l.label}</button>)}
       </div>
-      {composing && <Composer key={composing.id} circle={kindOf(composing.kind).compose!(composing.id)} name={composing.label} now={serverNow()} start={onStart} onStarted={(id) => { setComposer(null); wanted.current = { id, n: 0, stay: true }; setWent((n) => n + 1); pull(); }} onClose={() => setComposer(null)} />}
+      {composing && <Composer key={composing.id} circle={kindOf(composing.kind).compose!(composing.id)} name={composing.label} now={serverNow()} start={onStart} onStarted={(id) => { setComposer(null); wanted.current = { id, n: 0, stay: true }; setWent((n) => n + 1); pull(); }} onClose={() => setComposer(null)} onExpand={(files) => { setComposer(null); onCompose(kindOf(composing.kind).compose!(composing.id), composing.label, files); }} />}
     </div>
     </SayContext.Provider>
     </Stage.Provider>

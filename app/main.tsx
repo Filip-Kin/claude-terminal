@@ -44,6 +44,8 @@ import { NoticeToasts, NoticeTray, PushKinds, WatchBell, WatchMenuItem } from ".
 import { pullNotices, useHiddenUnseen } from "./notices.ts";
 const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
 const ChatMapOverlay = React.lazy(() => import("./chatmap"));
+import { loadDraft, onDraft, pastedImages, saveDraft, setAttached } from "./composer-store";
+import { MapComposer, useMapDrop, type PanelAt } from "./map-composer";
 import { sendOutcome, type SayApi } from "./map-say";
 import { opensChat } from "./landing";
 import { createNav } from "./nav";
@@ -147,12 +149,6 @@ applyTheme(loadThemePref()); // apply before React paints so a returning light-t
 // #endregion
 const loadLastRead = (): Record<string, number> => { try { const o = JSON.parse(localStorage.getItem(LASTREAD_LS) || "{}"); return o && typeof o === "object" ? o : {}; } catch { return {}; } };
 const saveLastRead = (m: Record<string, number>) => { try { localStorage.setItem(LASTREAD_LS, JSON.stringify(m)); } catch { /* */ } };
-// Per-conversation composer drafts: an unsent message is kept under its conversation id (null = the new
-// chat) so switching conversations swaps the draft in the box, and a reload keeps it.
-const draftKey = (id: string | null) => "ct-draft:" + (id || "__new__");
-const loadDraft = (id: string | null): string => { try { return localStorage.getItem(draftKey(id)) || ""; } catch { return ""; } };
-const saveDraft = (id: string | null, v: string) => { try { if (v.trim()) localStorage.setItem(draftKey(id), v); else localStorage.removeItem(draftKey(id)); } catch { /* */ } };
-
 // Long-press (touch, ~500ms, cancelled on scroll) or right-click (desktop) → open a context menu at
 // (x, y). Returns handlers to spread onto the target element.
 // A right-click / long-press on an IMAGE must fall through to the browser's own menu (Copy image,
@@ -306,7 +302,7 @@ function prettyModel(id: string): string {
 // #region api
 const J = (r: Response) => r.json();
 // What a send carries, kept with a refused message so a bypass can send it again.
-type SendBody = { text: string; resume?: string; model?: string; effort?: string; plan?: string; cwd?: string; cid?: string; voice?: boolean };
+type SendBody = { text: string; resume?: string; model?: string; effort?: string; plan?: string; cwd?: string; cid?: string; voice?: boolean; circle?: string };
 // A provider's ration refusal; `bypass`: this server lets the person switch it off.
 type Refusal = { error?: unknown; code?: string; provider?: string; model?: string; bypass?: boolean };
 // The App sends a refused message again (the card sits far below it).
@@ -691,6 +687,7 @@ class ConvStore {
   runModel: string | null = null; // the model the live process runs on: only init / model events set it, a pick does not
   effort: string | null = null;    // this conversation's Claude effort pick (replay / effort events / a pick); null: not known yet
   runEffort: string | null = null; // the pick the running turn started on: effort events only
+  circle: string | null = null;   // the project a chat not started yet was begun in (the map's composer)
   plan: string | null = null;     // the plan THIS conversation's next message runs on (replay / init / plan events / a pick)
   runPlan: string | null = null;  // the plan the live process runs on: init / plan events only
   ctx: { used: number; max?: number } | null = null; // context occupancy from the stream; the ring reads this
@@ -2302,6 +2299,22 @@ function App() {
   const chatShownRef = useRef(chatShown);
   chatShownRef.current = chatShown;
   const mapOpen = !chatShown;
+  // #region map composer: the composer open over the map (map-composer.tsx)
+  const [mapPanel, setMapPanel] = useState<PanelAt | null>(null);
+  const mapPanelRef = useRef(mapPanel);
+  mapPanelRef.current = mapPanel;
+  const newCircle = useRef<string | null>(null); // the project the next new chat starts in
+  const draftId = () => activeIdRef.current ?? (newCircle.current ? "circle:" + newCircle.current : null);
+  // Once the panel has been used, attached files stay with the chat they were attached to.
+  const parkedChips = useRef<Map<string | null, string[]> | null>(null);
+  const swapChips = (from: string | null, to: string | null) => {
+    const parked = parkedChips.current;
+    if (!parked || from === to) return;
+    parked.set(from, attachmentsRef.current);
+    attachmentsRef.current = parked.get(to) ?? [];
+    setAttachments(attachmentsRef.current);
+  };
+  // #endregion
   const [mapFit, setMapFit] = useState(0); // Map pressed on the map: everything in view
   const mapView = useRef<View | null>(null); // where the map stands now
   const [mapSpawned, setMapSpawned] = useState<{ chat: string; agent: string } | null>(null);
@@ -2899,11 +2912,14 @@ function App() {
   // Mark the open conversation read on open and whenever its turn finishes (busy flips off).
   // Re-mark on convs updates too: after a turn finishes, refreshConvs bumps the active conversation's
   // mtime a beat later — without this, switching away right then would show it falsely unread.
-  useEffect(() => { if (activeId && !busy && !mapOpen) markRead(activeId, convs); }, [activeId, busy, convs, markRead, mapOpen]); // under the map it is not read
+  useEffect(() => { if (activeId && !busy && (!mapOpen || mapPanel)) markRead(activeId, convs); }, [activeId, busy, convs, markRead, mapOpen, mapPanel]); // under the map it is not read, unless the panel shows it
   useEffect(() => { itemsRef.current = items; }, [items]); // for the context estimate
   // Persist the composer draft under the current conversation as it changes (so a switch or reload keeps
   // it). activeIdRef holds the live conversation id; a new chat saves under the "__new__" key.
-  useEffect(() => { saveDraft(activeIdRef.current, input); }, [input]);
+  useEffect(() => { saveDraft(draftId(), input); }, [input]);
+  // Text typed in a window's row on the map is this box's too, when it is the same chat.
+  useEffect(() => onDraft((key, text, by) => { if (by === "map" && key === "ct-draft:" + (draftId() || "__new__")) setInput(text); }), []);
+  useEffect(() => { setAttached(draftId(), attachments.length); }, [attachments]);
   // Switching conversation / starting a new chat swaps the composer text programmatically (loadDraft),
   // which doesn't fire the onInput auto-resize. Recompute the textarea height so it fits the new draft
   // and shrinks back down from a tall unsent message left in the previous chat.
@@ -2911,7 +2927,7 @@ function App() {
     const ta = taRef.current; if (!ta) return;
     ta.style.height = "auto";
     ta.style.height = Math.min(ta.scrollHeight, 220) + "px";
-  }, [activeId]);
+  }, [activeId, mapPanel]);
   const convsRef = useRef<Conv[]>([]);
   useEffect(() => { convsRef.current = convs; }, [convs]); // latest list for read-marking / lookups
   const busyRef = useRef(false);
@@ -3015,6 +3031,7 @@ function App() {
   };
   const onAppTouchEnd = () => { swipe.current = null; };
 
+  const listIn = useRef<PanelAt | null>(null);
   // Before the effects below, which read the thread's height.
   useLayoutEffect(() => { if (unsized.size) { sizeChunks(unsized); unsized.clear(); } });
 
@@ -3024,6 +3041,7 @@ function App() {
   // visible "scrolls from the top again" jump when opening a cached conversation).
   useLayoutEffect(() => {
     const el = scrollRef.current; if (!el) return;
+    if (listIn.current !== mapPanel) { listIn.current = mapPanel; forceBottom.current = true; } // the list moved into or out of the panel
     if (highlightRef.current) {
       const blocks = Array.from(el.querySelectorAll(".thread > :not(.chunk), .chunk > *"));
       const found: Element | null = blocks[findHitIndex(blocks.map((n) => n.textContent || ""), highlightRef.current)] ?? null;
@@ -3041,7 +3059,7 @@ function App() {
     // The first upward input turns the trail off (app/trail.ts) and this stops moving the view.
     trail.pin(el, items.length);
     syncJump(el);
-  }, [items, busy, compacting, visible, heldHere, loadingConv]);
+  }, [items, busy, compacting, visible, heldHere, loadingConv, mapPanel]);
 
   // Every scroll: update the trail and the jump-to-latest button.
   const onThreadScroll = useCallback(() => {
@@ -3160,7 +3178,7 @@ function App() {
     const watch = new ResizeObserver(() => { if (el.clientWidth === width) return; width = el.clientWidth; sizeChunks(el.querySelectorAll<HTMLElement>(".chunk")); });
     watch.observe(el);
     return () => watch.disconnect();
-  }, []);
+  }, [mapPanel]);
 
   // A different conversation starts from the tail again (and drops the old one's mounted blocks).
   useEffect(() => { setVisible(VIS_FIRST); growAnchor.current = null; }, [activeId]);
@@ -3232,7 +3250,7 @@ function App() {
   // continuously, so a switch is a pointer change — no reconnect, no re-fetch when it's already in memory.
   // `resync`: a same-conversation catch-up (coming back to the app). Fetch what this device missed
   // and reconnect, without the side effects of OPENING a chat (drawer, search, read-aloud, spinner).
-  const loadConv = useCallback(async (id: string, highlight?: string, opts?: { resync?: boolean }) => {
+  const loadConv = useCallback(async (id: string, highlight?: string, opts?: { resync?: boolean; panel?: boolean }) => { // panel: into the composer over the map, no move
     const resync = !!opts?.resync && activeIdRef.current === id;
     activeStoreRef.current?.flushCache(); // snapshot the conversation we're leaving so returning is instant
     // A stale edit target from another conversation must not carry over, nor its attachment chips. A
@@ -3243,7 +3261,8 @@ function App() {
       if (editChipsRef.current) { editChipsRef.current = false; clearChips(); }
     }
     const switching = activeIdRef.current !== id; // a real switch (not a same-conv reconnect/reload)
-    if (switching) setChatShown(true); // from wherever a chat is opened, the chat shows
+    if (switching && !opts?.panel) { setChatShown(true); setMapPanel(null); } // from wherever a chat is opened, the chat shows
+    if (switching) { swapChips(draftId(), id); newCircle.current = null; }
     const s = manager.ensure(id);
     setActiveStore(s); activeStoreRef.current = s;
     activeIdRef.current = id;
@@ -3252,7 +3271,7 @@ function App() {
       setSearch(""); setSearchHits([]); setSearchTitles([]); // opening a result clears the search so the full list is back
       stopReadAloud(); setReading(null); // don't keep reading a message from the conversation you just left
       setDrawer(false);
-      if (switching) nav.open(id, mapView.current);
+      if (switching && !opts?.panel) nav.open(id, mapView.current);
     }
     // Jump to the end only when actually OPENING a different conversation. A same-conversation reload
     // (stall-watchdog resync, stream reconnect, offline-queue drain) must not force-scroll, or it yanks
@@ -3354,7 +3373,7 @@ function App() {
 
   loadConvRef.current = loadConv;
   useEffect(() => { setOpenConversation((id) => { void loadConv(id); }); return () => setOpenConversation(null); }, [loadConv]);
-  const newChat = () => { setChatShown(true); setActiveStore(null); activeStoreRef.current = null; activeIdRef.current = null; clearChips(); setEditing(null); setEditError(null); setInput(loadDraft(null)); cwdRef.current = defaultCwd; nav.open("", mapView.current); setDrawer(false); taRef.current?.focus(); };
+  const newChat = () => { swapChips(draftId(), null); newCircle.current = null; setMapPanel(null); setChatShown(true); setActiveStore(null); activeStoreRef.current = null; activeIdRef.current = null; clearChips(); setEditing(null); setEditError(null); setInput(loadDraft(null)); cwdRef.current = defaultCwd; nav.open("", mapView.current); setDrawer(false); taRef.current?.focus(); };
   newChatRef.current = newChat;
   // View a queued (offline) new chat immediately — show its message + a note, without waiting for it
   // to drain into a real conversation. A pending- store never caches or connects.
@@ -3484,13 +3503,13 @@ function App() {
     // when the server assigns one). addOptimisticUser renders the turn + flips busy immediately.
     let s = target ?? activeStoreRef.current;
     const isNewChat = target ? target.id.startsWith("new-") : (!s || s.id.startsWith("pending-"));
-    if (isNewChat && !target) { s = manager.ensure("new-" + Date.now().toString(36) + Math.floor(performance.now())); setActiveStore(s); activeStoreRef.current = s; }
+    if (isNewChat && !target) { s = manager.ensure("new-" + Date.now().toString(36) + Math.floor(performance.now())); setActiveStore(s); activeStoreRef.current = s; s.circle = newCircle.current; }
     // Stable client id so a redelivery (offline queue OR a timeout requeue) is deduped server-side
     // instead of posting the same turn twice, and so the server's echo of this turn matches it exactly.
     const cid = newId();
     s!.addOptimisticUser(text, cid); // renders the turn, flips busy, sets sendState "sending"
     if (s!.id.startsWith("new-")) s!.effort = effortRef.current; // shown until the chat's own effort event
-    const body = { text, cid, resume: s!.id.startsWith("new-") ? undefined : s!.id, model: (s!.id.startsWith("new-") ? modelRef.current : s!.model) || undefined, effort: (s!.id.startsWith("new-") ? effortRef.current : s!.effort) || undefined, plan: s!.plan || undefined, cwd: (target && target !== activeStoreRef.current ? target.cwd : cwdRef.current) || undefined, voice: opts?.voice || undefined };
+    const body = { text, cid, resume: s!.id.startsWith("new-") ? undefined : s!.id, model: (s!.id.startsWith("new-") ? modelRef.current : s!.model) || undefined, effort: (s!.id.startsWith("new-") ? effortRef.current : s!.effort) || undefined, plan: s!.plan || undefined, cwd: (target && target !== activeStoreRef.current ? target.cwd : cwdRef.current) || undefined, voice: opts?.voice || undefined, circle: (s!.id.startsWith("new-") && s!.circle) || undefined };
     const queue = async () => {
       await offline.enqueueSend(body); offline.requestBackgroundSync(); offline.queueCount().then(setQueued);
       // A chat STARTED offline has no server id yet, so it wouldn't show anywhere. Drop a local
@@ -3538,7 +3557,7 @@ function App() {
     // Clear THIS conversation's saved draft now, keyed by the id we're sending FROM (null = new chat).
     // Doing it here (not only via the input-change effect) avoids a race where a new chat gets its real
     // id before the effect runs, leaving the "__new__" draft set so the next new chat reloads it.
-    saveDraft(activeIdRef.current, "");
+    saveDraft(draftId(), "");
     const sentAttachments = attachments;
     const sentLive = live.map((u) => u.id);
     setInput(""); setAttachments([]);
@@ -3578,10 +3597,10 @@ function App() {
     // Files still uploading: the message waits in its chat and sends itself when they finish.
     if (stillUploading) {
       let s = activeStoreRef.current;
-      if (!s || s.id.startsWith("pending-")) { s = manager.ensure("new-" + Date.now().toString(36) + Math.floor(performance.now())); setActiveStore(s); activeStoreRef.current = s; }
+      if (!s || s.id.startsWith("pending-")) { s = manager.ensure("new-" + Date.now().toString(36) + Math.floor(performance.now())); setActiveStore(s); activeStoreRef.current = s; s.circle = newCircle.current; }
       trail.resume(); setAtBottom(true);
       const fresh = s.id.startsWith("new-");
-      uploads.hold(s.id, raw, sentLive, { resume: fresh ? undefined : s.id, model: (fresh ? modelRef.current : s.model) || undefined, effort: (fresh ? effortRef.current : s.effort) || undefined, plan: s.plan || undefined, cwd: cwdRef.current || undefined, tz: clientTz() });
+      uploads.hold(s.id, raw, sentLive, { resume: fresh ? undefined : s.id, model: (fresh ? modelRef.current : s.model) || undefined, effort: (fresh ? effortRef.current : s.effort) || undefined, plan: s.plan || undefined, cwd: cwdRef.current || undefined, tz: clientTz(), circle: (fresh && s.circle) || undefined });
       return;
     }
     // Everything is uploaded: the chips hold their finished files only until the text is built.
@@ -4019,20 +4038,12 @@ function App() {
     const files = Array.from(e.target.files || []); e.target.value = ""; if (!files.length) return;
     await addFiles(files);
   };
-  // Paste a screenshot straight into the box. Clipboard images arrive as nameless "image.png" blobs,
-  // so give each a readable, unique name. Non-image pastes fall through to the normal text paste.
+  // Paste a screenshot straight into the box. Non-image pastes fall through to the normal text paste.
   const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const imgs = Array.from(e.clipboardData?.items || []).filter((it) => it.kind === "file" && it.type.startsWith("image/"));
-    if (!imgs.length) return;
+    const files = pastedImages(e.clipboardData);
+    if (!files.length) return;
     e.preventDefault();
-    const stamp = Date.now();
-    const files = imgs.map((it, i) => {
-      const f = it.getAsFile(); if (!f) return null;
-      const named = f.name && f.name !== "image.png";
-      const ext = (f.type.split("/")[1] || "png").replace("jpeg", "jpg");
-      return named ? f : new File([f], `pasted-${stamp}${imgs.length > 1 ? "-" + (i + 1) : ""}.${ext}`, { type: f.type });
-    }).filter((f): f is File => !!f);
-    if (files.length) void addFiles(files);
+    void addFiles(files);
   };
   // Drag a file (or several) onto the composer to attach it.
   const [dragOver, setDragOver] = useState(false);
@@ -4088,7 +4099,50 @@ function App() {
       const meta = await api.convMeta(chat), d = await api.conversation(chat, meta.cur || undefined, true);
       return d.pendingAsks?.[0]?.question ?? d.pendingWidgets?.[0]?.title ?? null;
     },
+    compose: (chat, files) => composeRef.current({ chat }, files),
   }), [submitText]);
+  // #region map composer: open, close, and what the entry of a Back or Forward says
+  const showPanel = (p: PanelAt) => {
+    parkedChips.current ??= new Map();
+    setSide(null); setMapSpawned(null); setDrawer(false); setMenuOpen(false); setEffortMenuOpen(false); setPlanMenuOpen(false);
+    setMapPanel(p);
+    if ("chat" in p) {
+      setInput(loadDraft(p.chat));
+      void loadConv(p.chat, undefined, { panel: true });
+      return;
+    }
+    swapChips(draftId(), "circle:" + p.circle);
+    newCircle.current = p.circle;
+    activeStoreRef.current?.flushCache();
+    setActiveStore(null); activeStoreRef.current = null; activeIdRef.current = null;
+    setEditing(null); setEditError(null); cwdRef.current = defaultCwd;
+    setInput(loadDraft("circle:" + p.circle));
+  };
+  const dropPanel = () => {
+    setMapPanel(null);
+    if (!newCircle.current) return;
+    swapChips(draftId(), null);
+    newCircle.current = null;
+    setInput(loadDraft(activeIdRef.current));
+  };
+  const closePanel = () => { if (nav.current()?.panel) history.back(); else dropPanel(); };
+  const composeRef = useRef<(p: PanelAt, files?: File[]) => void>(() => {});
+  composeRef.current = (p, files) => {
+    (document.activeElement as HTMLElement | null)?.blur(); // the row lets the map go
+    nav.panel(p);
+    showPanel(p);
+    if (files?.length) void addFiles(files);
+  };
+  useMapDrop(mapOpen, (chat, files) => composeRef.current({ chat }, files));
+  // A new chat that got its id is a chat like any other.
+  useEffect(() => {
+    if (!mapPanel || !("circle" in mapPanel) || !activeStore || activeStore.id.startsWith("new-")) return;
+    const p = { chat: activeStore.id };
+    newCircle.current = null;
+    nav.panel(p); setMapPanel(p);
+  }, [activeStore?.id]);
+  useEffect(() => { if (chatShown) setMapPanel(null); }, [chatShown]);
+  // #endregion
   const modelLabel = modelEntry?.label || prettyModel(model);
   // A built-in Claude model keeps the mark even when no list carries its row (a retired version).
   const modelIcon = modelEntry ? iconOf(modelEntry) : model.startsWith("claude-") ? CLAUDE_ICON : undefined;
@@ -4193,6 +4247,8 @@ function App() {
   const popRef = useRef<() => void>(() => {});
   popRef.current = () => {
     const e = nav.current() ?? { chat: new URLSearchParams(location.search).get("c") };
+    if (e.chat === null && e.panel) { setChatShown(false); showPanel(e.panel); return; }
+    if (e.chat === null && mapPanelRef.current && !chatShownRef.current) { setDrawer(false); dropPanel(); return; } // Back closes the composer: the map stays as it is
     const shown = e.chat === null ? !chatShownRef.current : chatShownRef.current && (e.chat || null) === activeIdRef.current;
     if (shown && !e.view) return;
     setDrawer(false);
@@ -4207,6 +4263,8 @@ function App() {
   useEffect(() => {
     const c = new URLSearchParams(location.search).get("c");
     nav.start(chatShownRef.current ? c ?? "" : null, location.pathname + location.search);
+    const kept = nav.current()?.panel; // a reload keeps the composer open
+    if (kept && !chatShownRef.current) showPanel(kept);
     const onPop = () => popRef.current();
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
@@ -4365,6 +4423,190 @@ function App() {
     return out;
   }, [items, visible, busy, activeId, sendState, reading, answerAsk, onMsgMenu, setArtifact, heldNote, ranNotes, sendHeldNow, browserReady, terminalReady]);
 
+  // The message list and the box: in the chat view, or in the composer over the map.
+  const panelOn = mapOpen && !!mapPanel && !(side && !phone);
+  const thread = (
+    <div className="scroll" ref={scrollRef} onScroll={onThreadScroll} {...trail.handlers}>
+      {items.length === 0 && !heldHere ? (
+        <div className="empty">
+          <h2>What can I help with?</h2>
+          <div>Ask anything. This drives Claude Code in {cwdRef.current || "your project"}.</div>
+        </div>
+      ) : (
+        <div className="thread">
+          {threadNodes}
+          <HeldSends convKey={activeId} />
+          {compacting && <CompactionBanner start={activeStore?.compactStart ?? 0} />}
+          {!compacting && phase !== "idle" && phase !== "thinking" && phase !== "writing" && <PhaseLine phase={phase} since={phaseSince} detail={phaseDetail} />}
+          {busy && phase === "idle" && !compacting && items[items.length - 1]?.kind === "user" && (<div className="msg bubble-assistant"><div className="typing"><span></span><span></span><span></span></div></div>)}
+        </div>
+      )}
+    </div>
+
+  );
+  const composer = (
+    <div className="composer-wrap">
+      {!atBottom && items.length > 0 && (
+        <button className="jump-latest" onClick={jumpToLatest} title="Jump to latest" aria-label="Jump to latest">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 5v14M6 13l6 6 6-6" /></svg>
+        </button>
+      )}
+      <SpawnedWork items={items} sessionId={activeId} onJump={jumpToAgent} onOpenConversation={loadConv} />
+      {todos && <TodoChecklist todos={todos} />}
+      {modelError && (
+        <div className="edit-banner error" role="alert">
+          <span>{modelError}</span>
+          {rationRetry?.line === modelError && <button className="settings-select" onClick={() => {
+            const retry = rationRetry;
+            setRationRetry(null); setModelError(null);
+            void api.rationBypass({ provider: retry.provider, model: retry.model }).then((r) => { if (r.error) setModelError(r.error); else { setRationAsked((n) => n + 1); retry.run(); } })
+              .catch((e) => { console.error("[ration] bypass", e); setModelError("Bypass failed"); });
+          }}>Bypass</button>}
+          <button onClick={() => setModelError(null)} aria-label="Dismiss">×</button>
+        </div>
+      )}
+      {editing && (
+        <div className={"edit-banner" + (editError ? " error" : "")} role={editError ? "alert" : undefined}>
+          <span>{editError || "Editing your message — this rewinds the chat and reruns from here, undoing any file changes since."}</span>
+          <button onClick={cancelEdit} aria-label="Cancel edit">×</button>
+        </div>
+      )}
+      <div className={"composer" + (dragOver ? " drag-over" : "")} onDrop={onDrop} onDragOver={onDragOver} onDragLeave={() => setDragOver(false)}>
+        {chips.length > 0 && (
+          <div className="attach-row">
+            {chips.map((u) => (
+              <div className="chip-col" key={u.id}>
+                <UploadChip u={u} onRetry={() => uploads.retry(u.id)} onRemove={() => { uploads.remove(u.id); setAttachments((x) => x.filter((id) => id !== u.id)); }} />
+                {u.status === "failed" && <div className="chip-err" role="alert">{failLine(u.reason || "unknown")}</div>}
+              </div>
+            ))}
+          </div>
+        )}
+        <textarea ref={taRef} value={input} onChange={onInput} onKeyDown={onKey} onPaste={onPaste} rows={1} placeholder={pendingAsk && !pendingAsk.approval ? "Answer the question above…" : `Reply to ${roleLabel || "Claude"}...`} />
+        <div className="composer-actions">
+          {/* Photo/gallery picker: accept=image/* makes Android/iOS open the photo library (with a
+              camera option), not the file browser. The paperclip stays for any-file attachments. */}
+          <label className="act-btn" title="Add photo">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><rect x="3" y="5" width="18" height="14" rx="2" stroke="currentColor" strokeWidth="1.7" /><circle cx="8.5" cy="10" r="1.6" fill="currentColor" /><path d="M4 17l5-4 4 3 3-2 4 3" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>
+            <input type="file" accept="image/*" multiple style={{ display: "none" }} onChange={onFile} />
+          </label>
+          <label className="act-btn" title="Attach file">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M21 12.5l-8.5 8.5a5 5 0 01-7-7L14 5.5a3.3 3.3 0 014.7 4.7l-9.2 9.2a1.6 1.6 0 01-2.3-2.3l8.5-8.5" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>
+            <input type="file" multiple style={{ display: "none" }} onChange={onFile} />
+          </label>
+          <button className={"act-btn" + connDot} onClick={() => setConnOpen(true)} aria-label="Connections" title={connTitle}>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="M9 7V4a1 1 0 0 1 1-1h1a1 1 0 0 1 1 1v3M15 7V4a1 1 0 0 0-1-1M7 7h10l-.6 9a3 3 0 0 1-3 2.8H10.6a3 3 0 0 1-3-2.8L7 7z" /><path d="M12 18v3" /></svg>
+          </button>
+          <PluginComposerButtons convId={activeId} />
+          <div className="spacer" />
+          {dictation.available && (
+            <button
+              className={"act-btn dictate-btn" + (dictation.active ? " rec" : "") + (dictation.tidying ? " tidying" : "")}
+              onClick={toggleDictation}
+              style={dictation.active ? ({ "--lvl": String(0.85 + dictation.level * 0.4) } as any) : undefined}
+              title={dictation.active ? "Stop dictating" : dictation.error || "Dictate — speak to type into the message box (does not send)"}
+              aria-label="Dictate"
+              aria-pressed={dictation.active}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3z" stroke="currentColor" strokeWidth="1.7" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" /></svg>
+            </button>
+          )}
+          {voiceAvail && (
+            <button className="act-btn voice-open-btn" onClick={() => setVoiceOpen(true)} title="Voice mode — hands-free spoken conversation, Claude talks back">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="M4 13v-1a8 8 0 0 1 16 0v1" /><path d="M4 13h2.5a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z" /><path d="M20 13h-2.5a1 1 0 0 0-1 1v3a1 1 0 0 0 1 1H19a1 1 0 0 0 1-1z" /><path d="M18 18v1a2 2 0 0 1-2 2h-3" /></svg>
+            </button>
+          )}
+          {busy && activeStore?.connected && (
+            <button className="send-btn stop-btn" onClick={stop} title="Stop the current turn">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>
+            </button>
+          )}
+          <button className="send-btn" onClick={doSend} disabled={(!input.trim() && !chips.length) || failedChips || (!!editing && uploadingChips)} title={busy ? "Queue this message (sent after the current turn)" : "Send"}>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M12 20V5M6 11l6-6 6 6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
+          </button>
+        </div>
+      </div>
+      <div className="composer-foot">
+        {phone ? (
+          <div className="model-picker up">
+            <button className={"model-btn" + (modelPending || effortPending || planPending ? " pending" : "")} title={modelPending || effortPending || planPending ? PENDING_TIP : modelLabel} aria-label={`Chat settings: ${modelBtnLabel}`} aria-haspopup="dialog" onClick={() => { if (!models.length) loadModelsRef.current(); setChatSettings(true); }}>
+              {modelIcon && <ModelIcon svg={modelIcon} />}
+              <span>{modelBtnLabel}</span>
+            </button>
+          </div>
+        ) : (<>
+        <div className="model-picker up">
+          <button className={"model-btn" + (modelPending ? " pending" : "")} title={modelPending ? PENDING_TIP : modelLabel} aria-label={modelBtnLabel} onClick={() => { if (!models.length) loadModelsRef.current(); setPlanMenuOpen(false); setEffortMenuOpen(false); setMenuOpen((o) => !o); }}>
+            {modelIcon && <ModelIcon svg={modelIcon} />}
+            <span>{modelBtnLabel}</span>
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none"><path d="M6 9l6 6 6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
+          </button>
+          {menuOpen && (
+            <div className="model-menu" onMouseLeave={() => setMenuOpen(false)}>
+              {modelGroups.map(([group, list], g) => (
+                <React.Fragment key={group}>
+                  {g > 0 && <div className="model-sep" role="separator" />}
+                  {list.map((m) => (
+                    <button key={m.id} className="model-row" onClick={() => onPickModel(modelAt(m, effortNow?.id))}>
+                      <span className="model-line"><ModelIcon svg={iconOf(m)} /><span className="model-name">{m.label}</span>{runsModel(m, model) && <span className="dot">●</span>}</span>
+                      {m.description && <span className="model-desc">{m.description}</span>}
+                    </button>
+                  ))}
+                </React.Fragment>
+              ))}
+              {modelErrors.map((e) => <div key={e.provider} className="model-error"><ModelIcon svg={e.icon} />{e.error}</div>)}
+              {moreModels.length > 0 && <button className="model-other" onClick={() => { setMenuOpen(false); setOtherOpen(true); }}>Other versions…</button>}
+            </div>
+          )}
+        </div>
+        {effortValue && (
+          <div className="model-picker up effort-picker">
+            <button className={"model-btn" + (modelPending || effortPending ? " pending" : "")} title={modelPending || effortPending ? PENDING_TIP : effortLabel} aria-label={`Effort: ${effortLabel}`} onClick={() => { setMenuOpen(false); setPlanMenuOpen(false); setEffortMenuOpen((o) => !o); }}>
+              <span>{effortLabel}</span>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none"><path d="M6 9l6 6 6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
+            </button>
+            {effortMenuOpen && (
+              <div className="model-menu" aria-label="Effort" onMouseLeave={() => setEffortMenuOpen(false)}>
+                {effortOptions.map((e) => (
+                  <button key={e.id} onClick={() => void onPickEffort(e.id)}>
+                    <span>{e.label}</span>{e.id === effortValue && <span className="dot">●</span>}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+        {planList.length > 1 && (
+          <div className="model-picker up plan-picker">
+            <button className={"model-btn" + (planPending ? " pending" : "")} title={planPending ? PENDING_TIP : undefined} onClick={() => { setMenuOpen(false); setEffortMenuOpen(false); setPlanMenuOpen((o) => !o); }}>
+              <span>{planList.find((p) => p.id === activePlan)?.label || activePlan}</span>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none"><path d="M6 9l6 6 6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
+            </button>
+            {planMenuOpen && (
+              <div className="model-menu" onMouseLeave={() => setPlanMenuOpen(false)}>
+                {planList.map((p) => (
+                  <button key={p.id} className="model-row" onClick={() => onPickPlan(p.id)}>
+                    <span className="model-line">{p.label}{p.id === activePlan && <span className="dot">●</span>}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+        </>)}
+        <div className="cf-spacer" />
+        {usage5h && (
+          <a className="usage-chip" href={usage5h.url} target="_blank" rel="noreferrer" title="Output tokens in the last 5 hours — open the usage dashboard">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M3 3v18h18" /><path d="M7 14l4-4 3 3 5-6" /></svg>
+            <span>{fmtTokens(usage5h.output5h)}</span>
+          </a>
+        )}
+        {/* the active chat's own limit: the Claude subscription, or the provider plan's */}
+        <SubscriptionChip sub={modelProvider ? (planUsage?.fiveHour ? { available: true, fiveHour: planUsage.fiveHour, sevenDay: planUsage.sevenDay } as Subscription : null) : subscription} url={usage5h?.url} />
+        {activeId && context && <ContextRing pct={context.percentage} total={context.total} max={context.max} onCompact={doCompact} busy={compacting} estimated={context.estimated} />}
+      </div>
+    </div>
+  );
   const ui = (
     <div className={"app" + (drawer ? " drawer-open" : "")} onTouchStart={onAppTouchStart} onTouchMove={onAppTouchMove} onTouchEnd={onAppTouchEnd}>
       <NoticeToasts open={mapOpen ? null : activeId} onOpen={openNotice} />
@@ -4595,7 +4837,7 @@ function App() {
       <main className="main">
         {mapOpen && (
           <React.Suspense fallback={null}>
-            <ChatMapOverlay onSpawned={(chat, agent) => setMapSpawned({ chat, agent })} markOf={providerMark} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} fit={mapFit} viewRef={mapView} at={mapAt} onJump={(from, to) => nav.jump(from, to)} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
+            <ChatMapOverlay onSpawned={(chat, agent) => setMapSpawned({ chat, agent })} markOf={providerMark} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} panel={mapPanel && "chat" in mapPanel ? mapPanel.chat : null} onCompose={(circle, name, files) => composeRef.current({ circle, name }, files)} fit={mapFit} viewRef={mapView} at={mapAt} onJump={(from, to) => nav.jump(from, to)} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
               onOpen={(id, mtime) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); nav.open(id, mapView.current); setChatShown(true); void loadConv(id); }} />
           </React.Suspense>
         )}
@@ -4635,185 +4877,15 @@ function App() {
                 : `Sending ${queued} queued message${queued > 1 ? "s" : ""}…`}
           </div>
         )}
-        <div className="scroll" ref={scrollRef} onScroll={onThreadScroll} {...trail.handlers}>
-          {items.length === 0 && !heldHere ? (
-            <div className="empty">
-              <h2>What can I help with?</h2>
-              <div>Ask anything. This drives Claude Code in {cwdRef.current || "your project"}.</div>
-            </div>
-          ) : (
-            <div className="thread">
-              {threadNodes}
-              <HeldSends convKey={activeId} />
-              {compacting && <CompactionBanner start={activeStore?.compactStart ?? 0} />}
-              {!compacting && phase !== "idle" && phase !== "thinking" && phase !== "writing" && <PhaseLine phase={phase} since={phaseSince} detail={phaseDetail} />}
-              {busy && phase === "idle" && !compacting && items[items.length - 1]?.kind === "user" && (<div className="msg bubble-assistant"><div className="typing"><span></span><span></span><span></span></div></div>)}
-            </div>
-          )}
-        </div>
-
-        <div className="composer-wrap">
-          {!atBottom && items.length > 0 && (
-            <button className="jump-latest" onClick={jumpToLatest} title="Jump to latest" aria-label="Jump to latest">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 5v14M6 13l6 6 6-6" /></svg>
-            </button>
-          )}
-          <SpawnedWork items={items} sessionId={activeId} onJump={jumpToAgent} onOpenConversation={loadConv} />
-          {todos && <TodoChecklist todos={todos} />}
-          {modelError && (
-            <div className="edit-banner error" role="alert">
-              <span>{modelError}</span>
-              {rationRetry?.line === modelError && <button className="settings-select" onClick={() => {
-                const retry = rationRetry;
-                setRationRetry(null); setModelError(null);
-                void api.rationBypass({ provider: retry.provider, model: retry.model }).then((r) => { if (r.error) setModelError(r.error); else { setRationAsked((n) => n + 1); retry.run(); } })
-                  .catch((e) => { console.error("[ration] bypass", e); setModelError("Bypass failed"); });
-              }}>Bypass</button>}
-              <button onClick={() => setModelError(null)} aria-label="Dismiss">×</button>
-            </div>
-          )}
-          {editing && (
-            <div className={"edit-banner" + (editError ? " error" : "")} role={editError ? "alert" : undefined}>
-              <span>{editError || "Editing your message — this rewinds the chat and reruns from here, undoing any file changes since."}</span>
-              <button onClick={cancelEdit} aria-label="Cancel edit">×</button>
-            </div>
-          )}
-          <div className={"composer" + (dragOver ? " drag-over" : "")} onDrop={onDrop} onDragOver={onDragOver} onDragLeave={() => setDragOver(false)}>
-            {chips.length > 0 && (
-              <div className="attach-row">
-                {chips.map((u) => (
-                  <div className="chip-col" key={u.id}>
-                    <UploadChip u={u} onRetry={() => uploads.retry(u.id)} onRemove={() => { uploads.remove(u.id); setAttachments((x) => x.filter((id) => id !== u.id)); }} />
-                    {u.status === "failed" && <div className="chip-err" role="alert">{failLine(u.reason || "unknown")}</div>}
-                  </div>
-                ))}
-              </div>
-            )}
-            <textarea ref={taRef} value={input} onChange={onInput} onKeyDown={onKey} onPaste={onPaste} rows={1} placeholder={pendingAsk && !pendingAsk.approval ? "Answer the question above…" : `Reply to ${roleLabel || "Claude"}...`} />
-            <div className="composer-actions">
-              {/* Photo/gallery picker: accept=image/* makes Android/iOS open the photo library (with a
-                  camera option), not the file browser. The paperclip stays for any-file attachments. */}
-              <label className="act-btn" title="Add photo">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><rect x="3" y="5" width="18" height="14" rx="2" stroke="currentColor" strokeWidth="1.7" /><circle cx="8.5" cy="10" r="1.6" fill="currentColor" /><path d="M4 17l5-4 4 3 3-2 4 3" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>
-                <input type="file" accept="image/*" multiple style={{ display: "none" }} onChange={onFile} />
-              </label>
-              <label className="act-btn" title="Attach file">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M21 12.5l-8.5 8.5a5 5 0 01-7-7L14 5.5a3.3 3.3 0 014.7 4.7l-9.2 9.2a1.6 1.6 0 01-2.3-2.3l8.5-8.5" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>
-                <input type="file" multiple style={{ display: "none" }} onChange={onFile} />
-              </label>
-              <button className={"act-btn" + connDot} onClick={() => setConnOpen(true)} aria-label="Connections" title={connTitle}>
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="M9 7V4a1 1 0 0 1 1-1h1a1 1 0 0 1 1 1v3M15 7V4a1 1 0 0 0-1-1M7 7h10l-.6 9a3 3 0 0 1-3 2.8H10.6a3 3 0 0 1-3-2.8L7 7z" /><path d="M12 18v3" /></svg>
-              </button>
-              <PluginComposerButtons convId={activeId} />
-              <div className="spacer" />
-              {dictation.available && (
-                <button
-                  className={"act-btn dictate-btn" + (dictation.active ? " rec" : "") + (dictation.tidying ? " tidying" : "")}
-                  onClick={toggleDictation}
-                  style={dictation.active ? ({ "--lvl": String(0.85 + dictation.level * 0.4) } as any) : undefined}
-                  title={dictation.active ? "Stop dictating" : dictation.error || "Dictate — speak to type into the message box (does not send)"}
-                  aria-label="Dictate"
-                  aria-pressed={dictation.active}
-                >
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3z" stroke="currentColor" strokeWidth="1.7" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" /></svg>
-                </button>
-              )}
-              {voiceAvail && (
-                <button className="act-btn voice-open-btn" onClick={() => setVoiceOpen(true)} title="Voice mode — hands-free spoken conversation, Claude talks back">
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="M4 13v-1a8 8 0 0 1 16 0v1" /><path d="M4 13h2.5a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z" /><path d="M20 13h-2.5a1 1 0 0 0-1 1v3a1 1 0 0 0 1 1H19a1 1 0 0 0 1-1z" /><path d="M18 18v1a2 2 0 0 1-2 2h-3" /></svg>
-                </button>
-              )}
-              {busy && activeStore?.connected && (
-                <button className="send-btn stop-btn" onClick={stop} title="Stop the current turn">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>
-                </button>
-              )}
-              <button className="send-btn" onClick={doSend} disabled={(!input.trim() && !chips.length) || failedChips || (!!editing && uploadingChips)} title={busy ? "Queue this message (sent after the current turn)" : "Send"}>
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M12 20V5M6 11l6-6 6 6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
-              </button>
-            </div>
-          </div>
-          <div className="composer-foot">
-            {phone ? (
-              <div className="model-picker up">
-                <button className={"model-btn" + (modelPending || effortPending || planPending ? " pending" : "")} title={modelPending || effortPending || planPending ? PENDING_TIP : modelLabel} aria-label={`Chat settings: ${modelBtnLabel}`} aria-haspopup="dialog" onClick={() => { if (!models.length) loadModelsRef.current(); setChatSettings(true); }}>
-                  {modelIcon && <ModelIcon svg={modelIcon} />}
-                  <span>{modelBtnLabel}</span>
-                </button>
-              </div>
-            ) : (<>
-            <div className="model-picker up">
-              <button className={"model-btn" + (modelPending ? " pending" : "")} title={modelPending ? PENDING_TIP : modelLabel} aria-label={modelBtnLabel} onClick={() => { if (!models.length) loadModelsRef.current(); setPlanMenuOpen(false); setEffortMenuOpen(false); setMenuOpen((o) => !o); }}>
-                {modelIcon && <ModelIcon svg={modelIcon} />}
-                <span>{modelBtnLabel}</span>
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none"><path d="M6 9l6 6 6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
-              </button>
-              {menuOpen && (
-                <div className="model-menu" onMouseLeave={() => setMenuOpen(false)}>
-                  {modelGroups.map(([group, list], g) => (
-                    <React.Fragment key={group}>
-                      {g > 0 && <div className="model-sep" role="separator" />}
-                      {list.map((m) => (
-                        <button key={m.id} className="model-row" onClick={() => onPickModel(modelAt(m, effortNow?.id))}>
-                          <span className="model-line"><ModelIcon svg={iconOf(m)} /><span className="model-name">{m.label}</span>{runsModel(m, model) && <span className="dot">●</span>}</span>
-                          {m.description && <span className="model-desc">{m.description}</span>}
-                        </button>
-                      ))}
-                    </React.Fragment>
-                  ))}
-                  {modelErrors.map((e) => <div key={e.provider} className="model-error"><ModelIcon svg={e.icon} />{e.error}</div>)}
-                  {moreModels.length > 0 && <button className="model-other" onClick={() => { setMenuOpen(false); setOtherOpen(true); }}>Other versions…</button>}
-                </div>
-              )}
-            </div>
-            {effortValue && (
-              <div className="model-picker up effort-picker">
-                <button className={"model-btn" + (modelPending || effortPending ? " pending" : "")} title={modelPending || effortPending ? PENDING_TIP : effortLabel} aria-label={`Effort: ${effortLabel}`} onClick={() => { setMenuOpen(false); setPlanMenuOpen(false); setEffortMenuOpen((o) => !o); }}>
-                  <span>{effortLabel}</span>
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none"><path d="M6 9l6 6 6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
-                </button>
-                {effortMenuOpen && (
-                  <div className="model-menu" aria-label="Effort" onMouseLeave={() => setEffortMenuOpen(false)}>
-                    {effortOptions.map((e) => (
-                      <button key={e.id} onClick={() => void onPickEffort(e.id)}>
-                        <span>{e.label}</span>{e.id === effortValue && <span className="dot">●</span>}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-            {planList.length > 1 && (
-              <div className="model-picker up plan-picker">
-                <button className={"model-btn" + (planPending ? " pending" : "")} title={planPending ? PENDING_TIP : undefined} onClick={() => { setMenuOpen(false); setEffortMenuOpen(false); setPlanMenuOpen((o) => !o); }}>
-                  <span>{planList.find((p) => p.id === activePlan)?.label || activePlan}</span>
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none"><path d="M6 9l6 6 6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
-                </button>
-                {planMenuOpen && (
-                  <div className="model-menu" onMouseLeave={() => setPlanMenuOpen(false)}>
-                    {planList.map((p) => (
-                      <button key={p.id} className="model-row" onClick={() => onPickPlan(p.id)}>
-                        <span className="model-line">{p.label}{p.id === activePlan && <span className="dot">●</span>}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-            </>)}
-            <div className="cf-spacer" />
-            {usage5h && (
-              <a className="usage-chip" href={usage5h.url} target="_blank" rel="noreferrer" title="Output tokens in the last 5 hours — open the usage dashboard">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M3 3v18h18" /><path d="M7 14l4-4 3 3 5-6" /></svg>
-                <span>{fmtTokens(usage5h.output5h)}</span>
-              </a>
-            )}
-            {/* the active chat's own limit: the Claude subscription, or the provider plan's */}
-            <SubscriptionChip sub={modelProvider ? (planUsage?.fiveHour ? { available: true, fiveHour: planUsage.fiveHour, sevenDay: planUsage.sevenDay } as Subscription : null) : subscription} url={usage5h?.url} />
-            {activeId && context && <ContextRing pct={context.percentage} total={context.total} max={context.max} onCompact={doCompact} busy={compacting} estimated={context.estimated} />}
-          </div>
-        </div>
+        {!panelOn && thread}
+        {!panelOn && composer}
       </main>
+      {panelOn && mapPanel && (
+        <MapComposer chat={"chat" in mapPanel ? mapPanel.chat : null} title={"chat" in mapPanel ? convs.find((c) => c.sessionId === mapPanel.chat)?.title || "Chat" : `New chat · ${mapPanel.name}`} model={modelBtnLabel} onClose={closePanel} onFiles={(files) => void addFiles(files)}>
+          {thread}
+          {composer}
+        </MapComposer>
+      )}
       {side && (() => {
         const phone = window.matchMedia("(max-width: 820px)").matches, close = () => setSide(null), popped = (ok: boolean) => { if (ok) close(); };
         const content = (mode: "sheet" | "panel") => artifact
