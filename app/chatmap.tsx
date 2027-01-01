@@ -351,6 +351,9 @@ type Props = {
   onView: (chat: string, artifact: string) => Promise<string | null>; // null: shown, else why not
   markOf: MarkOf;
   fit: number;                            // counts presses of the Map button on the map
+  viewRef: React.MutableRefObject<View | null>; // where the map stands, for the history
+  at: { view: View; n: number } | null;   // where Back or Forward puts it
+  onJump: (from: View, to: View) => void; // a jump along a wire
   say: SayApi;                            // the chat view's send and stop
   goTo: { id: string; n: number } | null; // a chat picked outside the map: fly to it
   query: string; enter: number;           // the search text; enter: fly to its first match
@@ -364,7 +367,7 @@ const lastAwake = new Map<string, number>(); // when each object last had reason
 const pins = new Map<string, Point>(); // objects a person dragged, from their hub's centre: for the session
 const hubBox = (h: Disc, s: Size = { w: HUB_W, h: HUB_H }): Rect => ({ x: h.x - s.w / 2, y: h.y - s.h / 2, w: s.w, h: s.h });
 
-export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread, markOf, say, fit, goTo, query, enter }: Props) {
+export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread, markOf, say, fit, goTo, query, enter, viewRef, at, onJump }: Props) {
   const [tails, setTails] = useState(false); // a window is open enough to be read
   const [asked, setAsked] = useState<string | null>(null); // a chat the map does not hold until it is asked for
   const { data: live, error, pull } = useMapData(tails, asked);
@@ -437,6 +440,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
       resting.current = setTimeout(() => { dirty.current = true; }, REST_MS + 20);
     }
     view.current = v;
+    viewRef.current = v;
     world.style.transform = `translate(${-v.x * v.k}px, ${-v.y * v.k}px) scale(${v.k})`;
     dirty.current = true;
   }, []);
@@ -665,6 +669,12 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   useEffect(() => () => leave.current(), []);
   // #endregion
 
+  useEffect(() => {
+    if (!at) return;
+    moved.current = true; halt();
+    if (places.current?.laid.hubs.size) { restore.current = null; show(at.view); }
+    else if (restore.current) restore.current = { ...restore.current, view: at.view };
+  }, [at]);
   const fitted_ = useRef(fit);
   useEffect(() => {
     if (fit === fitted_.current) return;
@@ -774,6 +784,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     const to = o.group ? target(o.group, o.id) : target(o.id);
     if (!to) return;
     flown.current = { wire: key, from: v, to: keepIn(to, world(to.k), size) };
+    onJump(v, flown.current.to);
     hot.current = null;
     lastAwake.set(o.id, data!.now);
     moved.current = true; fly(to); setFound(o.id);

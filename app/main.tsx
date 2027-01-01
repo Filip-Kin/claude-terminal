@@ -41,6 +41,8 @@ const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: 
 const ChatMapOverlay = React.lazy(() => import("./chatmap"));
 import { sendOutcome, type SayApi } from "./map-say";
 import { opensChat } from "./landing";
+import { createNav } from "./nav";
+import type { View } from "./chatmap-layout";
 
 marked.setOptions({ gfm: true, breaks: true });
 
@@ -1099,6 +1101,7 @@ class ConvManager {
   closeAll() { for (const s of this.stores.values()) s.teardown(); }
 }
 const manager = new ConvManager();
+const nav = createNav(history);
 // #endregion
 
 // #region small components
@@ -2236,6 +2239,8 @@ function App() {
   chatShownRef.current = chatShown;
   const mapOpen = !chatShown;
   const [mapFit, setMapFit] = useState(0); // Map pressed on the map: everything in view
+  const mapView = useRef<View | null>(null); // where the map stands now
+  const [mapAt, setMapAt] = useState<{ view: View; n: number } | null>(null); // where Back or Forward puts it
   // Over the map a chat row in the sidebar shows the chat there first; the same row again opens it.
   const [mapGo, setMapGo] = useState<{ id: string; n: number } | null>(null);
   const [mapEnter, setMapEnter] = useState(0);
@@ -2916,7 +2921,7 @@ function App() {
       const navType = (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined)?.type || "";
       const cold = sp.get("home") === "1" || (standalone && !document.referrer && navType !== "reload");
       if (cold && localStorage.getItem("ct-last-surface") === "/terminal") { location.replace("/terminal"); return; }
-      if (sp.get("home") === "1") history.replaceState(null, "", location.pathname);
+      if (sp.get("home") === "1") history.replaceState(history.state, "", location.pathname);
       localStorage.setItem("ct-last-surface", "/app");
     } catch { /* */ }
   }, []);
@@ -3089,7 +3094,7 @@ function App() {
   useEffect(() => {
     manager.hooks = {
       onInit: (store, sid) => {
-        if (store === activeStoreRef.current) { activeIdRef.current = sid; history.replaceState(null, "", `/app?c=${sid}`); } // an edit forks to a new id
+        if (store === activeStoreRef.current) { activeIdRef.current = sid; nav.swap(sid); } // an edit forks to a new id
         setTimeout(refreshConvs, 400);
       },
       onList: refreshConvs,
@@ -3194,7 +3199,7 @@ function App() {
       setSearch(""); setSearchHits([]); setSearchTitles([]); // opening a result clears the search so the full list is back
       stopReadAloud(); setReading(null); // don't keep reading a message from the conversation you just left
       setDrawer(false);
-      if (switching || chatShownRef.current) history.replaceState(null, "", `/app?c=${id}`);
+      if (switching) nav.open(id, mapView.current);
     }
     // Jump to the end only when actually OPENING a different conversation. A same-conversation reload
     // (stall-watchdog resync, stream reconnect, offline-queue drain) must not force-scroll, or it yanks
@@ -3295,7 +3300,7 @@ function App() {
 
   loadConvRef.current = loadConv;
   useEffect(() => { setOpenConversation((id) => { void loadConv(id); }); return () => setOpenConversation(null); }, [loadConv]);
-  const newChat = () => { setChatShown(true); setActiveStore(null); activeStoreRef.current = null; activeIdRef.current = null; clearChips(); setEditing(null); setEditError(null); setInput(loadDraft(null)); cwdRef.current = defaultCwd; history.replaceState(null, "", "/app"); setDrawer(false); taRef.current?.focus(); };
+  const newChat = () => { setChatShown(true); setActiveStore(null); activeStoreRef.current = null; activeIdRef.current = null; clearChips(); setEditing(null); setEditError(null); setInput(loadDraft(null)); cwdRef.current = defaultCwd; nav.open("", mapView.current); setDrawer(false); taRef.current?.focus(); };
   newChatRef.current = newChat;
   // View a queued (offline) new chat immediately — show its message + a note, without waiting for it
   // to drain into a real conversation. A pending- store never caches or connects.
@@ -3303,7 +3308,7 @@ function App() {
     const s = manager.ensure(c.sessionId);
     setActiveStore(s); activeStoreRef.current = s; activeIdRef.current = c.sessionId;
     s.showItems([{ kind: "user", text: c.queuedText || c.title }, { kind: "notice", noticeKind: "info", text: "Queued — this sends and starts the conversation as soon as you're back online." }]);
-    setChatShown(true); setDrawer(false); history.replaceState(null, "", "/app");
+    setChatShown(true); setDrawer(false); nav.open("", mapView.current);
   }, []);
 
   // #region offline: online/offline detection + queued-message drain
@@ -3459,7 +3464,7 @@ function App() {
       if (r?.id) {
         // The chat exists from this answer on: its address and its sidebar row do not wait for the process to start.
         manager.rebind(s!, r.id);
-        if (s === activeStoreRef.current) { activeIdRef.current = r.id; history.replaceState(null, "", `/app?c=${r.id}`); }
+        if (s === activeStoreRef.current) { activeIdRef.current = r.id; nav.swap(r.id); }
         refreshConvs();
         s!.connect(false); if (s!.sendState === "sending") s!.setSendState("delivered"); return r.id;
       }
@@ -3705,7 +3710,7 @@ function App() {
     if (!("serviceWorker" in navigator)) return;
     const onMsg = (ev: MessageEvent) => {
       const d: any = ev.data;
-      if (d?.type === "ct-notification-click" && d.sessionId) { setChatShown(true); history.replaceState(null, "", `/app?c=${String(d.sessionId)}`); void loadConv(String(d.sessionId)); }
+      if (d?.type === "ct-notification-click" && d.sessionId) { setChatShown(true); nav.open(String(d.sessionId), mapView.current); void loadConv(String(d.sessionId)); }
     };
     navigator.serviceWorker.addEventListener("message", onMsg);
     return () => navigator.serviceWorker.removeEventListener("message", onMsg);
@@ -3729,7 +3734,7 @@ function App() {
       if (d.convId && s.id !== d.convId) {
         const old = s.id;
         manager.rebind(s, d.convId);
-        if (activeStoreRef.current === s) { activeIdRef.current = d.convId; history.replaceState(null, "", `/app?c=${d.convId}`); }
+        if (activeStoreRef.current === s) { activeIdRef.current = d.convId; nav.swap(d.convId); }
         else if (activeIdRef.current === old) activeIdRef.current = d.convId;
       }
       refreshConvs();
@@ -3823,7 +3828,7 @@ function App() {
       activeStoreRef.current?.flushCache();
       setActiveStore(s); activeStoreRef.current = s; activeIdRef.current = r.id;
       setEditing(null); setEditError(null); clearChips(); setInput(loadDraft(r.id)); setDrawer(false);
-      history.replaceState(null, "", `/app?c=${r.id}`);
+      nav.swap(r.id);
       trail.resume(); setAtBottom(true);
       refreshConvs();
     } catch (e) { console.error("[setup]", e); setSetup(null); setModelError((e as Error).message); }
@@ -3928,7 +3933,7 @@ function App() {
           const r = await withTimeout(api.start(body));
           if (!r?.id) { s.refused(r ?? { error: "Not sent" }, body); return; }
           manager.rebind(s, r.id);
-          if (s === activeStoreRef.current) { activeIdRef.current = r.id; history.replaceState(null, "", `/app?c=${r.id}`); }
+          if (s === activeStoreRef.current) { activeIdRef.current = r.id; nav.swap(r.id); }
           refreshConvs();
           s.connect(false); if (s.sendState === "sending") s.setSendState("delivered");
         } catch (e) { console.error("[ration] resend", e); s.refused({ error: "Not sent" }, body); }
@@ -4000,7 +4005,7 @@ function App() {
   const showMap = useCallback(() => {
     if (!chatShownRef.current) { setMapFit((n) => n + 1); return; }
     setChatShown(false);
-    history.replaceState(null, "", "/app"); // a reload from here is the map again
+    nav.open(null);
   }, []);
   // A chat started on the map: the new-chat page's picks, in a circle. The cid stays with a text that failed,
   // so a retry of a send that did arrive is not a second chat. null: started; else why not.
@@ -4134,6 +4139,25 @@ function App() {
       </button>
     );
   };
+  const popRef = useRef<() => void>(() => {});
+  popRef.current = () => {
+    const e = nav.current() ?? { chat: new URLSearchParams(location.search).get("c") };
+    setDrawer(false);
+    if (e.chat === null) {
+      setChatShown(false);
+      if (e.view) { const view = e.view; setMapAt((a) => ({ view, n: (a?.n ?? 0) + 1 })); }
+      return;
+    }
+    setChatShown(true);
+    if (e.chat) void loadConv(e.chat); else newChat();
+  };
+  useEffect(() => {
+    const c = new URLSearchParams(location.search).get("c");
+    nav.start(chatShownRef.current ? c ?? "" : null, location.pathname + location.search);
+    const onPop = () => popRef.current();
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
   const pickChat = (id: string, find?: string) => {
     if (mapOpen && mapPicked.current !== id) {
       mapPicked.current = id;
@@ -4142,6 +4166,7 @@ function App() {
       return;
     }
     mapPicked.current = null;
+    nav.open(id, mapView.current);
     setChatShown(true);
     void loadConv(id, find);
   };
@@ -4401,7 +4426,7 @@ function App() {
       <ConnectionsModal open={connOpen} onClose={() => setConnOpen(false)} activeId={activeId} />
       {wrappedOpen && (
         <React.Suspense fallback={null}>
-          <WrappedOverlay year={wrappedYear ?? undefined} onClose={() => { setWrappedOpen(false); if (new URLSearchParams(location.search).get("wrapped")) { const u = new URL(location.href); u.searchParams.delete("wrapped"); history.replaceState(null, "", u); } }} />
+          <WrappedOverlay year={wrappedYear ?? undefined} onClose={() => { setWrappedOpen(false); if (new URLSearchParams(location.search).get("wrapped")) { const u = new URL(location.href); u.searchParams.delete("wrapped"); history.replaceState(history.state, "", u); } }} />
         </React.Suspense>
       )}
       <aside className="sidebar">
@@ -4489,8 +4514,8 @@ function App() {
       <main className="main">
         {mapOpen && (
           <React.Suspense fallback={null}>
-            <ChatMapOverlay markOf={providerMark} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} fit={mapFit} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
-              onOpen={(id, mtime) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); setChatShown(true); void loadConv(id); }} />
+            <ChatMapOverlay markOf={providerMark} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} fit={mapFit} viewRef={mapView} at={mapAt} onJump={(from, to) => nav.jump(from, to)} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)}
+              onOpen={(id, mtime) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); nav.open(id, mapView.current); setChatShown(true); void loadConv(id); }} />
           </React.Suspense>
         )}
         {noPlan ? null : ownPlanLabel !== null ? <PlanLimitsBar name={ownPlanLabel} u={planUsage} /> : <><UsageNotesBar /><RationBar fableSelected={fableSelected} own={null} /></>}
