@@ -418,10 +418,12 @@ function workOfClosed(ctx: AppCtx) {
   return closedWork.store;
 }
 // The circle of a chat: `cwd` answers for the chats whose folder is known without reading a transcript.
+// The folders that are no topic themselves: what is in them is.
+const circleHomes = (ctx: AppCtx) => [...new Set([process.env.HOME ?? "", ctx.defaultCwd ?? ""].filter(Boolean))];
 function circleResolver(ctx: AppCtx, defs: CircleDef[], cwd: (id: string) => string | null | undefined, records: Record<string, string> = {}, folderOf?: (id: string) => Promise<string | null>) {
   const paths = circlePaths(ctx.circles), store = circlesOfChats(ctx);
   const sources = {
-    defs, homes: [...new Set([process.env.HOME ?? "", ctx.defaultCwd ?? ""].filter(Boolean))],
+    defs, homes: circleHomes(ctx),
     record: (id: string) => records[id] ?? store.get(id),
     roots: (id: string) => stateRoots(paths.state, id),
     work: (id: string) => scanned.work(id) ?? workOfClosed(ctx).get(id),
@@ -470,7 +472,7 @@ async function scanPast(ctx: AppCtx): Promise<Past> {
   const out: PastChat[] = [], count = new Map<string, number>();
   const agents = { ...chosenNames(ctx), ...loadSpawned(ctx) }, typed = typedChats(ctx);
   const rows = await listConversations(ctx);
-  const next: typeof endsRead = new Map(), paths_ = new Map(rows.map((r) => [r.sessionId, r.path]));
+  const homes = circleHomes(ctx), next: typeof endsRead = new Map(), paths_ = new Map(rows.map((r) => [r.sessionId, r.path]));
   const circleFor = circleResolver(ctx, defs, () => undefined, {}, async (id) => { const p = paths_.get(id); return p ? (await endsMeta(p, next)).cwd : null; });
   // one listing of the hook's folder, not a failed stat per chat
   let touchedRoots = new Set<string>();
@@ -481,12 +483,12 @@ async function scanPast(ctx: AppCtx): Promise<Past> {
     if (i % 50 === 49) await new Promise((go) => setImmediate(go));
     // an old chat that touched no project root would cost a transcript read to place it: left out
     if (i >= PAST_FOLDERS && !touchedRoots.has(r.sessionId) && !circlesOfChats(ctx).get(r.sessionId)) continue;
-    // one that touched several projects is filed by where it worked; counted behind this, used from the next scan
-    if (touchedRoots.has(r.sessionId) && new Set(stateRoots(paths.state, r.sessionId).map((p) => projectAt(defs, p)?.id).filter(Boolean)).size > 1) workOfClosed(ctx).add(r.sessionId, r.path, defs);
-    const circle = await circleFor(r.sessionId);
     const meta = await endsMeta(r.path, next);
     if (ctx.historyHide.some((h) => (meta.cwd || "").startsWith(h))) continue;
     if (!isChat(r.sessionId, meta.entry, ctx) && !titles[r.sessionId]) continue;
+    // filed by where it worked: counted behind this, used from the next scan. One the map reads is counted there.
+    if (!circlesOfChats(ctx).get(r.sessionId) && !scanned.work(r.sessionId)) workOfClosed(ctx).add(r.sessionId, r.path, defs, homes);
+    const circle = await circleFor(r.sessionId);
     const title = pickTitle(r.sessionId, meta, titles, autoTitles);
     if (!title) continue;
     const label = mapLabel({ id: r.sessionId, provider: chatProvider(r.sessionId), meta, titles, autos: autoTitles, title: cleanTitle(title), agent: agents[r.sessionId], typed: typed.has(r.sessionId) });
@@ -615,7 +617,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   const chats = await Promise.all([...ids].map(async (id): Promise<{ object: MapObject; circle: string; named: Omit<Parameters<typeof mapLabel>[0], "typed"> }> => {
     const row = rows.get(id), found = transcriptOf(ctx, id);
     if (found) {
-      const reading = Promise.all([scanned.scan(id, found.path, defs), store.scan(id, found.path)]).then(() => {});
+      const reading = Promise.all([scanned.scan(id, found.path, defs, circleHomes(ctx)), store.scan(id, found.path)]).then(() => {});
       if (firstLook(found.path)) scans.push(reading);
     }
     // last activity as the conversations list has it: the page marks a result nobody has read with it

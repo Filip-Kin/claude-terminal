@@ -9,7 +9,7 @@ import { DEADLINE, containerCounters, containerOf, containerUsage, jsonUsage, ma
 import { GIT, repoStore } from "./map-git";
 import { chatScan, workIn, workStore } from "./map-scan";
 import { parseAssistant } from "./app/artifact-parse";
-import { circleOf, parseRoots } from "./circles";
+import { circleOf, parseRoots, placeIn, type Work } from "./circles";
 import { tailRows } from "./chat-tail";
 import { hasGlyph } from "./app/map-icons";
 import type { AppEvent } from "./app-runner";
@@ -281,15 +281,15 @@ test("a chat that looked into one project once and worked in another is filed un
     call("Bash", { command: "cd /p/claude-terminal && bun test /p/claude-terminal/a.test.ts" }), call("Bash", { command: "ls" })].join("\n") + "\n");
   const scan = chatScan();
   await scan.scan("a", path, defs);
-  expect(scan.work("a")).toEqual({ homelab: 1, "claude-terminal": 3 });
+  expect(scan.work("a")).toEqual({ homelab: [0, 1], "claude-terminal": [2, 1] });
   const store = workStore(join(dir, "work.json"));
   store.add("a", path, defs);
   await store.idle();
   expect(workStore(join(dir, "work.json")).get("a")).toEqual(scan.work("a")); // kept on disk
   expect(await circleOf("a", { defs, homes: [], record: () => undefined, roots: () => ["/p/homelab", "/p/claude-terminal"], work: scan.work, cwd: async () => null, parent: () => null })).toBe("claude-terminal");
-  const inside: Record<string, number> = {};
-  workIn(JSON.stringify({ type: "assistant", cwd: "/p/homelab", message: { content: [{ type: "tool_use", name: "Bash", input: { command: "git status" } }] } }), defs, inside);
-  expect(inside).toEqual({ homelab: 1 });
+  const inside: Work = {};
+  workIn(JSON.stringify({ type: "assistant", cwd: "/p/homelab", message: { content: [{ type: "tool_use", name: "Bash", input: { command: "git status" } }] } }), placeIn(defs, []), inside);
+  expect(inside).toEqual({ homelab: [0, 1] });
 });
 
 const titleOf = (lang: string, code: string) => parseAssistant("```" + lang + "\n" + code + "\n```").flatMap((s) => (s.type === "artifact" ? [s.artifact.title] : []))[0];

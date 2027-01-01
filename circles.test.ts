@@ -3,7 +3,8 @@ import { test, expect, afterAll } from "bun:test";
 import { mkdirSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpTracker } from "./tmpdirs";
-import { HOME_ID, circleContext, circleInfo, circleOf, circlePaths, dirCircle, noteCircle, noteLabel, parseRoots, readNotes, readRoots, recordStore, setCircleContext, stateRoots, type CircleSources } from "./circles";
+import { HOME_ID, circleContext, circleInfo, circleOf, circlePaths, dirCircle, noteCircle, noteLabel, parseRoots, readNotes, readRoots, recordStore, setCircleContext, stateRoots, placeIn, type CircleSources, type Work } from "./circles";
+import { segments, workIn } from "./map-scan";
 import { pendingContext } from "./provider-handoff";
 import { HIDDEN_STRIP, shortTitle } from "./user-rows";
 import { Conversation } from "./app-runner";
@@ -113,11 +114,11 @@ test("the index hook of a note that shares its line", () => {
 
 test("a chat is filed under the project it worked in most, not the first it touched", async () => {
   const roots = { a: ["/p/plain", "/p/claude-terminal"], t: ["/p/plain", "/p/claude-terminal"] };
-  const work: Record<string, Record<string, number>> = { a: { plain: 1, "claude-terminal": 12 }, t: { plain: 3, "claude-terminal": 3 } };
+  const work: Record<string, Work> = { a: { plain: [1, 0], "claude-terminal": [12, 0] }, t: { plain: [3, 0], "claude-terminal": [3, 0] } };
   const s: CircleSources = { ...src({ roots, records: { r: "claude" } }), work: (id) => work[id] };
   expect(await circleOf("a", s)).toBe("claude-terminal");
   expect(await circleOf("t", s)).toBe("plain");
-  expect(await circleOf("r", { ...s, work: () => ({ plain: 9 }) })).toBe("claude"); // started on the map
+  expect(await circleOf("r", { ...s, work: () => ({ plain: [9, 0] }) })).toBe("claude"); // started on the map
 });
 
 test("every source is optional", () => {
@@ -161,3 +162,88 @@ test("many notes: the newest few and the index", () => {
   expect(block).not.toContain("/m/n15.md");
   expect(block).toContain("/m/MEMORY.md");
 });
+
+// #region where the work was, every folder
+// Under /var/tmp: a folder under /tmp is scratch, no topic. A made-up disk: home, Projects with one known project (wiki) and folders nobody listed.
+function disk() {
+  const home = tmp.dir("ct-where-", "/var/tmp"), at = (...p: string[]) => join(home, ...p);
+  for (const d of ["Projects/wiki/docs", "Projects/dream-house-walk/src", "Projects/dream-house-render", "Projects/term", "Projects/term-map", "uploads", "raid/cc24-edit"]) mkdirSync(at(d), { recursive: true });
+  writeFileSync(at("Projects/term-map/.git"), `gitdir: ${at("Projects/term")}/.git/worktrees/term-map\n`);
+  writeFileSync(at("Projects/loose.txt"), "");
+  const defs = parseRoots(`${at("Projects/wiki")}\n${at("Projects/term")}\n`), homes = [home];
+  const call = (name: string, input: unknown) => JSON.stringify({ type: "assistant", cwd: home, message: { content: [{ type: "tool_use", id: "x", name, input }] } });
+  const run = (lines: string[]) => { const work: Work = {}, place = placeIn(defs, homes); for (const l of lines) workIn(l, place, work); return work; };
+  const circle = (lines: string[], o: { roots?: string[]; record?: string } = {}) =>
+    circleOf("c", { defs, homes, record: () => o.record, roots: () => o.roots ?? [], work: () => run(lines), cwd: async () => home, parent: () => null });
+  return { home, at, defs, homes, call, run, circle };
+}
+const times = <T,>(n: number, v: T): T[] => Array.from({ length: n }, () => v);
+
+test("the folder of a path: known project, own folder, worktree as its checkout, none", () => {
+  const d = disk(), place = placeIn(d.defs, d.homes);
+  expect(place(d.at("Projects/wiki/docs/a.md"))).toBe("wiki");
+  expect(place(d.at("Projects/dream-house-walk/src/a.ts"))).toBe("dir:" + d.at("Projects/dream-house-walk"));
+  expect(place(d.at("raid/cc24-edit/a.mp4"))).toBe("dir:" + d.at("raid")); // raid holds no project: it is the folder
+  expect(place(d.at("Projects/term-map/x.ts"))).toBe("term");
+  for (const p of [d.home, d.at("Projects"), d.at("Projects/loose.txt"), d.at("Projects/gone/a"), d.at(".cache/a"), "/tmp/x/y", "/etc/hosts"]) expect(place(p)).toBeNull();
+});
+
+test("a sibling of a known project's parent is a folder of its own", () => {
+  const d = disk();
+  const defs = parseRoots(`${d.at("raid/known")}\n`);
+  expect(placeIn(defs, ["/home/none"])(d.at("raid/cc24-edit/a.mp4"))).toBe("dir:" + d.at("raid/cc24-edit"));
+});
+
+test("the dream house chat: written in an unlisted folder, a few looks at the wiki", async () => {
+  const d = disk(), house = d.at("Projects/dream-house-walk"), wiki = d.at("Projects/wiki");
+  const lines = [
+    ...times(3, d.call("Read", { file_path: `${wiki}/docs/reuse-index.md` })),
+    ...times(5, d.call("Bash", { command: `grep -rn door ${wiki}/docs` })),
+    ...times(166, d.call("Edit", { file_path: `${house}/src/a.ts` })),
+  ];
+  expect(await d.circle(lines, { roots: [wiki] })).toBe("dir:" + house);
+  expect(await d.circle(lines, { record: "wiki" })).toBe("wiki"); // started on the map
+});
+
+test("reading never beats writing or running; reads alone count for known projects only", async () => {
+  const d = disk(), house = d.at("Projects/dream-house-walk"), wiki = d.at("Projects/wiki"), read = d.call("Read", { file_path: `${wiki}/a.md` });
+  expect(await d.circle([...times(50, read), d.call("Bash", { command: `cd ${house} && bun run build` })])).toBe("dir:" + house);
+  expect(await d.circle(times(4, read))).toBe("wiki");
+  expect(await d.circle(times(4, d.call("Read", { file_path: d.at("uploads/a.png") })))).toBe(HOME_ID);
+  expect(await d.circle([...times(4, d.call("Read", { file_path: d.at("uploads/a.png") })), read])).toBe("wiki");
+});
+
+test("ties: the root touched first, then reads", async () => {
+  const d = disk(), house = d.at("Projects/dream-house-walk"), wiki = d.at("Projects/wiki"), term = d.at("Projects/term");
+  const edit = (p: string) => d.call("Edit", { file_path: `${p}/a` });
+  expect(await d.circle([edit(house), edit(wiki)], { roots: [wiki] })).toBe("wiki");
+  expect(await d.circle([edit(wiki), edit(term)], { roots: [term, wiki] })).toBe("term");
+  expect(await d.circle([edit(wiki), edit(house), d.call("Read", { file_path: `${house}/a` })], { roots: [wiki] })).toBe("dir:" + house);
+});
+
+test("worktrees of one checkout are one circle", async () => {
+  const d = disk();
+  const lines = [...times(3, d.call("Edit", { file_path: d.at("Projects/term/a") })), ...times(3, d.call("Edit", { file_path: d.at("Projects/term-map/a") })), ...times(4, d.call("Edit", { file_path: d.at("Projects/wiki/a") }))];
+  expect(d.run(lines)).toEqual({ term: [6, 0], wiki: [4, 0] });
+  expect(await d.circle(lines)).toBe("term");
+});
+
+test("holding folders, a tool run from its folder and a folder named after a project", async () => {
+  const d = disk();
+  for (const f of ["uploads", "Projects/wiki-data", "bridge"]) mkdirSync(d.at(f), { recursive: true });
+  const place = placeIn(d.defs, d.homes);
+  expect(place(d.at("uploads/a.png"))).toBeNull();
+  expect(place(d.at("Projects/wiki-data/a"))).toBe("wiki");
+  expect(d.run([d.call("Bash", { command: `${d.at("bridge/run.sh")} --list` })])).toEqual({});
+  expect(d.run([d.call("Bash", { command: `python3 ${d.at("bridge/x.py")}` })])).toEqual({ ["dir:" + d.at("bridge")]: [1, 0] });
+  expect(await d.circle([d.call("Edit", { file_path: d.at("uploads/a") })])).toBe(HOME_ID);
+});
+
+test("a command that only looks is a read; one that writes or runs is not", () => {
+  const looks = (c: string) => segments(c).every((p) => p.looks);
+  for (const c of ["cat /a/b", "cd /a && grep -rn x . | head -5", "ls /a 2>/dev/null", "git -C /a log --oneline 2>&1 | tail -3", "sed -n 1,5p /a", "find /a -name '*.ts'"]) expect(looks(c)).toBe(true);
+  for (const c of ["cat > /a/b <<'EOF'\nls /c\nEOF", "echo x >> /a", "cd /a && bun test", "sed -i s/a/b/ /a", "find /a -delete", "git -C /a commit -m x", "python3 /a/x.py"]) expect(looks(c)).toBe(false);
+  expect(segments("cd /a && bun test").map((p) => p.looks)).toEqual([false, false]);
+  expect(segments("cat > /a/b <<'EOF'\nsee /c/d\nEOF").map((p) => p.text).join(" ")).not.toContain("/c/d");
+});
+// #endregion
