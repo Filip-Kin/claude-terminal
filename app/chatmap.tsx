@@ -12,6 +12,7 @@ import {
 } from "./chatmap-layout";
 import { DIAL_R, kindOf, linkOf, stackPlace, stackRadius, tintOf, type Look } from "./map-kinds";
 import { Glyph, hasGlyph } from "./map-icons";
+import { ProjectIcon, useProjectIconDrop } from "./map-project-icon";
 import { createFx, type Scene } from "./map-fx";
 import { createGate, keepBeat, type Gate } from "./map-sleep";
 import { Dial } from "./map-dial";
@@ -173,7 +174,10 @@ const Marks = React.createContext<MarkOf>(() => null);
 // An object's glyph: its provider's mark, a glyph or image of its own `icon`, else its kind's (by its type where the kind has one).
 function Icon({ object }: { object: MapObject }) {
   const mark = React.useContext(Marks)(object.icon ?? "");
-  return mark ? <span className="cm-mark">{mark}</span> : <Glyph name={object.icon && hasGlyph(object.icon) ? object.icon : kindOf(object.kind).bySub?.[object.sub ?? ""] ?? kindOf(object.kind).icon} />;
+  if (mark) return <span className="cm-mark">{mark}</span>;
+  const fallback = object.icon && hasGlyph(object.icon) ? object.icon : kindOf(object.kind).bySub?.[object.sub ?? ""] ?? kindOf(object.kind).icon;
+  if (object.image || object.emoji) return <ProjectIcon image={object.image} emoji={object.emoji} fallback={fallback} />;
+  return <Glyph name={fallback} />;
 }
 // The round node every object is: its glyph in a status ring, and a load ring round that.
 function Disc_({ object, size, load }: { object: MapObject; size: number; load?: number }) {
@@ -367,7 +371,7 @@ const Hub = React.memo(function Hub({ object: h, state, noticed, found, picked, 
       </div>
     </div>
   );
-}, (a, b) => a.state === b.state && a.noticed === b.noticed && a.found === b.found && a.picked === b.picked && a.object.label === b.object.label && a.object.sub === b.object.sub && a.object.icon === b.object.icon && a.object.kind === b.object.kind && a.object.load === b.object.load && a.object.detail === b.object.detail && a.object.dim === b.object.dim);
+}, (a, b) => a.state === b.state && a.noticed === b.noticed && a.found === b.found && a.picked === b.picked && a.object.label === b.object.label && a.object.sub === b.object.sub && a.object.icon === b.object.icon && a.object.image === b.object.image && a.object.emoji === b.object.emoji && a.object.kind === b.object.kind && a.object.load === b.object.load && a.object.detail === b.object.detail && a.object.dim === b.object.dim);
 // #endregion
 
 // What a tap on a thing with nothing to open says about it. All of it is on the screen: the card is moved
@@ -527,6 +531,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   const { pulses, last: flows } = usePulses(data);
   const toggle = (layer: string) => setHidden((h) => { const next = new Set(h); if (!next.delete(layer)) next.add(layer); saveHidden(next); return next; });
   const stageRef = useRef<HTMLDivElement>(null), worldRef = useRef<HTMLDivElement>(null);
+  const iconError = useProjectIconDrop(stageRef, pull);
   const [size, setSize] = useState<Size>(() => kept?.size ?? { w: window.innerWidth, h: window.innerHeight });
   const view = useRef<View>(kept?.view ?? { x: 0, y: 0, k: 1 });
   const flight = useRef(0);
@@ -1346,6 +1351,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" strokeWidth="2" strokeLinecap="round" /></svg>
       </button>
       {error ? <div className="cm-state err">Map failed: {error}</div> : data && !data.objects.some((o) => o.open) && <div className="cm-state">No chats</div>}
+      {iconError && <div className="cm-icon-err" role="alert">{iconError}</div>}
       <div className="cm-layers">
         <button type="button" className="cm-fit" aria-label="Fit" title="Fit" onClick={tidy}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>

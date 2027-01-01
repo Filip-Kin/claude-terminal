@@ -1068,6 +1068,13 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-world { position: absolute; left: 0; top: 0; width: 0; height: 0; transform-origin: 0 0; --u: 1; }
 .cm-slot { position: absolute; left: 0; top: 0; }
 .cm-glyph { display: block; width: 56%; height: 56%; }
+.cm-icon-probe { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; }
+.cm-icon-plate { display: flex; align-items: center; justify-content: center; width: 74%; height: 74%; border-radius: 50%; overflow: hidden; background: rgba(235, 232, 226, .38); }
+body.theme-light .cm-icon-plate { background: rgba(36, 30, 26, .08); }
+.cm-icon-img { display: block; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
+.cm-emoji { display: flex; align-items: center; justify-content: center; width: 74%; height: 74%; font-size: 48px; line-height: 1; pointer-events: none; }
+.cm-slot.cm-icon-drop .cm-hub .cm-face > .cm-disc, .cm-slot.cm-icon-drop .cm-hub .cm-label > .cm-name { outline: 2px dashed var(--accent); outline-offset: 4px; }
+.cm-icon-err { position: absolute; top: calc(56px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); z-index: 30; max-width: calc(100% - 32px); padding: 6px 12px; border-radius: 999px; background: var(--bg-2); border: 1px solid var(--danger); color: var(--danger); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* a project's soft colour; tapping it starts a chat there */
 /* one anatomy: a disc with a glyph in a coloured ring, a load ring round it, the name under it. An object is a
    point (cm-slot): map-paint.ts puts it there and places its parts round it as far as the zoom says */
