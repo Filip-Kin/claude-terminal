@@ -7,7 +7,7 @@ const mask = (svg: string): string => `url("data:image/svg+xml,${encodeURICompon
 function paint(root: Element): void {
   for (const a of root.querySelectorAll<HTMLAnchorElement>("a[data-chat-link]")) {
     const id = a.dataset.chatLink!, { title, status, icon } = chipLook(id);
-    const [mark, label, dot] = [a.children[0] as HTMLElement, a.children[1] as HTMLElement, a.children[2] as HTMLElement];
+    const [mark, label, dot] = [a.children[0] as HTMLElement, a.children[2] as HTMLElement, a.children[1] as HTMLElement];
     if (title === undefined) { void findChat(id); continue; }
     if (label.textContent !== title) label.textContent = title;
     mark.className = "model-icon" + (icon ? "" : " none");
@@ -34,8 +34,8 @@ export function ChatChip({ id, fallback }: { id: string; fallback: string }) {
   return (
     <a className="chat-chip" data-chat-link={id} href={`/app?c=${id}`}>
       <i className={"model-icon" + (url ? "" : " none")} aria-hidden="true" style={url ? { maskImage: url, WebkitMaskImage: url } : undefined} />
-      <span className="chat-chip-t">{title ?? fallback}</span>
       <i className={"conv-status" + (status ? " " + status : "")} aria-hidden="true" />
+      <span className="chat-chip-t">{title ?? fallback}</span>
     </a>
   );
 }

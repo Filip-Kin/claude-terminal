@@ -1847,7 +1847,8 @@ function fromChatLine(text: string, full: string, own: string | null): React.Rea
   const m = /^From chat "([^"]+)": /.exec(text);
   if (!m) return text;
   const id = /\[Sent by another chat\.[^\n]*?message_chat, chat "([A-Za-z0-9-]{6,80})"/.exec(full)?.[1];
-  return <>From chat <ChatName name={m[1]!} id={id} own={own} />: {text.slice(m[0].length)}</>;
+  // that last line is for the model, and its id and link would show as text: the chip above is the way there
+  return <>From chat <ChatName name={m[1]!} id={id} own={own} />: {text.slice(m[0].length).replace(/\s*\[Sent by another chat\.[^\n]*\]$/, "")}</>;
 }
 function NoticeRow({ it, own }: { it: Extract<Item, { kind: "notice" }>; own: string | null }) {
   const [open, setOpen] = useState(false);

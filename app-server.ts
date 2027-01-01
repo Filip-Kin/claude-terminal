@@ -410,6 +410,7 @@ async function indexRow(ctx: AppCtx, id: string, ends: typeof endsRead): Promise
 const indexEnds = new WeakMap<AppCtx, typeof endsRead>();
 const endsOf = (ctx: AppCtx): typeof endsRead => { let m = indexEnds.get(ctx); if (!m) indexEnds.set(ctx, (m = new Map())); return m; };
 async function indexAll(ctx: AppCtx): Promise<ChatIndexRow[]> {
+  useSavedReads(ctx); // a server just started: what the search index read of each chat is not read again
   const ids = new Set([...loadAppSessions(ctx), ...Object.keys(await loadTitles(ctx.titlesFile))]);
   const out: ChatIndexRow[] = [];
   let n = 0;

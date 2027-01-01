@@ -17,7 +17,7 @@ export function parseChatHref(href: string, origin = typeof location === "undefi
   return m && ID_RE.test(m[1]!) ? m[1]! : null;
 }
 export const chipHtml = (id: string, label: string): string =>
-  `<a class="chat-chip" data-chat-link="${id}" href="/app?c=${id}"><i class="model-icon none" aria-hidden="true"></i><span class="chat-chip-t">${label}</span><i class="conv-status" aria-hidden="true"></i></a>`;
+  `<a class="chat-chip" data-chat-link="${id}" href="/app?c=${id}"><i class="model-icon none" aria-hidden="true"></i><i class="conv-status" aria-hidden="true"></i><span class="chat-chip-t">${label}</span></a>`;
 // #endregion
 
 // #region finding a title written out
