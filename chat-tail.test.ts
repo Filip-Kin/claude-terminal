@@ -45,15 +45,16 @@ test("thinking, five tool calls and a reply: the thought, one line of counts, th
   expect(rows.lines.slice(0, 2).join(" ")).toBe(thought.trim());
 });
 
-test("harness rows and settled task starts are not shown", () => {
+test("a received quote is one marked line; harness rows and settled task starts are not shown", () => {
+  const at = Date.UTC(2026, 11, 31, 14, 5);
   const rows = tailRows([
     { t: "notice", kind: "task", text: "build", status: "started" },
     { t: "notice", kind: "info", text: "Automated: <task-notification>", full: "<task-notification>\n<task-id>a</task-id>" },
     { t: "notice", kind: "info", text: "<task-notification>" },
     { t: "notice", kind: "task", text: "Background command \"build\" completed (exit code 0)", status: "completed" },
     { t: "notice", kind: "skill", text: "review" },
-    { t: "notice", kind: "info", text: "From chat \"lead\": go" },
-  ], 12);
-  expect(rows.lines).toEqual(["Background command \"build\" completed (exit code 0)", "Loaded skill review", "From chat \"lead\": go"]);
-  expect(rows.ops).toEqual(["", "", ""]);
+    { t: "notice", kind: "info", text: "From chat \"lead\": go", quotes: [{ user: "filip", words: "ship it", at, chat: "lead" }] },
+  ], 12, "UTC");
+  expect(rows.lines).toEqual(["Background command \"build\" completed (exit code 0)", "Loaded skill review", "Quote · filip 14:05", "From chat \"lead\": go"]);
+  expect(rows.ops).toEqual(["", "", "quote", ""]);
 });

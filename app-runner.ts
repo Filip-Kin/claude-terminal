@@ -1005,7 +1005,7 @@ export class Conversation {
   // Live status for the conversation-list indicators: generating vs waiting on a tappable question.
   statusInfo(): { busy: boolean; waiting: boolean } { return { busy: this.busy && !this.closed, waiting: this.pendingAsks.size > 0 || this.pendingWidgets.size > 0 }; }
   // The last lines of this run, for the chat map's windows. Reads only.
-  tail(n: number): ChatTail { return { ...tailRows(this.log, n), phase: this.phase, detail: this.phaseDetail ?? "" }; }
+  tail(n: number): ChatTail { return { ...tailRows(this.log, n, this.timeZone()), phase: this.phase, detail: this.phaseDetail ?? "" }; }
 
   // The model is given today's DATE in its system prompt but no clock and no history of when turns
   // happened, so it fills the gap by inventing one: "in the hour since we started talking" after

@@ -6,7 +6,7 @@ import { HIDDEN_STRIP } from "./user-rows.ts";
 export type Op = "write" | "read";
 // What a line is, where it is not plain words: the model's thinking, or tool calls counted in one line.
 // The page draws each entry of `ops` as a class of its line.
-export type LineKind = "think" | "tool" | "";
+export type LineKind = "think" | "tool" | "quote" | "";
 export type ChatTail = { lines: string[]; ops?: LineKind[]; phase: Phase; detail: string }; // ops: one per line
 const LINE_MAX = 140, ARG_MAX = 60;
 
@@ -34,13 +34,14 @@ export function opOf(name: string, input: unknown): Op | null {
 }
 
 const WINDOW = 400, WINDOW_MAX = 6400; // events: a reply streams hundreds of deltas, a chat keeps thousands of events
-type Block = { kind: "user" | "text" | "thinking" | "tool" | "notice"; text: string };
+type Block = { kind: "user" | "text" | "thinking" | "tool" | "notice" | "quote"; text: string };
 // Read from the end only: the map asks for every open chat at every poll. The window grows while it holds
 // fewer than n lines, as far as WINDOW_MAX where there is more log than that. A block cut by its start
 // still ends with its newest words.
-export function tailRows(log: readonly AppEvent[], n: number): { lines: string[]; ops: LineKind[] } {
+// `timeZone`: the reader's, for the clock of a quote.
+export function tailRows(log: readonly AppEvent[], n: number, timeZone?: string): { lines: string[]; ops: LineKind[] } {
   for (let size = WINDOW; ; size *= 4) {
-    const rows = rowsOf(size < log.length ? log.slice(-size) : log, n);
+    const rows = rowsOf(size < log.length ? log.slice(-size) : log, n, timeZone);
     if (rows.lines.length >= n || size >= log.length || size >= WINDOW_MAX) return rows;
   }
 }
@@ -76,8 +77,9 @@ function settled(log: readonly AppEvent[]): Set<AppEvent> {
 // #endregion
 // "mcp__chats__message_chat" is message_chat.
 const toolName = (call: string) => call.split(" ")[0].replace(/^mcp__.+__/, "");
-function rowsOf(log: readonly AppEvent[], n: number): { lines: string[]; ops: LineKind[] } {
+function rowsOf(log: readonly AppEvent[], n: number, timeZone?: string): { lines: string[]; ops: LineKind[] } {
   const over = settled(log);
+  const clock = (at: number) => new Date(at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", ...(timeZone ? { timeZone } : {}) });
   const blocks = new Map<string, Block>(); // in the order each first appeared
   let serial = 0;
   const put = (key: string, kind: Block["kind"], text: string) => {
@@ -88,6 +90,8 @@ function rowsOf(log: readonly AppEvent[], n: number): { lines: string[]; ops: Li
     if (e.t === "user") put(`u${serial++}`, "user", e.text.replace(HIDDEN_STRIP, "").trim().split("\n")[0]);
     else if (e.t === "notice") {
       if (over.has(e)) continue;
+      // the person's own words that came with it: one marked line each, over the chat's text
+      for (const q of e.quotes ?? []) put(`q${serial++}`, "quote", `Quote · ${q.user} ${clock(q.at)}`);
       if (!HARNESS.test(e.text.trim())) put(`n${serial++}`, "notice", e.kind === "skill" ? `Loaded skill ${e.text}` : e.text);
     }
     else if (e.t === "text" || e.t === "thinking") put(e.bid ? `${e.t}:${e.bid}` : `b${serial++}`, e.t, e.text);
@@ -114,7 +118,7 @@ function rowsOf(log: readonly AppEvent[], n: number): { lines: string[]; ops: Li
     if (!flat(b.text)) continue; // redacted thinking holds no words
     counted();
     if (b.kind === "text" || b.kind === "thinking") for (const line of wrapped(b.text).reverse()) add(line, b.kind === "thinking" ? "think" : "");
-    else add(head(flat(b.text), LINE_MAX), "");
+    else add(head(flat(b.text), LINE_MAX), b.kind === "quote" ? "quote" : "");
   }
   counted();
   return { lines: out.reverse(), ops: ops.reverse() };
