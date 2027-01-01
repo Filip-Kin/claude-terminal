@@ -3,7 +3,7 @@
 // same places handed to the canvas for wires and light.
 import { BLOOM, DOT_PX, bareness, FORM, HUB_DISC, KIND, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, narrowOpen, restBy, smooth, unfold, type Drawn, type Item, type Role } from "./map-zoom";
 import { DIAL_R, stackDrawn, stackSpread, tintOf } from "./map-kinds";
-import { DIALS_R, IO_R, IO_X, IO_Y, SHOW } from "./map-gauge";
+import { DIALS_R, IO_R, IO_X, IO_Y, SHOW, dialRadius } from "./map-gauge";
 import { clearOf, fromSecond, nameSize, type Box } from "./map-labels";
 import { BODY, FRAME, LABEL, type Need } from "./map-built";
 import { ringFor } from "./map-attention";
@@ -250,6 +250,11 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   for (const h of laid.hubs) {
     const ke = k * boost(h.r), { R, markR, y, live } = h, open = h.born * hubOpen.get(h.id)!, mark = 1 - open, ringed = Math.max(open, live); // closed: its mark, and an outline round its live chats
     const born = ease.to(h.id + "\nn", 1, now, seenBefore ? 0 : 1);
+    // a machine's centre grows with its circle (map-gauge.ts), clear of the stacks that stand beside it
+    const dialR = h.dials ? dialRadius({ markR, R, k, open, short: Math.min(size.w, size.h), room: Math.min(Infinity, ...items.filter((i) => i.circle && i.hub === h.id).map((i) => {
+      const d = drawn.get(i.id)!;
+      return lerp(R, Math.hypot(d.x - h.x, d.y - y) - stackDrawn(i.circle!, ke) * d.scale, smooth(0, 0.5, d.bloom));
+    })) }) : markR;
     round.set(h.id, { x: h.x, y, r: lerp(markR, R, Math.max(hubOpen.get(h.id)!, live)), alpha: born }); // a wire ends on the outline where there is one
     const tint = h.status === "waiting" ? asking(h) : tintVar(h.id, h.tint), ring = ringOf(h.id, h.status, h.noticed);
     // the border and the fill go as the circle grows past the screen: inside it is the project's own space
@@ -262,7 +267,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     // the name: under the mark from far out (over a machine's dials), on the circle's top once there is one;
     // once that is off the screen it is pinned there
     // with an outline round its live chats, under that
-    const far = h.dials ? y - markR - tall - 4 / k : lerp(y + markR * (h.ring ? 1.33 : 1) + 5 * ls, y + R + 4 * ls, live);
+    const far = h.dials ? y - dialR - tall - 4 / k : lerp(y + markR * (h.ring ? 1.33 : 1) + 5 * ls, y + R + 4 * ls, live);
     const top = lerp(far, y - R - tall / 2, ease.toward(h.id + "\nt", open < 0.5 ? 0 : 1, now));
     const inside = 1 - smooth(0.85, 1.1, Math.hypot(h.x - v.x - size.w / 2 / k, y - v.y - size.h / 2 / k) / R);
     const alpha = open * inside * smooth(-15, 15, 20 - (y - R - v.y) * k);
@@ -284,18 +289,19 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     if (open >= 0.5) put(p.label, "transform", at(dx * u, top - y, ls)); // else placed with the names, below
     const d = 2 * markR;
     if (h.dials) {
-      put(p.face, "transform", at(0, 0, markR / DIAL_R));
-      const across = d * k;
+      put(p.face, "transform", at(0, 0, dialR / DIAL_R));
+      const across = 2 * dialR * k;
       fade(p.nums, smooth(...SHOW.numbers, across));
       p.slot.classList.toggle("bare", across < SHOW.numbers[0]); // too small for numbers: its icon fills it
       p.slot.classList.toggle("named", across >= SHOW.names[0]); // each number takes its name in front of it, in the same line of text
-      fade(p.io, smooth(...SHOW.io, across));
+      // disk and network stand outside the dials: they come once the dials are their own size
+      fade(p.io, smooth(...SHOW.io, d * k) * smooth(0.85, 0.98, markR / dialR));
     } else {
       put(p.face, "transform", at(0, 0, d / HUB_DISC));
       fade(p.face, mark);
       if (h.mark) { put(p.face, "--bare", bareness(d * k).toFixed(2)); put(p.label, "--open", open.toFixed(2)); }
     }
-    if (h.dials || mark > 0.5) hubTaken.push({ ...boxAt(h.x, y - markR, d * k, d * k, born), of: h.id, round: h.dials });
+    if (h.dials || mark > 0.5) hubTaken.push({ ...boxAt(h.x, y - dialR, 2 * dialR * k, 2 * dialR * k, born), of: h.id, round: h.dials });
     if (h.dials && smooth(...SHOW.io, d * k) > 0.5) for (const side of [-1, 1]) { // disk and network, which stand outside
       const s = markR / DIAL_R, r = (IO_R + 30) * s;
       hubTaken.push({ ...boxAt(h.x + side * IO_X * s, y + IO_Y * s - r, 2 * r * k, 2 * r * k, born), of: h.id, round: true });
@@ -309,7 +315,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
       // of two quiet ones the fuller wins
       // its second place while it is a mark, for where the first is taken: under a machine's dials, over a
       // project's mark and badge
-      const below = h.dials ? y + markR * 1.08 + 2 / k : y + Math.min(over, -lerp(markR * (h.ring ? 1.33 : 1), R, live)) - (h.status === "waiting" || h.status === "ready" ? 18 * badge : 0) - tall, second = open < 0.5;
+      const below = h.dials ? y + dialR * 1.08 + 2 / k : y + Math.min(over, -lerp(markR * (h.ring ? 1.33 : 1), R, live)) - (h.status === "waiting" || h.status === "ready" ? 18 * badge : 0) - tall, second = open < 0.5;
       if (second) box.alt = { ...boxAt(h.x + dx * u, below, wide, tall * k, born), of: h.id };
       (h.dials ? machines : asks ? urgent : quiet).push({ el: p.label, shows: 1 - alpha, box, ...(second ? { place: [at(dx * u, top - y, ls), at(dx * u, below - y, ls)] as [string, string] } : {}), key: h.id + "\nc", rank: `${h.status === "waiting" ? 0 : h.status === "ready" ? 1 : h.lively ? 2 : 3}${String(1e6 - h.count).padStart(7, "0")}${h.id}` });
     }
