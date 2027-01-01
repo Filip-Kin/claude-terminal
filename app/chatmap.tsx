@@ -753,7 +753,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
   const fitAll = () => fitClear(world(0), 0, farK); // the whole map, everything still inside its project
   // the first sight: everything, or where that is too small to read, the projects something is going on in
   const fitFirst = () => {
-    const whole = fitAll(), lively = hubsAt(farK).filter(([id]) => ["waiting", "ready", "busy"].includes(hubState.get(id)?.urgent ?? "off")).map(([, h]) => h);
+    const whole = fitAll(), lively = farDiscs().filter(([id]) => ["waiting", "ready", "busy"].includes(hubState.get(id)?.urgent ?? "off")).map(([, h]) => h);
     return whole.k >= READABLE_K || !lively.length ? whole : fitClear(boundsOf(lively.map((h) => ({ x: h.x - h.r / 2, y: h.y - h.r / 2, w: h.r, h: h.r }))), READABLE_K, farK);
   };
   // no further out than the whole scene, and never so far off it that the screen is empty

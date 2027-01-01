@@ -208,7 +208,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
       const asks = h.status === "waiting" || h.status === "ready" || h.status === "busy";
       const box = { ...boxAt(h.x, top, name.w * 1.08 * ls * k, tall * k, born), of: h.id };
       // of two quiet ones the fuller wins
-      (asks ? urgent : quiet).push({ el: p.label, shows: 1 - alpha, box, key: h.id + "\nc", rank: `${h.status === "waiting" ? 0 : h.status === "ready" ? 1 : h.lively ? 2 : 3}${String(1e6 - h.count).padStart(7, "0")}${h.id}` });
+      (asks ? urgent : quiet).push({ el: p.label, shows: 1 - alpha, box, key: h.id + "\nc", rank: `${h.status === "waiting" ? 0 : h.status === "ready" ? 1 : h.lively || h.dials ? 2 : 3}${String(1e6 - h.count).padStart(7, "0")}${h.id}` });
     }
     put(p.badge, "transform", at(0, over, badge));
     if (p.hit) { put(p.hit, "display", narrow ? "" : "none"); put(p.hit, "transform", at(0, top - y, u)); }
