@@ -23,7 +23,8 @@ import { MAX_HOOK_BYTES, pullPush, signatureOk } from "./github-hook.ts";
 import { setProviderSampleDb } from "./provider-ration.ts";
 import { currentModel } from "./tab-model.ts";
 import { createUsageBoard } from "./usage-board.ts";
-import { appRoutes, findTranscript, tellChat, runnableModel, spawnRefusal, startSpawned, startSearch, warmApp, type AppCtx } from "./app-server.ts";
+import { appRoutes, findTranscript, tellChat, runnableModel, spawnRefusal, startSpawned, startSearch, warmApp, noticeTitle, workerChat, type AppCtx } from "./app-server.ts";
+import { initNotices, appNotices, statusNotification, PUSH_DEFAULTS, type NotifPayload } from "./chat-notices.ts";
 import { MAX_UPLOAD_BYTES, MAX_UPLOAD_LABEL } from "./app/limits.ts";
 import { bodyGuard } from "./upload-stream.ts";
 import { initSubscriptionResume } from "./subscription-resume.ts";
@@ -173,7 +174,6 @@ function addSub(s: PushSub) {
 }
 function removeSub(endpoint: string) { const n = subs.length; subs = subs.filter((x) => x.endpoint !== endpoint); if (subs.length !== n) saveSubs(); }
 
-type NotifPayload = { title: string; body?: string; url?: string; tag?: string; icon?: string; requireInteraction?: boolean; sessionId?: string; renotify?: boolean; silent?: boolean; status?: StatusPayload };
 async function pushAll(payload: NotifPayload, opts?: { cadenceOnly?: boolean }): Promise<{ sent: number; pruned: number }> {
   const data = JSON.stringify(payload);
   const dead: string[] = [];
@@ -181,7 +181,7 @@ async function pushAll(payload: NotifPayload, opts?: { cadenceOnly?: boolean }):
   await Promise.all(targets.map(async (s) => {
     // urgency:high tells the push service (FCM/Mozilla/APNs) to deliver immediately
     // instead of batching for power-saving, which is what made pushes feel slow.
-    try { await webpush.sendNotification(s as any, data, { TTL: 120, urgency: "high" }); }
+    try { await webpush.sendNotification(s as any, data, { TTL: 120, urgency: payload.urgency ?? "high" }); }
     catch (e: any) { const c = e?.statusCode; if (c === 404 || c === 410) dead.push(s.endpoint); }
   }));
   for (const d of dead) removeSub(d);
@@ -470,21 +470,18 @@ const appCtx: AppCtx = {
   // configured, so a vanilla install (and guest sidecars) simply never show the mic.
   sttUrl: cfg.sttUrl || (cfg.voice ? "http://127.0.0.1:7801" : undefined),
   ttsUrl: cfg.ttsUrl || (cfg.voice ? "http://127.0.0.1:7802" : undefined),
-  // Claude asked a question with no client streaming that conversation: push the owner so the
-  // turn doesn't hang unseen. Suppressed when a device is actively watching that session.
+  // A question to the person: one notice, and its push (chat-notices.ts). A focused app window shows the
+  // notice itself, every other device gets the push.
   notifyAsk: (info) => {
-    if (isWatched(info.sessionId)) return;
-    const body = info.question.length > 160 ? info.question.slice(0, 157) + "…" : info.question;
-    void pushAll({
-      title: "Claude has a question",
-      body,
-      url: "/app?c=" + encodeURIComponent(info.sessionId),
-      tag: "ask-" + info.sessionId,
-      sessionId: info.sessionId,
-      requireInteraction: true,
-    });
+    void appNotices()?.question(info.sessionId, info.question).catch((e) => console.error("[notices] question failed:", e));
   },
 };
+initNotices({
+  file: join(STATE_DIR, "claude-app-notices.json"), user: OWNER,
+  title: (id) => noticeTitle(appCtx, id), worker: (id) => workerChat(appCtx, id),
+  push: (p) => void pushAll(p).then((r) => console.log(`[notice] ${p.tag} sent=${r.sent} pruned=${r.pruned}`)),
+});
+const pushPrefs = () => appNotices()?.prefs() ?? PUSH_DEFAULTS;
 try { startSearch(appCtx); } catch (e) { console.error("[search] not set up:", e); }
 setTimeout(() => void warmApp(appCtx).catch((e) => console.error("[warm] not read:", e)), 1000).unref();
 // Status push: one coalesced, silently-updating notification while agents work, which is also the
@@ -509,13 +506,10 @@ if (cfg.statusPush !== false) {
       // Same shape as the [turn] log, so `journalctl -u claude-terminal.service | grep '\[status\]'`
       // shows exactly what went out and to how many devices. sent=0 means no cadence-capable device is
       // subscribed, which is a very different problem from the push not firing at all.
-      void pushAll({
-        title: p.title, body: p.body, url: "/app", tag: "ct-status",
-        // renotify stays off: a same-tag replacement with renotify:false updates with no sound or
-        // vibration, which is the whole reason this cadence is tolerable.
-        // Only the unwatched conversations get a delta pull; the watched one is caching itself.
-        renotify: false, silent: true, status: { ...p, convs: unwatched },
-      }, { cadenceOnly: true }).then((r) => {
+      // Off unless the person turned working or finished pushes on; silent either way (chat-notices.ts).
+      const note = statusNotification(p, unwatched, pushPrefs());
+      if (!note) return;
+      void pushAll(note, { cadenceOnly: true }).then((r) => {
         console.log(`[status] ${p.idle ? "idle" : "live"} working=${p.working} waiting=${p.waiting} finished=${p.finished} warm=${unwatched.length}/${p.convs.length} sent=${r.sent} pruned=${r.pruned}`);
       });
     },
@@ -811,6 +805,7 @@ const server = Bun.serve({
       if (isWatched(id)) {
         return Response.json({ ok: true, suppressed: true });
       }
+      if (!pushPrefs()[kind === "waiting" ? "question" : "finished"]) return Response.json({ ok: true, suppressed: true });
       const t = (await titleForSession(id)) || `Session ${id}`;
       const title = kind === "waiting" ? "⏳ Waiting for input" : "✅ Turn finished";
       const res = await pushAll({

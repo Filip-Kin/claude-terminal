@@ -36,6 +36,7 @@ import { chatName, familyOf, recentTraffic, setChatsHost, type ChatModel, type C
 import { saidIn, type Said } from "./user-asks";
 import { sessionHolders, heldMessage } from "./session-lock";
 import { folded, typedStore, type TypedStore } from "./app-typed";
+import { appNotices } from "./chat-notices.ts";
 import { family, parentOf } from "./self-usage.ts";
 import { HOME_ID, circleContext, circleInfo, circleOf, circlePaths, readNotes, readRoots, recentNotes, recordStore, setCircleContext, stateRoots, type CircleConfig, type CircleDef } from "./circles.ts";
 import type { ChatTail } from "./chat-tail.ts";
@@ -806,6 +807,18 @@ function registerChats(ctx: AppCtx) {
 
 function isChat(id: string, entry: string | null | undefined, ctx: AppCtx): boolean {
   return !entry || entry === "cli" || loadAppSessions(ctx).has(id);
+}
+// #endregion
+
+// #region notices (chat-notices.ts): what this server knows of a chat for them
+export async function noticeTitle(ctx: AppCtx, id: string): Promise<string> {
+  const c = get(id);
+  try { if (c) return await chatTitle(ctx, c); } catch (e) { console.error("[notices] title not read:", id, e); }
+  return loadSpawned(ctx)[id] ?? "Chat";
+}
+// A worker the sidebar folds under another chat raises no notice of its own without its bell.
+export async function workerChat(ctx: AppCtx, id: string): Promise<boolean> {
+  return folded(!!parentOf(id) || id in loadSpawned(ctx), typedChats(ctx).has(id), (await loadFavs(ctx.favoritesFile)).has(id));
 }
 // #endregion
 
@@ -1789,6 +1802,22 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     const activeUsers = ctx.activeUsers?.() ?? null;
     const warnPct = ctx.subscriptionWarnPct ?? 70;
     return jsonRes({ ...(u ? { available: true, ...u } : { available: false }), subscription, activeUsers, warnPct }, ctx, req);
+  }
+
+  // Notices newer than `since`, which of them were seen, the chats with a finish bell, and the push kinds.
+  if (path === "/app/api/notices" && (req.method === "GET" || req.method === "POST")) {
+    const n = appNotices();
+    if (!n) return jsonRes({ error: "notices are off" }, ctx, req, 404);
+    let since = Number(new URL(req.url).searchParams.get("since")) || 0;
+    if (req.method === "POST") {
+      const b = await req.json().catch(() => null) as { seen?: unknown; watch?: { id?: unknown; on?: unknown }; push?: Record<string, unknown> } | null;
+      if (!b) return jsonRes({ error: "body required" }, ctx, req, 400);
+      if (Array.isArray(b.seen)) n.seen(b.seen.map(String));
+      if (typeof b.watch?.id === "string" && b.watch.id) n.watch(b.watch.id, !!b.watch.on);
+      if (b.push && typeof b.push === "object") n.setPrefs(b.push);
+      since = Number.MAX_SAFE_INTEGER; // a write answers with the state, not with the list again
+    }
+    return jsonRes(n.since(since), ctx, req);
   }
 
   if (req.method === "GET" && path === "/app/api/favorites") {
