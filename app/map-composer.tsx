@@ -85,7 +85,7 @@ export function MapComposer({ chat, beside, onClose, onFiles, children }: Props)
   }, []);
   const files = (e: React.DragEvent) => Array.from(e.dataTransfer?.types || []).includes("Files");
   return (
-    <aside ref={root} className="mc-panel" role="dialog" aria-label="Composer" style={{ flexBasis: width }} onTouchStart={(e) => e.stopPropagation()}
+    <aside ref={root} className="mc-panel" role="dialog" aria-label="Composer" style={{ flexBasis: width }}
       onDragOver={(e) => { if (files(e)) e.preventDefault(); }}
       onDrop={(e) => { if (e.defaultPrevented || !files(e)) return; e.preventDefault(); onFiles(Array.from(e.dataTransfer.files)); }}>
       <div className="mc-grip" role="separator" aria-orientation="vertical" aria-label="Panel width"
