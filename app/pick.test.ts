@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "fs";
 import { join } from "path";
-import { choosePlan, needsSignIn } from "./pick";
+import { choosePlan, needsSignIn, renewedSignin } from "./pick";
 
 const run = async (plan: { id: string; label: string; login?: boolean }, reply: () => Promise<{ plans?: unknown; error?: string }>, flow = true) => {
   const got = { done: 0, lines: [] as string[], signIn: 0, posted: 0 };
@@ -27,4 +27,12 @@ test("the composer's menus mark such a plan and no pick or rename swallows its e
   expect(main).toContain('"Sign-in needed"');
   expect(main).not.toContain("catch { /* the next poll shows the real selection */ }");
   expect(main).not.toMatch(/api\.(setTitle|compact)\([^)]*\); \} catch \{ \/\* \*\/ \}/);
+});
+
+test("signing a plan in again keeps it: only a new plan gets the name step", () => {
+  const prev = [{ ...work, login: false }];
+  expect(renewedSignin(prev, { added: work.id, renewed: true })).toBe(true);
+  expect(renewedSignin(prev, { added: work.id })).toBe(true);
+  expect(renewedSignin([], { added: work.id, renewed: true })).toBe(true);
+  expect(renewedSignin(prev, { added: "p2" })).toBe(false);
 });

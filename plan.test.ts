@@ -362,6 +362,75 @@ test("a reconnect whose old name is taken gets a default name", async () => {
   expect(await mustPlace("gggggggg", "org1|a@b.c", home, mirror)).toBe(a);
   expect(readPlans(home)).toEqual([{ id: other, name: "Plan" }, { id: a, name: "Plan 2", account: "org1|a@b.c" }]);
 });
+
+// What the CLI leaves when a refresh token expires: empty tokens, .claude.json untouched.
+function loggedOut(home: string, id: string, org: string | null = null) {
+  const d = loginDir(home, id);
+  mkdirSync(d, { recursive: true });
+  writeFileSync(join(d, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "", refreshToken: "", expiresAt: 0, loginEnded: true } }));
+  if (org) writeFileSync(join(d, ".claude.json"), ACC(org, "a@b.c"));
+}
+const WORK = "wwwwwwww", ACC1 = "org1|a@b.c";
+function workPlan(account?: string) {
+  const home = newHome(), mirror = tmp.dir("mirror-");
+  writeFileSync(join(home, "plans.json"), JSON.stringify({ plans: [account ? { id: WORK, name: "Work", account } : { id: WORK, name: "Work" }] }));
+  return { home, mirror };
+}
+function expectRenewed(home: string) {
+  expect(readPlans(home)).toEqual([{ id: WORK, name: "Work", account: ACC1 }]);
+  expect(planToken(WORK, home)).toBe("new");
+  expect(existsSync(loginDir(home, "nnnnnnnn"))).toBe(false);
+  expect(existsSync(loginDir(home, WORK) + ".old")).toBe(false);
+}
+
+test("a logged-out plan is renewed by the same account, not duplicated", async () => {
+  const { home, mirror } = workPlan(ACC1);
+  loggedOut(home, WORK, "org1");
+  freshLogin(home, "nnnnnnnn", "new", "org1");
+  expect(await placeLogin("nnnnnnnn", ACC1, home, mirror)).toEqual({ id: WORK, renewed: true });
+  expectRenewed(home);
+});
+
+test("a logged-out plan with no account on record matches by its .claude.json", async () => {
+  const { home, mirror } = workPlan();
+  loggedOut(home, WORK, "org1");
+  freshLogin(home, "nnnnnnnn", "new", "org1");
+  expect(await placeLogin("nnnnnnnn", ACC1, home, mirror)).toEqual({ id: WORK, renewed: true });
+  expectRenewed(home);
+});
+
+test("a target plan takes a sign-in that reports no account", async () => {
+  const { home, mirror } = workPlan(ACC1);
+  loggedOut(home, WORK, "org1");
+  freshLogin(home, "nnnnnnnn", "new", null);
+  expect(await placeLogin("nnnnnnnn", null, home, mirror, "claude", WORK)).toEqual({ id: WORK, renewed: true });
+  expectRenewed(home);
+});
+
+test("a target plan of another account is left alone", async () => {
+  const { home, mirror } = workPlan(ACC1);
+  loggedOut(home, WORK, "org1");
+  freshLogin(home, "nnnnnnnn", "new", "org2");
+  expect(await placeLogin("nnnnnnnn", "org2|a@b.c", home, mirror, "claude", WORK)).toEqual({ id: "nnnnnnnn" });
+  expect(readPlans(home)).toEqual([{ id: WORK, name: "Work", account: ACC1 }, { id: "nnnnnnnn", name: "Plan", account: "org2|a@b.c" }]);
+  expect(planToken(WORK, home)).toBeNull();
+});
+
+test("a new account with no target is a new plan", async () => {
+  const { home, mirror } = workPlan(ACC1);
+  loggedOut(home, WORK, "org1");
+  freshLogin(home, "nnnnnnnn", "new", "org2");
+  expect(await placeLogin("nnnnnnnn", "org2|a@b.c", home, mirror)).toEqual({ id: "nnnnnnnn" });
+  expect(readPlans(home).map((p) => p.name)).toEqual(["Work", "Plan"]);
+});
+
+test("a plan whose login dir is gone is renewed by the same account", async () => {
+  const { home, mirror } = workPlan(ACC1);
+  freshLogin(home, "nnnnnnnn", "new", "org1");
+  expect(existsSync(loginDir(home, WORK))).toBe(false);
+  expect(await placeLogin("nnnnnnnn", ACC1, home, mirror)).toEqual({ id: WORK, renewed: true });
+  expectRenewed(home);
+});
 // #endregion
 
 test("sign-in with a stubbed CLI: remove and sign in again to the same account keeps the id", async () => {
