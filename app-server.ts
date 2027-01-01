@@ -1472,6 +1472,8 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
     providers: providerList().filter((p) => p.spec.plans).map(providerPlanBody),
   });
   const planErr = (error: string) => jsonRes({ error }, ctx, req, 400);
+  // A finished sign-in: `added` is the plan it was filed as, `renewed` says the person already had it.
+  const signedIn = (r: { id: string; renewed?: true }) => ({ ...planBody(), added: r.id, ...(r.renewed ? { renewed: true } : {}) });
   if (req.method === "GET" && path === "/app/api/plan") return jsonRes(planBody(), ctx, req);
   if (req.method === "POST" && path === "/app/api/plan") {
     let b: any = {}; try { b = await req.json(); } catch {}
@@ -1501,26 +1503,29 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
   }
   if (req.method === "POST" && path === "/app/api/plan/signin" && signinMode() === "flow") {
     let b: any = {}; try { b = await req.json(); } catch {}
-    if (typeof b.provider === "string" && b.provider && b.provider !== "claude") {
-      const flow = providerById(b.provider)?.spec.plans?.signin;
+    const provider = typeof b.provider === "string" && b.provider ? b.provider : "claude";
+    // "Sign in again": the plan to sign in to. An unknown id is ignored.
+    const target = typeof b.plan === "string" && /^[a-z0-9]{8}$/.test(b.plan) && plansOf(provider).some((p) => p.id === b.plan) ? (b.plan as string) : undefined;
+    if (provider !== "claude") {
+      const flow = providerById(provider)?.spec.plans?.signin;
       if (!flow) return planErr("Sign-in failed");
-      const r = await startProviderSignin(b.provider, flow);
+      const r = await startProviderSignin(provider, flow, undefined, undefined, undefined, undefined, target);
       return "error" in r ? planErr(r.error) : jsonRes(r, ctx, req);
     }
-    const url = await startSignin();
+    const url = await startSignin(undefined, undefined, undefined, undefined, target);
     return url ? jsonRes({ url }, ctx, req) : planErr("Sign-in failed");
   }
   // A sign-in with nothing to paste back (a device code): the client asks until it is done.
   if (req.method === "GET" && path === "/app/api/plan/signin" && signinMode() === "flow") {
     const r = providerSigninState();
     if ("pending" in r) return jsonRes(r, ctx, req);
-    return "error" in r ? planErr(r.error) : jsonRes({ ...planBody(), added: r.id }, ctx, req);
+    return "error" in r ? planErr(r.error) : jsonRes(signedIn(r), ctx, req);
   }
   if (req.method === "POST" && path === "/app/api/plan/signin/code" && signinMode() === "flow") {
     let b: any = {}; try { b = await req.json(); } catch {}
     const r = typeof b.code !== "string" ? { error: "Code not accepted" }
       : pendingProviderSignin() ? await finishProviderSignin(b.code) : await finishSignin(b.code);
-    return "error" in r ? planErr(r.error) : jsonRes({ ...planBody(), added: r.id }, ctx, req);
+    return "error" in r ? planErr(r.error) : jsonRes(signedIn(r), ctx, req);
   }
   if (req.method === "POST" && path === "/app/api/plan/token") {
     let b: any = {}; try { b = await req.json(); } catch {}
