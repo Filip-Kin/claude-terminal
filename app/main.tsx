@@ -47,6 +47,7 @@ const ChatMapOverlay = React.lazy(() => import("./chatmap"));
 import { loadDraft, onDraft, pastedImages, saveDraft, setAttached } from "./composer-store";
 import { MapComposer, useMapDrop, type PanelAt } from "./map-composer";
 import { rowPick } from "./map-row";
+import { choosePlan, needsSignIn } from "./pick";
 import { intoList, mayScrollList } from "./map-focus";
 import { askScroll, openAskAt, writing } from "./map-ask";
 import { sendOutcome, type SayApi } from "./map-say";
@@ -2278,6 +2279,7 @@ function App() {
   // The plan the open chat's next message runs on: its own pick, else the selection (new chat, or a chat from before per-chat plans).
   const chatPlanId = isRealConv ? activeStore!.plan : null;
   const activePlan = (chatPlanId && (!modelProvider || planList.some((p) => p.id === chatPlanId)) ? chatPlanId : null) || (modelProvider ? providerPlans?.plan : planInfo?.plan) || "shared";
+  const planFlow = modelProvider ? !!providerPlans?.signin : planInfo?.signin === "flow"; // plans are signed in to here (pick.ts)
   const planPending = busy && isRealConv && !!activeStore!.runPlan && activeStore!.runPlan !== activePlan;
   const fableSelected = /fable/i.test(rawModel) || /fable/i.test(model);
   // A provider chat always shows its plan's limits; a Claude chat only on a connected plan (shared has the ration bars).
@@ -2678,7 +2680,10 @@ function App() {
     if (!s || s.compacting) return;
     trail.resume(); forceBottom.current = true; // pin to the bottom so the banner (then the card) is in view
     s.beginCompact(); // optimistic banner; the backend "compacting"/"compact" events keep it honest
-    try { await api.compact(s.id); } catch { /* */ }
+    try {
+      const r = await api.compact(s.id);
+      if (r?.error) { console.error("[compact]", r.error); s.endCompactFallback(); setModelError(r.error === "no live conversation to compact" ? "Compact: chat not running" : r.error); return; }
+    } catch (e) { console.error("[compact]", e); setModelError("Compact: server not reached"); }
     // Safety net: if the compact events never arrive (e.g. dropped stream), clear the banner anyway.
     // A real compaction of a full context takes minutes, not seconds (measured: 122s on a 477k-token
     // conversation). At 45s this fired MID-compaction: the banner vanished, the ring refreshed against
@@ -3761,7 +3766,8 @@ function App() {
     if (next == null) return;
     const t = next.trim();
     setConvs((cs) => cs.map((c) => (c.sessionId === id ? { ...c, title: t || c.title } : c)));
-    try { await api.setTitle(id, t); } catch { /* */ }
+    try { const r = await api.setTitle(id, t); if (r?.error) { console.error("[title]", r.error); setModelError(r.error); } }
+    catch (e) { console.error("[title]", e); setModelError("Rename failed: server not reached"); }
   };
   // #endregion
 
@@ -3875,7 +3881,7 @@ function App() {
       },
     }];
     if (effortValue) list.push({ label: "Effort", value: effortValue, options: effortOptions, onPick: (id) => void onPickEffort(id) });
-    if (planList.length > 1) list.push({ label: "Plan", value: activePlan, options: planList, onPick: (id) => void onPickPlan(id) });
+    if (planList.length > 1) list.push({ label: "Plan", value: activePlan, options: planList.map((p) => (needsSignIn(p, planFlow) ? { ...p, label: `${p.label} · ${"Sign-in needed"}` } : p)), onPick: (id) => void onPickPlan(id) });
     return list;
   };
   const [handoff, setHandoff] = useState<{ id: string; model: string; label: string; to: string; from: string; sending?: boolean } | null>(null);
@@ -3955,8 +3961,8 @@ function App() {
       s.model = m; s.signal(); // this conversation only; the server's model event confirms it for every device
       try {
         const r = await api.setModel({ id: s.id, model: m });
-        // another provider's model: the chat stays as it was. Any other refusal is "not live": the next send resumes with s.model
-        if (r?.code === "provider") { s.model = before; s.signal(); setModelError(r.error); }
+        // "not live" is no refusal: the next send resumes with s.model. Any other leaves the chat as it was, and says why
+        if (r?.error && r.error !== "no live conversation") { console.error("[model] pick refused:", r.error); s.model = before; s.signal(); setModelError(r.error); }
       } catch (e) { console.error("[model]", e); /* offline: the next send resumes with s.model */ }
       return;
     }
@@ -3970,8 +3976,9 @@ function App() {
     if (id === claudeEffort) return;
     const s = activeStoreRef.current;
     if (s && !s.id.startsWith("new-") && !s.id.startsWith("pending-")) {
+      const before = s.effort;
       s.effort = id; s.signal();
-      try { const r = await api.setModel({ id: s.id, effort: id }); if (r?.error) setModelError(r.error); }
+      try { const r = await api.setModel({ id: s.id, effort: id }); if (r?.error) { console.error("[effort] pick refused:", r.error); s.effort = before; s.signal(); setModelError(r.error); } }
       catch (e) { console.error("[effort]", e); /* offline: the next send resumes with s.effort */ }
       return;
     }
@@ -3981,14 +3988,16 @@ function App() {
   /** Picks a plan: for the open chat from its next message, and as the plan new chats start on. An error leaves both as they were. */
   const onPickPlan = async (id: string) => {
     setPlanMenuOpen(false);
-    if (id === activePlan) return;
+    if (id === activePlan && !needsSignIn(planList.find((p) => p.id === id), planFlow)) return;
     const s = activeStoreRef.current, real = !!s && !s.id.startsWith("new-") && !s.id.startsWith("pending-");
-    try {
-      const d = await api.planPost("", { plan: id, ...(modelProvider ? { provider: modelProvider } : {}), ...(real ? { id: s!.id } : {}) });
-      if (!d?.plans) return;
-      setPlanInfo(d);
-      if (real) { s!.plan = id; s!.signal(); }
-    } catch { /* the next poll shows the real selection */ }
+    const plan = planList.find((p) => p.id === id);
+    if (!plan) return;
+    setModelError(null);
+    await choosePlan(plan, planFlow, () => api.planPost("", { plan: id, ...(modelProvider ? { provider: modelProvider } : {}), ...(real ? { id: s!.id } : {}) }), {
+      done: (d) => { setPlanInfo(d as unknown as PlanInfo); if (real) { s!.plan = id; s!.signal(); } },
+      refused: setModelError,
+      signIn: () => openConnect(modelProvider ?? "claude"),
+    });
   };
 
   const startRename = () => { if (!activeId) return; setTitleDraft(convs.find((c) => c.sessionId === activeId)?.title || ""); setEditingTitle(true); };
@@ -3997,7 +4006,8 @@ function App() {
     setEditingTitle(false);
     if (!activeId) return;
     if (t) setConvs((cs) => cs.map((c) => (c.sessionId === activeId ? { ...c, title: t } : c)));
-    try { await api.setTitle(activeId, t); } catch { /* */ }
+    try { const r = await api.setTitle(activeId, t); if (r?.error) { console.error("[title]", r.error); setModelError(r.error); } }
+    catch (e) { console.error("[title]", e); setModelError("Rename failed: server not reached"); }
     setTimeout(refreshConvs, 300);
   };
 
@@ -4631,8 +4641,8 @@ function App() {
             {planMenuOpen && (
               <div className="model-menu" onMouseLeave={() => setPlanMenuOpen(false)}>
                 {planList.map((p) => (
-                  <button key={p.id} className="model-row" onClick={() => onPickPlan(p.id)}>
-                    <span className="model-line">{p.label}{p.id === activePlan && <span className="dot">●</span>}</span>
+                  <button key={p.id} className={"model-row" + (needsSignIn(p, planFlow) ? " signed-out" : "")} onClick={() => onPickPlan(p.id)}>
+                    <span className="model-line">{p.label}{needsSignIn(p, planFlow) && <span className="model-note">{"Sign-in needed"}</span>}{p.id === activePlan && <span className="dot">●</span>}</span>
                   </button>
                 ))}
               </div>
