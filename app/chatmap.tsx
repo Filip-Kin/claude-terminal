@@ -1277,11 +1277,11 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     <div className={`cm-root${focus || selected ? " focusing" : ""}`} role="region" aria-label="Map" onScroll={(e) => { if (e.target === e.currentTarget) e.currentTarget.scrollTop = e.currentTarget.scrollLeft = 0; }} onTouchStart={(e) => e.stopPropagation()}>
       <div ref={stageRef} className="cm-stage" onScroll={(e) => { if (e.target === e.currentTarget) e.currentTarget.scrollTop = e.currentTarget.scrollLeft = 0; }} onPointerOver={hover} onPointerLeave={hover} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerEnd} onPointerCancel={onPointerEnd} onClick={onClick}>
         <canvas ref={canvasRef} className="cm-fx" aria-hidden />
+        <WireNames tags={tags.current} />{/* with the wires, under all that stands on them */}
         <div ref={worldRef} className="cm-world">
           {itemNodes}
           {hubNodes}
         </div>
-        <WireNames tags={tags.current} />
       </div>
       {here && byId.get(here) && (
         <div ref={title} data-hub={here} className={`cm-title here ${hubState.get(here)?.urgent ?? "off"}`} style={tint(here) as React.CSSProperties} {...(["waiting", "ready"].includes(hubState.get(here)?.urgent ?? "") ? { role: "button", tabIndex: 0, onClick: () => { goAsking(here); }, onKeyDown: (e: React.KeyboardEvent) => { if (e.key === "Enter") goAsking(here); } } : {})}>
