@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { tailLines } from "./chat-tail";
+import { tailLines, tailRows } from "./chat-tail";
 import type { AppEvent } from "./app-runner";
 
 const log: AppEvent[] = [
@@ -20,17 +20,27 @@ const log: AppEvent[] = [
 
 test("one line per block, newest last", () => {
   const lines = tailLines(log, 12);
-  expect(lines[0]).toBe("fix the war bot");
-  expect(lines[1]).toBe("…The bot taps twice.");
-  expect(lines[2].startsWith("Bash cd /p/coc-bot && grep -n tap attack.py xx")).toBe(true);
-  expect(lines[2].length).toBe("Bash ".length + 60);
-  expect(lines.slice(3, 5)).toEqual(["Read /p/coc-bot/attack.py", "Grep"]);
-  expect(lines[5]).toBe("…" + "a".repeat(135) + " END"); // the newest words of a reply
-  expect(lines[6]).toBe("From chat \"lead\": status?");
+  expect(lines).toEqual(["fix the war bot", "The bot taps twice.", "Bash 1 · Read 1 · Grep 1", "…" + "a".repeat(139), "END", "From chat \"lead\": status?"]);
+  expect(tailRows(log, 12).ops).toEqual(["", "think", "tool", "", "", ""]);
   expect(lines.every((l) => l.length <= 140)).toBe(true);
 });
 
 test("only the last n", () => {
   expect(tailLines(log, 2)).toEqual(tailLines(log, 12).slice(-2));
   expect(tailLines([], 5)).toEqual([]);
+});
+
+test("thinking, five tool calls and a reply: the thought, one line of counts, the reply", () => {
+  const call = (id: string, name: string): AppEvent => ({ t: "tool_use", id, name, input: { command: "ls" } });
+  const thought = "The attack misses because the second finger lands early. " + "I will check the timing in the log. ".repeat(5);
+  const rows = tailRows([
+    { t: "thinking", text: thought + "\nThen fix it.", bid: "m:0" },
+    call("1", "Bash"), call("2", "Read"), call("3", "Bash"), call("4", "mcp__chats__message_chat"), call("5", "Bash"),
+    { t: "thinking", text: "", bid: "m:6" }, // redacted: no words
+    { t: "text", text: "Fixed the delay.\n```ts\nconst x = 1;\n```\nTests pass.", bid: "m:7" },
+  ], 12);
+  expect(rows.ops).toEqual(["think", "think", "think", "tool", "", ""]);
+  expect(rows.lines.slice(2)).toEqual(["Then fix it.", "Bash 3 · Read 1 · message_chat 1", "Fixed the delay.", "Tests pass."]);
+  expect(rows.lines[2]).toBe("Then fix it.");
+  expect(rows.lines.slice(0, 2).join(" ")).toBe(thought.trim());
 });

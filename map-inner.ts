@@ -4,7 +4,7 @@
 import { readdir, readFile, stat } from "fs/promises";
 import { dirname, join } from "path";
 import type { AppEvent } from "./app-runner";
-import { tailRows, type Op } from "./chat-tail.ts";
+import { tailRows, type LineKind } from "./chat-tail.ts";
 import { touchesIn, type Touch } from "./map-scan.ts";
 import { behind, failed } from "./map-run.ts";
 import { scanParent } from "./spawned.ts";
@@ -12,9 +12,9 @@ import { newState, readAppended, type ReadState } from "./transcript-lines.ts";
 import { HIDDEN_STRIP, shortTitle } from "./user-rows.ts";
 
 // key: what /app/api/spawned/transcript takes for it.
-export type Inner = { agent: string; key: string; label: string; model: string; startedAt: number; at: number; endedAt?: number; lines: string[]; ops: (Op | "")[]; touches: Touch[]; cwd: string | null };
+export type Inner = { agent: string; key: string; label: string; model: string; startedAt: number; at: number; endedAt?: number; lines: string[]; ops: LineKind[]; touches: Touch[]; cwd: string | null };
 
-const EVERY_MS = 2000, QUIET_MS = 15 * 60_000, UNUSED_MS = 10 * 60_000, EVENTS_KEPT = 80, TOUCHES_KEPT = 60, LINES = 12;
+const EVERY_MS = 2000, QUIET_MS = 15 * 60_000, UNUSED_MS = 10 * 60_000, EVENTS_KEPT = 200, TOUCHES_KEPT = 60, LINES = 12;
 export const LINGER_MS = 2 * 60_000; // an ended one stays this long, dim
 
 type Agent = { st: ReadState; events: AppEvent[]; touches: Touch[]; model: string; cwd: string | null; asked: string; ended: boolean };
