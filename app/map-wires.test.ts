@@ -63,3 +63,8 @@ test("a tap on a folded stack shows its list", () => {
   expect(noteRows({ label: "gate.py", detail: { lines: ["101", "102"] } }).map((r) => r.label)).toEqual(["gate.py", "101", "102"]);
   expect(noteRows({ label: "bash", sub: "CPU 4%" })).toEqual([{ label: "bash", value: "CPU 4%" }]);
 });
+
+test("two wires to one end are named once", () => {
+  const got = alongNames([wire("sel", "b", [100, 100], [700, 100]), wire("b", "sel", [700, 500], [100, 500])], [], v, size, (id) => id === "sel", names);
+  expect(got.map((t) => t.text)).toEqual(["b"]);
+});

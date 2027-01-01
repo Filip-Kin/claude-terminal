@@ -1163,6 +1163,9 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-mini .cm-mark { width: 70%; height: 70%; }
 @keyframes cm-flash { 0%, 70% { opacity: 1; } 100% { opacity: 0; } }
 .cm-note { position: absolute; width: 280px; max-height: 172px; overflow: auto; box-sizing: border-box; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg-2); font-size: 13px; box-shadow: 0 8px 24px rgba(0, 0, 0, .3); }
+.cm-note { z-index: 40; }
+.cm-note strong { display: block; }
+.cm-note p + strong { margin-top: 8px; }
 .cm-note p { margin: 6px 0 0; color: var(--text-2); }
 .cm-composer { position: absolute; right: calc(12px + env(safe-area-inset-right)); bottom: calc(12px + env(safe-area-inset-bottom)); width: 360px; box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; padding: 10px; border-radius: 14px; border: 1px solid var(--line); background: var(--bg-2); box-shadow: 0 12px 32px rgba(0, 0, 0, .35); }
 .cm-composer-head { display: flex; align-items: center; justify-content: space-between; font-size: 14px; font-weight: 600; }

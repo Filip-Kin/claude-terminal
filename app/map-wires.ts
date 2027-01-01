@@ -93,8 +93,9 @@ export function alongNames(wires: readonly Wire[], covers: readonly Cover[], v: 
     const q = onScreenCurve(w.curve, v), from = end === w.to ? q : flip(q), ends = drawnEnds(w, q, v.k, cover);
     return [{ w, end, label, from, most: pointed ? 1 : ends[end === w.to ? 0 : 1] >= 0.5 ? 1 : ends[end === w.to ? 0 : 1], rank: (pointed ? 100 : 0) + named.rank }];
   }).sort((x, y) => y.rank - x.rank || x.end.localeCompare(y.end));
-  const taken: Box[] = [], out: Along[] = [];
+  const taken: Box[] = [], out: Along[] = [], written = new Set<string>();
   for (const f of found) {
+    if (written.has(f.end + "\n" + f.label)) continue; // two wires to one end (holds it, and used it) are named once
     const line = run(f.from, f.most, size), long = line[line.length - 1].s, room = long - LEAD - 6;
     if (room < SHORTEST) continue; // the far end's own name is right there
     const chars = Math.floor((room - 10) / CHAR_PX);
@@ -104,7 +105,7 @@ export function alongNames(wires: readonly Wire[], covers: readonly Cover[], v: 
       const points = Array.from({ length: 13 }, (_, i) => pointAt(line, start + (wide * i) / 12));
       const boxes = points.map((p): Box => ({ x0: p.x - 6, y0: p.y - 15, x1: p.x + 6, y1: p.y, alpha: 1 }));
       if (boxes.some((n) => taken.some((t) => n.x0 < t.x1 && t.x0 < n.x1 && n.y0 < t.y1 && t.y0 < n.y1))) continue;
-      taken.push(...boxes);
+      taken.push(...boxes); written.add(f.end + "\n" + f.label);
       const ordered = flipped(points[0], points[points.length - 1]) ? [...points].reverse() : points;
       const used = straight ? [ordered[0], ordered[ordered.length - 1]] : ordered;
       out.push({ key: wireKey(f.w), wire: wireKey(f.w), end: f.end, text, d: "M" + used.map((p) => `${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join("L"), alpha: 1 });
