@@ -65,7 +65,7 @@ test("Back closes the panel first; another chat in it adds no entry", () => {
   nav.panel({ chat: "a" });
   nav.panel({ chat: "b" });
   expect(list).toHaveLength(2);
-  expect(nav.current()).toEqual({ chat: null, panel: { chat: "b" } });
+  expect(nav.current()).toEqual({ chat: null, focus: "b", panel: { chat: "b" }, opened: true });
   i = 0; // Back
   expect(nav.current()).toEqual({ chat: null });
   i = 1; // Forward

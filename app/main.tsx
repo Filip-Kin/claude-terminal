@@ -47,10 +47,11 @@ const ChatMapOverlay = React.lazy(() => import("./chatmap"));
 import { loadDraft, onDraft, pastedImages, saveDraft, setAttached } from "./composer-store";
 import { MapComposer, useMapDrop, type PanelAt } from "./map-composer";
 import { rowPick } from "./map-row";
+import { intoList, mayScrollList } from "./map-focus";
 import { askScroll, openAskAt, writing } from "./map-ask";
 import { sendOutcome, type SayApi } from "./map-say";
 import { opensChat } from "./landing";
-import { createNav } from "./nav";
+import { createNav , type Entry } from "./nav";
 import { SpawnSheet, useSpawnedList, type SpawnedEntry } from "./spawnview";
 import type { View } from "./chatmap-layout";
 
@@ -2302,6 +2303,7 @@ function App() {
   const chatShownRef = useRef(chatShown);
   chatShownRef.current = chatShown;
   const mapOpen = !chatShown;
+  const [mapFocus, setMapFocus] = useState<string | null>(null); // what the map's selection is, as it reports it
   // #region map composer: the composer open over the map (map-composer.tsx)
   const [mapPanel, setMapPanel] = useState<PanelAt | null>(null);
   const mapPanelRef = useRef(mapPanel);
@@ -2325,7 +2327,7 @@ function App() {
   const closeSpawned = useCallback(() => setMapSpawned(null), []);
   const [mapAt, setMapAt] = useState<{ view: View; n: number } | null>(null); // where Back or Forward puts it
   // Over the map a chat row in the sidebar flies the map to it (map-row.ts).
-  const [mapGo, setMapGo] = useState<{ id: string; n: number } | null>(null);
+  const [mapGo, setMapGo] = useState<{ id: string; n: number; quiet?: boolean } | null>(null);
   const [mapEnter, setMapEnter] = useState(0);
   // Wrapped: the season's year comes from the server (wrappedSeason in wrapped.ts), as does whether it was already opened or dismissed.
   const [wrappedYear, setWrappedYear] = useState<number | null>(null);
@@ -4148,7 +4150,8 @@ function App() {
     newCircle.current = null;
     setInput(loadDraft(activeIdRef.current));
   };
-  const closePanel = () => { if (nav.current()?.panel) history.back(); else dropPanel(); };
+  // the step that opened it is undone; a panel turned to other chats since is shut where it is
+  const closePanel = () => { const at = nav.current(); if (at?.panel && at.opened) history.back(); else { nav.unpanel(); dropPanel(); } };
   // The panel's chat in the chat view; Back returns to the map with the panel as it was.
   const fullView = (chat: string) => { nav.open(chat, null); setChatShown(true); };
   const composeRef = useRef<(p: PanelAt, files?: File[]) => void>(() => {});
@@ -4271,15 +4274,18 @@ function App() {
   };
   const popRef = useRef<() => void>(() => {});
   popRef.current = () => {
-    const e = nav.current() ?? { chat: new URLSearchParams(location.search).get("c") };
+    const e: Entry = nav.current() ?? { chat: new URLSearchParams(location.search).get("c") };
+    // Back and Forward step through what was picked on the map
+    const step = e.chat === null && (e.focus ?? null) !== mapFocus;
+    if (step) setMapGo((go) => ({ id: e.focus ?? "", n: (go?.n ?? 0) + 1, quiet: true }));
     if (e.chat === null && e.panel) { setChatShown(false); showPanel(e.panel); return; }
     if (e.chat === null && mapPanelRef.current && !chatShownRef.current) { setDrawer(false); dropPanel(); return; } // Back closes the composer: the map stays as it is
     const shown = e.chat === null ? !chatShownRef.current : chatShownRef.current && (e.chat || null) === activeIdRef.current;
-    if (shown && !e.view) return;
+    if (shown && (!e.view || step)) return;
     setDrawer(false);
     if (e.chat === null) {
       setChatShown(false);
-      if (e.view) { const view = e.view; setMapAt((a) => ({ view, n: (a?.n ?? 0) + 1 })); }
+      if (e.view && !step) { const view = e.view; setMapAt((a) => ({ view, n: (a?.n ?? 0) + 1 })); }
       return;
     }
     setChatShown(true);
@@ -4294,16 +4300,32 @@ function App() {
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
+  // The map's selection is the chat in focus: the sidebar row lights and an open panel turns to it.
+  const focusChat = (chat: string | null, byPerson: boolean) => {
+    setMapFocus(chat);
+    if (!byPerson) return;
+    nav.focus(chat, mapView.current);
+    const p = mapPanelRef.current;
+    if (chat && panelOn && p && !("chat" in p && p.chat === chat)) { const find = highlightRef.current; showPanel({ chat }); if (find) highlightRef.current = find; }
+  };
+  const focused = mapOpen ? mapFocus : activeId;
+  // its row is brought into the list if it is off it, once per change, and never while a box is written in
+  useEffect(() => {
+    const list = convListRef.current;
+    if (!mapOpen || !mapFocus || !list || !mayScrollList(document.activeElement?.tagName)) return;
+    const row = list.querySelector(`.conv-item[data-chat="${CSS.escape(mapFocus)}"]`);
+    if (row) list.scrollTop += intoList(row.getBoundingClientRect(), list.getBoundingClientRect());
+  }, [mapFocus, mapOpen]);
   const pickChat = (id: string, find?: string) => {
     const pick = rowPick(mapOpen, panelOn);
     if (pick.fly) { setMapGo((go) => ({ id, n: (go?.n ?? 0) + 1 })); setDrawer(false); }
-    if (pick.panel) { composeRef.current({ chat: id }); if (find) highlightRef.current = find; }
+    if (pick.panel && find) highlightRef.current = find; // the panel turns to it with the map's selection (focusChat)
     if (!pick.view) return;
     nav.open(id, mapView.current);
     setChatShown(true);
     void loadConv(id, find);
   };
-  const openNotice = (id: string) => { setMapSpawned(null); nav.open(id, mapView.current); setChatShown(true); void loadConv(id); setDrawer(false); }; // the chat itself, also from the map
+  const openNotice = (id: string) => { setMapSpawned(null); pickChat(id); setDrawer(false); }; // over the map, as a sidebar row
   const renderConv = (c: Conv, depth = 0, pill: React.ReactNode = null) => {
     const nest = depth ? " nested" : "";
     const indent = depth ? ({ "--depth": Math.min(depth, 3) } as React.CSSProperties) : undefined;
@@ -4320,7 +4342,7 @@ function App() {
       );
     }
     return (
-      <div key={c.sessionId} className={"conv-item" + nest + (c.sessionId === activeId ? " active" : "")} style={indent} title={c.title} onClick={() => pickChat(c.sessionId, search.trim() || undefined)} {...longPressBind((x, y) => setConvMenu({ x, y, id: c.sessionId, title: c.title, fav }))}>
+      <div key={c.sessionId} data-chat={c.sessionId} className={"conv-item" + nest + (c.sessionId === focused ? " active" : "")} style={indent} title={c.title} onClick={() => pickChat(c.sessionId, search.trim() || undefined)} {...longPressBind((x, y) => setConvMenu({ x, y, id: c.sessionId, title: c.title, fav }))}>
         {status
           ? <span className={"conv-status " + status + (convIsTerminal(c) ? " terminal" : "")} title={STATUS_LABEL[status]} aria-label={STATUS_LABEL[status]} />
           : <svg className="conv-ic" width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M21 11.5a8.5 8.5 0 0 1-9 8.32 8.5 8.5 0 0 1-3.6-.8L3 20l1.3-3.9A8.5 8.5 0 1 1 21 11.5z" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>}
@@ -4806,7 +4828,7 @@ function App() {
               {titleMatches.length > 0 && (<><div className="conv-group-label">Conversations</div>{titleMatches.map((c) => renderConv(c))}</>)}
               {(contentMatches.length > 0 || searching) && <div className="conv-group-label">Messages{searching ? " …" : ""}</div>}
               {contentMatches.map((h) => (
-                <div key={h.sessionId} className={"conv-item search-hit" + (h.sessionId === activeId ? " active" : "")} title={h.title} onClick={() => pickChat(h.sessionId, q)}>
+                <div key={h.sessionId} className={"conv-item search-hit" + (h.sessionId === focused ? " active" : "")} title={h.title} onClick={() => pickChat(h.sessionId, q)}>
                   <div className="hit-title">{h.title}{h.count > 1 && <span className="hit-count">{h.count}</span>}</div>
                   <div className="hit-snippet">{h.snippet}</div>
                 </div>
@@ -4861,7 +4883,7 @@ function App() {
       <main className="main">
         {mapOpen && (
           <React.Suspense fallback={null}>
-            <ChatMapOverlay onSpawned={(chat, agent) => setMapSpawned({ chat, agent })} markOf={providerMark} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} panel={panelOn ? mapPanel : null} onCompose={(circle, name, files) => composeRef.current({ circle, name }, files)} fit={mapFit} viewRef={mapView} at={mapAt} onJump={(from, to) => nav.jump(from, to)} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)} onRead={(chats) => { for (const c of chats) markRead(c.chat, [{ sessionId: c.chat, title: "", cwd: null, mtime: c.at }]); }}
+            <ChatMapOverlay onSpawned={(chat, agent) => setMapSpawned({ chat, agent })} markOf={providerMark} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} onFocus={focusChat} panel={panelOn ? mapPanel : null} onCompose={(circle, name, files) => composeRef.current({ circle, name }, files)} fit={mapFit} viewRef={mapView} at={mapAt} onJump={(from, to, chat) => nav.jump(from, to, chat)} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)} onRead={(chats) => { for (const c of chats) markRead(c.chat, [{ sessionId: c.chat, title: "", cwd: null, mtime: c.at }]); }}
               onPanel={(id, mtime, name) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); composeRef.current({ chat: id, name }); }} />
           </React.Suspense>
         )}

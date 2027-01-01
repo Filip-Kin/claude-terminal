@@ -33,6 +33,7 @@ import { useNoticed } from "./notices.ts";
 import { pressed, joined, moved as moved_, lifted, wheelZooms, type Gesture } from "./map-gesture";
 import { nextOf, queueOf, readsOf, track, type Asking } from "./map-attention";
 import { holdsKind, hubUnder, itemObject, matching, noteRows, tapAction, TAP_MS, HOLD_MS, isTap, tapStep, titleOpens, chatOf, askOf, onlyNoticed } from "./map-tap";
+import { chatFocus } from "./map-focus";
 import { inUse, LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
 import { WEIGHTS, type MapData, type MapEvent, type MapItem, type MapObject, type MapStatus } from "./map-model";
 
@@ -474,9 +475,10 @@ type Props = {
   fit: number;                            // counts presses of the Map button on the map
   viewRef: React.MutableRefObject<View | null>; // where the map stands, for the history
   at: { view: View; n: number } | null;   // where Back or Forward puts it
-  onJump: (from: View, to: View) => void; // a jump along a wire
+  onJump: (from: View, to: View, chat: string | null) => void; // a jump along a wire
   say: SayApi;                            // the chat view's send and stop
-  goTo: { id: string; n: number } | null; // a chat picked outside the map: fly to it
+  goTo: { id: string; n: number; quiet?: boolean } | null; // a chat picked outside the map: fly to it. quiet: Back or Forward, no new step
+  onFocus: (chat: string | null, byPerson: boolean) => void; // what is selected, as a chat of the sidebar
   query: string; enter: number;           // the search text; enter: fly to its first match
   panel: PanelAt | null;                  // what the composer beside the map has open
   onCompose: (circle: string, name: string, files?: File[]) => void; // a new chat's box, opened in full
@@ -490,7 +492,7 @@ const lastAwake = new Map<string, number>(); // when each object last had reason
 const pins = new Map<string, Point>(); // objects a person dragged, from their hub's centre: for the session
 let asking: ReadonlyMap<string, Asking> = new Map(); // outlives the map: coming back to it ripples nothing again
 
-export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpawned, unread, onRead, markOf, say, fit, goTo, panel, onCompose, query, enter, viewRef, at, onJump }: Props) {
+export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpawned, unread, onRead, markOf, say, fit, goTo, onFocus, panel, onCompose, query, enter, viewRef, at, onJump }: Props) {
   const [tails, setTails] = useState(false); // a window is open enough to be read
   const [asked, setAsked] = useState<string | null>(null); // a chat the map does not hold until it is asked for
   const { data: live, error, pull } = useMapData(tails, asked);
@@ -565,7 +567,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     focus: (id) => {
       typing.current = id; dirty.current = true;
       if (!id) return;
-      halt(); setNote(null); setComposer(null);
+      halt(); setNote(null); setComposer(null); selectRef.current(id);
       setTimeout(() => inViewRef.current(), 350); // once the keyboard is up
     },
   };
@@ -724,7 +726,10 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   useLayoutEffect(showTitle, [here]);
 
   const readRef = useRef<(id: string) => void>(() => {});
-  const select = useCallback((id: string | null, row: string | null = null) => { if (id) readRef.current(id); picked.current = id; pickedMember.current = row; setSelected(id); setMember(row); dirty.current = true; }, []);
+  // the sidebar and the panel follow the selection (map-focus.ts)
+  const tell = useRef<(id: string | null, row: string | null, byPerson: boolean) => void>(() => {});
+  const selectRef = useRef<(id: string) => void>(() => {});
+  const select = useCallback((id: string | null, row: string | null = null, byPerson = true) => { if (id) readRef.current(id); tell.current(id, row, byPerson); picked.current = id; pickedMember.current = row; setSelected(id); setMember(row); dirty.current = true; }, []);
   // #region what is on the map
   const raw = data?.objects ?? NONE.objects, links = data?.links ?? NONE.links;
   if (typing.current && data) lastAwake.set(typing.current, data.now);
@@ -837,12 +842,18 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     for (let i = 0; i < 4; i++) { const r = circle(k).r, a = area(); k = Math.min(FLY_MOST, Math.max(FLY_LEAST, Math.min(a.w, a.h) / (2 * r))); }
     return fitClear(discRect(circle(k)), k, k);
   };
+  tell.current = (id, row, byPerson) => {
+    const [stack, item] = row?.split("\t") ?? [];
+    onFocus(chatFocus(id ? byId.get(id) : undefined, row ? (lists.get(stack) ?? byId.get(stack)?.items)?.find((i) => i.id === item) : undefined), byPerson);
+  };
+  selectRef.current = (id) => { if (picked.current !== id) select(id); };
   const zoomTo = (hub: string, object?: string) => {
     const v = target(hub, object);
     if (!v) return;
-    moved.current = true;
+    moved.current = true; flyingUntil.current = performance.now() + FLY_MS + 100;
     fly(v);
   };
+  const flyingUntil = useRef(0);
   // A tap on a project that is marked Waiting or Ready goes straight to the chat it is about, and the next
   // tap on it to the next one. false: the project asks for nothing, and does what it always did.
   const visited = useRef<{ hub: string; id: string } | null>(null);
@@ -999,8 +1010,8 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     if (!o.group && goAsking(o.id)) return;
     const to = o.group ? target(o.group, o.id) : target(o.id);
     if (!to) return;
-    flown.current = { wire: key, from: v, to: keepIn(to, world(to.k), size) };
-    onJump(v, flown.current.to);
+    flown.current = { wire: key, from: v, to: keepIn(to, world(to.k), size) }; flyingUntil.current = performance.now() + FLY_MS + 100;
+    onJump(v, flown.current.to, chatFocus(o));
     hot.current = null;
     select(o.id);
     lastAwake.set(o.id, data!.now);
@@ -1080,7 +1091,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   };
   // #region going to an object named from outside
   const hits = useMemo(() => matching(objects, query), [objects, query]);
-  const wanted = useRef<{ id: string; n: number; stay?: boolean } | null>(null) /* stay: the zoom is left, the view only moves to show it */, took = useRef({ go: 0, enter });
+  const wanted = useRef<{ id: string; n: number; stay?: boolean; quiet?: boolean } | null>(null) /* stay: the zoom is left, the view only moves to show it */, took = useRef({ go: 0, enter });
   const [went, setWent] = useState(0);
   useEffect(() => {
     if (!goTo || goTo.n === took.current.go) return;
@@ -1095,6 +1106,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   useEffect(() => {
     const want = wanted.current;
     if (!want || !data || !laid.hubs.size) return;
+    if (!want.id) { wanted.current = null; select(null, null, false); return; } // Back to where nothing was picked
     const o = objects.find((x) => x.id === want.id || (x.open?.chat === want.id && !x.open.artifact));
     if (!o) {
       // an old chat folded in a stack: to the stack, its dot picked
@@ -1102,12 +1114,12 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
       if (!stack || !item) { if (asked !== want.id) setAsked(want.id); return; }
       wanted.current = null;
       lastAwake.set(stack.id, data.now);
-      zoomTo(stack.group ?? "", stack.id); select(null, `${stack.id}\t${item.id}`);
+      if (want.id) zoomTo(stack.group ?? "", stack.id); select(null, `${stack.id}\t${item.id}`, !want.quiet);
       return;
     }
     wanted.current = null;
     lastAwake.set(o.id, data.now); // shown as a window or card while looked at
-    if (want.stay) reveal(o.id); else if (o.group) { zoomTo(o.group, o.id); select(o.id); } else if (goAsking(o.id)) return; else zoomTo(o.id);
+    if (want.stay) reveal(o.id); else if (o.group) { zoomTo(o.group, o.id); select(o.id, null, !want.quiet); } else if (goAsking(o.id)) return; else zoomTo(o.id);
     setFound(o.id);
   }, [went, data, laid]);
   useEffect(() => {
@@ -1210,7 +1222,9 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     if (!panel) { const t = setTimeout(() => { beside.current = false; }, 500); return () => clearTimeout(t); }
     const root = stageRef.current;
     if (!ready || !root || !data) return;
-    moved.current = true; halt();
+    // a flight picked just now (a row, a jump) places it: no pan of this one's own stops it
+    const flying = performance.now() < flyingUntil.current || (!!goTo && "chat" in panel && goTo.id === panel.chat && goTo.n !== took.current.go);
+    moved.current = true; if (!flying) halt();
     // what shows of an object: its window, else its node and the name under it
     const shownOf = (id: string): Element[] => {
       const of = (q: string) => [...root.querySelectorAll(`.cm-slot[data-id="${CSS.escape(id)}"] ${q}`)].filter((e) => e.getBoundingClientRect().width), frame = of(".cm-frame");
@@ -1223,7 +1237,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
       if (o) {
         lastAwake.set(o.id, data.now);
         const row = mine(o.open) ? undefined : o.items?.find((m) => mine(m.open));
-        if (row) select(null, `${o.id}\t${row.id}`); else if (picked.current !== o.id) select(o.id);
+        if (row) select(null, `${o.id}\t${row.id}`, false); else if (picked.current !== o.id) select(o.id, null, false);
         const dot = row ? root.querySelector(`.cm-member[data-chat="${CSS.escape(panel.chat)}"]`) : null;
         el = dot ? [dot] : shownOf(o.id);
       }
@@ -1236,8 +1250,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
       return all.length ? { left: Math.min(...all.map((r) => r.left)), top: Math.min(...all.map((r) => r.top)), right: Math.max(...all.map((r) => r.right)), bottom: Math.max(...all.map((r) => r.bottom)) } : null;
     };
     const before = around();
-    // picked in the sidebar just now: the flight there (below) places it, no pan of this one's own
-    if (goTo && "chat" in panel && goTo.id === panel.chat && goTo.n !== took.current.go) return;
+    if (flying || typing.current) return;
     const t = setTimeout(() => {
       const r = around() ?? before, sheet = document.querySelector<HTMLElement>(".mc-panel");
       if (!r) return;
