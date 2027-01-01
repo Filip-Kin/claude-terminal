@@ -14,7 +14,7 @@ import { HUB_H, HUB_W, kindOf, linkOf, tintOf, type Look } from "./map-kinds";
 import { Glyph, hasGlyph } from "./map-icons";
 import { createFx } from "./map-fx";
 import { partsOf, paint, type Elements, type Here, type PaintHub, type PaintInput, type PaintItem, type PaintLink, type PaintSpark } from "./map-paint";
-import { BLOOM, FORM, HUB_DISC, boost, roles } from "./map-zoom";
+import { BLOOM, FORM, HUB_DISC, REST_MS, boost, roles } from "./map-zoom";
 import { BODY, FRAME, LABEL, createBuilt, levelOf, type Built } from "./map-built";
 import { shared } from "./map-share";
 import { createEase } from "./map-ease";
@@ -277,6 +277,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const bounds = useRef<{ scene: Rect; min: number } | null>(null);
   const settled = useRef<Settled>(new Map());
   const input = useRef<PaintInput | null>(null), dirty = useRef(true), ease = useRef(createEase());
+  const zoomed = useRef(-Infinity), resting = useRef<ReturnType<typeof setTimeout> | undefined>(undefined); // when the zoom last changed
   const tween = useRef<{ from: Map<string, Point>; began: number } | null>(null), last = useRef(new Map<string, Point>()); // where each was last drawn settled
   const [composer, setComposer] = useState<string | null>(null); // the hub a new chat is being written for
   const [note, setNote] = useState<({ rows: { label: string; value: string }[] } & Point) | null>(null);
@@ -310,6 +311,11 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     if (!world) return;
     if (v.k !== view.current.k || !world.style.getPropertyValue("--u")) world.style.setProperty("--u", String(1 / v.k));
     if (bounds.current) v = keepIn(v, bounds.current.scene, places.current?.size ?? { w: window.innerWidth, h: window.innerHeight });
+    if (v.k !== view.current.k) {
+      zoomed.current = performance.now();
+      clearTimeout(resting.current);
+      resting.current = setTimeout(() => { dirty.current = true; }, REST_MS + 20);
+    }
     view.current = v;
     world.style.transform = `translate(${-v.x * v.k}px, ${-v.y * v.k}px) scale(${v.k})`;
     dirty.current = true;
@@ -331,7 +337,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     last.current = new Map([...items, ...hubs].map((o) => [o.id, { x: o.x, y: o.y }]));
     if (done >= 1) tween.current = null; else dirty.current = true;
     const { built, els } = stage.current!;
-    const out = paint({ ...base, items, hubs, now: serverNow(), at: now }, view.current, els, fresh);
+    const out = paint({ ...base, items, hubs, now: serverNow(), at: now, rest: now - zoomed.current >= REST_MS }, view.current, els, fresh);
     if (base.ease.turn()) dirty.current = true;
     for (const [id, need] of out.need) built.set(id, levelOf(built.get(id), need)); // what renders for it paints again
     fx.current.scene(out.scene);
@@ -367,6 +373,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     flight.current = requestAnimationFrame(step);
   }, [halt, show, size]);
   useEffect(() => halt, [halt]);
+  useEffect(() => () => clearTimeout(resting.current), []);
   useEffect(() => () => clearTimeout(empty.current), []);
   useEffect(() => {
     const canvas = canvasRef.current, world = worldRef.current;
@@ -703,7 +710,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const paintSparks = pulses.map((p): PaintSpark => ({ key: p.key, group: groupOf(p.event.from), from: p.event.from, to: p.event.to, born: p.born, tint: tintOfKind[p.event.kind] ?? "--accent" }));
   useLayoutEffect(() => {
     const first = !input.current;
-    input.current = { items, hubs: paintHubs, links: paintLinks, sparks: paintSparks, marked, active, size, narrow: size.w <= NARROW, now: 0, held: HELD_MS, at: 0, ease: ease.current };
+    input.current = { items, hubs: paintHubs, links: paintLinks, sparks: paintSparks, marked, active, size, narrow: size.w <= NARROW, now: 0, held: HELD_MS, at: 0, rest: false, ease: ease.current };
     dirty.current = true; // placed by the loop, before the next picture
     if (first) frame(performance.now());
   });

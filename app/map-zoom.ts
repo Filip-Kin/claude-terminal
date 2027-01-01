@@ -23,6 +23,9 @@ export const KIND: Ramp = [0.45, 0.66];      // the small label under a name
 export const METERS: Ramp = [0.38, 0.6];
 export const STUB: Ramp = [0.28, 0.55];  // a long wire between projects draws back to its two ends   // a machine's panel
 export const HUB_DISC = 84;
+export const REST_MS = 250; // this long without a zoom and a half open window goes on to the nearer end
+// How far a window that is `form` open has to go to get there; 0 while the zoom moves.
+export const restBy = (form: number, rest: boolean): number => (rest ? Math.round(form) - form : 0);
 
 // x, y: its settled centre; from: the item it comes out of, else its hub. live: an open chat, which is never
 // folded away: zoomed out it is a dot on a short spoke round its project.

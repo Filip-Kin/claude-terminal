@@ -1,7 +1,7 @@
 // One frame of the map: where everything is drawn at this zoom (map-zoom.ts), written straight onto the
 // elements (transforms, opacity and clipping only, so a zoom lays nothing out and renders nothing), and the
 // same places handed to the canvas for wires and light.
-import { BLOOM, DOT_PX, FORM, HUB, HUB_DISC, KIND, METERS, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, smooth, unfold, type Disc, type Item, type Role } from "./map-zoom";
+import { BLOOM, DOT_PX, FORM, HUB, HUB_DISC, KIND, METERS, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, restBy, smooth, unfold, type Disc, type Item, type Role } from "./map-zoom";
 import { tintOf } from "./map-kinds";
 import { BODY, FRAME, LABEL, type Need } from "./map-built";
 import type { Ease } from "./map-ease";
@@ -15,7 +15,7 @@ export type PaintItem = Item & { w: number; h: number; window: boolean; morph: b
 export type PaintHub = Disc & { id: string; top: number; count: number; weight: number; status: MapStatus; lively: boolean; ring: boolean; meters: boolean };
 export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean; until?: number }; // until: a message's wire, faded out by then
 export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string };
-export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; ease: Ease }; // now: the server's clock; at: the frame's
+export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; rest: boolean; ease: Ease }; // now: the server's clock; at: the frame's; rest: the zoom stands
 export type Painted = { scene: Scene; tails: boolean; here: Here | null; need: Map<string, Need> };
 export type Here = { id: string; alpha: number }; // the project the screen is in, and how far its pinned name shows
 
@@ -116,7 +116,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   for (const i of items) {
     const d = drawn.get(i.id)!, born = Math.min(fresh.get(i.id) ?? 1, i.born), hub = discs.get(i.hub);
     if (!hub) continue;
-    const alpha = d.alpha * born, g = i.grow, W = i.w * g, H = i.h * g, f = i.morph ? d.form * i.win : 0, y = d.y - 10 * (1 - i.win) * d.bloom; // a node stands a little above the middle of its window
+    const alpha = d.alpha * born, g = i.grow, W = i.w * g, H = i.h * g, f = i.morph ? Math.min(1, Math.max(0, d.form + eased(i.id + "\ns", restBy(d.form, input.rest)))) * i.win : 0, y = d.y - 10 * (1 - i.win) * d.bloom; // a node stands a little above the middle of its window
     const full = g * counter(i.disc * g, k, 18, 96), discScale = lerp(full * d.scale, lerp(DOT_PX / (i.disc * k), full, d.bloom), i.live), R0 = (i.disc * discScale) / 2;
     const own = lerp(R0, Math.min(W, H) / 2, f), rim = round.get(i.hub)!.r;
     round.set(i.id, { x: d.x, y: y, r: lerp(rim, own, d.alpha), alpha });

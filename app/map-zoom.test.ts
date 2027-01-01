@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { BLOOM, FORM, HUB, boost, counter, curveBetween, farPx, hubDisc, smooth, unfold, type Item, type Role } from "./map-zoom";
+import { BLOOM, FORM, HUB, boost, restBy, counter, curveBetween, farPx, hubDisc, smooth, unfold, type Item, type Role } from "./map-zoom";
 
 const sweep = Array.from({ length: 4000 }, (_, i) => 0.02 * Math.pow(150, i / 3999)); // 0.02 .. 3, even by ratio
 
@@ -57,4 +57,9 @@ test("zoomed out an open chat is a dot just off its project; it travels from the
   const far = unfold(live, at, 0.1).get("s")!;
   expect([far.x, far.y, far.alpha]).toEqual([90 + 140, 0, 1]);
   expect(unfold(live, at, 1.5).get("s")!.x).toBe(400);
+});
+
+test("at rest a half open window goes to the nearer end; while the zoom moves it is left to it", () => {
+  for (const form of [0, 0.2, 0.49, 0.5, 0.8, 1]) expect([0, 1]).toContain(form + restBy(form, true));
+  expect([0.2 + restBy(0.2, true), 0.8 + restBy(0.8, true), 0.3 + restBy(0.3, false)]).toEqual([0, 1, 0.3]);
 });
