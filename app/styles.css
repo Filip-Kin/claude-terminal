@@ -394,6 +394,11 @@ body.theme-light .md pre { background: #f3eee7; }
 .limit-toast .ut-dismiss:hover { color: var(--text); }
 .notice { display: flex; align-items: flex-start; gap: 8px; margin: 6px 0; padding: 7px 10px; border-radius: 8px; font-size: 12.5px; background: var(--bg-2); border: 1px solid var(--line); color: var(--text-2); }
 .notice-ic { flex: 0 0 auto; opacity: .8; }
+.user-quote { margin: 6px 0; padding: 8px 10px; border-radius: 8px; font-size: 13.5px; background: var(--bg-2); border: 1px solid var(--line); border-left: 3px solid var(--accent); word-break: break-word; user-select: text; -webkit-user-select: text; }
+.user-quote figcaption { font-size: 11.5px; color: var(--text-3); }
+.user-quote blockquote { margin: 4px 0 0; white-space: pre-wrap; max-height: 240px; overflow-y: auto; }
+.user-quote-context { margin-top: 4px; font-size: 12px; color: var(--text-2); white-space: pre-wrap; max-height: 80px; overflow-y: auto; }
+.user-quote-context span { display: block; color: var(--text-3); }
 .notice-peer { border-color: var(--accent); }
 .notice-peer .notice-ic { color: var(--accent); }
 .notice-error { border-color: var(--danger); color: var(--danger); }

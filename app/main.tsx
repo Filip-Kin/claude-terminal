@@ -228,7 +228,7 @@ type AppEvent =
   | { t: "user"; text: string; cid?: string; midTurn?: boolean; uuid?: string; held?: boolean; ranOn?: { model: string; plan: string }; _seq?: number }
   | { t: "convs" }                                                     // the chat list changed (a chat was created): refresh the sidebar
   | { t: "result"; subtype: string; sessionId: string; costUsd: number; usage?: TurnUsage; _seq?: number }
-  | { t: "notice"; kind: "task" | "peer" | "info" | "skill" | "error"; text: string; full?: string; from?: string; status?: string; _seq?: number } // full: the whole text, when text is a cut line
+  | { t: "notice"; kind: "task" | "peer" | "info" | "skill" | "error"; text: string; full?: string; from?: string; status?: string; quotes?: UserQuote[]; _seq?: number } // full: the whole text, when text is a cut line
   | { t: "busy"; busy: boolean; _seq?: number }
   | { t: "error"; message: string; _seq?: number }
   | { t: "plan_reauth"; plan: string; name: string; provider?: string; _seq?: number } // this chat's plan needs a sign-in
@@ -258,7 +258,7 @@ type Item =
   | { kind: "tool"; id: string; name: string; input: unknown; result?: unknown; isError?: boolean; progress?: { tokens?: number; toolUses?: number; durationMs?: number; lastTool?: string }; done?: "completed" | "failed" | "stopped" }
   | { kind: "ask"; askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean; code?: string; approval?: boolean; answered?: string }
   | { kind: "widget"; widgetId: string; plugin: string; widget: string; props: Record<string, unknown>; title?: string; result?: { data: unknown } | { cancelled: true } }
-  | { kind: "notice"; noticeKind: "task" | "peer" | "info" | "skill" | "error"; text: string; full?: string; from?: string; status?: string }
+  | { kind: "notice"; noticeKind: "task" | "peer" | "info" | "skill" | "error"; text: string; full?: string; from?: string; status?: string; quotes?: UserQuote[] }
   | { kind: "reauth"; plan: string; name: string; provider?: string } // sign-in card for a plan whose token died
   | { kind: "ration"; text: string; provider: string; model: string; body: SendBody } // a message the ration refused: the owner's Bypass card
   | { kind: "compact"; savedTokens?: number; durationMs?: number; pctBefore?: number; pctAfter?: number };
@@ -605,7 +605,7 @@ function foldEvent(items: Item[], e: AppEvent): Item[] {
       const pctAfter = max && e.postTokens != null ? (e.postTokens / max) * 100 : undefined;
       return [...items, { kind: "compact", savedTokens: saved || undefined, durationMs: e.durationMs, pctBefore, pctAfter }];
     }
-    case "notice": return [...items, { kind: "notice", noticeKind: e.kind, text: e.text, ...(e.full ? { full: e.full } : {}), from: e.from, status: e.status }];
+    case "notice": return [...items, { kind: "notice", noticeKind: e.kind, text: e.text, ...(e.full ? { full: e.full } : {}), ...(e.quotes ? { quotes: e.quotes } : {}), from: e.from, status: e.status }];
     case "plan_reauth": return [...items, { kind: "reauth", plan: e.plan, name: e.name, ...(e.provider ? { provider: e.provider } : {}) }];
     case "result": {
       // Stamp the turn's real token usage onto the most recent assistant block so the summary can
@@ -1784,6 +1784,21 @@ function thinkingRun(items: Item[], i: number, liveIdx: number): { merged: Think
   };
 }
 
+// #region user quote: the person's own words that came with another chat's message (user-quotes.ts)
+type UserQuote = { user: string; words: string; context?: string; at: number; chat: string; via?: string[] };
+function QuoteBlock({ q }: { q: UserQuote }) {
+  const at = new Date(q.at), today = at.toDateString() === new Date().toDateString();
+  const time = at.toLocaleString("en-GB", { ...(today ? {} : { day: "numeric", month: "short" }), hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  return (
+    <figure className="user-quote">
+      <figcaption>{[`${q.user} quote`, time, q.chat, ...(q.via ? [`Via ${q.via.join(", ")}`] : [])].join(" · ")}</figcaption>
+      {q.context && <div className="user-quote-context"><span>Chat before</span>{q.context}</div>}
+      <blockquote>{q.words}</blockquote>
+    </figure>
+  );
+}
+// #endregion
+
 // #region notice row (automated and system text): two lines, opens to the whole text
 function NoticeRow({ it }: { it: Extract<Item, { kind: "notice" }> }) {
   const [open, setOpen] = useState(false);
@@ -2058,7 +2073,7 @@ function MessageBlockInner({ items, i, onAnswer, convId, onMenu, onOpenArtifact,
         </div>
       );
     }
-    return <NoticeRow it={it} />;
+    return it.quotes ? <>{it.quotes.map((q, n) => <QuoteBlock key={n} q={q} />)}<NoticeRow it={it} /></> : <NoticeRow it={it} />;
   }
   // assistant — show a role label only when it opens an assistant run
   const prev = items[i - 1];
