@@ -4,7 +4,7 @@
 import { BLOOM, DOT_PX, bareness, FORM, HUB_DISC, KIND, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, narrowOpen, restBy, smooth, unfold, type Drawn, type Item, type Role } from "./map-zoom";
 import { DIAL_R, stackDrawn, stackSpread, tintOf } from "./map-kinds";
 import { DIALS_R, IO_R, IO_X, IO_Y, SHOW } from "./map-gauge";
-import { clearOf, fromSecond, nameSize, type Box } from "./map-labels";
+import { clearOf, fromSecond, nameSize, type Box, farNamed } from "./map-labels";
 import { BODY, FRAME, LABEL, type Need } from "./map-built";
 import { ringFor } from "./map-attention";
 import { createTrail, type Ease, type Trail } from "./map-ease";
@@ -247,7 +247,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   // members, off every window and every other dot, and last the small lines under them.
   type Name = { el: HTMLElement; shows: number; box: Box; rank: string; key: string; place?: [string, string]; swapped?: boolean }; // place: its transform at the box and at the box's second place
   const machines: Name[] = [], urgent: Name[] = [], quiet: Name[] = [], badges: Name[] = [], names: Name[] = [], kinds: Name[] = [];
-  const hubTaken: Box[] = [], taken: Box[] = [];
+  const hubTaken: Box[] = [], taken: Box[] = [], hubPills: Box[] = []; // hubPills: the projects' own, also in hubTaken
   // a badge keeps its size on screen
   const badgeAt = (x: number, foot: number, alpha: number, of: string): Box => { const s = badge * k, px = (x - v.x) * k, py = (foot - v.y) * k; return { x0: px - 32 * s, y0: py - 18 * s, x1: px + 32 * s, y1: py, alpha, of }; };
   const boxAt = (x: number, top: number, w: number, h: number, alpha: number): Box => ({ x0: (x - v.x) * k - w / 2, y0: (top - v.y) * k, x1: (x - v.x) * k + w / 2, y1: (top - v.y) * k + h, alpha });
@@ -273,7 +273,9 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     // the name: under the mark from far out (over a machine's dials), on the circle's top once there is one;
     // once that is off the screen it is pinned there
     // with an outline round its live chats, under that
-    const far = h.dials ? y - markR - tall - 4 / k : lerp(y + markR * (h.ring ? 1.33 : 1) + 5 * ls, y + R + 4 * ls, live);
+    // on a narrow screen a pill has the place over the mark to itself: the name goes under it
+    const pilled = narrow && open < 0.5 && (h.status === "waiting" || h.status === "ready");
+    const far = h.dials ? (pilled ? y + markR * 1.08 + 2 / k : y - markR - tall - 4 / k) : lerp(y + markR * (h.ring ? 1.33 : 1) + 5 * ls, y + R + 4 * ls, live);
     const top = lerp(far, y - R - tall / 2, ease.toward(h.id + "\nt", open < 0.5 ? 0 : 1, now));
     const inside = 1 - smooth(0.85, 1.1, Math.hypot(h.x - v.x - size.w / 2 / k, y - v.y - size.h / 2 / k) / R);
     const alpha = open * inside * smooth(-15, 15, 20 - (y - R - v.y) * k);
@@ -311,18 +313,25 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
       const s = markR / DIAL_R, r = (IO_R + 30) * s;
       hubTaken.push({ ...boxAt(h.x + side * IO_X * s, y + IO_Y * s - r, 2 * r * k, 2 * r * k, born), of: h.id, round: true });
     }
-    const over = h.dials ? top - y - 2 * badge : lerp(lerp(-markR - 4 * badge, -R - 2 * badge, live), top - y - 2 * badge, open);
-    if (h.status === "waiting" || h.status === "ready") hubTaken.push(badgeAt(h.x, y + over, born, h.id));
-    if (p.label) {
+    const over = h.dials ? (pilled ? -markR - 4 * badge : top - y - 2 * badge) : lerp(lerp(-markR - 4 * badge, -R - 2 * badge, live), top - y - 2 * badge, open);
+    if (h.status === "waiting" || h.status === "ready") { const b = badgeAt(h.x, y + over, born, h.id), pill = narrow ? { ...b, x0: b.x0 - 4, y0: b.y0 - 4, x1: b.x1 + 4, y1: b.y1 + 2 } : b; hubTaken.push(pill); hubPills.push(pill); }
+    // and a mark that is off the side has no name there: it would be cut by the edge
+    const named = narrow ? (open < 0.5 && (sx < 0 || sx > size.w) ? 0 : 1) * farNamed(markPx(h), h.status === "waiting" || h.status === "ready" || h.status === "busy", ke) : 1;
+    if (named < 0.02) fade(p.label, 0);
+    else if (p.label) {
       const asks = h.status === "waiting" || h.status === "ready" || h.status === "busy";
       const wide = Math.min(180, name.w + beside) * 1.08 * ls * k;
-      const box: Box = { ...boxAt(h.x + dx * u, top, wide, tall * k, born), of: h.id, el: p.label };
+      // a hub's name has a rim round its letters: on a narrow screen its box is all of that, so that none touch
+      const across = narrow ? wide + 12 : wide, deep = narrow ? 24 * ls * k : tall * k;
+      const box: Box = { ...boxAt(h.x + dx * u, top, across, deep, born), of: h.id, el: p.label };
       // of two quiet ones the fuller wins
       // its second place while it is a mark, for where the first is taken: under a machine's dials, over a
       // project's mark and badge
       const below = h.dials ? y + markR * 1.08 + 2 / k : y + Math.min(over, -lerp(markR * (h.ring ? 1.33 : 1), R, live)) - (h.status === "waiting" || h.status === "ready" ? 18 * badge : 0) - tall, second = open < 0.5;
-      if (second) box.alt = { ...boxAt(h.x + dx * u, below, wide, tall * k, born), of: h.id, el: p.label };
-      (h.dials ? machines : asks ? urgent : quiet).push({ el: p.label, shows: 1 - alpha, box, ...(second ? { place: [at(dx * u, top - y, ls), at(dx * u, below - y, ls)] as [string, string] } : {}), key: h.id + "\nc", rank: `${h.status === "waiting" ? 0 : h.status === "ready" ? 1 : h.lively ? 2 : 3}${String(1e6 - h.count).padStart(7, "0")}${h.id}` });
+      // where the place under a pilled mark is taken, over the pill: the pill and the name are both taller than their boxes
+      const spare = pilled ? y + over - 26 * badge - tall : below;
+      if (second) box.alt = { ...boxAt(h.x + dx * u, spare, across, deep, born), of: h.id, el: p.label };
+      (h.dials ? machines : asks ? urgent : quiet).push({ el: p.label, shows: (1 - alpha) * named, box, ...(second ? { place: [at(dx * u, top - y, ls), at(dx * u, spare - y, ls)] as [string, string] } : {}), key: h.id + "\nc", rank: `${h.status === "waiting" ? 0 : h.status === "ready" ? 1 : h.lively ? 2 : 3}${narrow ? (1 - h.weight).toFixed(4) : ""}${String(1e6 - h.count).padStart(7, "0")}${h.id}` });
     }
     put(p.badge, "transform", at(0, over, badge));
     if (p.hit) { put(p.hit, "display", narrow ? "" : "none"); put(p.hit, "transform", at(0, top - y, u)); }
@@ -450,8 +459,8 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     });
   };
   // a machine is always named: over or under its dials, whichever is free of marks and dials
-  const named_ = settle(machines, hubTaken, true);
-  const first = settle(urgent, [...hubTaken.filter((b) => b.round), ...named_]), hubs = [...named_, ...first, ...hubTaken]; // no name lies on a dial
+  const named_ = settle(machines, narrow ? hubPills : hubTaken, !narrow); // narrow: no name lies on another, a machine's neither
+  const first = settle(urgent, [...hubTaken.filter((b) => b.round), ...(narrow ? hubPills : []), ...named_]), hubs = [...named_, ...first, ...hubTaken]; // no name lies on a dial
   hubs.push(...settle(quiet, hubs));
   const pills = settle(badges, hubs);
   // #region pinned cards (map-card.ts)

@@ -611,8 +611,9 @@ body.theme-light .md pre { background: #f3eee7; }
 /* ---------- mobile ---------- */
 @media (max-width: 820px) {
   .icon-btn { display: inline-flex; }
-  .sidebar { position: fixed; z-index: 40; height: 100dvh; transform: translateX(-100%); box-shadow: 0 0 40px rgba(0,0,0,.5); }
-  .app.drawer-open .sidebar { transform: translateX(0); }
+  .sidebar { position: fixed; z-index: 40; height: 100dvh; transform: translateX(-100%); }
+  /* the shadow only while it is out: closed, it would lie as a grey band down the left edge */
+  .app.drawer-open .sidebar { transform: translateX(0); box-shadow: 0 0 40px rgba(0,0,0,.5); }
   .app.drawer-open .scrim { display: block; position: fixed; inset: 0; background: rgba(0,0,0,.5); z-index: 35; }
   .thread { padding: 18px 14px; }
   .composer-wrap { padding: 8px 12px calc(12px + env(safe-area-inset-bottom)); }
