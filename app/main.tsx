@@ -37,6 +37,8 @@ import { buildConvTree, leadWorker, workersOf, type TreeNode } from "./conv-tree
 import { stripLeadingTitle, thoughtText } from "./thought-text";
 import { initPlugins, WidgetCard, PluginToolCard, isPluginTool, cachedPluginThemes, usePluginThemes, setHostBridge, PluginPanelButtons, PluginComposerButtons, PluginSettings, PluginManager, PluginFrame, transformPrompt } from "./pluginhost";
 import { isUnread } from "./unread";
+import { NoticeToasts, NoticeTray, PushKinds, WatchBell, WatchMenuItem } from "./notices.tsx";
+import { pullNotices, useHiddenUnseen } from "./notices.ts";
 const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: only fetched when opened
 const ChatMapOverlay = React.lazy(() => import("./chatmap"));
 
@@ -2720,6 +2722,7 @@ function App() {
         })
         .catch(() => { netMiss.current += 1; if (netMiss.current >= 2) setReachable(false); });        // TWO misses in a row before crying unstable: one dropped 4s poll is not a down link, and flipping the banner on every single miss made a fine connection look flaky
       void refreshQueue();
+      if (navigator.onLine) void pullNotices();
     };
     pull(); const t = setInterval(pull, 4000); return () => clearInterval(t);
   }, [refreshQueue, refreshConvs]);
@@ -2752,12 +2755,13 @@ function App() {
   // App-icon badge: how many agents are WAITING on you. Deliberately not "how many are busy" — the
   // badge answers "does anything need me", and a working agent does not. The service worker sets the
   // same badge from a status push while the app is closed, so the two agree.
+  const hiddenUnseen = useHiddenUnseen(); // notices that came while the page is hidden
   useEffect(() => {
     const nav = navigator as Navigator & { setAppBadge?: (n?: number) => Promise<void>; clearAppBadge?: () => Promise<void> };
     if (typeof nav.setAppBadge !== "function") return;
-    const waiting = Object.values(statuses).filter((v) => v?.waiting).length;
+    const waiting = Math.max(Object.values(statuses).filter((v) => v?.waiting).length, hiddenUnseen);
     try { void (waiting > 0 ? nav.setAppBadge(waiting) : nav.clearAppBadge?.()); } catch { /* unsupported */ }
-  }, [statuses]);
+  }, [statuses, hiddenUnseen]);
 
   // Tell the server this device can take the coalesced status pushes. Only Android updates a same-tag
   // notification silently; on iOS the 15s cadence would alert every cycle, so it stays off there. Re-sent
@@ -4120,6 +4124,7 @@ function App() {
     setMapPeek(true);
     void loadConv(id, find);
   };
+  const openNotice = (id: string) => { mapPicked.current = id; pickChat(id); setDrawer(false); }; // the chat itself, also from the map
   const renderConv = (c: Conv, depth = 0, pill: React.ReactNode = null) => {
     const nest = depth ? " nested" : "";
     const indent = depth ? ({ "--depth": Math.min(depth, 3) } as React.CSSProperties) : undefined;
@@ -4142,6 +4147,7 @@ function App() {
           : <svg className="conv-ic" width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M21 11.5a8.5 8.5 0 0 1-9 8.32 8.5 8.5 0 0 1-3.6-.8L3 20l1.3-3.9A8.5 8.5 0 1 1 21 11.5z" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>}
         <span className={"conv-title" + (status === "unread" ? " unread" : "")}>{c.title}</span>
         {pill}
+        <WatchBell id={c.sessionId} />
         <button className={"conv-star" + (fav ? " on" : "")} onClick={(e) => { e.stopPropagation(); toggleFav(c.sessionId); }} aria-label={fav ? "Unfavorite" : "Favorite"} title={fav ? "Unfavorite" : "Favorite"}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill={fav ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26" /></svg>
         </button>
@@ -4239,6 +4245,7 @@ function App() {
 
   const ui = (
     <div className={"app" + (drawer ? " drawer-open" : "")} onTouchStart={onAppTouchStart} onTouchMove={onAppTouchMove} onTouchEnd={onAppTouchEnd}>
+      <NoticeToasts open={mapOpen ? null : activeId} onOpen={openNotice} />
       {updateAvail && (
         <div className="update-toast" role="status">
           <span>A new version is available.</span>
@@ -4320,7 +4327,7 @@ function App() {
                   <span className="settings-row-title">Push notifications</span>
                   <span className="settings-row-desc">
                     {pushSupported()
-                      ? "Get told when a turn finishes or an agent needs you, even with the app closed. On Android this also keeps conversations cached in the background, so reopening shows everything straight away with no loading."
+                      ? ""
                       : isIOSDevice()
                         ? "Install this to your Home Screen first, then come back and turn this on."
                         : "This browser cannot do push notifications."}
@@ -4335,6 +4342,7 @@ function App() {
                   onClick={() => void togglePush()}
                 ><span className="knob" /></button>
               </label>
+              <PushKinds />
               <div className="settings-section">Voice</div>
               <label className="settings-row">
                 <span className="settings-row-main">
@@ -4382,6 +4390,7 @@ function App() {
       <aside className="sidebar">
         <div className="sb-head">
           <span className="brand">Claude</span>
+          <NoticeTray onOpen={openNotice} />
           <button className="sb-gear" onClick={() => setSettingsOpen(true)} aria-label="Settings" title="Settings">
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg>
           </button>
@@ -4488,6 +4497,7 @@ function App() {
               )}
             </div>
           )}
+          {isRealConv && <WatchBell id={activeId!} place="top" />}
           {mapMode && mapPeek && <button className="topbar-map" onClick={() => setMapPeek(false)}>Map</button>}
           {browserReady && <button className="icon-btn browser-btn" aria-label="Browser" title="Browser" aria-pressed={!!browserView} onClick={() => setSide(browserView ? null : { browser: { chat: activeId } })}><GlobeIcon size={20} /></button>}
           {terminalReady && <button className={"icon-btn terminal-btn" + (browserReady ? "" : " first")} aria-label="Terminal" title="Terminal" aria-pressed={!!terminalView} onClick={() => setSide(terminalView ? null : { terminal: { chat: activeId } })}><TerminalIcon size={20} /></button>}
@@ -4726,9 +4736,10 @@ function App() {
       {convMenu && (
         <>
           <div className="ctx-scrim" onClick={() => setConvMenu(null)} onContextMenu={(e) => { e.preventDefault(); setConvMenu(null); }} />
-          <div className="ctx-menu" style={{ top: Math.min(convMenu.y, window.innerHeight - 160), left: Math.min(convMenu.x, window.innerWidth - 180) }}>
+          <div className="ctx-menu" style={{ top: Math.min(convMenu.y, window.innerHeight - 200), left: Math.min(convMenu.x, window.innerWidth - 180) }}>
             <button onClick={() => renameConv(convMenu.id, convMenu.title)}>Rename</button>
             <button onClick={() => { toggleFav(convMenu.id); setConvMenu(null); }}>{convMenu.fav ? "Unfavorite" : "Favorite"}</button>
+            <WatchMenuItem id={convMenu.id} onDone={() => setConvMenu(null)} />
             <button className="ctx-danger" onClick={() => deleteConv(convMenu.id)}>Delete</button>
           </div>
         </>
