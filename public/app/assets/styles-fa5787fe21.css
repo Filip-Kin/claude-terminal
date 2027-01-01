@@ -1676,3 +1676,53 @@ a.chat-chip, .md a.chat-chip { text-decoration: none; color: inherit; background
 .cm-member.picked .cm-member-name { white-space: normal; overflow: visible; width: 150px; max-width: none; text-align: center; color: var(--text); }
 .cm-line, .cm-ask { text-wrap: pretty; }
 .cm-slot.bare .cm-dials-icon { left: 125px; top: 125px; width: 150px; height: 150px; }
+
+/* #region pinned cards on the map (map-pinned.tsx): placed and sized by map-paint.ts; nothing on them repeats */
+.cm-card, .cm-card-mark { position: absolute; pointer-events: auto; cursor: pointer; outline: none; }
+.cm-card { box-sizing: border-box; display: flex; flex-direction: column; gap: 4px; padding: 8px 10px 6px; overflow: hidden; background: var(--cm-disc); border: 1.5px solid color-mix(in srgb, var(--tint) 55%, var(--line)); border-radius: 12px; box-shadow: 0 4px 14px rgba(0, 0, 0, .22); line-height: 1.3; color: var(--text); }
+.cm-card:focus-visible { border-color: var(--text); }
+.cm-slot.picked .cm-card, .cm-slot.found .cm-card { border-color: var(--accent); }
+.cm-pinned .t-ok { --tone: var(--success, #10B981); } .t-ok.cm-card-mark { --tone: var(--success, #10B981); }
+.cm-pinned .t-warn { --tone: var(--warning, #F59E0B); }
+.cm-pinned .t-bad { --tone: var(--danger); }
+.cm-pinned .t-info { --tone: #38bdf8; }
+.cm-card.t-ok, .cm-card.t-warn, .cm-card.t-bad, .cm-card.t-info { border-color: var(--tone); }
+.cm-card .cc-title { min-width: 0; flex: 0 0 auto; padding-right: 14px; font-size: 13px; font-weight: 600; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow-wrap: anywhere; }
+.cm-card .cc-chat { margin-top: auto; font-size: 11px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cm-card .cc-chat:has(em) { display: flex; gap: 6px; }
+.cm-card .cc-chat span:has(+ em) { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.cm-card .cc-chat em { flex: none; font-style: normal; font-variant-numeric: tabular-nums; }
+/* the short form, beside a project's disc with no room for the whole: title and value */
+.cm-slot.cm-short .cm-card .cc-chat, .cm-slot.cm-short .cm-card .cc-x, .cm-slot.cm-short .cm-card .cc-eta, .cm-slot.cm-short .cm-card .cc-spark, .cm-slot.cm-short .cm-card .cc-line { display: none; }
+.cm-slot.cm-short .cm-card .cc-title { padding-right: 0; -webkit-line-clamp: 1; line-clamp: 1; font-size: 12px; }
+.cm-slot.cm-short .cm-card .cc-number { font-size: 16px; }
+.cm-slot.cm-short .cm-card { justify-content: center; line-height: 1.15; }
+.cm-slot.cm-short .cm-card .cc-title { flex: 0 1 auto; }
+.cm-slot.cm-short .cm-card .cc-status { margin-top: 0; }
+.cm-slot.cm-short .cm-card .cc-status .cc-title { flex: 1 1 0; -webkit-line-clamp: 2; line-clamp: 2; }
+.cm-slot.cm-short .cm-card .cc-bar { flex-basis: 5px; margin-top: 1px; }
+.cc-bar { flex: 0 0 6px; margin-top: 3px; border-radius: 3px; background: var(--line); overflow: hidden; }
+.cc-bar span { display: block; height: 100%; background: var(--tint); transform-origin: 0 50%; transition: transform .5s ease; }
+.cc-row { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; min-width: 0; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cc-eta { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text-2); font-size: 11.5px; }
+.cc-number { font-size: 28px; line-height: 1.1; font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; }
+.cc-number small, .cc-last small { margin-left: 3px; font-size: 11px; font-weight: 500; color: var(--text-2); }
+.cm-card.k-series .cc-title { -webkit-line-clamp: 1; line-clamp: 1; }
+.cc-spark { display: block; width: 100%; height: 30px; flex: 0 0 30px; }
+.cc-spark polyline { fill: none; stroke: var(--tint); stroke-width: 1.5; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+.cc-status { display: flex; align-items: center; gap: 7px; min-width: 0; margin-top: 2px; }
+.cc-dot { flex: 0 0 9px; width: 9px; height: 9px; border-radius: 50%; background: var(--tone, var(--text-3)); }
+.cc-line { font-size: 12px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cc-failed { color: var(--danger); }
+.cm-card .cc-x { position: absolute; top: 2px; right: 2px; width: 22px; height: 22px; padding: 0; display: grid; place-items: center; background: transparent; border: 0; border-radius: 6px; color: var(--text-3); font-size: 16px; line-height: 1; cursor: pointer; }
+.cm-card .cc-x:hover { color: var(--text); background: var(--bg-3); }
+.cm-card .cc-x::after { content: ""; position: absolute; inset: -6px; }
+/* what a chat pinned is read whatever is picked on the map */
+.cm-slot .cm-item.cm-pinned { opacity: 1 !important; } /* over the dimming rules of .focusing */
+.cm-card-mark { width: 16px; height: 16px; margin: -8px 0 0 -8px; display: block; border-radius: 50%; background: var(--cm-disc); }
+.cm-card-mark svg { display: block; }
+.cc-arc-track { fill: none; stroke: var(--line); stroke-width: 2.5; }
+.cc-arc { fill: none; stroke: var(--tint); stroke-width: 2.5; transition: stroke-dasharray .5s ease; }
+.cc-mark-dot { fill: var(--tone, var(--tint)); }
+.cm-ghost.cm-slot .cm-card { pointer-events: none; }
+/* #endregion */
