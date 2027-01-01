@@ -8,7 +8,7 @@ import { hostname, networkInterfaces } from "os";
 import { basename, resolve, sep } from "path";
 import type { MapLink } from "./app/map-model.ts";
 import { behind, failed, limiter, ok, runCommand, stackOf, type Ran, type Stacked } from "./map-run.ts";
-import { parseAnswer, remoteCommand, type Answer, type Reading } from "./map-remote.ts";
+import { parseAnswer, remoteCommand, type Answer, type Previous, type Reading } from "./map-remote.ts";
 
 // A number in a JSON answer: the path to a share of 1, or [path, path or number] for a part of a whole.
 export type JsonValue = string | [string, string | number];
@@ -202,13 +202,25 @@ export function ownedProcs(procs: readonly Proc[], sessions: ReadonlyMap<number,
 export const containerOf = (cgroup: string): string => cgroup.split("\n").find((l) => /(docker|libpod|crio|cri-containerd)[-/]|\/lxc[./]|kubepods|machine\.slice\//.test(l))?.replace(/^\d+:[^:]*:/, "") ?? "";
 
 // #region pure: containers, networks
-export type Container = { name: string; dir: string; mounts?: string[]; id?: string; cpu?: number; mem?: number }; // cpu in cores, mem 0..1
-// `docker ps` as name, compose working dir, mounts (untruncated), id.
+// cpu in cores, mem 0..1. resource, project: what Coolify calls it (its labels).
+export type Container = { name: string; dir: string; mounts?: string[]; id?: string; cpu?: number; mem?: number; resource?: string; project?: string };
+// `docker ps` as name, compose working dir, mounts (untruncated), id, Coolify's resource and project.
 export function parseContainers(ps: string): Container[] {
   return ps.split("\n").filter((l) => l.trim()).map((l) => {
-    const [name, dir = "", mounts = "", id = ""] = l.split("\t"), paths = mounts.split(",").filter((m) => m.startsWith("/"));
-    return { name, dir, ...(paths.length ? { mounts: paths } : {}), ...(/^[0-9a-f]{64}$/.test(id) ? { id } : {}) };
+    const [name, dir = "", mounts = "", id = "", resource = "", project = ""] = l.split("\t"), paths = mounts.split(",").filter((m) => m.startsWith("/"));
+    return { name, dir, ...(paths.length ? { mounts: paths } : {}), ...(/^[0-9a-f]{64}$/.test(id) ? { id } : {}), ...(resource ? { resource } : {}), ...(project ? { project } : {}) };
   });
+}
+// A long hex id, in text that is read: its start. The card keeps the whole.
+export const shortIds = (text: string): string => text.replace(/[0-9a-f]{16,}/gi, (id) => id.slice(0, 8));
+const GENERIC = /^(database|db|redis|worker|web|app|server|postgres(ql)?|mongodb(-database)?)$/i; // says nothing without its project
+const resourceName = (c: Container): string => (c.project && GENERIC.test(c.resource!) ? `${c.project} ${c.resource}` : c.resource!.replace(/-(?=[a-z]*\d)[a-z0-9]{20,}$/, ""));
+// What a container is called: Coolify's resource where it says one (its own names are random), a database's
+// public proxy after the database, else docker's name.
+export function containerName(c: Container, all: readonly Container[]): string {
+  if (c.resource) return shortIds(resourceName(c));
+  const of = /^(.+)-proxy$/.exec(c.name)?.[1], owner = of ? all.find((o) => o.resource && o.name === of) : undefined;
+  return shortIds(owner ? `${resourceName(owner)} proxy` : c.name);
 }
 // A container's counters from its cgroup (v2), where the systemd or the cgroupfs driver puts it, also
 // rootless. Reading the files costs nothing; `docker stats` kept the daemon busy for seconds at a time.
@@ -355,42 +367,42 @@ export type Remote = { use: Usage; containers: Container[]; procs: Running[] };
 // What one answer of remoteCommand says, against the answers before it.
 export function remoteReader() {
   const pick = picker();
-  let last: { sample: Sample; counted: Map<string, Counters> } | null = null, readAt = -Infinity;
+  let last: { sample: Sample; counted: Map<string, Counters>; ticks: Map<number, number>; shown: number[] } | null = null, readAt = -Infinity;
   const counters = (r: Reading): Map<string, Counters> => new Map([...r.boxes].flatMap(([id, b]) => (b.cpuUsec === undefined || b.current === undefined ? []
-    : [[id, { at: r.at, cpuUsec: b.cpuUsec, mem: Math.max(0, b.current - (b.inactive ?? 0)), ...(b.max ? { max: b.max } : {}) }] as [string, Counters]])));
+    : [[id, { at: r.at, cpuUsec: b.cpuUsec, mem: Math.max(0, b.current - b.inactive), ...(b.max ? { max: b.max } : {}) }] as [string, Counters]])));
   const stale = (clock: number) => !last || clock - readAt >= EVERY.ssh * 3;
   return {
-    twice: stale, // nothing recent to compare the next reading with
+    // what the next command compares with; null: nothing recent
+    previous: (clock: number): Previous | null => (stale(clock) ? null : { ticks: last!.ticks, keep: last!.shown }),
     read(answer: Answer, clock: number): Remote | null {
       if (stale(clock)) last = null;
       let found: Remote | null = null;
       for (const [i, r] of answer.readings.entries()) {
         const sample = parseProc(r.proc, r.at);
         if (!sample) continue;
-        const counted = counters(r);
-        const procs = [...r.stats].map(([pid, stat]) => parseStat(pid, stat, answer.cmd.get(pid) ?? ""));
-        const byPid = new Map(procs.map((p) => [p.pid, p]));
-        // the probe itself and what carried it here (the shell, sshd)
-        const probe = new Set<number>();
-        for (let at = answer.self; at > 1 && !probe.has(at); at = byPid.get(at)?.ppid ?? 0) probe.add(at);
-        const boxOf = (pid: number) => containerOf(answer.cgroup.get(pid) ?? "");
-        const picked = pick(procs.filter((p) => !probe.has(p.pid) && p.ppid !== answer.self), r.at, new Map(), (pid) => !!boxOf(pid));
-        if (i === answer.readings.length - 1) {
-          const containers: Container[] = [...counted].map(([id, now]) => {
-            // where docker may not be asked: the first program in it and the start of its id
-            const first = answer.names.has(id) ? undefined : procs.filter((p) => p.args.length && boxOf(p.pid).includes(id)).sort((a, b) => a.pid - b.pid)[0];
-            const name = answer.names.get(id) ?? [first && programOf(first.args).name, id.slice(0, 8)].filter(Boolean).join(" ");
-            return { name, dir: "", id, ...containerUsage(last?.counted.get(id), now, sample.memTotal) };
+        const counted = counters(r), final = i === answer.readings.length - 1;
+        // every process by its ticks; those that may be shown with the rest of what is known of them
+        const byPid = new Map<number, Proc>([...r.ticks].map(([pid, ticks]) => [pid, { pid, ppid: 0, ticks, start: "", args: [] }]));
+        if (final) for (const [pid, stat] of answer.stats) byPid.set(pid, parseStat(pid, stat, answer.cmd.get(pid) ?? ""));
+        // a parent that came along to name its child is no candidate: it has no ticks here
+        const picked = pick([...byPid.values()].filter((p) => r.ticks.has(p.pid)), r.at, new Map(), () => false);
+        if (final) {
+          const idle = new Map([...counted].map(([id]) => [id, answer.names.get(id)]));
+          for (const [id, named] of answer.names) idle.set(id, named); // one whose cgroup is not found: listed without figures
+          const containers: Container[] = [...idle].map(([id, named]) => {
+            const now = counted.get(id);
+            // where docker may not be asked: its first program and the start of its id
+            const args = parseStat(0, "", answer.cmd.get(answer.first.get(id) ?? -1) ?? "").args;
+            const name = named?.name ?? [args.length && programOf(args).name, id.slice(0, 8)].filter(Boolean).join(" ");
+            return { ...named, name, dir: "", id, ...(now ? containerUsage(last?.counted.get(id), now, sample.memTotal) : {}) };
           });
-          // a running one whose cgroup is not where it is looked for: listed without figures
-          for (const [id, name] of answer.names) if (!counted.has(id)) containers.push({ name, dir: "", id });
           const btime = /^btime (\d+)/m.exec(r.proc)?.[1], booted = btime ? Number(btime) * 1000 : null;
           found = {
             use: usage(last?.sample, sample), containers,
             procs: picked.map((p) => ({ ...p, ...described(byPid.get(p.pid)!, byPid, answer.cwd.get(p.pid) ?? null, booted) })),
           };
         }
-        last = { sample, counted };
+        last = { sample, counted, ticks: r.ticks, shown: picked.map((p) => p.pid) };
       }
       if (found) readAt = clock;
       return found;
@@ -443,7 +455,7 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
     const key = `machine ${def.id}`, off = { def, up: false, use: {} };
     if (def.probe?.ssh) {
       const reader = readers.get(def.id)!, mark = crypto.randomUUID();
-      const command = remoteCommand(mark, PROC_FILES, reader.twice(clock()));
+      const command = remoteCommand(mark, PROC_FILES, reader.previous(clock()));
       // 255: ssh itself failed. Any other exit is a machine that answered.
       const r = await ask(key, ["ssh", "-C", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", def.probe.ssh, command], DEADLINE.ssh, (x) => x.code !== 255);
       if (!r) return off;
@@ -477,7 +489,7 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
   let counted = new Map<string, Counters>();
   const list = behind(EVERY.containers, async () => {
     if (!Bun.which("docker")) return [];
-    const ps = (await ask("docker ps", ["docker", "ps", "--no-trunc", "--format", '{{.Names}}\t{{.Label "com.docker.compose.project.working_dir"}}\t{{.Mounts}}\t{{.ID}}'], DEADLINE.docker))?.out ?? "";
+    const ps = (await ask("docker ps", ["docker", "ps", "--no-trunc", "--format", '{{.Names}}\t{{.Label "com.docker.compose.project.working_dir"}}\t{{.Mounts}}\t{{.ID}}\t{{.Label "coolify.resourceName"}}\t{{.Label "coolify.projectName"}}'], DEADLINE.docker))?.out ?? "";
     const boxes = parseContainers(ps), next = new Map<string, Counters>(), memTotal = samples.get(here.id)?.memTotal ?? 0;
     for (const box of boxes) {
       const now = box.id ? containerCounters(box.id, clock()) : null;
@@ -587,9 +599,10 @@ export function machineMap(snap: Snapshot, devices: readonly DeviceDef[], roots:
     const own = boxes.filter((b) => b.hub).length + CONTAINERS_SHOWN; // sorted: those of a project, then the busiest
     const shown = (c: Container) => (c.cpu === undefined ? {} : { sub: `CPU ${Math.round(c.cpu * 100)}%` });
     for (const { c, hub } of boxes.slice(0, own)) {
-      out.objects.push({ id: `container:${tag}${c.name}`, kind: "container", label: c.name, group: hub ?? at, ...(c.cpu === undefined && c.mem === undefined ? {} : { load: Math.round(Math.min(1, Math.max(c.cpu ?? 0, c.mem ?? 0)) * 100) / 100 }), ...shown(c), ...(c.cpu === undefined ? {} : { cpu: thousandth(c.cpu) }) });
+      const label = containerName(c, containers), rows = label === c.name ? [] : [{ label: "Container", value: c.name }, ...(c.project ? [{ label: "Project", value: c.project }] : [])];
+      out.objects.push({ id: `container:${tag}${c.name}`, kind: "container", label, ...(rows.length ? { detail: { rows } } : {}), group: hub ?? at, ...(c.cpu === undefined && c.mem === undefined ? {} : { load: Math.round(Math.min(1, Math.max(c.cpu ?? 0, c.mem ?? 0)) * 100) / 100 }), ...shown(c), ...(c.cpu === undefined ? {} : { cpu: thousandth(c.cpu) }) });
     }
-    const rest = boxes.slice(own).map(({ c }) => ({ id: `container:${tag}${c.name}`, label: c.name, ...shown(c) }));
+    const rest = boxes.slice(own).map(({ c }) => ({ id: `container:${tag}${c.name}`, label: containerName(c, containers), ...shown(c) }));
     if (rest.length) out.objects.push({ id: tag ? `containers:rest:${tag.slice(0, -1)}` : "containers:rest", kind: "container-stack", label: "Containers", group: at, ...stackOf(rest) });
     for (const p of procs) {
       const chat = p.chat && chats.has(p.chat) ? p.chat : undefined;
@@ -599,7 +612,7 @@ export function machineMap(snap: Snapshot, devices: readonly DeviceDef[], roots:
       const pct = `CPU ${Math.round(p.cpu * 100)}%`, ran = chat ? chatName(chat) : undefined, id = `process:${tag}${p.pid}`;
       const rows = ([["Command", p.cmd], ["Folder", p.cwd], ["Project", hub && hubName(hub)], ["PID", String(p.pid)], ["Started", p.started && clockTime(p.started)], ["Chat", ran]] as const)
         .flatMap(([label, value]) => (value ? [{ label, value }] : []));
-      out.objects.push({ id, kind: "process", label: p.name, sub: where ? `${where} · ${pct}` : pct, cpu: thousandth(p.cpu), group: at, detail: { rows } });
+      out.objects.push({ id, kind: "process", label: shortIds(p.name), sub: where ? `${shortIds(where)} · ${pct}` : pct, cpu: thousandth(p.cpu), group: at, detail: { rows } });
       if (hub) out.links.push({ from: hub, to: id, kind: "on" });
       if (chat) out.links.push({ from: chat, to: id, kind: "runs" });
     }
