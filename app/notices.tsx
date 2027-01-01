@@ -70,11 +70,23 @@ export function NoticeToasts({ open, onOpen }: { open: string | null; onOpen: (c
   const [all, setAll] = useState(false);
   const list = toasts(tray);
   useEffect(() => { if (list.length <= SHOWN) setAll(false); }, [list.length]);
-  // On a phone the stack starts under the top bar, which banners above it push down (styles.css).
+  // The stack hangs at the top right and ends above the composer. Where it starts depends on what is there:
+  // the top bar (banners above push it down), or the map's layer pills.
   const stack = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
-    const bottom = document.querySelector(".topbar")?.getBoundingClientRect().bottom;
-    if (bottom) stack.current?.style.setProperty("--nt-top", `${bottom + 6}px`);
+    const place = () => {
+      const el = stack.current, map = document.querySelector(".cm-root");
+      if (!el) return;
+      const above = document.querySelector(map ? ".cm-layers" : ".topbar")?.getBoundingClientRect().bottom;
+      const below = document.querySelector(map ? ".cm-composer" : ".composer-wrap")?.getBoundingClientRect().top ?? window.innerHeight;
+      if (!above) return;
+      el.style.setProperty("--nt-top", `${above + 8}px`);
+      el.style.setProperty("--nt-room", `${below - above - 16}px`);
+    };
+    place();
+    const later = setTimeout(place, 600); // the map loads after the switch to it
+    window.addEventListener("resize", place);
+    return () => { clearTimeout(later); window.removeEventListener("resize", place); };
   });
   if (!list.length && !error) return null;
   const shown = all ? list : list.slice(0, SHOWN);

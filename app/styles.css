@@ -1176,9 +1176,9 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 /* #endregion */
 
 /* #region notices (app/notices.tsx) */
-.nt-stack { position: fixed; z-index: 60; right: calc(16px + env(safe-area-inset-right)); bottom: calc(16px + env(safe-area-inset-bottom)); width: 340px; display: flex; flex-direction: column-reverse; gap: 8px; pointer-events: none; }
-.nt-stack > * { pointer-events: auto; }
-.nt-toast { display: flex; align-items: flex-start; background: var(--bg-2); border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,.35); animation: nt-in .16s ease-out; }
+.nt-stack { position: fixed; z-index: 60; top: var(--nt-top, calc(60px + env(safe-area-inset-top))); right: calc(4px + env(safe-area-inset-right)); width: 364px; box-sizing: border-box; padding: 0 12px 16px; /* room for the shadows: a scroll box cuts them */ max-height: var(--nt-room, 60dvh); overflow-y: auto; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
+.nt-stack > * { flex: 0 0 auto; pointer-events: auto; }
+.nt-toast { display: flex; align-items: flex-start; background: var(--bg-2); border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 12px; box-shadow: 0 3px 10px rgba(0,0,0,.28); animation: nt-in .16s ease-out; }
 .nt-toast.k-stopped { border-left-color: var(--danger); }
 @keyframes nt-in { from { opacity: 0; transform: translateY(6px); } }
 .nt-open, .nt-row { display: block; flex: 1; min-width: 0; padding: 10px 4px 10px 12px; background: transparent; border: 0; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
@@ -1212,7 +1212,7 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .nt-bell-top.on { color: var(--accent); }
 
 @media (max-width: 820px) {
-  .nt-stack { top: var(--nt-top, calc(56px + env(safe-area-inset-top))); bottom: auto; left: 10px; right: 10px; width: auto; flex-direction: column; }
+  .nt-stack { left: 0; right: 0; width: auto; padding: 0 10px 16px; }
   .app.drawer-open .nt-stack { display: none; }
 }
 /* #endregion */
