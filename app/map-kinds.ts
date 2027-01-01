@@ -53,7 +53,7 @@ export const KINDS: Record<string, Kind> = {
   process: { satellite: true, layer: "machines", full: { ...leaf, disc: 32 }, tap: "info", icon: "process", title: "Process" },
   "process-stack": { satellite: true, layer: "machines", full: { ...leaf, disc: 32 }, tap: "info", icon: "stack", title: "Processes" },
   "note-stack": { of: "note", satellite: true, layer: "files", full: stack, tap: "zoom", icon: "stack" },
-  device: { layer: "machines", node: { ...leaf, disc: 40 }, full: { ...leaf, disc: 40 }, tap: "info", icon: "device", title: "Device" },
+  device: { layer: "machines", node: { ...leaf, disc: 52 }, full: { ...leaf, disc: 52 }, tap: "info", icon: "pixel", title: "Device" },
   note: { satellite: true, layer: "files", full: leaf, tap: "info", icon: "note", title: "Note" },
 };
 const OTHER: Kind = { node: leaf, full: leaf, tap: "info", icon: "generic" }; // a kind this page does not know yet

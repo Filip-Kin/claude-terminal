@@ -13,7 +13,7 @@ import type { MapStatus } from "./map-model";
 
 // What there is to draw: fixed between two renders.
 // window: one now; morph: of a kind that can be
-export type PaintItem = Item & { chars: number; w: number; h: number; window: boolean; morph: boolean; disc: number; ring: boolean; circle?: number; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role };
+export type PaintItem = Item & { chars: number; w: number; h: number; window: boolean; morph: boolean; disc: number; ring: boolean; dot?: number; circle?: number; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role };
 export type PaintHub = Disc & { far?: Point & { r: number }; lit?: number; chars: number; id: string; top: number; count: number; weight: number; status: MapStatus; lively: boolean; ring: boolean; meters: boolean };
 export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean; until?: number }; // until: a message's wire, faded out by then
 export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string };
@@ -163,7 +163,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const d = drawn.get(i.id)!, born = Math.min(fresh.get(i.id) ?? 1, i.born), hub = discs.get(i.hub);
     if (!hub) continue;
     const alpha = d.alpha * born, g = i.grow, W = i.w * g, H = i.h * g, f = i.morph ? Math.min(1, Math.max(0, d.form + eased(i.id + "\ns", restBy(d.form, input.rest)))) * i.win : 0, y = d.y - 10 * (1 - i.win) * d.bloom; // a node stands a little above the middle of its window
-    const full = g * counter(i.disc * g, k, 18, 96), discScale = lerp(full * d.scale, lerp(DOT_PX / (i.disc * k), full, d.bloom), i.live), R0 = (i.disc * discScale) / 2;
+    const full = g * counter(i.disc * g, k, 18, 96), discScale = lerp(full * d.scale, lerp((i.dot ?? DOT_PX) / (i.disc * k), full, d.bloom), i.live), R0 = (i.disc * discScale) / 2;
     const own = i.circle ?? lerp(R0, Math.min(W, H) / 2, f), outer = round.get(i.hub)!;
     const inW = Math.min(1, d.alpha);
     round.set(i.id, { x: lerp(outer.x, d.x, inW), y: lerp(outer.y, y, inW), r: lerp(outer.r, own, inW), alpha });
@@ -219,7 +219,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const says = smooth(0.45, 0.8, d.bloom); // a dot says it with its ring
     if (p.badge && says >= 0.02 && (i.status === "waiting" || i.status === "ready")) badges.push({ el: p.badge, shows: says, key: i.id + "\np", box: badgeAt(d.x, y - lerp(R0, H / 2, f) - 3 * badge, alpha * says, i.id), rank: `${ranks[i.role]}${i.id}` });
     else fade(p.badge, says);
-    put(p.face, "pointerEvents", d.bloom < 0.3 ? "none" : ""); // a tap on a dot is a tap on its project
+    put(p.face, "pointerEvents", d.bloom < 0.3 && !i.dot ? "none" : ""); // a tap on a dot is a tap on its project
     put(p.stk, "opacity", num(held.get(i.id) ?? 0));
     if (p.hit) { put(p.hit, "display", narrow && R0 * 2 * k < 40 && f < 0.5 ? "" : "none"); put(p.hit, "transform", at(0, 0, u)); }
     if (p.frame) {

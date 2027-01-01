@@ -1,7 +1,7 @@
 // The chat map's one data model, shared by the server (app-server.ts) and the page: objects, the links that
 // hold them together and the events that travel between them. A new kind of thing on the map is a new
 // `kind` from the server and an entry in app/map-kinds.ts; nothing else.
-export type MapStatus = "busy" | "waiting" | "ready" | "idle" | "off";
+export type MapStatus = "busy" | "waiting" | "ready" | "idle" | "off" | "held" | "free"; // held, free: a device
 // One row of a stack's window: something not shown on its own. `open`: as on an object.
 export type MapItem = { id: string; label: string; sub?: string; at?: number; open?: { chat: string; artifact?: string } };
 export type MapObject = {
@@ -10,6 +10,8 @@ export type MapObject = {
   group?: string;          // the hub object this one belongs to; a hub has none
   status?: MapStatus;
   load?: number;           // 0..1
+  until?: number;          // a held device: when the hold ends, ms
+  waiting?: number;        // a device: how many are queued for it
   dim?: boolean;           // over and done: drawn faint
   weight: number;          // 0..1: how much it matters now; drives size and glow, never position
   at?: number;             // last activity, ms

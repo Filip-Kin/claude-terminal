@@ -22,10 +22,10 @@ import { shared } from "./map-share";
 import { EASE_MS, createEase } from "./map-ease";
 import { Say, SayContext, canSay, type SayApi, type SayHere } from "./map-say";
 import { hubUnder, itemObject, matching, noteRows, tapAction, TAP_MS } from "./map-tap";
-import { LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
+import { inUse, LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
 import { WEIGHTS, type MapData, type MapEvent, type MapObject, type MapStatus } from "./map-model";
 
-const SENT_MS = 120_000, NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 450, SETTLE_MS = 450, ROW_K = 0.5, FAR_K = 0.09, NARROW_FAR_K = 0.07, FAILS = 3, READABLE_K = 0.055, PLACES = "ct-map-places-2", PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000, AGE_MS = 60_000, FADE_MS = 2000;
+const SENT_MS = 120_000, NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 450, SETTLE_MS = 450, ROW_K = 0.5, DEVICE_DOT = 22, FAR_K = 0.09, NARROW_FAR_K = 0.07, FAILS = 3, READABLE_K = 0.055, PLACES = "ct-map-places-2", PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000, AGE_MS = 60_000, FADE_MS = 2000;
 
 // What the map was when it was last left (a chat opened from it, the list mode): it comes back as it was.
 type Kept = { data: MapData; view: View; laid: GraphLayout; size: Size; fitted: boolean; moved: boolean };
@@ -131,7 +131,23 @@ function Disc_({ object, size, load }: { object: MapObject; size: number; load?:
     <span className="cm-disc" style={{ width: size, height: size }}>
       {load !== undefined && <span className="cm-load" style={{ "--load": load } as React.CSSProperties} />}
       <Icon object={object} />
+      {object.kind === "device" && object.status === "held" && object.until !== undefined && <Countdown key={object.until} id={object.id} until={object.until} />}
+      {!!object.waiting && <span className="cm-queue">{object.waiting}</span>}
     </span>
+  );
+}
+// How much of a hold is left, as an arc that runs down by itself (no redraw). The whole of it: what was left
+// when this hold was first seen.
+const holds = new Map<string, { until: number; whole: number }>();
+export function Countdown({ id, until }: { id: string; until: number }) {
+  const left = Math.max(0, until - serverNow());
+  let had = holds.get(id);
+  if (!had || had.until !== until) holds.set(id, (had = { until, whole: Math.max(left, 1) }));
+  const share = Math.min(1, left / had.whole);
+  return (
+    <svg className="cm-count" viewBox="0 0 36 36" aria-hidden>
+      <circle cx="18" cy="18" r="16" pathLength="100" style={{ strokeDashoffset: 100 * (1 - share), animationDuration: `${(left / 1000).toFixed(0)}s` }} />
+    </svg>
   );
 }
 
@@ -332,6 +348,8 @@ function Composer({ circle, name, now, start, onStarted, onClose }: { circle: st
 }
 // #endregion
 
+// A queue for a device is a wire only while the device is looked at.
+export const drawnLink = (l: { from: string; to: string; kind: string }, selected: string | null): boolean => l.kind !== "waits" || selected === l.from || selected === l.to;
 // A project and something in it: the circle says that, no wire does.
 export function isMembership(byId: ReadonlyMap<string, Pick<MapObject, "group">>, a: string, b: string): boolean {
   return byId.get(a)?.group === b || byId.get(b)?.group === a;
@@ -898,7 +916,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     const marked = new Set([...hits, ...(found ? [found] : []), ...(selected ? [selected] : [])]);
     const shown = selected ?? focus, mine = sideOf(selected, objects);
     side.current = mine;
-    const real = [...links.filter((l) => !linkOf(l.kind).faint && !isMembership(byId, l.from, l.to)), ...(data?.events ?? [])];
+    const real = [...links.filter((l) => !linkOf(l.kind).faint && !isMembership(byId, l.from, l.to) && drawnLink(l, selected)), ...(data?.events ?? [])];
     const lit = shown ? neighbours(shown, real) : null;
     if (lit) for (const id of mine) for (const n of neighbours(id, real)) if (n !== id) { lit.add(n); lit.add(id); }
     // where an object is, drawn or dragged, as a centre
@@ -910,7 +928,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
       const look = o.group ? lookAt(o) : null, c = o.group ? centre(o.id) : null, kind = kindOf(o.kind);
       if (!look || !c) return [];
       const window_ = look.shape === "window", r = roleOf.get(o.id)!, full = slotOf(o)!;
-      return [{ o, look, id: o.id, hub: o.group!, chars: o.label.length, role: r.role, from: r.from, live: (!!o.open || !!o.inner) && o.kind === "chat" && !o.dim && (o.status === "busy" || o.status === "waiting" || o.status === "ready"), x: c.x, y: c.y, w: full.w, h: full.h, window: window_, morph: full.shape === "window",
+      return [{ o, look, id: o.id, hub: o.group!, chars: o.label.length, role: r.role, from: r.from, live: inUse(o) || ((!!o.open || !!o.inner) && o.kind === "chat" && !o.dim && (o.status === "busy" || o.status === "waiting" || o.status === "ready")), dot: inUse(o) ? DEVICE_DOT : undefined, x: c.x, y: c.y, w: full.w, h: full.h, window: window_, morph: full.shape === "window",
         ring: o.load !== undefined, circle: look.circle ? look.w / 2 : undefined, disc: (kind.node?.disc ?? 0) * (o.inner ? INNER : 1) || look.disc || 44, grow: look.grow[0] + (look.grow[1] - look.grow[0]) * o.weight, weight: o.weight, dim: !!o.dim, status: o.status }];
     });
     const piles = new Set(items.filter((i) => i.from && (i.role === "worker" || i.role === "deep")).map((i) => i.from!));
@@ -932,9 +950,9 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
       return { a, b, tie, back, tint, alpha: !shown ? alpha : on ? 0.9 : alpha * 0.15, width: on ? 2 : 1.1, cross: groupOf(a) !== groupOf(b), focused: on || marked.has(a) || marked.has(b) };
     };
     // each object's line to what holds it, and any stronger tie
-    const known = links.filter((l) => byId.has(l.from) && byId.has(l.to) && !isMembership(byId, l.from, l.to)), top = topLinks(known);
+    const known = links.filter((l) => byId.has(l.from) && byId.has(l.to) && !isMembership(byId, l.from, l.to) && drawnLink(l, selected)), top = topLinks(known);
     const ties = [...new Set([...known.filter((l) => !byId.get(l.from)!.group && !byId.get(l.to)!.group), ...top.values(), ...known.filter((l) => !linkOf(l.kind).faint)])];
-    const paintLinks: PaintLink[] = ties.map((l) => link(l.from, l.to, (linkOf(l.kind).faint ? 0.1 : 0.18) * (active.has(l.from) || active.has(l.to) ? 2 : 1), `--cm-p${tintOf(groupOf(l.to))}`, true));
+    const paintLinks: PaintLink[] = ties.map((l) => link(l.from, l.to, (l.kind === "holds" ? 0.34 : l.kind === "waits" ? 0.12 : linkOf(l.kind).faint ? 0.1 : 0.18) * (active.has(l.from) || active.has(l.to) ? 2 : 1), `--cm-p${tintOf(groupOf(l.to))}`, true));
     // a message's wire stays a minute, then only shows while one of its ends is pointed at
     for (const m of wires(data?.events ?? [])) {
       if (isMembership(byId, m.a, m.b)) continue;

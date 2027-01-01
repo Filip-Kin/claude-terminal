@@ -1198,3 +1198,10 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-hub .cm-label > .cm-name { padding: 2px 9px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--tint) 55%, transparent); background: var(--bg); cursor: pointer; }
 .cm-hub .cm-hit { position: absolute; left: -45px; top: -22px; width: 90px; height: 44px; pointer-events: auto; }
 .cm-item.cm-stack.dim { opacity: 1; }
+/* a device: a bright ring while it is held, how long is left round it, how many are queued on it */
+.cm-item.held .cm-disc { outline: 3px solid var(--accent); outline-offset: 2px; box-shadow: 0 0 14px 4px color-mix(in srgb, var(--accent) 60%, transparent); }
+.cm-item[data-kind="device"].off { opacity: .45; }
+.cm-count { position: absolute; inset: -9px; width: calc(100% + 18px); height: calc(100% + 18px); transform: rotate(-90deg); pointer-events: none; }
+.cm-count circle { fill: none; stroke: var(--text); stroke-width: 2.5; stroke-linecap: round; stroke-dasharray: 100; animation: cm-count linear forwards; }
+@keyframes cm-count { to { stroke-dashoffset: 100; } }
+.cm-queue { position: absolute; right: -8px; top: -8px; min-width: 16px; height: 16px; box-sizing: border-box; padding: 0 4px; border-radius: 999px; background: var(--accent); color: #17120f; font: 700 11px/16px var(--mono); text-align: center; }

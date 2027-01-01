@@ -282,7 +282,7 @@ export const discRect = (c: Disc): Rect => ({ x: c.x - c.r, y: c.y - c.r, w: 2 *
 
 // #region status
 // "waiting": it needs an answer. "ready": a chat a person wrote in has finished and nobody has read it.
-const URGENCY: MapStatus[] = ["waiting", "ready", "busy", "idle", "off"];
+const URGENCY: MapStatus[] = ["waiting", "ready", "busy", "held", "free", "idle", "off"];
 // A finished result of an object a person writes to is "ready" until it is read; the page knows what was read.
 export function statusOf(o: Pick<MapObject, "status" | "direct" | "at" | "open">, unread: (chat: string, at: number) => boolean = () => false): MapStatus {
   const s = o.status ?? "off";
