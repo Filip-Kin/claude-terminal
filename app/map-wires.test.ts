@@ -68,3 +68,14 @@ test("two wires to one end are named once", () => {
   const got = alongNames([wire("sel", "b", [100, 100], [700, 100]), wire("b", "sel", [700, 500], [100, 500])], [], v, size, (id) => id === "sel", names);
   expect(got.map((t) => t.text)).toEqual(["b"]);
 });
+
+test("branches of several projects are each named with theirs", () => {
+  const ends: Record<string, EndName> = {
+    chat: { label: "chat", rank: 1, group: "project:a" }, "project:a": { label: "alpha", rank: 1, group: "project:a" }, "project:b": { label: "beta", rank: 1, group: "project:b" },
+    "branch:a:main": { label: "main", rank: 1, group: "project:a" }, "branch:b:main": { label: "main", rank: 1, group: "project:b" },
+  };
+  const out = [wire("chat", "branch:a:main", [100, 100], [700, 100], [400, 100]), wire("chat", "branch:b:main", [100, 100], [700, 500], [400, 300])];
+  const texts = (w: Wire[]) => alongNames(w, [], v, size, (id) => id === "chat", (id) => ends[id]).map((n) => n.text).sort();
+  expect(texts(out)).toEqual(["alpha · main", "beta · main"]);
+  expect(texts(out.slice(0, 1))).toEqual(["main"]);
+});

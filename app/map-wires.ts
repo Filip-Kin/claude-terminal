@@ -83,13 +83,24 @@ const flip = (q: Curve): Curve => ({ a: q.b, c: q.c, b: q.a });
 export function alongNames(wires: readonly Wire[], covers: readonly Cover[], v: View, size: Size, mine: (id: string) => boolean,
   names: (id: string) => EndName | undefined, hot?: string | null, straight = false): Along[] {
   const cover = new Map(covers.map((c) => [c.id, c]));
+  // what is selected has branches in several projects: each branch's name says which (three wires reading "main")
+  const branch = (id: string) => id.startsWith("branch:");
+  const repos = new Set(wires.flatMap((w) => {
+    const a = mine(w.from), b = mine(w.to), far = a ? w.to : w.from;
+    return a !== b && branch(far) ? [names(far)?.group ?? ""] : [];
+  }));
+  const called = (id: string, e: EndName) => {
+    const project = repos.size > 1 && branch(id) ? names(e.group)?.label : undefined;
+    return project ? `${project} · ${e.label}` : e.label;
+  };
   const found = wires.flatMap((w) => {
     const a = mine(w.from), b = mine(w.to), pointed = wireKey(w) === hot;
     if (a === b && !pointed) return [];
     if (Math.max(w.alphaA, w.alphaB) < SEEN && !pointed) return [];
     const end = b && !a ? w.from : w.to, named = names(end), other = names(end === w.to ? w.from : w.to);
     if (!named) return [];
-    const label = a === b && other ? `${other.label} → ${named.label}` : named.label;
+    const otherId = end === w.to ? w.from : w.to;
+    const label = a === b && other ? `${called(otherId, other)} → ${called(end, named)}` : called(end, named);
     const q = onScreenCurve(w.curve, v), from = end === w.to ? q : flip(q), ends = drawnEnds(w, q, v.k, cover);
     return [{ w, end, label, from, most: pointed ? 1 : ends[end === w.to ? 0 : 1] >= 0.5 ? 1 : ends[end === w.to ? 0 : 1], rank: (pointed ? 100 : 0) + named.rank }];
   }).sort((x, y) => y.rank - x.rank || x.end.localeCompare(y.end));
