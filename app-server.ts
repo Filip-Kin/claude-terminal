@@ -1900,8 +1900,8 @@ export async function appRoutes(req: Request, path: string, ctx: AppCtx): Promis
       const search = startSearch(ctx);
       if (!search) return jsonRes({ q, titles: [], results: [], error: "no search index" }, ctx, req, 503);
       if (Date.now() - searchSynced > 15_000) syncSearch(search); // what was just written is found by the next request
+      const progress = search.progress(); // before the search: a build that ends during it leaves this answer short
       const found = await searchChats(ctx, search.index, q);
-      const progress = search.progress();
       return jsonRes({ q, ...found, ...(progress === null ? {} : { indexing: true, progress }) }, ctx, req);
     } catch (e) {
       console.error("[search]", e);
