@@ -1,6 +1,7 @@
-// chat-registry.test.ts — invariants of the single chat registry owner.
+// chat-registry.test.ts — invariants of the single chat registry owner and reaper guards.
 import { test, expect } from "bun:test";
 import { ChatRegistry, type RegistryEntry } from "./chat-registry.ts";
+import { getOrCreate, get, discard, type AppEvent } from "./app-runner.ts";
 
 class FakeConv implements RegistryEntry {
   dropped = false;
@@ -85,4 +86,49 @@ test("claimRun enforces at most one live process per id even for unregistered or
   reg.discard("s4");
   expect(reg.claimRun(a)).toBe("dropped");
   expect(reg.claimRun(twin)).toBe("ok");
+});
+
+test("reaper guards: internal hooks do not count as subscribers; init re-keys; busy, waiting and activity tracked", async () => {
+  type Emitter = { emit(e: AppEvent): void };
+  const c1 = getOrCreate("reaper-conv-1", { cwd: "/tmp" });
+  const c2 = getOrCreate("reaper-conv-2", { cwd: "/tmp" });
+  const c3 = getOrCreate("reaper-conv-3", { cwd: "/tmp" });
+  const c4 = getOrCreate("reaper-conv-4", { cwd: "/tmp" });
+  try {
+    // 1. Fresh conversation has no client subscribers despite getOrCreate's internal onEvent hook.
+    expect(c1.hasSubscribers()).toBe(false);
+    const off1 = c1.subscribe(() => {});
+    expect(c1.hasSubscribers()).toBe(true);
+    off1();
+    expect(c1.hasSubscribers()).toBe(false);
+
+    const off2 = c1.subscribe(() => {});
+    const off3 = c1.subscribe(() => {});
+    off2();
+    expect(c1.hasSubscribers()).toBe(true);
+    off3();
+    expect(c1.hasSubscribers()).toBe(false);
+
+    // 2. Internal hook re-keys the conversation on init without counting as a subscriber.
+    (c2 as unknown as Emitter).emit({ t: "init", sessionId: "reaper-real-session-id", model: "opus", cwd: "/tmp" });
+    expect(get("reaper-real-session-id")).toBe(c2);
+    expect(c2.hasSubscribers()).toBe(false);
+
+    // 3. Sweeper guards: working (busy) or parked on an open card (waiting).
+    c3.setPhase("thinking");
+    expect(c3.statusInfo().busy).toBe(true);
+    c3.setPhase("idle");
+    expect(c3.statusInfo().busy).toBe(false);
+    const w = c3.requestWidget("echo", "pad", {});
+    expect(c3.statusInfo().waiting).toBe(true);
+    c3.close();
+    expect(await w).toEqual({ cancelled: true });
+
+    // 4. Streamed output refreshes lastActivity so a quiet-client long turn does not look idle.
+    c4.lastActivity = Date.now() - 60 * 60_000;
+    (c4 as unknown as Emitter).emit({ t: "text_delta", text: "x" });
+    expect(Date.now() - c4.lastActivity).toBeLessThan(1000);
+  } finally {
+    for (const id of ["reaper-conv-1", "reaper-conv-2", "reaper-conv-3", "reaper-conv-4"]) discard(id);
+  }
 });
