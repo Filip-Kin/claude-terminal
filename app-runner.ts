@@ -36,6 +36,7 @@ import { chatPlanEnv, recordSessionPlan, refreshExpiringPlans, isLoginPlan, logi
 import { bridgeMcp, type McpBridge } from "./mcp-bridge.ts";
 import { CHATS_PROMPT, chatsServer } from "./chats.ts";
 import { appNotices } from "./chat-notices.ts";
+import { appCardsFile, cardsRenamed, pinCard, resolveCardProject, unpinCard } from "./cards.ts";
 import { followLimits } from "./provider-ration.ts";
 import { makeUsageCache } from "./usage-cache.ts";
 import { chatRenamed, type Tokens } from "./self-usage.ts";
@@ -1632,6 +1633,10 @@ export class Conversation {
     return true;
   }
 
+  private cardsFile(): string | null {
+    return appCardsFile() ?? (this.mcpFile ? join(dirname(this.mcpFile), "claude-app-cards.json") : null);
+  }
+
   // Show a plug-in widget card and wait for the person. Used by show_widget and by plug-in tools
   // (ctx.showWidget). Same life cycle as an ask: a reconnect re-renders it, close cancels it.
   requestWidget(plugin: string, widget: string, props: Record<string, unknown>, title?: string): Promise<WidgetResult> {
@@ -1699,6 +1704,53 @@ export class Conversation {
             const n = appNotices();
             const r = n ? await n.raise(this.id, args) : { error: "Not sent: notices are off on this server" };
             return "error" in r ? { content: [{ type: "text" as const, text: r.error }], isError: true } : { content: [{ type: "text" as const, text: "Sent" }] };
+          },
+        ),
+        tool(
+          "pin_card",
+          "Pin or update a live widget card on the user's mind map (grouped under this chat's project). Use it for something worth watching at a glance without opening the chat: a long transfer/export/build with progress and ETA, a status that matters, or a long-term metric/series monitor (up to 30 days; outlives the chat). Not for routine replies or questions. Pin the card once, then have the running job or script update it directly with `ct-card <id> --value N [--max N] [--text S] [--eta EPOCH_MS|+MINUTES] [--tone T]` (or POST /app/api/cards/update) so progress moves without a chat turn; pass eta when it can be computed from a measured rate. Max 3 cards per chat and at most 1 importance-3 card per chat. Pass id to update in place; unpin when done. Returns the card id.",
+          {
+            id: z.string().optional().describe("Existing card id from this chat to update in place. Omit to pin a new card."),
+            kind: z.enum(["progress", "number", "status", "series"]).describe("Card display kind (series appends each value with its timestamp, keeping the last 300)"),
+            title: z.string().describe("Short label for the card"),
+            text: z.string().optional().describe("Short detail or status line"),
+            value: z.number().optional().describe("Current number (for progress, number, or series cards)"),
+            max: z.number().optional().describe("Maximum value (for progress cards)"),
+            unit: z.string().optional().describe("Short unit label, e.g. %, MB/s, files"),
+            eta: z.number().optional().describe("Expected end time as epoch ms, when computed from a measured rate"),
+            tone: z.enum(["ok", "warn", "bad", "info"]).optional().describe("Visual tone for the state"),
+            importance: z.number().int().min(1).max(3).optional().describe("1 = low, 2 = default, 3 = stays readable when zoomed far out (max 1 per chat)"),
+            minutes: z.number().min(1).max(43200).optional().describe("Minutes until the card expires (default 720, max 43200 = 30 days)"),
+          },
+          async (args: { id?: string; kind: "progress" | "number" | "status" | "series"; title: string; text?: string; value?: number; max?: number; unit?: string; eta?: number; tone?: "ok" | "warn" | "bad" | "info"; importance?: number; minutes?: number }) => {
+            const cf = this.cardsFile();
+            if (!cf) return { content: [{ type: "text" as const, text: "Cards are off on this server" }], isError: true };
+            try {
+              const project = await resolveCardProject(this.id);
+              const r = pinCard(cf, this.id, { ...args, project });
+              return "error" in r ? { content: [{ type: "text" as const, text: r.error }], isError: true } : { content: [{ type: "text" as const, text: r.card.id }] };
+            } catch (e) {
+              console.error("[cards] pin_card failed:", e);
+              return { content: [{ type: "text" as const, text: "Card not saved" }], isError: true };
+            }
+          },
+        ),
+        tool(
+          "unpin_card",
+          "Remove a card this chat pinned on the user's dashboard when it no longer matters.",
+          {
+            id: z.string().describe("Id of the card to remove"),
+          },
+          async (args: { id: string }) => {
+            const cf = this.cardsFile();
+            if (!cf) return { content: [{ type: "text" as const, text: "Cards are off on this server" }], isError: true };
+            try {
+              const r = unpinCard(cf, this.id, args.id);
+              return "error" in r ? { content: [{ type: "text" as const, text: r.error }], isError: true } : { content: [{ type: "text" as const, text: "Unpinned" }] };
+            } catch (e) {
+              console.error("[cards] unpin_card failed:", e);
+              return { content: [{ type: "text" as const, text: "Card not removed" }], isError: true };
+            }
           },
         ),
         tool(
@@ -2076,7 +2128,7 @@ export class Conversation {
     // The query is alive: any message clears the hung-query watchdog until the next send arms it.
     this.lastMsgAt = Date.now();
     if (this.hungWatch) { clearTimeout(this.hungWatch); this.hungWatch = undefined; }
-    if (anyM.session_id && anyM.session_id !== this.id) { copyHandoff(this.id, anyM.session_id); copyCheckpoints(this.id, anyM.session_id); chatRenamed(this.id, anyM.session_id); quotesRenamed(this.id, anyM.session_id); browserRenamed(this.id, anyM.session_id); void terminalRenamed(this.id, anyM.session_id).catch((e) => console.error("[terminal] rename:", e)); this.id = anyM.session_id; }
+    if (anyM.session_id && anyM.session_id !== this.id) { copyHandoff(this.id, anyM.session_id); copyCheckpoints(this.id, anyM.session_id); chatRenamed(this.id, anyM.session_id); quotesRenamed(this.id, anyM.session_id); browserRenamed(this.id, anyM.session_id); void terminalRenamed(this.id, anyM.session_id).catch((e) => console.error("[terminal] rename:", e)); const cf = this.cardsFile(); if (cf) try { cardsRenamed(cf, this.id, anyM.session_id); } catch (e) { console.error("[cards] rename failed:", e); } this.id = anyM.session_id; }
     switch (m.type) {
       case "system":
         if (anyM.subtype === "title" && this.takeTitle) {
