@@ -43,6 +43,7 @@ import { loginExpiresSoon, renewLogin } from "./login-renew.ts";
 import { fetchSharedUsage, readSharedToken, usageSource } from "./shared-usage-token.ts";
 import { mergeStatus, spawnQueryOpts, type LiveStatus } from "./app-sessions.ts";
 import { sameProcess } from "./session-lock.ts";
+import { ChatRegistry } from "./chat-registry.ts";
 import { pluginMcpServers, pluginHooks, pluginPrompt, widgetSpec, providerForModel, providerForSession, sharedPlan, approvalCards, preToolHooks, postToolHooks, needsApproval, type LoadedProvider, type GateAgent, type GateCall, type ProviderPrompt, type WidgetResult } from "./plugins.ts";
 
 // Turn logging, paired with the "[turn] accept" lines app-server writes. An accept with no matching
@@ -1711,7 +1712,7 @@ export class Conversation {
     this.closed = true;
     this.running = false;
     this.starting = 0;
-    liveRuns.delete(this);
+    registry.releaseRun(this);
     this.endLimitsClock();
     this.queue = [];
     if (this.hungWatch) { clearTimeout(this.hungWatch); this.hungWatch = undefined; }
@@ -1816,7 +1817,16 @@ export class Conversation {
       this.starting = 0;
       if (this.waiter) { const w = this.waiter; this.waiter = undefined; w(null); }
     }
-    if ([...liveRuns].some((c) => c !== this && c.id === this.id && !c.isClosed())) {
+    const claim = registry.claimRun(this);
+    if (claim === "dropped") {
+      tlog("dropped-refused", { conv: this.id, path: opts.reason });
+      this.queue = [];
+      this.emit({ t: "error", message: "Send failed: chat was reloaded" });
+      this.setPhase("idle");
+      if (oldQ) { try { oldQ.close(); } catch { /* */ } }
+      return Promise.resolve();
+    }
+    if (claim === "duplicate") {
       tlog("dup-refused", { conv: this.id, path: opts.reason });
       this.queue = [];
       this.emit({ t: "error", message: "Send failed: session already running" });
@@ -1828,13 +1838,12 @@ export class Conversation {
     // Claim synchronously BEFORE any await (mcpServersForQuery, bridgeMcp, etc.).
     const myGen = ++this.runGen;
     const start = this.starting = ++this.startSeq;
-    liveRuns.add(this);
     if (oldQ) { try { oldQ.close(); } catch { /* old run's finally is superseded -> stays silent */ } }
     return (async () => {
       try { await this.launch(myGen, opts.first, opts.cid, !!opts.human, !!opts.fromChat); }
       finally {
         if (this.starting === start) this.starting = 0; // a refusal or a throw before the query
-        if (!this.inFlight) liveRuns.delete(this);
+        if (!this.inFlight) registry.releaseRun(this);
       }
     })();
   }
@@ -2307,57 +2316,41 @@ export class Conversation {
 }
 // #endregion
 
-// #region registry (one Conversation per session id / new-chat key)
-const conversations = new Map<string, Conversation>();
-// The objects with a query starting or live, kept apart from the registry: the last check that a session
-// id never gets a second process, whatever the registry lost.
-const liveRuns = new Set<Conversation>();
+// #region registry (one owner: ChatRegistry in chat-registry.ts)
+const registry = new ChatRegistry<Conversation>();
 
 // Open (or reattach to) a conversation. For a brand-new chat pass resume=undefined and
 // a `first` turn to run(); we return the temp key immediately and the real session id
 // arrives on the init event. For an existing chat pass its session id as both key+resume.
 export function getOrCreate(key: string | null, opts: ConvOpts): Conversation {
-  if (key && conversations.has(key)) {
-    const c = conversations.get(key)!;
-    c.lastActivity = Date.now();
-    return c;
-  }
   // A new chat gets its real id now (the SDK runs under it, see run()), so /app/api/start returns
   // the id every later send uses. Before 2026-11-06 it got a temp "new-" id and the client learned
   // the real one only from the stream's init event; a stream that missed init left the app on the
   // temp id and every follow-up started another new chat.
-  const id = key || crypto.randomUUID();
-  const c = new Conversation(id, opts);
-  conversations.set(id, c);
+  const { conv: c, created } = registry.getOrCreate(key, (id) => new Conversation(id, opts));
+  if (!created) return c;
   // once the SDK assigns a real session id, register the conversation under it too
   const unsub = c.onEvent((e) => {
-    if (e.t === "init" && e.sessionId && !conversations.has(e.sessionId)) conversations.set(e.sessionId, c);
+    if (e.t === "init" && e.sessionId) registry.alias(e.sessionId, c);
     if (e.t === "closed") setTimeout(() => reapIfIdle(c), 60_000);
   });
   void unsub;
   return c;
 }
 
-export function get(key: string): Conversation | undefined { return conversations.get(key); }
+export function get(key: string): Conversation | undefined { return registry.get(key); }
 // Every chat that is open here, oldest first (the chat registry, chats.ts).
-export function openChats(): Conversation[] { return [...new Set(conversations.values())].filter((c) => !c.isClosed()); }
+export function openChats(): Conversation[] { return registry.all().filter((c) => !c.isClosed()); }
 // Chats started here whose first message is known: the list shows one from the moment it is sent,
 // before its transcript exists or has a title.
 export function startedChats(): { id: string; text: string; cwd: string; at: number }[] {
-  return [...new Set(conversations.values())].filter((c) => c.firstText && !c.isClosed()).map((c) => ({ id: c.id, text: c.firstText!, cwd: c.cwd, at: c.startedAt }));
+  return registry.all().filter((c) => c.firstText && !c.isClosed()).map((c) => ({ id: c.id, text: c.firstText!, cwd: c.cwd, at: c.startedAt }));
 }
 // Stop a conversation and forget it, so the next open builds a fresh one (new epoch) from the
 // transcript. Used before the transcript is cut (delete-from-here): the old process must not write
 // to it again, and clients holding the old log must reload rather than resume into it.
 export function discard(key: string): void {
-  const c = conversations.get(key);
-  if (!c) return;
-  c.close();
-  drop(c);
-}
-function drop(c: Conversation): void {
-  c.dropped = true;
-  for (const [k, v] of conversations) if (v === c) conversations.delete(k);
+  registry.discard(key);
 }
 
 // A conversation can also be driven from a TERMINAL tab by the CLI, which this process knows nothing
@@ -2407,7 +2400,7 @@ function cliSessionStatuses(): Record<string, LiveStatus> {
 // lost), or idle but holding background work. restart-wake.ts records these on SIGTERM.
 export function wakeSnapshot(): { convId: string; interrupted: boolean; holds: boolean; work: string[]; cwd: string; held?: { text: string; cid?: string }[] }[] {
   const out: ReturnType<typeof wakeSnapshot> = [];
-  for (const c of new Set(conversations.values())) {
+  for (const c of registry.all()) {
     if (c.isClosed()) continue;
     const interrupted = c.midTurn || c.statusInfo().waiting;
     const holds = c.holdsWork();
@@ -2420,14 +2413,14 @@ export function wakeSnapshot(): { convId: string; interrupted: boolean; holds: b
 // Every conversation with a running query, newest first: the MCP sign-in and the needs-auth dot work
 // from any of them, since a sign-in is stored once for all chats.
 export function runningConversations(): Conversation[] {
-  return [...new Set(conversations.values())].filter((c) => !!(c as any).q).reverse();
+  return registry.all().filter((c) => !!(c as any).q).reverse();
 }
 
 // Live status for every in-memory conversation, keyed by session id (for the list indicators),
 // merged with the CLI session registry so terminal-driven conversations are not reported idle.
 export function liveStatuses(): Record<string, LiveStatus> {
   const out: Record<string, LiveStatus> = { ...cliSessionStatuses() };
-  for (const c of new Set(conversations.values())) {
+  for (const c of registry.all()) {
     const mine = c.statusInfo();
     const cli = out[c.id];
     // OR them: this process is authoritative for its own turn, but a CLI tab on the same session id
@@ -2441,7 +2434,7 @@ export function liveStatuses(): Record<string, LiveStatus> {
 // so the existing /app/api/statuses shape (consumed by the client list indicators) does not change.
 export function liveActivity(): { id: string; busy: boolean; waiting: boolean; activitySeq: number }[] {
   const out: { id: string; busy: boolean; waiting: boolean; activitySeq: number }[] = [];
-  for (const c of new Set(conversations.values())) {
+  for (const c of registry.all()) {
     const s = c.statusInfo();
     out.push({ id: c.id, busy: s.busy, waiting: s.waiting, activitySeq: c.activitySeq });
   }
@@ -2451,22 +2444,21 @@ export function liveActivity(): { id: string; busy: boolean; waiting: boolean; a
 export function reapIfIdle(c: Conversation) {
   // One reopened since its "closed" stays, and so does one whose run only ended: dropped, it keeps its
   // process and the next message makes a second object with a second one. The sweeper closes it later.
-  if (c.hasSubscribers() || !c.isClosed()) return;
-  drop(c);
+  registry.reapIfIdle(c);
 }
 
 // Idle sweeper: close conversations no client has watched for a while.
 setInterval(() => {
   const now = Date.now();
   let reaped = 0;
-  for (const c of new Set(conversations.values())) {
+  for (const c of registry.all()) {
     // A closed conversation is finished with: once no client is attached, drop it from the map so
     // its event log (up to 5000 events, tool results and pasted images included) can be collected.
     // The one-shot reapIfIdle 60 s after close() gives up if a stream is still attached at that
     // moment, and until 2026-10-04 nothing ever retried, so every such chat stayed resident for the
     // life of the process. That retention is the best candidate for the sidecar reaching 64 GB
     // (13 GB resident + 51 GB swapped) and taking the whole box down that day.
-    if (c.isClosed()) { if (!c.hasSubscribers()) { reapIfIdle(c); reaped++; } continue; }
+    if (c.isClosed()) { if (registry.reapIfIdle(c)) reaped++; continue; }
     // Never collect a conversation that is still working, or one parked on an unanswered question:
     // close() kills the SDK query and answers pending asks with "(the user did not answer)", which
     // would throw away a real turn just because the phone dropped its stream.
@@ -2482,7 +2474,7 @@ setInterval(() => {
   // climbing conv count is retained conversations, a climbing heap with a flat count is elsewhere.
   const m = process.memoryUsage();
   const mb = (n: number) => Math.round(n / 1048576);
-  console.log(`[mem] rss=${mb(m.rss)}M heap=${mb(m.heapUsed)}/${mb(m.heapTotal)}M ext=${mb(m.external)}M convs=${new Set(conversations.values()).size} keys=${conversations.size} reaped=${reaped} replayCache=${replayCache.size}/${Math.round(replayCacheBytes / 1048576)}M`);
+  console.log(`[mem] rss=${mb(m.rss)}M heap=${mb(m.heapUsed)}/${mb(m.heapTotal)}M ext=${mb(m.external)}M convs=${registry.all().length} keys=${registry.keyCount()} reaped=${reaped} replayCache=${replayCache.size}/${Math.round(replayCacheBytes / 1048576)}M`);
 }, 5 * 60_000);
 // #endregion
 
