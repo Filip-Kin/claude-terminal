@@ -1,10 +1,10 @@
 // The chat map's circles (circles.ts): which circle a chat or a note is in, and the hidden context block.
 import { test, expect, afterAll } from "bun:test";
-import { mkdirSync, writeFileSync } from "fs";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpTracker } from "./tmpdirs";
-import { HOME_ID, circleContext, circleInfo, circleOf, circlePaths, dirCircle, noteCircle, noteLabel, parseRoots, readNotes, readRoots, recordStore, setCircleContext, stateRoots, placeIn, type CircleSources, type Work } from "./circles";
-import { segments, workIn } from "./map-scan";
+import { HOME_ID, circleContext, circleInfo, circleOf, circlePaths, dirCircle, noteCircle, noteLabel, parseRoots, readNotes, readRoots, recordStore, setCircleContext, stateRoots, placeIn, ownFolders, type CircleSources, type Work } from "./circles";
+import { segments, workIn, workStore } from "./map-scan";
 import { pendingContext } from "./provider-handoff";
 import { HIDDEN_STRIP, shortTitle } from "./user-rows";
 import { Conversation } from "./app-runner";
@@ -230,10 +230,10 @@ test("worktrees of one checkout are one circle", async () => {
 
 test("holding folders, a tool run from its folder and a folder named after a project", async () => {
   const d = disk();
-  for (const f of ["uploads", "Projects/wiki-data", "bridge"]) mkdirSync(d.at(f), { recursive: true });
+  for (const f of ["uploads", "wiki-data", "bridge"]) mkdirSync(d.at(f), { recursive: true });
   const place = placeIn(d.defs, d.homes);
   expect(place(d.at("uploads/a.png"))).toBeNull();
-  expect(place(d.at("Projects/wiki-data/a"))).toBe("wiki");
+  expect(place(d.at("wiki-data/a"))).toBe("wiki");
   expect(d.run([d.call("Bash", { command: `${d.at("bridge/run.sh")} --list` })])).toEqual({});
   expect(d.run([d.call("Bash", { command: `python3 ${d.at("bridge/x.py")}` })])).toEqual({ ["dir:" + d.at("bridge")]: [1, 0] });
   expect(await d.circle([d.call("Edit", { file_path: d.at("uploads/a") })])).toBe(HOME_ID);
@@ -246,5 +246,60 @@ test("a command that only looks is a read; one that writes or runs is not", () =
   for (const c of [`grep -rn "plaid|monarch|money" /a`, `grep -E 'a;b' /a | head`, `grep "x -> y" /a`]) expect(looks(c)).toBe(true); // quoted: no separator, no redirect
   expect(segments("cd /a && bun test").map((p) => p.looks)).toEqual([false, false]);
   expect(segments("cat > /a/b <<'EOF'\nsee /c/d\nEOF").map((p) => p.text).join(" ")).not.toContain("/c/d");
+});
+test("coc-data joins coc-bot by name; an own folder under Projects/ never does", () => {
+  const d = disk();
+  for (const f of ["Projects/coc-bot", "Projects/garage", "Projects/garage-controller", "coc-data"]) mkdirSync(d.at(f), { recursive: true });
+  const place = placeIn(parseRoots(`${d.at("Projects/coc-bot")}\n${d.at("Projects/garage")}\n`), d.homes);
+  expect(place(d.at("coc-data/run.log"))).toBe("coc-bot");
+  expect(place(d.at("Projects/garage-controller/a.ino"))).toBe("dir:" + d.at("Projects/garage-controller"));
+});
+
+test("an unlisted folder is a circle with two chats or under Projects/, else the chat goes next best", async () => {
+  const d = disk();
+  for (const f of ["one", "two"]) mkdirSync(d.at(f));
+  const one = "dir:" + d.at("one"), two = "dir:" + d.at("two"), house = "dir:" + d.at("Projects/dream-house-walk");
+  const work: Record<string, Work> = { a: { [one]: [9, 0], wiki: [1, 0] }, b: { [two]: [9, 0] }, c: { [two]: [5, 0], [one]: [1, 0] }, h: { [house]: [3, 0] }, n: { [one]: [4, 0] } };
+  const file = (id: string) => (own: (f: string) => boolean) =>
+    circleOf(id, { defs: d.defs, homes: d.homes, record: () => undefined, roots: () => [], work: () => work[id], own, cwd: async () => d.home, parent: () => null });
+  const own = ownFolders([work.a, work.b, work.c, work.h], d.defs);
+  expect([own(one), own(two), own(house)]).toEqual([false, true, true]); // c only passed through "one"
+  expect(await file("a")(own)).toBe("wiki");
+  expect(await file("b")(own)).toBe(two);
+  expect(await file("h")(own)).toBe(house);
+  expect(await file("n")(own)).toBe(HOME_ID);
+  expect(await file("n")(ownFolders([work.a, work.n], d.defs))).toBe(one); // the second chat makes it one
+});
+
+test("a transcript is counted from where it was left; another beginning or a shorter file is counted again", async () => {
+  const d = disk(), path = d.at("t.jsonl"), file = d.at("work.json"), wiki = d.at("Projects/wiki");
+  const edit = (p: string) => d.call("Edit", { file_path: `${p}/a` }) + "\n";
+  let now = 0;
+  const store = workStore(file, () => now), count = async () => { await store.now("c", path, d.defs, d.homes); return store.get("c"); };
+  writeFileSync(path, edit(wiki).repeat(3));
+  expect(await count()).toEqual({ wiki: [3, 0] });
+  appendFileSync(path, edit(wiki));
+  expect(await count()).toEqual({ wiki: [4, 0] });
+  await store.idle();
+  const kept = JSON.parse(readFileSync(file, "utf8")).c;
+  expect(kept.st.at).toBe(readFileSync(path).length);
+  // a new process goes on from the offset: a count changed on disk shows the old bytes are not read again
+  writeFileSync(file, JSON.stringify({ c: { ...kept, work: { wiki: [100, 0] } } }));
+  appendFileSync(path, edit(wiki));
+  const next = workStore(file);
+  await next.now("c", path, d.defs, d.homes);
+  expect(next.get("c")).toEqual({ wiki: [101, 0] });
+  writeFileSync(path, edit(wiki)); // shorter
+  expect(await count()).toEqual({ wiki: [1, 0] });
+  writeFileSync(path, JSON.stringify({ type: "summary" }) + "\n" + edit(wiki).repeat(2)); // another beginning
+  expect(await count()).toEqual({ wiki: [2, 0] });
+  // off the map: looked at once in everyMs
+  const later = async () => { store.later("c", path, d.defs, d.homes, 1000); await store.idle(); return store.get("c"); };
+  await later();
+  appendFileSync(path, edit(wiki));
+  now = 999;
+  expect(await later()).toEqual({ wiki: [2, 0] });
+  now = 1000;
+  expect(await later()).toEqual({ wiki: [3, 0] });
 });
 // #endregion

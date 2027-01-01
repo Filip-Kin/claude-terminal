@@ -279,14 +279,12 @@ test("a chat that looked into one project once and worked in another is filed un
   const call = (name: string, input: unknown) => JSON.stringify({ type: "assistant", cwd: "/home/me", message: { content: [{ type: "tool_use", id: "x", name, input }] } });
   writeFileSync(path, [call("Read", { file_path: "/p/homelab/x.md" }), call("Read", { file_path: "/p/claude-terminal/a.ts" }), call("Edit", { file_path: "/p/claude-terminal/a.ts" }),
     call("Bash", { command: "cd /p/claude-terminal && bun test /p/claude-terminal/a.test.ts" }), call("Bash", { command: "ls" })].join("\n") + "\n");
-  const scan = chatScan();
-  await scan.scan("a", path, defs);
-  expect(scan.work("a")).toEqual({ homelab: [0, 1], "claude-terminal": [2, 1] });
   const store = workStore(join(dir, "work.json"));
-  store.add("a", path, defs);
+  await store.now("a", path, defs, []);
   await store.idle();
-  expect(workStore(join(dir, "work.json")).get("a")).toEqual(scan.work("a")); // kept on disk
-  expect(await circleOf("a", { defs, homes: [], record: () => undefined, roots: () => ["/p/homelab", "/p/claude-terminal"], work: scan.work, cwd: async () => null, parent: () => null })).toBe("claude-terminal");
+  expect(store.get("a")).toEqual({ homelab: [0, 1], "claude-terminal": [2, 1] });
+  expect(workStore(join(dir, "work.json")).get("a")).toEqual(store.get("a")); // kept on disk
+  expect(await circleOf("a", { defs, homes: [], record: () => undefined, roots: () => ["/p/homelab", "/p/claude-terminal"], work: store.get, cwd: async () => null, parent: () => null })).toBe("claude-terminal");
   const inside: Work = {};
   workIn(JSON.stringify({ type: "assistant", cwd: "/p/homelab", message: { content: [{ type: "tool_use", name: "Bash", input: { command: "git status" } }] } }), placeIn(defs, []), inside);
   expect(inside).toEqual({ homelab: [0, 1] });

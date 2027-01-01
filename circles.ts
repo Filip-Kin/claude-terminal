@@ -82,10 +82,12 @@ function mainCheckout(folder: string): string {
 const HOLDING = new Set(["uploads", "downloads", "documents", "desktop", "pictures", "scratch", "tmp", "snapshots", "backups", "src", "__groupfolders", "files_trashbin"]);
 const isDir = (p: string) => { try { return statSync(p).isDirectory(); } catch { return false; } };
 export type Place = (path: string) => string | null;
+const inProjects = (folder: string) => basename(dirname(folder)) === "Projects";
+export const joinedByName = (name: string, defs: CircleDef[]): string | null => namedIn([name], defs) ?? firstWordOf(name, defs);
 // The circle a file or folder is in: the known project that holds it, else the folder of its own, which is
 // the child of the nearest folder that holds projects (a home, a folder with a known root, and those above
-// them). A git worktree is its main checkout, and a folder named after a known project (as a note can be)
-// is that project's. Null: no folder says a topic (holding places, scratch, hidden, gone).
+// them). A git worktree is its main checkout. A folder outside Projects/ that is named after a known project
+// (as a note can be) is that project's; one under Projects/ is a folder of its own. Null: no folder says a topic (holding places, scratch, hidden, gone).
 export function placeIn(defs: CircleDef[], homes: string[]): Place {
   const containers = new Set<string>();
   for (const held of [...homes.map(trim), ...defs.flatMap((d) => d.roots.map((r) => dirname(r)))]) {
@@ -98,8 +100,8 @@ export function placeIn(defs: CircleDef[], homes: string[]): Place {
     if (id === undefined) {
       id = null;
       if (!containers.has(folder) && !HOLDING.has(basename(folder).toLowerCase()) && dirCircle(folder, homes) && isDir(folder)) {
-        const main = mainCheckout(folder), name = basename(main);
-        id = projectAt(defs, main)?.id ?? namedIn([name], defs) ?? firstWordOf(name, defs) ?? dirCircle(main, homes);
+        const main = mainCheckout(folder);
+        id = projectAt(defs, main)?.id ?? (inProjects(main) ? null : joinedByName(basename(main), defs)) ?? dirCircle(main, homes);
       }
       folders.set(folder, id);
     }
@@ -129,6 +131,7 @@ export interface CircleSources {
   record: (id: string) => string | undefined; // chats started in a circle
   roots: (id: string) => string[];
   work?: (id: string) => Work | undefined; // tool calls per circle (map-scan.ts)
+  own?: (folder: string) => boolean; // whether an unlisted folder is a circle (ownFolders); none: every one
   cwd: (id: string) => Promise<string | null>;
   parent: (id: string) => string | null;
 }
@@ -136,11 +139,21 @@ export type Work = Record<string, [acted: number, read: number]>; // circle id -
 // Where most of a chat's work was. A circle it wrote or ran commands in beats every circle it only read;
 // reads break a tie. A chat that only read counts for known projects alone: a screenshot or another
 // folder looked at is no topic. A tie goes to the root it touched first.
-function mostWorked(work: Work, roots: string[], defs: CircleDef[]): string | null {
+function mostWorked(work: Work, roots: string[], defs: CircleDef[], own: (folder: string) => boolean = () => true): string | null {
   const first = (id: string) => { const at = roots.findIndex((r) => projectAt(defs, r)?.id === id); return at < 0 ? roots.length : at; };
   const known = (id: string) => defs.some((d) => d.id === id);
-  const found = Object.entries(work).filter(([id, [acted, read]]) => (acted > 0 && (known(id) || id.startsWith(DIR))) || (read > 0 && known(id)));
+  const found = Object.entries(work).filter(([id, [acted, read]]) => (acted > 0 && (known(id) || (id.startsWith(DIR) && own(id)))) || (read > 0 && known(id)));
   return found.sort(([a, [aa, ar]], [b, [ba, br]]) => ba - aa || br - ar || first(a) - first(b))[0]?.[0] ?? null;
+}
+// Which unlisted folders are circles: those under Projects/, and those where two or more chats worked most.
+// One chat's scratch folder is no circle. Decided from every stored count, not from the chats in view.
+export function ownFolders(works: Iterable<Work>, defs: CircleDef[]): (folder: string) => boolean {
+  const chats = new Map<string, number>();
+  for (const work of works) {
+    const top = mostWorked(work, [], defs);
+    if (top?.startsWith(DIR)) chats.set(top, (chats.get(top) ?? 0) + 1);
+  }
+  return (folder) => inProjects(folder.slice(DIR.length)) || (chats.get(folder) ?? 0) >= 2;
 }
 // The record of a chat started on the map, else the circle it worked in most (not counted yet: the first
 // root it touched), else the project its folder is in, else its starter's circle, else its folder's own
@@ -150,7 +163,7 @@ export async function circleOf(id: string, src: CircleSources, seen = new Set<st
   const recorded = src.record(id);
   if (recorded) return recorded;
   const roots = src.roots(id);
-  const most = mostWorked(src.work?.(id) ?? {}, roots, src.defs);
+  const most = mostWorked(src.work?.(id) ?? {}, roots, src.defs, src.own);
   if (most) return most;
   const touched = roots[0] ? projectAt(src.defs, roots[0]) : null;
   if (touched) return touched.id;

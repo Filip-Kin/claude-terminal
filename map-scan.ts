@@ -1,9 +1,9 @@
 // What each chat did that the map shows: the artifacts it wrote, the files its tools touched and how many
-// of its tool calls were in each project. Read from its transcript, appended bytes only.
+// of its tool calls were in each circle. Read from its transcript, appended bytes only.
 import { homedir } from "os";
 import { readFileSync, writeFileSync } from "fs";
 import { resolve } from "path";
-import { stat } from "fs/promises";
+import { open, stat } from "fs/promises";
 import { placeIn, type CircleDef, type Place, type Work } from "./circles.ts";
 import { opOf, type Op } from "./chat-tail.ts";
 import { parseAssistant, UNTITLED, type Artifact } from "./app/artifact-parse.ts";
@@ -134,40 +134,71 @@ export function workIn(line: string, place: Place, into: Work): void {
   }
 }
 const copy = (work: Work): Work => Object.fromEntries(Object.entries(work).map(([id, [a, r]]) => [id, [a, r]]));
-const COUNT_RULE = 2; // raised when the way of counting changes: every chat is counted again
+const COUNT_RULE = 3; // raised when the way of counting changes: every chat is counted again
 const defsKey = (defs: CircleDef[], homes: string[]) => [COUNT_RULE, ...homes, ...defs.map((d) => `${d.id}:${d.roots.join(",")}`)].join(" ");
 
-// The counts of closed chats, whose transcripts can be gigabytes together: each is read behind the polls,
-// one at a time, once per change, and the counts are kept on disk.
-export function workStore(file: string) {
-  let all: Record<string, { key: string; work: Work }> = {};
+// A chat's count and how far its transcript is counted. `rule`: what it was counted under.
+type Counted = { rule: string; size: number; mtimeMs: number; head: string; st: ReadState; work: Work };
+const HEAD = 256, SAVE_MS = 30_000;
+async function headOf(path: string): Promise<string> {
+  const f = await open(path, "r");
+  try { const b = Buffer.alloc(HEAD); return b.toString("latin1", 0, (await f.read(b, 0, HEAD, 0)).bytesRead); }
+  finally { await f.close(); }
+}
+// Where every chat worked, kept on disk with the place in its transcript the count reached: only what was
+// appended since is read. Transcripts together are gigabytes, so one not counted yet is read behind the
+// polls, one at a time. One that shrank, was replaced or has another beginning is counted again.
+export function workStore(file: string, clock: () => number = Date.now) {
+  let all: Record<string, Counted> = {};
   try { const o: unknown = JSON.parse(readFileSync(file, "utf8")); if (o && typeof o === "object" && !Array.isArray(o)) all = o as typeof all; }
   catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") console.error("[map-scan] work not read:", e); }
   // counted under another rule: the numbers mean something else
-  for (const [id, entry] of Object.entries(all)) if (!entry.key.includes(` ${COUNT_RULE} `)) delete all[id];
-  const queued = new Set<string>();
-  let busy: Promise<void> = Promise.resolve(), unsaved = 0;
+  for (const [id, entry] of Object.entries(all)) if (!entry.rule?.startsWith(`${COUNT_RULE} `)) delete all[id];
+  const running = new Map<string, Promise<void>>(), looked = new Map<string, number>(), queued = new Set<string>();
+  let behind: Promise<void> = Promise.resolve(), unsaved = false, fresh = false, savedAt = 0, version = 0;
   const save = () => {
-    unsaved = 0;
+    unsaved = fresh = false; savedAt = clock();
     try { writeFileSync(file, JSON.stringify(all)); } catch (e) { console.error("[map-scan] work not written:", e); }
   };
+  // a chat counted for the first time is written at once; appended bytes can be read again after a restart
+  const settle = () => { if (unsaved && !running.size && !queued.size && (fresh || clock() - savedAt >= SAVE_MS)) save(); };
   const count = async (id: string, path: string, defs: CircleDef[], homes: string[]) => {
-    const st = await stat(path), key = `${st.size} ${st.mtimeMs} ${defsKey(defs, homes)}`;
-    if (all[id]?.key === key) return;
-    const work: Work = {}, place = placeIn(defs, homes);
-    await readAppended(path, newState(), (l) => workIn(l, place, work), () => {});
-    all[id] = { key, work };
-    if (++unsaved >= 20) save();
+    const info = await stat(path), rule = defsKey(defs, homes), was = Object.hasOwn(all, id) ? all[id] : undefined;
+    if (was && was.rule === rule && was.size === info.size && was.mtimeMs === info.mtimeMs) return;
+    const head = await headOf(path);
+    const on = was && was.rule === rule && head.startsWith(was.head) ? was : undefined;
+    const work: Work = on ? copy(on.work) : {}, st = on ? { ...on.st } : newState(), place = placeIn(defs, homes);
+    await readAppended(path, st, (l) => workIn(l, place, work), () => { for (const k of Object.keys(work)) delete work[k]; });
+    all[id] = { rule, size: info.size, mtimeMs: info.mtimeMs, head, st, work };
+    unsaved = true; version++;
+    if (!was) fresh = true;
+  };
+  const run = (id: string, path: string, defs: CircleDef[], homes: string[]): Promise<void> => {
+    let busy = running.get(id);
+    if (!busy) {
+      busy = count(id, path, defs, homes).catch((e) => console.error("[map-scan] work not counted:", id, e)).finally(() => { running.delete(id); settle(); });
+      running.set(id, busy);
+    }
+    return busy;
   };
   return {
     get: (id: string): Work | undefined => (Object.hasOwn(all, id) ? all[id].work : undefined),
-    add: (id: string, path: string, defs: CircleDef[], homes: string[] = []): void => {
-      if (queued.has(id)) return;
+    works: (): Work[] => Object.values(all).map((c) => c.work),
+    version: (): number => version, // raised by every count that changed something
+    // A chat on the map: now, every time.
+    now: run,
+    // Any other: behind, one at a time, and looked at no more than once in `everyMs`.
+    later: (id: string, path: string, defs: CircleDef[], homes: string[] = [], everyMs = 0): void => {
+      const last = looked.get(id);
+      if (queued.has(id) || (last !== undefined && clock() - last < everyMs)) return;
       queued.add(id);
-      busy = busy.then(() => count(id, path, defs, homes)).catch((e) => console.error("[map-scan] work not counted:", id, e))
-        .finally(() => { queued.delete(id); if (!queued.size && unsaved) save(); });
+      looked.set(id, clock());
+      behind = behind.then(() => run(id, path, defs, homes)).finally(() => { queued.delete(id); settle(); });
     },
-    idle: (): Promise<void> => busy,
+    idle: async (): Promise<void> => {
+      await Promise.all([behind, ...running.values()]);
+      if (unsaved) save();
+    },
   };
 }
 // #endregion
@@ -175,31 +206,27 @@ export function workStore(file: string) {
 const UNUSED_MS = 10 * 60_000; // a chat nobody asked about this long is let go
 
 export function chatScan(clock: () => number = Date.now) {
-  type Chat = { st: ReadState; made: Made[]; touches: Touch[]; counting: Work; work?: Work; defs: string; ask: string; busy: Promise<void>; seen: string; used: number };
+  type Chat = { st: ReadState; made: Made[]; touches: Touch[]; ask: string; busy: Promise<void>; seen: string; used: number };
   const chats = new Map<string, Chat>();
-  const scan = (id: string, path: string, defs: CircleDef[] = [], homes: string[] = []): Promise<void> => {
+  const scan = (id: string, path: string): Promise<void> => {
     const now = clock();
     for (const [other, old] of chats) if (now - old.used > UNUSED_MS) chats.delete(other);
-    const k = chats.get(id) ?? { st: newState(), made: [] as Made[], touches: [] as Touch[], counting: {} as Work, defs: defsKey(defs, homes), ask: "", busy: Promise.resolve(), seen: "", used: now };
+    const k = chats.get(id) ?? { st: newState(), made: [] as Made[], touches: [] as Touch[], ask: "", busy: Promise.resolve(), seen: "", used: now };
     chats.set(id, k);
     k.used = now;
     k.busy = k.busy.then(async () => { // one reader per chat
-      const st = await stat(path), key = defsKey(defs, homes), seen = `${path} ${st.ino} ${st.size} ${st.mtimeMs} ${key}`;
+      const st = await stat(path), seen = `${path} ${st.ino} ${st.size} ${st.mtimeMs}`;
       if (seen === k.seen) return;
-      const reset = () => { k.made = []; k.touches = []; k.counting = {}; k.ask = ""; };
-      if (key !== k.defs) { k.st = newState(); k.defs = key; reset(); } // other roots: counted again
-      const place = placeIn(defs, homes); // per read: a folder made since counts
+      const reset = () => { k.made = []; k.touches = []; k.ask = ""; };
       await readAppended(path, k.st, (l) => {
         const found = madeIn(l), more = touchesIn(l);
         if (found.length) k.made = keep(k.made, found.map((m) => askedFor(m, k.ask)));
         k.ask = askIn(l) || k.ask;
         if (more.length) k.touches = [...k.touches, ...more].slice(-TOUCHES);
-        workIn(l, place, k.counting);
       }, reset);
-      k.work = copy(k.counting); // whole reads only: half a count would move the chat about
       k.seen = seen;
     }).catch((e) => console.error("[map-scan] scan failed:", id, e));
     return k.busy;
   };
-  return { scan, list: (id: string): Made[] => chats.get(id)?.made ?? [], touches: (id: string): Touch[] => chats.get(id)?.touches ?? [], work: (id: string): Work | undefined => chats.get(id)?.work, size: () => chats.size };
+  return { scan, list: (id: string): Made[] => chats.get(id)?.made ?? [], touches: (id: string): Touch[] => chats.get(id)?.touches ?? [], size: () => chats.size };
 }
