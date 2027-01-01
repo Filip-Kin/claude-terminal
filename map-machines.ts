@@ -212,7 +212,8 @@ export function containerUsage(before: Counters | undefined, now: Counters, memT
 // The project whose root holds the folder; the deepest root.
 export function hubOfDir(dir: string, roots: readonly { hub: string; root: string }[]): string | null {
   let best: { hub: string; root: string } | null = null;
-  for (const r of roots) if (dir && (dir === r.root || dir.startsWith(r.root + sep)) && (!best || r.root.length > best.root.length)) best = r;
+  // no string is built here: asked for every mount of every container against every root, at every poll
+  for (const r of roots) if (dir && (!best || r.root.length > best.root.length) && (dir.length === r.root.length || dir[r.root.length] === sep) && dir.startsWith(r.root)) best = r;
   return best?.hub ?? null;
 }
 // Where its compose file is, else the first folder mounted into it that lies in a project.

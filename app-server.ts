@@ -651,7 +651,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   const closed = await pastChats(ctx, now, PAST_WAIT), total = new Map(closed.total);
   for (const c of closed.chats) {
     if (ids.has(c.id)) total.set(c.circle, total.get(c.circle)! - 1); // open or talking: a chat of its own
-    else past.set(c.circle, [...(past.get(c.circle) ?? []), c]);
+    else { const list = past.get(c.circle); if (list) list.push(c); else past.set(c.circle, [c]); }
   }
   for (const [circle, list] of past) {
     circles.add(circle);
