@@ -88,14 +88,14 @@ export function settleCluster(hub: string, bodies: Body[], springs: Spring[] = [
 }
 
 export const HUB_GAP = 90;
-export type HubIn = { id: string; r: number; members: Point[] }; // members: centres, from the hub
+export type HubIn = { id: string; r: number; members: Point[]; rank?: number }; // members: centres, from the hub. rank: who is placed first, else r
 // The projects on the plane: those that have a place first, then by size. Each takes the free
 // place nearest to where it was (`from`), else to the middle, in the screen's shape. No two overlap, and
 // every member stays nearer its own hub than any other.
 export function settleHubs(items: HubIn[], aspect: number, from: ReadonlyMap<string, Point> = new Map()): Map<string, Point> {
   const a = clamp(aspect, 0.4, 2.5), out = new Map<string, Point>(), placed: (HubIn & Point)[] = [];
   const own = (p: HubIn & Point, other: Point) => p.members.every((m) => Math.hypot(m.x, m.y) < Math.hypot(p.x + m.x - other.x, p.y + m.y - other.y));
-  const order = [...items].sort((p, q) => Number(from.has(q.id)) - Number(from.has(p.id)) || q.r - p.r || p.id.localeCompare(q.id));
+  const order = [...items].sort((p, q) => Number(from.has(q.id)) - Number(from.has(p.id)) || (q.rank ?? q.r) - (p.rank ?? p.r) || p.id.localeCompare(q.id));
   for (const c of order) {
     const free = (x: number, y: number) => placed.every((p) => {
       const d = Math.hypot(p.x - x, p.y - y);
@@ -116,7 +116,51 @@ export function settleHubs(items: HubIn[], aspect: number, from: ReadonlyMap<str
   return out;
 }
 
-export type Disc = Point & { r: number }; // x, y: the centre
+// x, y: the centre, r: the radius, with everything in it out. far: both as it is seen from far out, where
+// only the hub, its name and a few dots show.
+export type Disc = Point & { r: number; far?: Point & { r: number } };
+
+// #region room by what shows
+// Two settled places for the same hubs. Far out every project takes the same room, whatever it holds. Open,
+// it takes its own: that layout is the far one with overlapping projects pushed apart, so nothing changes
+// sides on the way between them and only what is round a large project moves.
+export const FAR_R = 600;
+const FAR_WIDE = 1.25; // names are wide: far places stand further apart sideways than up and down
+export const farRadius = (id: string): number => Math.round(FAR_R * (0.87 + 0.26 * seedOf(id))); // a little uneven: no grid
+export function spreadHubs(items: HubIn[], from: ReadonlyMap<string, Point>): Map<string, Point> {
+  const all = [...items].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).map((c) => ({ ...c, ...(from.get(c.id) ?? { x: 0, y: 0 }) }));
+  const own = (p: (typeof all)[number], other: Point) => p.members.every((m) => Math.hypot(m.x, m.y) < Math.hypot(p.x + m.x - other.x, p.y + m.y - other.y));
+  for (let pass = 0, moved = true; moved && pass < 600; pass++) {
+    moved = false;
+    for (let i = 0; i < all.length; i++) for (let j = i + 1; j < all.length; j++) {
+      const a = all[i], b = all[j], d = Math.hypot(b.x - a.x, b.y - a.y);
+      const short = a.r + b.r + HUB_GAP - d, mixed = short <= 0.01 && d <= 2 * Math.max(a.r, b.r) && !(own(a, b) && own(b, a));
+      if (short <= 0.01 && !mixed) continue;
+      moved = true;
+      const by = mixed ? 40 : short + 0.5, turn = d > 1 ? Math.atan2(b.y - a.y, b.x - a.x) : seedOf(a.id + b.id) * 2 * Math.PI;
+      const sa = (b.r * b.r) / (a.r * a.r + b.r * b.r); // the larger one gives way less
+      a.x -= Math.cos(turn) * by * sa; a.y -= Math.sin(turn) * by * sa;
+      b.x += Math.cos(turn) * by * (1 - sa); b.y += Math.sin(turn) * by * (1 - sa);
+    }
+  }
+  return new Map(all.map((c) => [c.id, { x: c.x, y: c.y }]));
+}
+// A hub `t` of the way from its far place to its open one.
+export function hubAt(h: Disc, t: number): Point & { r: number } {
+  const f = h.far;
+  return !f || t >= 1 ? { x: h.x, y: h.y, r: h.r } : { x: f.x + (h.x - f.x) * t, y: f.y + (h.y - f.y) * t, r: f.r + (h.r - f.r) * t };
+}
+// How far the scene under `p` moves when the hubs go from `t0` to `t1` of the way: what the hubs round it
+// do, the nearest counting most. A zoom that adds this keeps what it points at under the pointer.
+export function slide(hubs: Iterable<Disc>, p: Point, t0: number, t1: number): Point {
+  let x = 0, y = 0, all = 0;
+  if (t0 !== t1) for (const h of hubs) {
+    const a = hubAt(h, t0), b = hubAt(h, t1), w = 1 / (Math.hypot(p.x - a.x, p.y - a.y) ** 2 + 100 ** 2) ** 2;
+    x += w * (b.x - a.x); y += w * (b.y - a.y); all += w;
+  }
+  return all ? { x: x / all, y: y / all } : { x: 0, y: 0 };
+}
+// #endregion
 export type Cluster = { id: string; bodies: Body[]; springs: Spring[]; hub?: Size };
 export type GraphLayout = { hubs: Map<string, Disc>; at: Map<string, Point> }; // at: top left corners
 
@@ -192,13 +236,15 @@ export function layoutGraph(clusters: Cluster[], aspect: number, prev?: GraphLay
     settled?.set(c.id, { sig, at: s.at, r });
     return { ...c, at: s.at, r };
   });
-  // a project stays where it was for as long as that place is free
-  const from = new Map(parts.flatMap((p): [string, Point][] => { const h = prev?.hubs.get(p.id); return h ? [[p.id, { x: h.x, y: h.y }]] : []; }));
-  const spots = settleHubs(parts.map((p) => ({ id: p.id, r: p.r, members: [...p.at.values()] })), aspect, from);
+  // a project stays where it was far out for as long as that place is free; its open place follows from that
+  const from = new Map(parts.flatMap((p): [string, Point][] => { const h = prev?.hubs.get(p.id)?.far; return h ? [[p.id, { x: h.x / FAR_WIDE, y: h.y }]] : []; }));
+  const narrow = settleHubs(parts.map((p) => ({ id: p.id, r: farRadius(p.id), members: [], rank: p.r })), aspect / FAR_WIDE, from);
+  const far = new Map([...narrow].map(([id, q]): [string, Point] => [id, { x: q.x * FAR_WIDE, y: q.y }]));
+  const spots = spreadHubs(parts.map((p) => ({ id: p.id, r: p.r, members: [...p.at.values()] })), far);
   const out: GraphLayout = { hubs: new Map(), at: new Map() };
   for (const p of parts) {
     const c = spots.get(p.id)!;
-    out.hubs.set(p.id, { x: c.x, y: c.y, r: p.r });
+    out.hubs.set(p.id, { x: c.x, y: c.y, r: p.r, far: { ...far.get(p.id)!, r: farRadius(p.id) } });
     for (const b of p.bodies) { const q = p.at.get(b.key)!; out.at.set(b.key, { x: c.x + q.x - b.w / 2, y: c.y + q.y - b.h / 2 }); }
   }
   return out;

@@ -1,19 +1,19 @@
 // One frame of the map: where everything is drawn at this zoom (map-zoom.ts), written straight onto the
 // elements (transforms, opacity and clipping only, so a zoom lays nothing out and renders nothing), and the
 // same places handed to the canvas for wires and light.
-import { BLOOM, DOT_PX, FORM, HUB, HUB_DISC, KIND, METERS, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, narrowOpen, restBy, smooth, unfold, type Disc, type Item, type Role } from "./map-zoom";
+import { openness, BLOOM, DOT_PX, FORM, HUB, HUB_DISC, KIND, METERS, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, narrowOpen, restBy, smooth, unfold, type Disc, type Item, type Role } from "./map-zoom";
 import { tintOf } from "./map-kinds";
 import { clearOf, nameSize, type Box } from "./map-labels";
 import { BODY, FRAME, LABEL, type Need } from "./map-built";
 import { createTrail, type Ease, type Trail } from "./map-ease";
 import type { Cover, Halo, Light, Scene, Spark, Wire } from "./map-fx";
-import type { Point, Size, View } from "./chatmap-layout";
+import { hubAt, type Point, type Size, type View } from "./chatmap-layout";
 import type { MapStatus } from "./map-model";
 
 // What there is to draw: fixed between two renders.
 // window: one now; morph: of a kind that can be
 export type PaintItem = Item & { chars: number; w: number; h: number; window: boolean; morph: boolean; disc: number; ring: boolean; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role };
-export type PaintHub = Disc & { chars: number; id: string; top: number; count: number; weight: number; status: MapStatus; lively: boolean; ring: boolean; meters: boolean };
+export type PaintHub = Disc & { far?: Point & { r: number }; lit?: number; chars: number; id: string; top: number; count: number; weight: number; status: MapStatus; lively: boolean; ring: boolean; meters: boolean };
 export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean; until?: number }; // until: a message's wire, faded out by then
 export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string };
 export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; rest: boolean; ease: Ease }; // now: the server's clock; at: the frame's; rest: the zoom stands
@@ -60,19 +60,36 @@ function fade(el: HTMLElement | undefined, alpha: number): void {
 
 const tintVar = (hub: string) => `--cm-p${tintOf(hub)}`;
 
+// Each project, and what is in it, where this zoom has it: between its far place and its open one. `lit`:
+// the radius of its light there; `r` stays the open one, which says when things come out.
+export function placed(input: Pick<PaintInput, "items" | "hubs">, k: number): Pick<PaintInput, "items" | "hubs"> {
+  const t = openness(k);
+  if (t >= 1) return input;
+  const by = new Map<string, Point>();
+  const hubs = input.hubs.map((h) => {
+    const at = hubAt(h, t), dx = at.x - h.x, dy = at.y - h.y;
+    by.set(h.id, { x: dx, y: dy });
+    return { ...h, x: at.x, y: at.y, top: h.top + dy, lit: at.r };
+  });
+  return { hubs, items: input.items.map((i) => { const d = by.get(i.hub); return d ? { ...i, x: i.x + d.x, y: i.y + d.y } : i; }) };
+}
+
 export function paint(input: PaintInput, v: View, els: Elements, fresh: ReadonlyMap<string, number>): Painted {
   const k = v.k, u = 1 / k, { size, narrow, ease, at: now } = input;
   // a change of what an object is goes over in a moment; one that was not there comes up
   const seenBefore = pictured.has(ease);
   if (input.items.length) pictured.add(ease);
   const eased = (key: string, to: number) => ease.to(key, to, now);
-  const items = input.items.map((i) => {
+  const here_ = placed(input, k);
+  const items = here_.items.map((i) => {
     const ramp = BLOOM[i.role];
     return { ...i, live: eased(i.id + "\nl", i.live ? 1 : 0), ramp: [eased(i.id + "\na", ramp[0]), eased(i.id + "\nb", ramp[1])] as const,
       grow: eased(i.id + "\ng", i.grow), win: eased(i.id + "\nw", i.window ? 1 : 0), born: ease.to(i.id + "\nn", 1, now, seenBefore ? 0 : 1) };
   });
-  const discs = new Map(input.hubs.map((h) => {
-    const d = hubDisc(eased(h.id + "\nf", farPx(h.count) * (0.7 + 0.3 * h.weight)), eased(h.id + "\ng", 0.85 + 0.15 * h.weight), k, h.r);
+  const discs = new Map(here_.hubs.map((h) => {
+    // from far out one that works or asks stands out by its size
+    const calls = h.lively || h.status === "waiting" || h.status === "ready";
+    const d = hubDisc(eased(h.id + "\nf", farPx(h.count) * (0.7 + 0.3 * h.weight) * (calls ? 1.35 : 1)), eased(h.id + "\ng", 0.85 + 0.15 * h.weight), k, h.r);
     const open = narrow ? narrowOpen((h.r * k) / size.w) : { early: 1, spread: 1 };
     return [h.id, { ...h, ...open, y: lerp(h.y, h.top, smooth(...HUB, k * boost(h.r))), rim: d / 2, centre: h.y }];
   })), drawn = unfold(items, discs, k);
@@ -99,21 +116,21 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   let tails = false;
   const pinned: Here[] = [];
 
-  for (const h of input.hubs) {
+  for (const h of here_.hubs) {
     const ke = k * boost(h.r), s = smooth(...HUB, ke), { y, rim } = discs.get(h.id)!, d = rim * 2;
     const born = ease.to(h.id + "\nn", 1, now, seenBefore ? 0 : 1);
     round.set(h.id, { x: h.x, y, r: d / 2, alpha: born });
     spots.set(h.id, { x: h.x, y });
     const tint = h.status === "waiting" ? "#a78bfa" : tintVar(h.id), ring = ringOf(h.id, h.status);
-    lights.push({ x: h.x, y: h.y, r: h.r, tint: tintVar(h.id), power: h.status === "off" ? 0.07 : h.lively ? 0.24 : 0.14 });
+    lights.push({ x: h.x, y: h.y, r: h.lit ?? h.r, tint: tintVar(h.id), power: h.status === "off" ? 0.07 : h.lively ? 0.24 : 0.14 });
     halos.push({ id: h.id, x: h.x, y, rx: d * 1.05, ry: d * 1.05, tint, power: h.status === "off" ? 0.12 : h.lively ? 0.6 : 0.36, ...(ring ? { ring } : {}) });
     // the project's name stays at the top of the screen while its own is off it: it comes with the hub's
     // opening, with the middle of the screen going into the hub, and with its own name leaving the screen
     const sx = (h.x - v.x) * k, sy = (y - v.y) * k, gone = Math.max(-sx, sx - size.w, 30 - sy, sy - size.h);
-    const inside = 1 - smooth(0.8, 1.1, Math.hypot(h.x - v.x - size.w / 2 / k, h.y - v.y - size.h / 2 / k) / h.r);
+    const inside = 1 - smooth(0.8, 1.1, Math.hypot(h.x - v.x - size.w / 2 / k, h.y - v.y - size.h / 2 / k) / (h.lit ?? h.r));
     const alpha = s * inside * smooth(-30, 30, gone);
     if (alpha > 0) pinned.push({ id: h.id, alpha });
-    const p = els.get(h.id), shown = seen(h.x, h.y, h.r);
+    const p = els.get(h.id), shown = seen(h.x, h.y, h.lit ?? h.r);
     put(p?.slot, "display", shown ? "" : "none");
     if (!p || !shown) continue;
     const ls = counter(14, k, 12, 16);
@@ -236,7 +253,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   for (const { value, share } of trails.wires(now, tied, linked)) wires.push(share >= 1 ? value : { ...value, alphaA: value.alphaA * share, alphaB: value.alphaB * share });
   // light comes and goes with what casts it
   const there = new Set<string>([...items.map((i) => i.id), ...discs.keys()]);
-  const halod = new Map(halos.map((h) => [h.id, h])), lit = new Map(lights.map((l, j) => [input.hubs[j].id, l]));
+  const halod = new Map(halos.map((h) => [h.id, h])), lit = new Map(lights.map((l, j) => [here_.hubs[j].id, l]));
   const shownHalos = trails.halos(now, halod, there).map(({ value, share }) => (share >= 1 ? value : { ...value, power: value.power * share }));
   const shownLights = trails.lights(now, lit, there).map(({ value, share }) => (share >= 1 ? value : { ...value, power: value.power * share }));
   for (const s of input.sparks) {

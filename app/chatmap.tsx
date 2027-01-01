@@ -7,14 +7,14 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   hubSize, awake, between, boundsOf, neighbours, carryKeys, causeOf, clustersFor, fitRect, keepIn, layoutGraph, lookAt, readPlaces, savePlaces, slotOf, K_MIN, mostUrgent, newEvents,
-  statusOf, topLinks, wires, zoomAt, PAD,
+  statusOf, topLinks, wires, zoomAt, hubAt, slide, discRect, PAD,
   type Disc, type GraphLayout, type Point, type Rect, type Settled, type Size, type TailLine, type View,
 } from "./chatmap-layout";
 import { HUB_H, HUB_W, kindOf, linkOf, tintOf, type Look } from "./map-kinds";
 import { Glyph, hasGlyph } from "./map-icons";
 import { createFx } from "./map-fx";
 import { partsOf, paint, type Elements, type Here, type PaintHub, type PaintInput, type PaintItem, type PaintLink, type PaintSpark } from "./map-paint";
-import { BLOOM, FORM, HUB_DISC, READ, REST_MS, boost, roles } from "./map-zoom";
+import { openness, BLOOM, FORM, HUB_DISC, READ, REST_MS, boost, roles } from "./map-zoom";
 import { BODY, FRAME, LABEL, createBuilt, levelOf, type Built } from "./map-built";
 import { shared } from "./map-share";
 import { EASE_MS, createEase } from "./map-ease";
@@ -22,7 +22,7 @@ import { hubUnder, matching, TAP_MS } from "./map-tap";
 import { LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
 import { WEIGHTS, type MapData, type MapEvent, type MapObject, type MapStatus } from "./map-model";
 
-const NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 450, SETTLE_MS = 450, FAR_K = 0.14, FAILS = 3, READABLE_K = 0.055, PLACES = "ct-map-places", PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000, AGE_MS = 60_000, FADE_MS = 2000;
+const NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 450, SETTLE_MS = 450, FAR_K = 0.09, NARROW_FAR_K = 0.07, FAILS = 3, READABLE_K = 0.055, PLACES = "ct-map-places-2", PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000, AGE_MS = 60_000, FADE_MS = 2000;
 
 // What the map was when it was last left (a chat opened from it, the list mode): it comes back as it was.
 type Kept = { data: MapData; view: View; laid: GraphLayout; size: Size; fitted: boolean; moved: boolean };
@@ -300,7 +300,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   const [size, setSize] = useState<Size>(() => kept?.size ?? { w: window.innerWidth, h: window.innerHeight });
   const view = useRef<View>(kept?.view ?? { x: 0, y: 0, k: 1 });
   const flight = useRef(0);
-  const bounds = useRef<{ scene: Rect; min: number } | null>(null);
+  const bounds = useRef<{ scene: (k: number) => Rect; min: number } | null>(null);
   const settled = useRef<Settled>(new Map());
   const input = useRef<PaintInput | null>(null), dirty = useRef(true), ease = useRef(createEase());
   const spread = useRef(new Map<string, number>()); // how far out of its layout place each project's members are drawn
@@ -337,7 +337,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     const world = worldRef.current;
     if (!world) return;
     if (v.k !== view.current.k || !world.style.getPropertyValue("--u")) world.style.setProperty("--u", String(1 / v.k));
-    if (bounds.current) v = keepIn(v, bounds.current.scene, places.current?.size ?? { w: window.innerWidth, h: window.innerHeight });
+    if (bounds.current) v = keepIn(v, bounds.current.scene(v.k), places.current?.size ?? { w: window.innerWidth, h: window.innerHeight });
     if (v.k !== view.current.k) {
       zoomed.current = performance.now();
       clearTimeout(resting.current);
@@ -401,6 +401,12 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     flight.current = requestAnimationFrame(step);
   }, [halt, show, size]);
   useEffect(() => halt, [halt]);
+  // a zoom about a screen point: what is under it stays, also while the projects round it make room
+  const zoomOn = useCallback((v: View, p: Point, factor: number): View => {
+    const out = zoomAt(v, p.x, p.y, factor, bounds.current?.min ?? K_MIN);
+    const d = slide(places.current?.laid.hubs.values() ?? [], { x: v.x + p.x / v.k, y: v.y + p.y / v.k }, openness(v.k), openness(out.k));
+    return { ...out, x: out.x + d.x, y: out.y + d.y };
+  }, []);
   useEffect(() => () => clearTimeout(resting.current), []);
   useEffect(() => () => clearTimeout(empty.current), []);
   useEffect(() => {
@@ -438,11 +444,11 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
       e.preventDefault();
       halt(); setNote(null); setFocus(null); moved.current = true; // a zoom points at nothing: no dimming under it
       const r = (box ??= el.getBoundingClientRect()), step = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY, p = { x: e.clientX - r.left, y: e.clientY - r.top };
-      show(zoomAt(view.current, p.x, p.y, Math.exp(-step * (e.ctrlKey ? 0.01 : 0.0015)), bounds.current?.min ?? K_MIN));
+      show(zoomOn(view.current, p, Math.exp(-step * (e.ctrlKey ? 0.01 : 0.0015))));
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => { watch.disconnect(); el.removeEventListener("wheel", onWheel); };
-  }, [halt, show]);
+  }, [halt, show, zoomOn]);
 
   useLayoutEffect(showTitle, [here]);
 
@@ -485,20 +491,22 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     return (shown.current = out);
   }, [shape, tall, pinned]);
   const fitted = useRef<boolean | null>(kept?.fitted ?? null); // the screen's shape the view was last fitted to
-  const world = () => boundsOf([...laid.hubs.values()].map((h) => ({ x: h.x - h.r, y: h.y - h.r, w: 2 * h.r, h: 2 * h.r })));
+  const hubsAt = (k: number): [string, Disc][] => [...laid.hubs].map(([id, h]) => [id, hubAt(h, openness(k))]);
+  const world = (k: number) => boundsOf(hubsAt(k).map(([, h]) => discRect(h)));
   // A fitted view keeps clear of the fixed controls on a narrow screen: menu and layers above, counts below.
   const fitClear = (rect: Rect, min: number, max: number): View => {
     const narrow = size.w <= NARROW, top = narrow ? 56 : 0, v = fitRect(rect, { w: size.w, h: size.h - (narrow ? top + 44 : 0) }, min, max);
     return { ...v, y: v.y - top / v.k };
   };
-  const fitAll = () => fitClear(world(), 0, FAR_K); // the whole map, everything still inside its project
+  const farK = size.w <= NARROW ? NARROW_FAR_K : FAR_K; // on a narrow screen things come out sooner (narrowOpen)
+  const fitAll = () => fitClear(world(0), 0, farK); // the whole map, everything still inside its project
   // the first sight: everything, or where that is too small to read, the projects something is going on in
   const fitFirst = () => {
-    const whole = fitAll(), lively = [...laid.hubs].filter(([id]) => ["waiting", "ready", "busy"].includes(hubState.get(id)?.urgent ?? "off")).map(([, h]) => h);
-    return whole.k >= READABLE_K || !lively.length ? whole : fitClear(boundsOf(lively.map((h) => ({ x: h.x - h.r / 2, y: h.y - h.r / 2, w: h.r, h: h.r }))), READABLE_K, FAR_K);
+    const whole = fitAll(), lively = hubsAt(farK).filter(([id]) => ["waiting", "ready", "busy"].includes(hubState.get(id)?.urgent ?? "off")).map(([, h]) => h);
+    return whole.k >= READABLE_K || !lively.length ? whole : fitClear(boundsOf(lively.map((h) => ({ x: h.x - h.r / 2, y: h.y - h.r / 2, w: h.r, h: h.r }))), READABLE_K, farK);
   };
   // no further out than the whole scene, and never so far off it that the screen is empty
-  bounds.current = laid.hubs.size ? { scene: world(), min: fitAll().k } : null;
+  bounds.current = laid.hubs.size ? { scene: world, min: fitAll().k } : null;
   const clusterRect = (id: string): Rect => {
     const hub = laid.hubs.get(id)!;
     return boundsOf([hubBox(hub, hubSize(byId.get(id)!)), ...(members.get(id) ?? []).flatMap((o) => { const p = laid.at.get(o.id), l = slotOf(o); return p && l ? [{ ...p, w: l.w, h: l.h }] : []; })]);
@@ -584,7 +592,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
       const d0 = Math.hypot(was.x - other.x, was.y - other.y), d1 = Math.hypot(p.x - other.x, p.y - other.y);
       const from = { x: (was.x + other.x) / 2, y: (was.y + other.y) / 2 }, to = { x: (p.x + other.x) / 2, y: (p.y + other.y) / 2 };
       g.at.set(e.pointerId, p);
-      show(zoomAt({ ...v, x: v.x - (to.x - from.x) / v.k, y: v.y - (to.y - from.y) / v.k }, to.x, to.y, d0 > 0 ? d1 / d0 : 1, bounds.current?.min ?? K_MIN));
+      show(zoomOn({ ...v, x: v.x - (to.x - from.x) / v.k, y: v.y - (to.y - from.y) / v.k }, to, d0 > 0 ? d1 / d0 : 1));
       return;
     }
     if (!g.moved && Math.hypot(p.x - g.start.x, p.y - g.start.y) < TAP_PX) return;
@@ -621,7 +629,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
   };
   // A tap on empty space: a new chat where it was. An open, empty box moves there or closes.
   const compose = (at: Point) => {
-    const can = [...laid.hubs].filter(([id]) => { const o = byId.get(id); return o && kindOf(o.kind).compose; });
+    const can = hubsAt(view.current.k).filter(([id]) => { const o = byId.get(id); return o && kindOf(o.kind).compose; });
     const home = can.find(([id]) => id === HOME_HUB)?.[0] ?? null, to = hubUnder(at, can, home);
     setComposer((open) => (!open ? to : draftText(open) ? open : open === to ? null : to));
   };
@@ -721,7 +729,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, unread
     for (const p of pulses) { active.add(p.event.from); active.add(p.event.to); }
     const paintHubs = hubs.flatMap((h): PaintHub[] => {
       const at = laid.hubs.get(h.id);
-      return at ? [{ id: h.id, chars: h.label.length, x: at.x, y: at.y, r: at.r, top: at.y - hubSize(h).h / 2 + HUB_DISC / 2 + 4, count: (members.get(h.id) ?? []).filter((o) => !o.dim).length, weight: h.weight,
+      return at ? [{ id: h.id, chars: h.label.length, x: at.x, y: at.y, r: at.r, far: at.far, top: at.y - hubSize(h).h / 2 + HUB_DISC / 2 + 4, count: (members.get(h.id) ?? []).filter((o) => !o.dim).length, weight: h.weight,
         ring: h.load !== undefined, status: hubState.get(h.id)!.urgent, lively: active.has(h.id) || (members.get(h.id) ?? []).some((o) => active.has(o.id)), meters: !!h.detail?.rows?.length }] : [];
     });
     const groupOf = (id: string) => byId.get(id)?.group ?? id;

@@ -23,6 +23,10 @@ export const KIND: Ramp = [0.45, 0.66];      // the small label under a name
 export const METERS: Ramp = [0.38, 0.6];
 export const STUB: Ramp = [0.28, 0.55];  // a long wire between projects draws back to its two ends   // a machine's panel
 export const HUB_DISC = 84;
+// How far the projects are from their far places to their open ones (chatmap-layout.ts): the room opens as
+// what is in them comes out.
+export const OPEN: Ramp = [0.07, 0.22];
+export const openness = (k: number): number => smooth(...OPEN, k);
 export const READ = 0.42; // what a tap or a search zooms to at least: names and what they are can be read
 export const REST_MS = 250; // this long without a zoom and a half open window goes on to the nearer end
 // How far a window that is `form` open has to go to get there; 0 while the zoom moves.
