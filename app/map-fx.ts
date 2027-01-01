@@ -2,6 +2,7 @@
 // something travels or the view moves. When nothing moves the loop stops and the last frame stays. A machine
 // Nothing while the tab is hidden; still with prefers-reduced-motion.
 import type { Point } from "./chatmap-layout";
+import { BEAT_MS, toBeat } from "./map-sleep";
 
 export type Curve = { a: Point; c: Point; b: Point };
 export type Wire = { from: string; to: string; curve: Curve; tint: string; alphaA: number; alphaB: number; width: number; stub?: number }; // stub: 0 the whole wire, 1 only its two ends when long
@@ -14,8 +15,9 @@ export type Region = { id: string; x: number; y: number; r: number; tint: string
 export type Scene = { regions?: Region[]; lights: Light[]; wires: Wire[]; halos: Halo[]; sparks: Spark[]; covers: Cover[]; spots: ReadonlyMap<string, Point> };
 export type ViewNow = { x: number; y: number; k: number };
 
-const TRAVEL_S = 0.6, LINGER_S = 1.2, COMET = 0.34, BLOOM_S = 0.55, SLOW_STEP_MS = 66, MARGIN_PX = 96, UNDER = 0.9, DUST = 150;
+const TRAVEL_S = 0.6, LINGER_S = 1.2, COMET = 0.34, BLOOM_S = 0.55, SLOW_STEP_MS = BEAT_MS, MARGIN_PX = 96, UNDER = 0.9, DUST = 150;
 export const STUB_PX = 120; // how long an end of a stubbed wire is on screen
+const EARLY_MS = 20; // how long before its beat a timed redraw asks for frames
 const GROUND = 0.25; // the light is soft: it is drawn at this share of the pixels
 const SLOW_MS = 24, WARMUP_MS = 3000, GOOD_SPELLS = 10, CLIMBS = 2;
 // what each level of quality draws: 0 all, 2 the least
@@ -150,7 +152,8 @@ function noGpu(): boolean {
   return /swiftshader|llvmpipe|software/i.test(name);
 }
 
-export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: () => ViewNow) {
+// `before`: what places the nodes, run ahead of each frame drawn here, so that both show the same view.
+export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: () => ViewNow, before: (now: number) => void = () => {}) {
   const main = canvas.getContext("2d")!, under = document.createElement("canvas"), back = under.getContext("2d")!;
   const ground = document.createElement("canvas"), floor = ground.getContext("2d")!;
   under.className = canvas.className; under.setAttribute("aria-hidden", "true");
@@ -159,6 +162,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
   const calm = window.matchMedia("(prefers-reduced-motion: reduce)");
   let scene: Scene = { lights: [], wires: [], halos: [], sparks: [], covers: [], spots: new Map() };
   let covers = new Map<string, Cover>();
+  let beat = 0; // a timed redraw waits for the first frame of this beat: the CSS rings step in that one
   let size = { w: 0, h: 0, dpr: 1 }, frame = 0, timer: ReturnType<typeof setTimeout> | undefined, painted = false, dirty = true, shifted = false, seenView = "", themeAt = -1e9, dark = true;
   let layer: { at: number; x: number; y: number; k: number } | null = null; // when and for which view `under` was drawn
   const bare = noGpu();
@@ -472,6 +476,9 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
 
   const tick = (now: number) => {
     frame = 0;
+    if (now < beat - 1) { frame = requestAnimationFrame(tick); return; } // woken early: nothing is drawn yet
+    beat = 0;
+    before(now);
     // only frames that follow one another say how fast the machine is: a loop that slept says nothing
     const gap = now - prev;
     if (prev && gap < 1000) {
@@ -501,11 +508,19 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     cancelAnimationFrame(frame); clearTimeout(timer); // fit() above may have asked for a frame already
     frame = 0; timer = undefined; prev = 0;
     if (next === 0) { prev = now; frame = requestAnimationFrame(tick); }
-    else if (next !== null) timer = setTimeout(wake, next);
-    canvas.dataset.loop = next === null ? "asleep" : next === 0 ? "running" : "waiting";
+    else if (next !== null) {
+      // a little before its beat: a timer late by less than a frame still draws with the spin rings
+      // (the beat at least `next` less half a beat away)
+      const wait = toBeat(now, next - BEAT_MS / 2 - EARLY_MS, EARLY_MS), at = now + wait + EARLY_MS;
+      timer = setTimeout(() => wake(at), wait);
+    }
+    const state = next === null ? "asleep" : next === 0 ? "running" : "waiting";
+    if (state !== canvas.dataset.loop) canvas.dataset.loop = state;
   };
-  function wake() {
+  function wake(at = 0) {
+    if (!at) beat = 0; // something new: the next frame
     if (frame || document.hidden) return;
+    beat = at;
     clearTimeout(timer); timer = undefined;
     frame = requestAnimationFrame(tick);
   }
@@ -538,6 +553,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
       if (dirty || shifted || `${v.x} ${v.y} ${v.k}` !== seenView || next.sparks.some((s) => (now - s.born) / 1000 <= TRAVEL_S + LINGER_S)) wake();
       else if (now - themeAt > 1000) { const was = dark; theme(now); if (dark !== was) { dirty = true; wake(); } }
     },
+    follow() { wake(); }, // the view moved and no new scene comes: a pan
     resize(w: number, h: number) {
       size = { ...size, w, h };
       fit();

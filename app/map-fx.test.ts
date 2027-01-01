@@ -83,7 +83,8 @@ test("a wire becomes two stubs without a step, by zoom and by length", () => {
 const real = { window: globalThis.window, document: globalThis.document, raf: globalThis.requestAnimationFrame, caf: globalThis.cancelAnimationFrame,
   st: globalThis.setTimeout, ct: globalThis.clearTimeout, now: performance.now.bind(performance), style: globalThis.getComputedStyle, css: globalThis.CSS, mo: globalThis.MutationObserver, po: globalThis.PerformanceObserver };
 function page(gpu: boolean, calm = false) {
-  let clock = 10_000, ids = 0, draws = 0, frameMs = 16;
+  let clock = 10_000, ids = 0, draws = 0, frameMs = 16, hands = true;
+  const heard = new Map<string, () => void>();
   const due = new Map<number, { at: number; run: (now: number) => void }>();
   const later = (run: (now: number) => void, ms: number) => { due.set(++ids, { at: clock + ms, run }); return ids; };
   const context = () => new Proxy({ fillStyle: "" } as Record<string, unknown>, { get: (o, k: string) => k in o ? o[k]
@@ -97,7 +98,7 @@ function page(gpu: boolean, calm = false) {
   type Task = { startTime: number; duration: number };
   let tasks: (list: { getEntries: () => Task[] }) => void = () => {};
   Object.assign(globalThis, {
-    window: { matchMedia: (q: string) => q.includes("motion") ? { ...quiet, matches: calm } : quiet, devicePixelRatio: 1 },
+    window: { matchMedia: (q: string) => q.includes("motion") ? { ...quiet, matches: calm } : quiet, devicePixelRatio: 1, addEventListener: (type: string, f: () => void) => heard.set(type, f), removeEventListener: (type: string) => heard.delete(type) },
     PerformanceObserver: class { static supportedEntryTypes: string[] = ["longtask"]; constructor(f: typeof tasks) { tasks = f; } observe() {} disconnect() {} },
     document: { createElement: element, hidden: false, documentElement: {}, addEventListener() {}, removeEventListener() {} },
     requestAnimationFrame: (f: (now: number) => void) => later(f, frameMs), cancelAnimationFrame: (id: number) => due.delete(id),
@@ -105,19 +106,26 @@ function page(gpu: boolean, calm = false) {
     getComputedStyle: () => ({ getPropertyValue: () => "#101010" }), CSS: { registerProperty() {} }, MutationObserver: class { observe() {} disconnect() {} },
   });
   performance.now = () => clock;
+  const touch = () => heard.get("pointermove")?.();
+  const doc = (globalThis as unknown as { document: { hidden: boolean; addEventListener: (type: string, f: () => void) => void } }).document;
+  doc.addEventListener = (type, f) => { heard.set(type, f); };
+  const hide = (hidden: boolean) => { doc.hidden = hidden; heard.get("visibilitychange")?.(); };
   const canvas = element(), view = { x: 0, y: 0, k: 1 };
   const fx = createFx(canvas as unknown as HTMLCanvasElement, { querySelectorAll: () => [] } as unknown as HTMLElement, () => view);
   fx.resize(800, 600);
   const run = (ms: number) => {
     const end = clock + ms;
+    let touched = clock;
     for (;;) {
       const next = [...due].sort((a, b) => a[1].at - b[1].at)[0];
       if (!next || next[1].at > end) break;
       due.delete(next[0]); clock = next[1].at; next[1].run(clock);
+      if (hands && clock - touched >= 1000) { touched = clock; touch(); } // a person at the page, unless away()
     }
     clock = end;
   };
   return { fx, canvas, view, run, pending: () => due.size, draws: () => draws, now: () => clock, slow: (ms: number) => { frameMs = ms; },
+    touch, hide, away: () => { hands = false; }, heard,
     task: (ms: number) => tasks({ getEntries: () => [{ startTime: clock - ms, duration: ms }] }) };
 }
 afterEach(() => {
@@ -201,13 +209,38 @@ test("a ripple that has not begun stands still, on a weak machine and a strong o
   strong.fx.stop();
 });
 
+// the ripple and the CSS spin step on one grid (map-sleep.ts); a steady ring asks for nothing
+test("a ripple steps once a beat, late frames skip none, and nothing runs while hidden", () => {
+  const p = page(true);
+  const ring = (born: number) => ({ ...still, halos: [{ ...still.halos[0], ring: "ready" as const, born }] });
+  p.run(3000);
+  for (const frameMs of [16, 17]) {
+    p.slow(frameMs);
+    p.fx.scene(still); // the ring goes, so that the next one is new
+    p.run(500);
+    p.fx.scene(ring(p.now()));
+    const drawn = p.draws();
+    p.run(1000);
+    expect(p.draws() - drawn).toBeGreaterThanOrEqual(14);
+    expect(p.draws() - drawn).toBeLessThanOrEqual(17);
+    p.run(1500);
+    expect(p.pending()).toBe(0);
+  }
+  p.hide(true);
+  p.fx.scene({ ...still, sparks: [{ key: "s", from: "a", to: "b", curve, born: p.now(), tint: "#a00" }] });
+  expect(p.pending()).toBe(0);
+  p.hide(false);
+  expect(p.pending()).toBe(1);
+  p.fx.stop();
+});
+
 test("when the loop runs next", () => {
   const b = { shifting: false, ages: [] as number[], ripples: false, wait: Infinity };
   expect(nextWake(b)).toBeNull();
   expect(nextWake({ ...b, shifting: true })).toBe(0);
   expect(nextWake({ ...b, ages: [-0.01] })).toBe(0);
   expect(nextWake({ ...b, ages: [0.3] })).toBe(0);
-  expect(nextWake({ ...b, ages: [1.5] })).toBe(66); // only the glow fades
+  expect(nextWake({ ...b, ages: [1.5] })).toBeCloseTo(1000 / 15); // only the glow fades
   expect(nextWake({ ...b, ages: [5] })).toBeNull();
   expect(nextWake({ ...b, wait: 40 })).toBe(40);
 });

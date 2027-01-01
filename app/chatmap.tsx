@@ -13,6 +13,7 @@ import {
 import { DIAL_R, kindOf, linkOf, stackPlace, stackRadius, tintOf, type Look } from "./map-kinds";
 import { Glyph, hasGlyph } from "./map-icons";
 import { createFx, type Scene } from "./map-fx";
+import { createGate, keepBeat, type Gate } from "./map-sleep";
 import { Dial } from "./map-dial";
 import { IO_R, IO_X, IO_Y, dialsOf, levelOf as loadLevel, percent, useOf } from "./map-gauge";
 import { flyEnd, hitWire, wireKey, HIT_MOUSE, HIT_TOUCH, type Along, type EndName } from "./map-wires";
@@ -21,7 +22,8 @@ import { sideOf, tapEmpty, tapObject } from "./map-select";
 import { partsOf, paint, arrange, createKeep, type Elements, type Here, type PaintHub, type PaintInput, type PaintItem, type PaintLink, type PaintSpark } from "./map-paint";
 import { BLOOM, FORM, HUB_DISC, READ, REST_MS, boost, roles } from "./map-zoom";
 import { BODY, FRAME, LABEL, createBuilt, levelOf, type Built } from "./map-built";
-import { shared } from "./map-share";
+import { sameAnswer, shared, type Answer } from "./map-share";
+import { onlyPan, panned } from "./map-pan";
 import { EASE_MS, createEase } from "./map-ease";
 import { Say, SayContext, PanelOpen, canSay, Expand, type SayApi, type SayHere } from "./map-say";
 import { loadDraft, pastedImages, saveDraft } from "./composer-store";
@@ -78,6 +80,7 @@ function useMapData(tails: boolean, asked: string | null): { data: MapData | nul
   const pullRef = useRef<() => void>(() => {});
   useEffect(() => {
     let dead = false, busy = false, again = false, failed = 0, had: MapData | null = kept?.data ?? null;
+    let last: Answer | null = null;
     const pull = async () => {
       if (busy) { again = true; return; }
       busy = true;
@@ -85,15 +88,18 @@ function useMapData(tails: boolean, asked: string | null): { data: MapData | nul
         const q = new URLSearchParams({ ...(tails ? { tails: "1" } : {}), ...(asked ? { focus: asked } : {}), pv: String(sharedPlaces?.v ?? -1) }).toString();
         const r = await fetch("/app/api/chat-map?" + q);
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        const { shared: told, ...j } = (await r.json()) as MapData & { shared?: Shared };
+        const answer = sameAnswer(last, await r.text());
         if (dead) return;
-        const moved_ = !!told && told.v !== sharedPlaces?.v;
-        if (told) sharedPlaces = told;
         failed = 0;
         setError(null);
-        clock.server = j.now; clock.at = performance.now();
+        // an answer that says what the last one said is not read again
+        const { shared: told, ...j }: MapData & { shared?: Shared } = answer.same && had ? { ...had, now: answer.now } : (JSON.parse(answer.text) as MapData & { shared?: Shared });
+        const moved_ = !!told && told.v !== sharedPlaces?.v;
+        if (told) sharedPlaces = told;
+        last = answer;
+        clock.server = answer.now; clock.at = performance.now();
         // what ages by the clock alone (a window of a quiet chat) is looked at again now and then
-        const next = shared(had, j), out = next === had && j.now - had.now > AGE_MS ? { ...next, now: j.now } : next;
+        const next = answer.same && had ? had : shared(had, j), out = next === had && j.now - had.now > AGE_MS ? { ...next, now: j.now } : next;
         if (out !== had || moved_) { had = out === had ? { ...out } : out; setData(had); }
       } catch (e) {
         console.error("[chatmap] not loaded:", e);
@@ -526,7 +532,11 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   const flight = useRef(0);
   const bounds = useRef<{ scene: (k: number) => Rect; min: number } | null>(null);
   const settled = useRef<Settled>(new Map());
-  const input = useRef<PaintInput | null>(null), dirty = useRef(true), ease = useRef(createEase());
+  const input = useRef<PaintInput | null>(null), ease = useRef(createEase());
+  // the frame that places the nodes: asked for by setting `dirty`, none while nothing does (map-sleep.ts)
+  const gate = useRef<Gate>(null!);
+  gate.current ??= createGate({ request: (run) => requestAnimationFrame(run), cancel: (id) => cancelAnimationFrame(id), hidden: () => document.hidden });
+  const dirty = gate.current.dirty;
   const zoomed = useRef(-Infinity), resting = useRef<ReturnType<typeof setTimeout> | undefined>(undefined); // when the zoom last changed
   const keep = useRef(createKeep()); // what this zoom was drawn with: new data moves nothing by it
   const [tidied, setTidied] = useState(0); // counts Fit presses
@@ -543,6 +553,8 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   const lastTap = useRef<{ t: number; x: number; y: number } | null>(null);
   const dismissed = useRef(false), downAt = useRef(0), empty = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [found, setFound] = useState<string | null>(null); // the object just flown to
+  const sought = useRef<string | null>(null); // the same, for the painter
+  sought.current = found;
   const canvasRef = useRef<HTMLCanvasElement>(null), fx = useRef<ReturnType<typeof createFx> | null>(null);
   const [here, setHere] = useState<string | null>(null); // the hub the screen is in, while its label is off it
   const title = useRef<HTMLDivElement>(null), titled = useRef<Here | null>(null);
@@ -593,20 +605,28 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   };
   const inViewRef = useRef<() => void>(() => {});
   // #region camera: the world is moved on the element itself, so that a pan or a zoom renders nothing
+  const placed = useRef<{ view: View; follows: boolean; occupied: Box[] } | null>(null); // the last frame that placed things
   const show = useCallback((v: View) => {
     const world = worldRef.current;
     if (!world) return;
-    if (v.k !== view.current.k || !world.style.getPropertyValue("--u")) world.style.setProperty("--u", String(1 / v.k));
+    // --u (the size of a screen pixel, for tap targets) is inherited by everything: written once the zoom stands
+    const unit = () => world.style.setProperty("--u", String(1 / view.current.k));
     if (bounds.current) v = keepIn(v, bounds.current.scene(v.k), places.current?.size ?? { w: window.innerWidth, h: window.innerHeight });
     if (v.k !== view.current.k) {
       zoomed.current = performance.now();
       clearTimeout(resting.current);
-      resting.current = setTimeout(() => { dirty.current = true; }, REST_MS + 20);
+      resting.current = setTimeout(() => { unit(); dirty.current = true; }, REST_MS + 20);
     }
     view.current = v;
     viewRef.current = v;
     world.style.transform = `translate(${-v.x * v.k}px, ${-v.y * v.k}px) scale(${v.k})`;
-    dirty.current = true;
+    if (!world.style.getPropertyValue("--u")) unit();
+    const at_ = placed.current;
+    if (!at_ || !onlyPan(at_.view, v, at_.follows)) { dirty.current = true; return; }
+    // a pan: the world and the canvas move, nothing on them is placed again
+    occupied.current = panned(at_.occupied, at_.view, v);
+    showTitle();
+    fx.current?.follow();
   }, []);
   // one frame of everything on it: after a render, and while the view or the places move
   const frame = useCallback((now: number) => {
@@ -625,8 +645,9 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     last.current = new Map([...items, ...hubs].map((o) => [o.id, { x: o.x, y: o.y }]));
     if (done >= 1) tween.current = null; else dirty.current = true;
     const { built, els } = stage.current!;
-    const out = paint({ ...base, items, hubs, now: serverNow(), at: now, rest: now - zoomed.current >= REST_MS, hot: hot.current, selected: side.current, straight: localStorage.getItem("ct-map-straight") === "1", typing: typing.current }, view.current, els, fresh);
+    const out = paint({ ...base, items, hubs, now: serverNow(), at: now, rest: now - zoomed.current >= REST_MS, lead: typing.current ?? picked.current ?? pickedMember.current?.split("\t")[0] ?? sought.current, hot: hot.current, selected: side.current, straight: localStorage.getItem("ct-map-straight") === "1", typing: typing.current }, view.current, els, fresh);
     painted.current = out.scene;
+    placed.current = { view: view.current, follows: out.follows || !!typing.current, occupied: out.occupied };
     tags.current.set(out.tags);
     if (base.ease.turn()) dirty.current = true;
     for (const [id, need] of out.need) built.set(id, levelOf(built.get(id), need)); // what renders for it paints again
@@ -648,10 +669,10 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   } };
   // declared before the canvas's own loop, so that in each frame the places are set before it draws them
   useEffect(() => {
-    let id = 0;
-    const loop = (now: number) => { id = requestAnimationFrame(loop); if (dirty.current) frame(now); };
-    id = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(id);
+    const { start, wake, stop } = gate.current, beat = keepBeat();
+    start(frame);
+    document.addEventListener("visibilitychange", wake);
+    return () => { document.removeEventListener("visibilitychange", wake); beat(); stop(); };
   }, [frame]);
   const halt = useCallback(() => cancelAnimationFrame(flight.current), []);
   const fly = useCallback((to: View) => {
@@ -698,7 +719,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   useEffect(() => {
     const canvas = canvasRef.current, world = worldRef.current;
     if (!canvas || !world) return;
-    fx.current = createFx(canvas, world, () => view.current);
+    fx.current = createFx(canvas, world, () => view.current, gate.current.flush);
     return () => { fx.current?.stop(); fx.current = null; };
   }, []);
   useEffect(() => { fx.current?.resize(size.w, size.h); }, [size.w, size.h]);
@@ -921,7 +942,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   const tidy = () => {
     moved.current = false; restore.current = null; setTidied((n) => n + 1); // the view only: nothing is placed again
     if (shown.current) shown.current = { hubs: shown.current.hubs, at: new Map() };
-    settled.current.clear(); keep.current.k = 0;
+    settled.current.clear(); keep.current.k = 0; dirty.current = true;
   };
   const fitted_ = useRef(fit);
   useEffect(() => {
@@ -931,7 +952,9 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   }, [fit]);
 
   // #region pointers
-  const local = (e: React.PointerEvent): Point => { const r = stageRef.current!.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+  // the stage does not move while a pointer is down: read then, not at every move (a read after a write lays out)
+  const stageBox = useRef<DOMRect | null>(null);
+  const local = (e: React.PointerEvent): Point => { const r = (gesture.current && stageBox.current) || stageRef.current!.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
   const onPointerDown = (e: React.PointerEvent) => {
     if (e.button !== 0) return;
     tapped.current = null;
@@ -945,6 +968,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     halt(); dismissed.current = !!note || !!typing.current; setNote(null); // the tap that leaves a row does nothing else
     clearTimeout(empty.current);
     e.currentTarget.setPointerCapture(e.pointerId);
+    stageBox.current = e.currentTarget.getBoundingClientRect();
     const p = local(e);
     if (!gesture.current && parked.current) gesture.current = pressed(parked.current.id, parked.current.p, null, { x: 0, y: 0 });
     const g = gesture.current;

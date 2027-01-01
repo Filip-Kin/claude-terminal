@@ -60,6 +60,7 @@ import { listenForChatLinks, loadChats, setChatLook } from "./chat-links";
 import { ChatChip, ChatName } from "./chat-chip";
 import { SpawnSheet, useSpawnedList, type SpawnedEntry } from "./spawnview";
 import type { View } from "./chatmap-layout";
+import { foldInSlices, idle } from "./slice-fold";
 
 marked.setOptions({ gfm: true, breaks: true });
 
@@ -2613,16 +2614,21 @@ function App() {
           // conversations paint instantly with STALE content and you wait for the full refetch to see
           // what actually happened. Now a cached conversation is topped up by delta, which is cheap
           // enough to do for all of them on every pass.
+          await idle();
           const cached = await offline.getConv(c.sessionId).catch(() => null);
           const d = await api.conversation(c.sessionId, cached?.cur, true);
           const events: AppEvent[] = d.events || [];
           if (d.delta === true && cached) {
             if (!events.length) continue; // already current
-            const merged = events.reduce((acc: Item[], e: AppEvent) => applyEvent(acc, e), cached.items as Item[]);
+            const merged = await foldInSlices(events, cached.items as Item[], applyEvent);
+            if (c.sessionId === activeIdRef.current) continue; // opened meanwhile: its store writes the cache
+            await idle();
             // applyEvent can grow the LAST existing bubble (a text_delta), so rewrite from there.
             await offline.saveConvItems(c.sessionId, merged, Math.max(0, cached.items.length - 1), { busy: !!d.busy, cwd: d.cwd, live: !!d.live, cur: d.partial ? "" : d.cur });
           } else {
-            const built = events.reduce((acc: Item[], e: AppEvent) => applyEvent(acc, e), [] as Item[]);
+            const built = await foldInSlices(events, [] as Item[], applyEvent);
+            if (c.sessionId === activeIdRef.current) continue;
+            await idle();
             await offline.saveConvItems(c.sessionId, built, 0, { busy: !!d.busy, cwd: d.cwd, live: !!d.live, cur: d.partial ? "" : d.cur });
           }
         } catch { /* skip this one */ }
