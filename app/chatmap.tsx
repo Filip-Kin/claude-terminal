@@ -17,7 +17,7 @@ import { partsOf, paint, type Elements, type Here, type PaintHub, type PaintInpu
 import { BLOOM, FORM, HUB_DISC, REST_MS, boost, roles } from "./map-zoom";
 import { BODY, FRAME, LABEL, createBuilt, levelOf, type Built } from "./map-built";
 import { shared } from "./map-share";
-import { createEase } from "./map-ease";
+import { EASE_MS, createEase } from "./map-ease";
 import { hubUnder, matching, TAP_MS } from "./map-tap";
 import { LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
 import { WEIGHTS, type MapData, type MapEvent, type MapObject, type MapStatus } from "./map-model";
@@ -89,11 +89,22 @@ function usePulses(data: MapData | null): Pulse[] {
 // #endregion
 
 // #region objects
-// A window's lines, newest at the bottom; a line that is new slides in.
+// A window's lines, newest at the bottom. What arrives fades in from below and pushes the rest up; lines
+// that were there when the window was built stay still. Done by hand, not by CSS: an animation of the
+// element would run again each time the painter shows it.
 function Lines({ lines, ops }: { lines: string[]; ops?: string[] }) {
-  const kept = useRef<TailLine[]>([]);
+  const kept = useRef<TailLine[]>([]), box = useRef<HTMLDivElement>(null), had = useRef<Set<number> | null>(null);
   const keyed = useMemo(() => (kept.current = carryKeys(kept.current, lines)), [lines.join("\n")]);
-  return <div className="cm-lines">{keyed.map((l, i) => <div key={l.key} className={ops?.[i] ? `cm-line ${ops[i]}` : "cm-line"}>{l.text}</div>)}</div>;
+  useLayoutEffect(() => {
+    const before = had.current;
+    had.current = new Set(keyed.map((l) => l.key));
+    if (!before || !box.current || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const els = [...box.current.children] as HTMLElement[], added = keyed.map((l) => !before.has(l.key));
+    if (!added.includes(true)) return;
+    const up = els.reduce((sum, el, i) => sum + (added[i] ? el.offsetHeight : 0), 0);
+    els.forEach((el, i) => el.animate([{ translate: `0 ${up}px`, ...(added[i] ? { opacity: 0 } : {}), offset: 0 }], { duration: EASE_MS, easing: "ease-out" }));
+  }, [keyed]);
+  return <div ref={box} className="cm-lines">{keyed.map((l, i) => <div key={l.key} className={ops?.[i] ? `cm-line ${ops[i]}` : "cm-line"}>{l.text}</div>)}</div>;
 }
 
 const tint = (hub: string) => ({ "--tint": `var(--cm-p${tintOf(hub)})` });
