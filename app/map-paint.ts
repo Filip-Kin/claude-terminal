@@ -137,7 +137,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     put(p?.slot, "display", shown ? "" : "none");
     const ring = ringOf(i.id, i.status);
     if (alpha >= 0.02) {
-      if (f > 0) { const w = lerp(2 * R0, W, f), h = lerp(2 * R0, H, f); covers.push({ id: i.id, x: d.x - w / 2, y: y - h / 2, w, h }); }
+      if (f > 0) { const w = lerp(2 * R0, W, f), h = lerp(2 * R0, H, f); covers.push({ id: i.id, x: d.x - w / 2, y: y - h / 2, w, h, form: f } as Cover); } // form: how far open, for the light round it
       if (!i.dim || ring) {
         const power = (input.active.has(i.id) ? 0.55 : 0.12 + i.weight * 0.25) * lerp(1, 0.6, f) * alpha;
         halos.push({ id: i.id, x: d.x, y: y, rx: lerp(R0 * 2.3, i.w * 0.75, f), ry: lerp(R0 * 2.3, i.h * 0.8, f), tint: i.status === "waiting" ? "#a78bfa" : tintVar(i.hub), power, ...(ring ? { ring } : {}) });
