@@ -191,6 +191,21 @@ if (!process.env.CT_SWITCH_CHILD) {
       await until(() => got.some((g) => g.sid === noted.id && g.token === "work-token" && g.text.startsWith("Switched to plan Work. Go on")));
     }, 30_000);
 
+    test("words quoted from another chat: only where they reach this one, and until taken back there", async () => {
+      const own = await open("use the work plan for this"), all = await open("all chats may use the work plan"); await idle(own); await idle(all);
+      const to = await open("quote target one"); await idle(to);
+      expect(text(await chats.messageChat(own, { chat: to.id, message: "switch", quote: [{ last: true }] }))).toStartWith("Delivered");
+      await idle(to);
+      expect(text(await chats.switchChatTool(to, { plan: "Work" }))).toContain("do not ask for or allow plan Work"); // said about that chat only
+      expect(text(await chats.messageChat(all, { chat: to.id, message: "switch", quote: [{ text: "may use the work" }] }))).toStartWith("Delivered");
+      await idle(to);
+      const late = await open("quote target two"); await idle(late);
+      await chats.messageChat(all, { chat: late.id, message: "switch", quote: [{ last: true }] }); await idle(late);
+      expect(text(await chats.switchChatTool(to, { plan: "Work" }))).toStartWith("Switched: plan Work.");
+      all.send("do not use the work plan", undefined, true); await idle(all);
+      expect(text(await chats.switchChatTool(late, { plan: "Work" }))).toContain("do not ask for or allow plan Work");
+    }, 30_000);
+
     test("no chat runs on \"default\": an old one goes on with the model it ran on, on either plan; a new one has a named model", async () => {
       const models = async () => (await (await call("/app/api/models"))!.json()) as { models: { id: string }[]; defaultModel: string };
       expect((await models()).models.map((m) => m.id)).toEqual(["opus", "sonnet", "fable"]);

@@ -9,24 +9,66 @@ import { HIDDEN_STRIP, textOfContent } from "./user-rows.ts";
 
 export type Subject = "plan" | "model" | "effort";
 export type Said = { text: string; at: number; question?: string }; // question: the card this answers
+// words: the whole message, for a quote of it (user-quotes.ts); reply: what the chat had written before it.
+export type Typed = { words: string; at: number; reply: () => string };
 export type Choice = { id: string; words: string[] }; // the words that name it in a sentence
 
 // #region reading
 const PASTED = /<pasted_content\b[^>]*>[\s\S]*?<\/pasted_content\b[^>]*>/g;
 export const typedText = (raw: string): string => raw.replace(HIDDEN_STRIP, "").replace(PASTED, "").trim();
-type Row = { type?: string; timestamp?: string; isMeta?: boolean; origin?: { kind?: string }; message?: { content?: unknown }; attachment?: { type?: string; prompt?: unknown; origin?: { kind?: string } } };
+type Row = { type?: string; uuid?: string; timestamp?: string; isMeta?: boolean; isSidechain?: boolean; isCompactSummary?: boolean; origin?: { kind?: string }; message?: { model?: string; content?: unknown }; attachment?: { type?: string; prompt?: unknown; source_uuid?: string; origin?: { kind?: string } } };
+const parse = (line: string): Row | null => { try { return JSON.parse(line) as Row; } catch { return null; /* half-written last line */ } };
+const queuedOf = (o: Row) => (o.type === "attachment" && o.attachment?.type === "queued_command" ? o.attachment : null); // sent while a turn ran
+// The rows a person typed: stamped `human`, as a turn or as a message inside one.
+async function humanRows(path: string): Promise<{ lines: string[]; rows: { content: unknown; at: number; id: string; index: number }[] }> {
+  const { lines } = await transcriptLines(path);
+  const rows: { content: unknown; at: number; id: string; index: number }[] = [];
+  lines.forEach((line, index) => {
+    if (!line.includes('"human"')) return;
+    const o = parse(line);
+    if (!o || o.isMeta || o.isSidechain || o.isCompactSummary) return;
+    const queued = queuedOf(o);
+    if ((queued ? queued.origin ?? o.origin : o.type === "user" ? o.origin : null)?.kind !== "human") return;
+    rows.push({ content: queued ? queued.prompt : o.message?.content, at: Date.parse(o.timestamp ?? "") || 0, id: queued?.source_uuid ?? o.uuid ?? String(index), index });
+  });
+  return { lines, rows };
+}
 export async function saidIn(path: string): Promise<Said[]> {
-  const out: Said[] = [];
-  for (const line of (await transcriptLines(path)).lines) {
-    if (!line.includes('"human"')) continue;
-    let o: Row;
-    try { o = JSON.parse(line) as Row; } catch { continue; /* half-written last line */ }
-    const queued = o.type === "attachment" && o.attachment?.type === "queued_command" ? o.attachment : null; // sent while a turn ran
-    if ((queued ? queued.origin ?? o.origin : o.type === "user" ? o.origin : null)?.kind !== "human") continue;
-    const text = typedText(textOfContent(queued ? queued.prompt : o.message?.content));
-    if (text) out.push({ text, at: Date.parse(o.timestamp ?? "") || 0 });
+  return (await humanRows(path)).rows.flatMap((r) => { const text = typedText(textOfContent(r.content)); return text ? [{ text, at: r.at }] : []; });
+}
+
+type Block = { type?: string; text?: string };
+const blocksOf = (content: unknown): Block[] => (Array.isArray(content) ? (content as Block[]) : typeof content === "string" ? [{ type: "text", text: content }] : []);
+// The message as typed, whole: pasted text and attached files are named, not carried.
+function wordsOf(content: unknown): string {
+  const text = textOfContent(content).replace(HIDDEN_STRIP, "").replace(PASTED, "[pasted text]").trim();
+  const files = blocksOf(content).flatMap((b) => (b.type === "image" ? ["[image]"] : b.type === "document" ? ["[file]"] : []));
+  return [text, ...files].filter(Boolean).join(" ");
+}
+// The text of the turn before row `index`.
+function replyBefore(lines: string[], index: number): string {
+  const out: string[] = [];
+  for (let i = index - 1; i >= 0; i--) {
+    const o = parse(lines[i]);
+    if (!o || o.isSidechain) continue;
+    if (o.type === "assistant" && o.message?.model !== "<synthetic>") {
+      out.unshift(...blocksOf(o.message?.content).flatMap((b) => (b.type === "text" && b.text ? [b.text] : [])));
+    } else if (o.type === "user" || queuedOf(o)) {
+      if (blocksOf(o.message?.content).some((b) => b.type === "tool_result")) continue;
+      if (out.length || (o.origin ?? o.attachment?.origin)?.kind === "human") break;
+    }
   }
-  return out;
+  return out.join("\n").replace(/<title>[\s\S]*?<\/title>/gi, "").trim();
+}
+// Every message the person typed here that can be quoted. A message that is only pasted text is not one.
+export async function typedIn(path: string): Promise<Typed[]> {
+  const { lines, rows } = await humanRows(path);
+  const out = new Map<string, Typed>(); // a row copied by a compaction or a resume counts once
+  for (const r of rows) {
+    const words = wordsOf(r.content);
+    if (words.replace(/\[pasted text\]/g, "").trim() && !words.startsWith("<")) out.set(r.id, { words, at: r.at, reply: () => replyBefore(lines, r.index) });
+  }
+  return [...out.values()];
 }
 // #endregion
 
