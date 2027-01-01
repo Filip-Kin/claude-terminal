@@ -58,9 +58,26 @@ function wrapped(text: string): string[] {
   }
   return out;
 }
+// #region what the chat view does not show as a row, the window does not either
+// A harness wrapper that reached a notice ("Automated: <task-notification>"): user-rows.ts skips those.
+const HARNESS = /^(?:Automated: )?<[a-z][a-z_-]*[ >]/;
+// A task's "started" line once a later one says how it ended (main.tsx settledTasks).
+const taskLabel = (t: string) => /^Background command "([\s\S]*)" (?:completed|failed|was stopped|stopped)[^"]*$/.exec(t)?.[1] ?? t;
+function settled(log: readonly AppEvent[]): Set<AppEvent> {
+  const out = new Set<AppEvent>(), done = new Set<string>();
+  for (let i = log.length - 1; i >= 0; i--) {
+    const e = log[i];
+    if (e.t !== "notice" || e.kind !== "task") continue;
+    const key = taskLabel(e.text);
+    if (e.status && e.status !== "started") done.add(key); else if (done.has(key)) out.add(e);
+  }
+  return out;
+}
+// #endregion
 // "mcp__chats__message_chat" is message_chat.
 const toolName = (call: string) => call.split(" ")[0].replace(/^mcp__.+__/, "");
 function rowsOf(log: readonly AppEvent[], n: number): { lines: string[]; ops: LineKind[] } {
+  const over = settled(log);
   const blocks = new Map<string, Block>(); // in the order each first appeared
   let serial = 0;
   const put = (key: string, kind: Block["kind"], text: string) => {
@@ -69,7 +86,10 @@ function rowsOf(log: readonly AppEvent[], n: number): { lines: string[]; ops: Li
   };
   for (const e of log) {
     if (e.t === "user") put(`u${serial++}`, "user", e.text.replace(HIDDEN_STRIP, "").trim().split("\n")[0]);
-    else if (e.t === "notice") put(`n${serial++}`, "notice", e.text);
+    else if (e.t === "notice") {
+      if (over.has(e)) continue;
+      if (!HARNESS.test(e.text.trim())) put(`n${serial++}`, "notice", e.kind === "skill" ? `Loaded skill ${e.text}` : e.text);
+    }
     else if (e.t === "text" || e.t === "thinking") put(e.bid ? `${e.t}:${e.bid}` : `b${serial++}`, e.t, e.text);
     else if (e.t === "text_delta" || e.t === "thinking_delta") {
       const kind = e.t === "text_delta" ? "text" : "thinking", key = `${kind}:${e.bid ?? ""}`;
