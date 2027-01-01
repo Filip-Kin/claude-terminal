@@ -1,11 +1,13 @@
 // run-invariants.test.ts — seeded randomised interleaving test for Conversation + ChatRegistry invariants.
-// Exercises send, interrupt, close, reopen, drop (discard), reap (reapIfIdle), resume, editTurn,
-// compact, inject, and process crashes across multiple chat ids and stale/dropped references.
+// Exercises send, send-burst, interrupt, interrupt-waiting, close, reopen, drop (discard),
+// reap (reapIfIdle), resume, tell-wake, editTurn, plan-switch (switchTo), hung-recycle,
+// dup-outside, alias-collision, stale-ops (every entry on a dropped object), dropped-unclosed-start,
+// crash, and yield against a fake SDK query.
 // Asserts after every step:
 //   1. At most one live process per chat id.
 //   2. No process is ever started by a dropped object.
 //   3. At most one non-closed Conversation per id in the registry.
-//   4. Dropped objects remain closed and not inFlight.
+//   4. Dropped objects remain closed and not inFlight (and drop-refuse start).
 import { test, expect, mock } from "bun:test";
 import { mkdirSync, writeFileSync } from "fs";
 import { join } from "path";
@@ -21,6 +23,7 @@ if (!process.env.CT_INVARIANTS_CHILD) {
       CT_HOST_PLAN_DIR: join(home, "mirror"),
       CT_INVARIANTS_CHILD: "1",
       CT_RATION_DIR: home,
+      CLAUDE_CODE_OAUTH_TOKEN: "shared-token",
     };
     const p = Bun.spawn([process.execPath, "test", "./run-invariants.test.ts"], {
       cwd: import.meta.dir, stdout: "pipe", stderr: "pipe", env,
@@ -35,7 +38,10 @@ if (!process.env.CT_INVARIANTS_CHILD) {
   const HOME = process.env.HOME!;
   const mcpFile = join(HOME, ".claude", "claude-app-mcp.json");
   mkdirSync(join(HOME, ".claude", "projects", "p"), { recursive: true });
+  mkdirSync(join(HOME, "plans", "workplan"), { recursive: true });
   writeFileSync(mcpFile, JSON.stringify({ mcpServers: {} }));
+  writeFileSync(join(HOME, "plans.json"), JSON.stringify({ plans: [{ id: "workplan", name: "Work" }] }));
+  writeFileSync(join(HOME, "plans", "workplan", ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "work-token", expiresAt: Date.now() + 8 * 3600_000 } }));
 
   // Mulberry32 deterministic PRNG so every failure reproduces from its printed seed.
   function makeRng(seed: number) {
@@ -89,14 +95,15 @@ if (!process.env.CT_INVARIANTS_CHILD) {
 
       let closed = false;
       let crashed = false;
-      let wake: () => void = () => {};
+      let stopResolve: () => void = () => {};
+      const stopPromise = new Promise<void>((r) => { stopResolve = r; });
       const proc: Proc = {
         pid: ++procSeq,
         sid,
         ownerTag,
         alive: true,
-        crash: () => { crashed = true; proc.alive = false; wake(); },
-        close: () => { closed = true; proc.alive = false; wake(); },
+        crash: () => { crashed = true; proc.alive = false; stopResolve(); },
+        close: () => { closed = true; proc.alive = false; stopResolve(); },
         askTool: options.mcpServers?.["app-ui"]?.instance?._registeredTools?.ask_user,
       };
       procs.push(proc);
@@ -108,7 +115,7 @@ if (!process.env.CT_INVARIANTS_CHILD) {
 
       const control = {
         close: () => proc.close(),
-        interrupt: async () => { wake(); },
+        interrupt: async () => {},
         setModel: async () => {},
         applyFlagSettings: async () => {},
         supportedModels: async () => [],
@@ -119,21 +126,17 @@ if (!process.env.CT_INVARIANTS_CHILD) {
         try {
           if (closed) return;
           yield { type: "system", subtype: "init", session_id: sid, cwd: HOME, mcp_servers: [] };
-          const inbox: { message: { content: string } }[] = [];
-          let inputDone = false;
-          void (async () => {
-            try { for await (const m of prompt) { inbox.push(m); wake(); } }
-            finally { inputDone = true; wake(); }
-          })();
+          const iter = prompt[Symbol.asyncIterator]();
           for (;;) {
-            while (!inbox.length && !closed && !crashed && !inputDone) {
-              await new Promise<void>((r) => { wake = r; });
-            }
+            const next = await Promise.race([
+              iter.next(),
+              stopPromise.then(() => ({ done: true as const, value: undefined })),
+            ]);
             if (crashed) throw new Error("fake process crash");
-            if (closed || (!inbox.length && inputDone)) return;
-            inbox.shift();
-            // Yield once so interrupt/close/drop can interleave mid-turn.
-            await Promise.resolve();
+            if (closed || next.done) return;
+            // Hold turn briefly without calling iter.next() so waiter is undefined while running === true,
+            // exercising the inFlight guard in startRun when concurrent sends or runs arrive mid-turn.
+            await Promise.race([Bun.sleep(1), stopPromise]);
             if (crashed) throw new Error("fake process crash");
             if (closed) return;
             yield { type: "result", subtype: "success", session_id: sid, usage: {}, modelUsage: {} };
@@ -166,6 +169,13 @@ if (!process.env.CT_INVARIANTS_CHILD) {
   } as unknown as Parameters<typeof app.appRoutes>[2];
   await app.appRoutes(new Request("http://x/app/api/chats"), "/app/api/chats", ctx);
 
+  type ConvInternals = {
+    wakeByHook: (text: string) => void;
+    recycleHungQuery: () => void;
+    lastRecycleAt: number;
+    emit: (e: import("./app-runner").AppEvent) => void;
+  };
+
   function ensureTranscript(id: string) {
     writeFileSync(
       join(HOME, ".claude", "projects", "p", `${id}.jsonl`),
@@ -176,9 +186,13 @@ if (!process.env.CT_INVARIANTS_CHILD) {
   test("seeded random interleavings maintain all process and registry invariants", async () => {
     const baseSeed = process.env.CT_INVARIANTS_SEED ? Number(process.env.CT_INVARIANTS_SEED) : 0x20270101;
     const SEEDS = process.env.CT_INVARIANTS_SEED ? [baseSeed] : Array.from({ length: 10 }, (_, i) => baseSeed + i);
-    const STEPS_PER_SEED = 150;
+    const STEPS_PER_SEED = 160;
     let objSeq = 0;
     let totalDropped = 0;
+    let planSwitches = 0;
+    let hungRecycles = 0;
+    let dupAttempts = 0;
+    let aliasCollisions = 0;
 
     for (const seed of SEEDS) {
       const rand = makeRng(seed);
@@ -241,7 +255,8 @@ if (!process.env.CT_INVARIANTS_CHILD) {
       const ops = [
         "send", "send-burst", "interrupt", "interrupt-waiting", "close",
         "reopen", "drop", "reap", "resume", "tell-wake", "editTurn",
-        "stale-ops", "crash", "yield",
+        "plan-switch", "hung-recycle", "dup-outside", "alias-collision",
+        "stale-ops", "dropped-unclosed-start", "crash", "yield",
       ] as const;
 
       for (let step = 0; step < STEPS_PER_SEED; step++) {
@@ -320,16 +335,87 @@ if (!process.env.CT_INVARIANTS_CHILD) {
               }
               break;
             }
+            case "plan-switch": {
+              const c = runner.get(id) ?? createConv(id, id);
+              if (!c.isClosed() && !c.dropped) {
+                const targetPlan = c.plan === "shared" ? "workplan" : "shared";
+                await c.switchTo({ plan: targetPlan });
+                // Send immediately so idle live conversations trigger plan-restart (replace: true) on the same sid.
+                c.send(`after-plan-${step}`, undefined, false, undefined, true);
+                planSwitches++;
+              }
+              break;
+            }
+            case "hung-recycle": {
+              const c = runner.get(id);
+              if (c && !c.isClosed() && !c.dropped && c.inFlight) {
+                const internal = c as unknown as ConvInternals;
+                internal.lastRecycleAt = 0; // bypass 30s rate limit so recycleHungQuery replaces the live process
+                internal.recycleHungQuery();
+                hungRecycles++;
+              }
+              break;
+            }
+            case "dup-outside": {
+              // Second Conversation object for the same live id constructed outside getOrCreate trying to start.
+              const live = runner.get(id);
+              if (live && !live.isClosed()) {
+                if (!live.inFlight) live.send(`ensure-live-${step}`, undefined, false, undefined, true);
+                const liveId = live.id;
+                const tag = `dup-${++objSeq}`;
+                const twin = new runner.Conversation(liveId, { cwd: HOME, mcpFile, resume: liveId, spawnName: tag });
+                byTag.set(tag, twin);
+                const errs: string[] = [];
+                twin.onEvent((e) => { if (e.t === "error") errs.push(e.message); });
+                void twin.run(`dup-${step}`, undefined, false, true);
+                await Bun.sleep(10);
+                checkInvariants(step, op);
+                expect(errs).toContain("Send failed: session already running");
+                dupAttempts++;
+              }
+              break;
+            }
+            case "alias-collision": {
+              // Another live Conversation emits init claiming an existing live chat's session id:
+              // registry.alias must refuse to displace the live owner.
+              const open = runner.openChats();
+              if (open.length >= 2) {
+                const target = open[0]!;
+                const intruder = open[1]!;
+                (intruder as unknown as ConvInternals).emit({ t: "init", sessionId: target.id, model: "opus", cwd: HOME });
+                expect(runner.get(target.id)).toBe(target);
+                aliasCollisions++;
+              }
+              break;
+            }
             case "stale-ops": {
+              // Attempt every start/control entry on a dropped Conversation.
               if (droppedConvs.length) {
                 const d = pick(droppedConvs);
+                void d.run(`stale-run-${step}`, undefined, false, true);
                 d.send(`stale-send-${step}`, undefined, false, undefined, true);
+                (d as unknown as ConvInternals).wakeByHook(`stale-wake-${step}`);
+                await d.bootForRewind();
+                await d.editTurn("u1", null, `stale-edit-${step}`);
                 expect(await d.inject(`stale-inject-${step}`)).toBe(false);
                 d.compact();
                 await d.interrupt();
-                await d.run(`stale-run-${step}`, undefined, false, true);
-                await d.editTurn("u1", null, `stale-edit-${step}`);
+                await Bun.sleep(5);
+                checkInvariants(step, op);
               }
+              break;
+            }
+            case "dropped-unclosed-start": {
+              // Dropped object that is not closed: directly exercises the dropped guards in startRun/claimRun
+              // (cannot be masked by the closed check or top-level send/editTurn guards).
+              const ghostId = crypto.randomUUID();
+              const tag = `ghost-${++objSeq}`;
+              const ghost = new runner.Conversation(ghostId, { cwd: HOME, mcpFile, spawnName: tag });
+              ghost.dropped = true;
+              byTag.set(tag, ghost);
+              void ghost.run(`ghost-run-${step}`, undefined, false, true);
+              await Bun.sleep(10);
+              checkInvariants(step, op);
               break;
             }
             case "crash": {
@@ -367,8 +453,12 @@ if (!process.env.CT_INVARIANTS_CHILD) {
       checkInvariants(STEPS_PER_SEED, "cleanup");
     }
 
-    // Confirm the test actually exercised real processes and dropped objects.
+    // Confirm every added path actually fired during the run.
     expect(procs.length).toBeGreaterThan(20);
     expect(totalDropped).toBeGreaterThan(5);
+    expect(planSwitches).toBeGreaterThan(5);
+    expect(hungRecycles).toBeGreaterThan(5);
+    expect(dupAttempts).toBeGreaterThan(5);
+    expect(aliasCollisions).toBeGreaterThan(5);
   });
 }
