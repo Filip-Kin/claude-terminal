@@ -1,7 +1,7 @@
 // One frame of the map: where everything is drawn at this zoom (map-zoom.ts), written straight onto the
 // elements (transforms, opacity and clipping only, so a zoom lays nothing out and renders nothing), and the
 // same places handed to the canvas for wires and light.
-import { BLOOM, DOT_PX, bareness, FORM, HUB_DISC, KIND, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, narrowOpen, restBy, smooth, unfold, type Drawn, type Item, type Role } from "./map-zoom";
+import { BLOOM, DOT_PX, bareness, closedDisc, FORM, HUB_DISC, KIND, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, narrowOpen, restBy, smooth, unfold, type Drawn, type Item, type Role } from "./map-zoom";
 import { DIAL_R, stackDrawn, stackSpread, tintOf } from "./map-kinds";
 import { DIALS_R, IO_R, IO_X, IO_Y, SHOW, dialRadius } from "./map-gauge";
 import { clearOf, fromSecond, nameSize, type Box } from "./map-labels";
@@ -132,7 +132,8 @@ export function arrange(input: Pick<PaintInput, "items" | "hubs" | "size" | "nar
   const held = input.keep && input.keep.k === k ? input.keep : null;
   const marks = new Map<string, Circle>(input.hubs.map((h) => {
     // one rule for a project and a machine: size says how much is there. No least size on the screen
-    let markR = Math.min(hubDisc(h.px ?? markPx(h), h.g ?? 0.85 + 0.15 * h.weight, k, h.r, h.dials ? 2 * DIAL_R : HUB_DISC) / 2, MARK_MOST * farRadius(h.id));
+    const width = h.id.startsWith("project:") ? closedDisc(h.px ?? markPx(h), k) : hubDisc(h.px ?? markPx(h), h.g ?? 0.85 + 0.15 * h.weight, k, h.r, h.dials ? 2 * DIAL_R : HUB_DISC);
+    let markR = Math.min(width / 2, MARK_MOST * farRadius(h.id));
     markR = Math.max(markR, held?.rim.get(h.id) ?? 0);
     const early = input.narrow ? narrowOpen((h.r * k) / input.size.w).early : 1;
     return [h.id, { ...h, markR, R: markR, born: 0, early, live: 0 }];
@@ -300,7 +301,8 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     } else {
       put(p.face, "transform", at(0, 0, d / HUB_DISC));
       fade(p.face, mark);
-      if (h.mark) { put(p.face, "--bare", bareness(d * k).toFixed(2)); put(p.label, "--open", open.toFixed(2)); }
+      // bare as it was from far out: growing with the zoom, the silhouette stays the mark and gets no ring round it
+      if (h.mark) { put(p.face, "--bare", bareness(Math.min(d * k, h.id.startsWith("project:") ? h.px ?? markPx(h) : d * k)).toFixed(2)); put(p.label, "--open", open.toFixed(2)); }
     }
     if (h.dials || mark > 0.5) hubTaken.push({ ...boxAt(h.x, y - dialR, 2 * dialR * k, 2 * dialR * k, born), of: h.id, round: h.dials });
     if (h.dials && smooth(...SHOW.io, d * k) > 0.5) for (const side of [-1, 1]) { // disk and network, which stand outside

@@ -1,6 +1,7 @@
 import { test, expect } from "bun:test";
 import { dialMost, dialRadius, DIAL_SHARE } from "./map-gauge";
 import { CHROME_PX, TEXT_MOST, LINE_PX, textScale, windowRows } from "./map-window";
+import { CLOSED_MOST, closedDisc } from "./map-zoom";
 
 test("a machine's dial is a share of its open circle, up to a share of the screen", () => {
   const at = (k: number, over = {}) => dialRadius({ markR: 150, R: 1000, k, open: 1, short: 900, ...over });
@@ -27,4 +28,11 @@ test("zoomed into, a window's type stays a readable size and it holds more lines
   }
   expect(windowRows(160, 1)).toBe(Math.floor((160 - CHROME_PX) / 14));
   expect(windowRows(160, textScale(3))).toBeGreaterThan(3 * windowRows(160, 1));
+});
+
+test("a closed project's mark grows with the zoom and is unchanged from far out", () => {
+  expect(closedDisc(20, 0.07) * 0.07).toBeCloseTo(20);
+  expect(closedDisc(20, 0.09) * 0.09).toBeCloseTo(20);
+  expect(closedDisc(20, 0.24) * 0.24).toBeCloseTo(48);
+  expect(closedDisc(56, 0.4) * 0.4).toBeCloseTo(CLOSED_MOST * 0.4);
 });
