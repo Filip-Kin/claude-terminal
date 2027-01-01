@@ -1,10 +1,13 @@
 // The chat map's one data model, shared by the server (app-server.ts) and the page: objects, the links that
 // hold them together and the events that travel between them. A new kind of thing on the map is a new
 // `kind` from the server and an entry in app/map-kinds.ts; nothing else.
+import type { Card } from "./map-card";
+export type { Card };
 export type MapStatus = "busy" | "waiting" | "ready" | "idle" | "off" | "held" | "free"; // held, free: a device
 // One row of a stack's window: something not shown on its own. `open`: as on an object.
 export type MapItem = { id: string; label: string; sub?: string; at?: number; open?: { chat: string; artifact?: string; spawned?: string } }; // a long list may come with its first few only
 export type MapObject = {
+  card?: Card;         // kind "card": what a chat pinned (map-card.ts)
   id: string; kind: string; label: string; sub?: string;
   icon?: string;           // over the kind's own glyph (map-icons.tsx)
   group?: string;          // the hub object this one belongs to; a hub has none

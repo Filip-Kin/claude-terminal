@@ -1,6 +1,7 @@
 // The one place that knows the kinds of the chat map: how each is drawn, as a node and fully open, what a tap
 // on it does, and how each kind of link holds. Layout, zoom, pulses, attention and dimming read this.
 import type { Layer } from "./map-layers";
+import { CARD_SLOT } from "./map-card";
 
 export type Shape = "node" | "window";
 // One anatomy for every object: a round node (glyph, name, kind label, rings), or a window with its lines.
@@ -62,6 +63,8 @@ export const KINDS: Record<string, Kind> = {
   "note-stack": { of: "note", satellite: true, layer: "files", full: stack, tap: "zoom", icon: "stack" },
   device: { layer: "machines", node: { ...leaf, disc: 52 }, full: { ...leaf, disc: 52 }, tap: "info", icon: "pixel", title: "Device" },
   note: { satellite: true, layer: "files", full: leaf, tap: "info", icon: "note", title: "Note" },
+  // pinned by a chat: in no layer, drawn by map-pinned.tsx at a size of its own; a tap on it is one on its chat
+  card: { full: { shape: "node", ...CARD_SLOT, disc: 0, grow: [1, 1], gap: 14 }, tap: "open", icon: "note" },
 };
 const OTHER: Kind = { node: leaf, full: leaf, tap: "info", icon: "generic" }; // a kind this page does not know yet
 export const kindOf = (kind: string): Kind => KINDS[kind] ?? OTHER;

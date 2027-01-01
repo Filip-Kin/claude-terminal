@@ -35,7 +35,8 @@ export type TapAction =
   | { do: "info"; rows: { label: string; value: string }[] }
   | { do: "zoom" };
 // What a tap on an object does: one answer for an object on the map and for a row in a stack.
-export function tapAction(o: Pick<MapObject, "kind" | "label" | "sub" | "detail" | "open" | "at">): TapAction {
+export function tapAction(o: Pick<MapObject, "kind" | "label" | "sub" | "detail" | "open" | "at" | "card">): TapAction {
+  if (o.card) return { do: "panel", chat: o.card.chat, name: o.card.chatTitle };
   const what = kindOf(o.kind).tap;
   if (o.open?.spawned) return { do: "spawned", chat: o.open.chat, key: o.open.spawned };
   if (what === "open" && o.open) return { do: "panel", chat: o.open.chat, at: o.at, name: o.label };

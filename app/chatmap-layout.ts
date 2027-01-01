@@ -25,7 +25,7 @@ export function boundsOf(rects: Rect[]): Rect {
 }
 const seedOf = (s: string): number => { let h = 2166136261; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619); return (h >>> 0) / 4294967296; };
 
-export type Body = { key: string; w: number; h: number; gap?: number; pin?: Point; seat?: Point; near?: string; round?: boolean; tier?: number }; // pin and positions: the centre, from the hub. seat: where it goes while it has had no place. near: the body it stands beside. round: a circle of width w. tier: the lower, the nearer the middle
+export type Body = { key: string; w: number; h: number; gap?: number; pin?: Point; seat?: Point; near?: string; round?: boolean; tier?: number; aside?: boolean }; // aside: it does not count in how large its project is (a pinned card). pin and positions: the centre, from the hub. seat: where it goes while it has had no place. near: the body it stands beside. round: a circle of width w. tier: the lower, the nearer the middle
 export type Spring = [string, string]; // two bodies, or a body and the hub
 type Spot = { x: number; y: number; w: number; h: number; gap: number; round: boolean };
 
@@ -61,8 +61,8 @@ function place(b: Spot, placed: readonly Spot[], to: Point, min: number, turn: n
 // One project: its hub at 0,0, the rest packed round it in order of tier, then of links. A pinned body stays,
 // one that had a place (`from`) looks for the free place nearest to it, and one with a `near` starts beside it.
 export function settleCluster(hub: string, bodies: Body[], springs: Spring[] = [], from: ReadonlyMap<string, Point> = new Map(), size: Size = { w: HUB_W, h: HUB_H }): { at: Map<string, Point>; r: number } {
-  const links = new Map<string, number>();
-  for (const [a, b] of springs) if (a !== b) { links.set(a, (links.get(a) ?? 0) + 1); links.set(b, (links.get(b) ?? 0) + 1); }
+  const links = new Map<string, number>(), aside = new Set(bodies.filter((b) => b.aside).map((b) => b.key)); // a card's line changes no one's turn
+  for (const [a, b] of springs) if (a !== b && !aside.has(a) && !aside.has(b)) { links.set(a, (links.get(a) ?? 0) + 1); links.set(b, (links.get(b) ?? 0) + 1); }
   const spot = (b: Body): Spot => ({ x: 0, y: 0, w: b.w, h: b.h, gap: b.gap ?? BODY_GAP, round: !!b.round });
   const set = (b: Body): Point | undefined => b.pin ?? (from.has(b.key) ? undefined : b.seat);
   const order = [...bodies].sort((a, b) => Number(!!set(b)) - Number(!!set(a)) || (a.tier ?? 0) - (b.tier ?? 0) || (links.get(b.key) ?? 0) - (links.get(a.key) ?? 0) || (a.key < b.key ? -1 : 1));
@@ -76,7 +76,8 @@ export function settleCluster(hub: string, bodies: Body[], springs: Spring[] = [
     placed.push(d);
     at.set(b.key, { x: d.x, y: d.y });
   }
-  return { at: new Map(bodies.map((b) => [b.key, at.get(b.key)!])), r: Math.max(0, ...placed.map(reach)) };
+  const skip = size.w ? 1 : 0, counted = placed.filter((_, i) => i < skip || !aside.has(order[i - skip].key));
+  return { at: new Map(bodies.map((b) => [b.key, at.get(b.key)!])), r: Math.max(0, ...counted.map(reach)) };
 }
 
 export const HUB_GAP = 90;
@@ -191,9 +192,11 @@ export function clustersFor(objects: MapObject[], links: MapLink[], pins: Readon
     const under = new Map(devices.map((o, i): [string, Point] => [o.id, { x: (i - (devices.length - 1) / 2) * (LEAF_W + BODY_GAP), y: DEVICE_Y }]));
     const bodies = (members.get(hub.id) ?? []).flatMap((o): Body[] => {
       const look = slotOf(o);
-      const parent = o.inner ? ties.find((l) => l[1] === o.id && l[0] !== hub.id)?.[0] : undefined; // a subagent starts beside its chat
-      const kind = kindOf(o.kind), tier = look?.circle ? 1 : kind.satellite ? 2 : 0;
-      return look ? [{ key: o.id, w: look.w, h: look.h, tier, ...(look.circle ? { round: true } : {}), ...(parent ? { near: parent } : {}), ...(look.gap ? { gap: look.gap } : {}), ...(pins.has(o.id) ? { pin: pins.get(o.id) } : under.has(o.id) ? { seat: under.get(o.id) } : {}) }] : [];
+      const card = o.kind === "card"; // placed after all else, so that no other place depends on it
+      const tie = o.inner ? ties.find((l) => l[1] === o.id && l[0] !== hub.id)?.[0] : card ? ties.flatMap(([a, b]) => (a === o.id && b !== hub.id ? [b] : b === o.id && a !== hub.id ? [a] : []))[0] : undefined;
+      const parent = tie; // a subagent, or a card, starts beside its chat
+      const kind = kindOf(o.kind), tier = card ? 3 : look?.circle ? 1 : kind.satellite ? 2 : 0;
+      return look ? [{ key: o.id, w: look.w, h: look.h, tier, ...(card ? { aside: true } : {}), ...(look.circle ? { round: true } : {}), ...(parent ? { near: parent } : {}), ...(look.gap ? { gap: look.gap } : {}), ...(pins.has(o.id) ? { pin: pins.get(o.id) } : under.has(o.id) ? { seat: under.get(o.id) } : {}) }] : [];
     });
     const here = new Set([hub.id, ...bodies.map((b) => b.key)]);
     return { id: hub.id, bodies, springs: ties.filter(([a, b]) => here.has(a) && here.has(b) && a !== hub.id && b !== hub.id), hub: hubSize(hub) };

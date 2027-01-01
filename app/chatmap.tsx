@@ -39,6 +39,8 @@ import { chatFocus } from "./map-focus";
 import { flowing, flowStarts } from "./map-flow";
 import { unsent, withShared, type Shared } from "./map-shared";
 import { inUse, LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
+import { cardLinks } from "./map-card";
+import { CardContext, CardFace, type CardEnv } from "./map-pinned.tsx";
 import { WEIGHTS, type MapData, type MapEvent, type MapItem, type MapObject, type MapStatus } from "./map-model";
 
 const TOP_BAR = 52, PILL_ROOM = 40; // the controls along the top; a pill over its window
@@ -272,7 +274,17 @@ function ItemShell(props: NodeProps) {
   const { built } = React.useContext(Stage), id = props.object.id;
   const level = useSyncExternalStore(useCallback((changed: () => void) => built.watch(id, changed), [built, id]), () => built.get(id));
   if (!level) return null;
+  if (props.object.card) return <PinnedCard {...props} />;
   return slotOf(props.object)?.circle ? <Stack {...props} /> : <ItemView {...props} level={level} />;
+}
+// A pinned card (map-pinned.tsx): the painter places it and its mark.
+function PinnedCard({ object, found, picked }: NodeProps) {
+  const slot = useParts(object.id);
+  return (
+    <div ref={slot} data-id={object.id} className={`cm-slot${picked ? " picked" : ""}${found ? " found" : ""}`} style={{ zIndex: 16, ...tint(object.group ?? object.id) } as React.CSSProperties}>
+      <CardFace card={object.card!} object={object.id} />
+    </div>
+  );
 }
 function ItemView({ object, status, label, pile, onTap, lit, into, found, picked, level }: NodeProps & { level: number }) {
   const full = slotOf(object)!, slot = useParts(object.id);
@@ -772,7 +784,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   const selectRef = useRef<(id: string) => void>(() => {});
   const select = useCallback((id: string | null, row: string | null = null, byPerson = true) => { if (id) readRef.current(id); tell.current(id, row, byPerson); picked.current = id; pickedMember.current = row; setSelected(id); setMember(row); dirty.current = true; }, []);
   // #region what is on the map
-  const raw = data?.objects ?? NONE.objects, links = data?.links ?? NONE.links;
+  const raw = data?.objects ?? NONE.objects, links = useMemo(() => cardLinks(data?.links ?? NONE.links), [data?.links]);
   if (typing.current && data) lastAwake.set(typing.current, data.now);
   // asked each render: a read marker changes without new data, and a window closes by the clock
   const noticedSig = useNoticed();
@@ -809,7 +821,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   // The screen's shape, not the stage's: the room the composer takes (also where the map is opened again
   // beside it) is no new screen, and nothing is laid out or fitted again for it.
   const tall = window.innerHeight > window.innerWidth;
-  const all = live?.objects ?? NONE.objects, allLinks = live?.links ?? NONE.links;
+  const all = live?.objects ?? NONE.objects, allLinks = useMemo(() => cardLinks(live?.links ?? NONE.links), [live?.links]);
   const shape = useMemo(() => (!all.length ? "" : [...all.map((o) => `${o.id}<${o.group ?? ""}:${o.kind}:${hubSize(o).w}`).sort(), ...allLinks.map((l) => `${l.from}>${l.to}`).sort()].join(" ")), [all, allLinks]);
   const shown = useRef<GraphLayout | undefined>(kept?.laid);
   const [sent, setSent_] = useState(0), placesV = sharedPlaces?.v ?? -1, laidV = useRef(placesV);
@@ -1093,8 +1105,18 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     select(null, key); setNote(null); // the row only: the stack is not looked at as one thing
     if (step.act) act(step.act, at);
   };
+  // A tap on a pinned card is a tap on its chat; a chat that is not on the map opens beside it at once.
+  const tapCard = (id: string, at: Point) => {
+    const card = byId.get(id)?.card;
+    if (!card) return;
+    const chat = objects.find((o) => chatOf(o) === card.chat);
+    if (!chat) { act(tapAction(byId.get(id)!), at); return; }
+    const step = tapStep(picked.current, chat.id, "object", chat);
+    select(step.selected); setNote(null);
+    if (step.act) openObject(chat.id, at);
+  };
   const tapRef = useRef<(id: string) => void>(() => {}), zoomRef = useRef<(id: string) => void>(() => {});
-  tapRef.current = (id) => openObject(id, { x: 0, y: 0 });
+  tapRef.current = (id) => (byId.get(id)?.card ? tapCard(id, { x: 0, y: 0 }) : openObject(id, { x: 0, y: 0 }));
   zoomRef.current = (id) => { if (!goAsking(id)) zoomTo(id); };
   const onTap = useCallback((id: string) => tapRef.current(id), []), onZoom = useCallback((id: string) => zoomRef.current(id), []);
   // Acted on the click, not on the lifted finger: else the click that follows lands on what opens.
@@ -1122,6 +1144,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     }
     if (what === "wire") along(id, hit.at);
     else if (what === "item") openItem(id, hit.at);
+    else if (what === "card") tapCard(id, hit.at);
     else if (what === "hub") { zoomTo(id); setFound(hubState.get(id)?.cause?.id ?? null); }
     else if (what === "badge") zoomTo(id); // a pill that is on its way out
     else if (what === "area") { if (byId.get(id) && kindOf(byId.get(id)!.kind).compose) setComposer(id); }
@@ -1156,7 +1179,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     const want = wanted.current;
     if (!want || !data || !laid.hubs.size) return;
     if (!want.id) { wanted.current = null; select(null, null, false); return; } // Back to where nothing was picked
-    const o = objects.find((x) => x.id === want.id || (x.open?.chat === want.id && !x.open.artifact));
+    const o = objects.find((x) => x.id === want.id || (!x.card && x.open?.chat === want.id && !x.open.artifact));
     if (!o) {
       // an old chat folded in a stack: to the stack, its dot picked
       const held = (m: MapItem) => m.open?.chat === want.id && !m.open.artifact, stack = objects.find((x) => x.items?.some(held)), item = stack?.items?.find(held);
@@ -1198,7 +1221,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
       if (!look || !c) return [];
       const window_ = look.shape === "window", r = roleOf.get(o.id)!, full = slotOf(o)!;
       return [{ o, look, id: o.id, hub: o.group!, chars: o.label.length, kindChars: subOf(o).length, role: r.role, from: r.from, live: inUse(o) || ((!!o.open || !!o.inner) && o.kind === "chat" && !o.dim && (o.status === "busy" || o.status === "waiting" || o.status === "ready")), dot: inUse(o) ? DEVICE_DOT : undefined, x: c.x, y: c.y, w: full.w, h: full.h, window: window_, morph: full.shape === "window",
-        ring: o.load !== undefined, circle: look.circle ? look.w / 2 : undefined, disc: (kind.node?.disc ?? 0) * (o.inner ? INNER : 1) || look.disc || 44, grow: look.grow[0] + (look.grow[1] - look.grow[0]) * o.weight, weight: o.weight, dim: !!o.dim, status: o.status, noticed: o.noticed, ...(look.circle ? { held: stackCount(o) } : {}) }];
+        ring: o.load !== undefined, circle: look.circle ? look.w / 2 : undefined, disc: (kind.node?.disc ?? 0) * (o.inner ? INNER : 1) || look.disc || 44, grow: look.grow[0] + (look.grow[1] - look.grow[0]) * o.weight, weight: o.weight, ...(o.card ? { card: o.card.importance } : {}), dim: !!o.dim, status: o.status, noticed: o.noticed, ...(look.circle ? { held: stackCount(o) } : {}) }];
     });
     const piles = new Set(items.filter((i) => i.from && (i.role === "worker" || i.role === "deep")).map((i) => i.from!));
     // a branch just merged: how far it is from the branch that took it
@@ -1212,7 +1235,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     for (const [a, b] of lit_) { active.add(a); active.add(b); }
     const paintHubs = hubs.flatMap((h): PaintHub[] => {
       const at = laid.hubs.get(h.id);
-      return at ? [{ id: h.id, chars: h.label.length, x: at.x, y: at.y, r: at.r, top: at.y, count: (members.get(h.id) ?? []).filter((o) => !o.dim).length, weight: h.weight,
+      return at ? [{ id: h.id, chars: h.label.length, x: at.x, y: at.y, r: at.r, top: at.y, count: (members.get(h.id) ?? []).filter((o) => !o.dim && !o.card).length, weight: h.weight,
         ring: h.load !== undefined, load: h.load, status: hubState.get(h.id)!.urgent, noticed: hubState.get(h.id)!.noticed, lively: active.has(h.id) || (members.get(h.id) ?? []).some((o) => active.has(o.id)), dials: !!kindOf(h.kind).rows && !!h.detail?.rows?.length }] : [];
     });
     const groupOf = (id: string) => byId.get(id)?.group ?? id;
@@ -1285,7 +1308,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     let el: Element[] = [];
     if ("chat" in panel) {
       const mine = (o: MapObject["open"]) => o?.chat === panel.chat && !o.artifact && !o.spawned;
-      const o = objects.find((x) => mine(x.open)) ?? objects.find((x) => x.items?.some((m) => mine(m.open)));
+      const o = objects.find((x) => !x.card && mine(x.open)) ?? objects.find((x) => x.items?.some((m) => mine(m.open)));
       if (o) {
         lastAwake.set(o.id, data.now);
         const row = mine(o.open) ? undefined : o.items?.find((m) => mine(m.open));
@@ -1320,6 +1343,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   }, []);
   // #endregion
 
+  const cardEnv = useMemo<CardEnv>(() => ({ now: serverNow, removed: pull }), [pull]);
   const hubNodes = useMemo(() => hubs.map((h) => (laid.hubs.has(h.id) ? <Hub key={h.id} object={h} state={hubState.get(h.id)!.urgent} noticed={hubState.get(h.id)!.noticed} found={next.marked.has(h.id) && selected !== h.id} picked={selected === h.id} onZoom={onZoom} /> : null)), [objects, laid, markedSig, selected]);
   return (
     // the app's own swipe (sidebar in and out) does not reach the map
@@ -1327,6 +1351,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     <Stage.Provider value={stage.current}>
     <SayContext.Provider value={sayHere.current}>
     <PanelOpen.Provider value={!!panel}>
+    <CardContext.Provider value={cardEnv}>
     <div className={`cm-root${focus || selected ? " focusing" : ""}`} role="region" aria-label="Map" onScroll={(e) => { if (e.target === e.currentTarget) e.currentTarget.scrollTop = e.currentTarget.scrollLeft = 0; }} onTouchStart={(e) => e.stopPropagation()}>
       <div ref={stageRef} className="cm-stage" onScroll={(e) => { if (e.target === e.currentTarget) e.currentTarget.scrollTop = e.currentTarget.scrollLeft = 0; }} onPointerOver={hover} onPointerLeave={hover} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerEnd} onPointerCancel={onPointerEnd} onClick={onClick}>
         <canvas ref={canvasRef} className="cm-fx" aria-hidden />
@@ -1345,7 +1370,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
       <button className="icon-btn cm-menu" onClick={onMenu} aria-label="Menu">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" strokeWidth="2" strokeLinecap="round" /></svg>
       </button>
-      {error ? <div className="cm-state err">Map failed: {error}</div> : data && !data.objects.some((o) => o.open) && <div className="cm-state">No chats</div>}
+      {error ? <div className="cm-state err">Map failed: {error}</div> : data && !data.objects.some((o) => o.open && !o.card) && <div className="cm-state">No chats</div>}
       <div className="cm-layers">
         <button type="button" className="cm-fit" aria-label="Fit" title="Fit" onClick={tidy}>
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
@@ -1354,6 +1379,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
       </div>
       {composing && <Composer key={composing.id} circle={kindOf(composing.kind).compose!(composing.id)} name={composing.label} now={serverNow()} start={onStart} onStarted={(id) => { setComposer(null); wanted.current = { id, n: 0, stay: true }; setWent((n) => n + 1); pull(); }} onClose={() => setComposer(null)} onExpand={(files) => { setComposer(null); onCompose(kindOf(composing.kind).compose!(composing.id), composing.label, files); }} />}
     </div>
+    </CardContext.Provider>
     </PanelOpen.Provider>
     </SayContext.Provider>
     </Stage.Provider>

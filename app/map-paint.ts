@@ -14,18 +14,19 @@ import { farRadius, spreadFactor, type Disc, type Point, type Size, type View } 
 import type { MapStatus } from "./map-model";
 import { HUB_OPENS, STACK_OPENS, openSet, presence } from "./map-open";
 import { PAN_STEP } from "./map-pan";
+import { CARD_FACE, MARK_PX, cardShow, keepOff, type Move, type Obstacle } from "./map-card";
 
 // What there is to draw: fixed between two renders.
 // window: one now; morph: of a kind that can be
 export const WAITING = "#a78bfa", NOTICE = "#38bdf8"; // a question; a notice (styles.css has the same)
-export type PaintItem = Item & { chars: number; w: number; h: number; window: boolean; morph: boolean; disc: number; ring: boolean; dot?: number; circle?: number; held?: number; win?: number; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role; noticed?: boolean; kindChars?: number }; // kindChars: the length of the small label under its name
+export type PaintItem = Item & { chars: number; w: number; h: number; window: boolean; morph: boolean; disc: number; ring: boolean; dot?: number; circle?: number; held?: number; win?: number; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role; noticed?: boolean; kindChars?: number; card?: number }; // card: a pinned card's importance. kindChars: the length of the small label under its name
 export type PaintHub = Disc & { px?: number; g?: number; chars: number; id: string; top: number; count: number; weight: number; status: MapStatus; noticed?: boolean; lively: boolean; ring: boolean; dials: boolean; load?: number };
 export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean; until?: number }; // until: a message's wire, faded out by then
 export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string };
 // What the map was drawn with at the zoom it stands at. While the zoom stands, what arrives changes no spread and
 // makes no mark smaller; a project moves only out of a circle grown into it (push), and stays there.
-export type Keep = { k: number; s: number; rim: Map<string, number>; push: Map<string, Point>; shown: Map<string, Point>; fixed: Set<string>; side?: Set<string> /* names standing in their second place */ }; // fixed: projects that are not moved (picked, or read in view)
-export const createKeep = (): Keep => ({ k: 0, s: 1, rim: new Map(), push: new Map(), shown: new Map(), fixed: new Set(), side: new Set() });
+export type Keep = { k: number; s: number; rim: Map<string, number>; push: Map<string, Point>; shown: Map<string, Point>; fixed: Set<string>; side?: Set<string> /* names standing in their second place */; off?: Map<string, Move> /* how far a pinned card stands from its own place */ }; // fixed: projects that are not moved (picked, or read in view)
+export const createKeep = (): Keep => ({ k: 0, s: 1, rim: new Map(), push: new Map(), shown: new Map(), fixed: new Set(), side: new Set(), off: new Map() });
 export type PaintInput = { keep?: Keep; items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; rest: boolean; ease: Ease; names?: ReadonlyMap<string, EndName>; hot?: string | null; selected?: ReadonlySet<string>; straight?: boolean; typing?: string | null; lead?: string | null; arrived?: ReadonlyMap<string, number> }; // arrived: when each began to ask, for its one ripple. // typing: the window written in, held open. // hot: the wire pointed at. now: the server's clock; at: the frame's; rest: the zoom stands
 export type Painted = { follows: boolean; occupied: Box[]; scene: Scene; tails: boolean; here: Here | null; need: Map<string, Need>; tags: Along[]; inside: Map<string, number> }; // inside: how many of each stack's members show. tags: names at the ends of wires
 export type Here = { id: string; alpha: number }; // the project the screen is in, and how far its pinned name shows
@@ -133,7 +134,7 @@ export function arrange(input: Pick<PaintInput, "items" | "hubs" | "size" | "nar
   }));
   const drawn = unfold(input.items, new Map([...marks].map(([id, h]) => [id, { x: h.x, y: h.y, r: h.r, rim: h.markR, early: h.early, centre: h.y }])), k);
   const mine = new Map<string, PaintItem[]>();
-  for (const i of input.items) mine.get(i.hub)?.push(i) ?? mine.set(i.hub, [i]);
+  for (const i of input.items) if (!i.card) mine.get(i.hub)?.push(i) ?? mine.set(i.hub, [i]);
   const margin = Math.max(26, 10 / k);
   for (const h of marks.values()) {
     const items = mine.get(h.id);
@@ -216,6 +217,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   const off = (x: number, y: number, reach: number) => Math.max(0, (v.x - x - reach) * k / size.w, (x - reach - v.x) * k / size.w - 1, (v.y - y - reach) * k / size.h, (y - reach - v.y) * k / size.h - 1);
   const need = new Map<string, Need>(), inside = new Map<string, number>(), border = new Map<string, { x: number; y: number; r: number; alpha: number }>();
   const held = new Map<string, number>(); // what is still inside the one it comes out of
+  const cards: typeof items = []; // placed after the projects' names, which they keep off
   for (const i of items) if (i.from && (i.role === "worker" || i.role === "deep")) held.set(i.from, Math.max(held.get(i.from) ?? 0, 1 - (drawn.get(i.id)?.bloom ?? 1)));
   // Names wait for all places. A project that asks or works is named first; then the other projects, where
   // there is room beside the discs and badges; a member's badge stays off all of those; then the names of the
@@ -313,6 +315,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   for (const i of items) {
     const d = drawn.get(i.id)!, born = Math.min(fresh.get(i.id) ?? 1, i.born), hub = discs.get(i.hub);
     if (!hub) continue;
+    if (i.card) { cards.push(i); continue; }
     // a closed circle draws the dots of its live chats and nothing else. what is picked or written in keeps its circle open (openSet)
     const opening = hubOpen.get(i.hub)!, there = there_.get(i.id)!, wanted = there > 0 || opened.has(i.hub);
     if (!there) shut.set(i.id, i.hub);
@@ -425,7 +428,56 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   const first = settle(urgent, [...hubTaken.filter((b) => b.round), ...named_]), hubs = [...named_, ...first, ...hubTaken]; // no name lies on a dial
   hubs.push(...settle(quiet, hubs));
   const pills = settle(badges, hubs);
-  const named = settle([...names.sort(byRank), ...kinds.sort(byRank).map((n) => ({ ...n, rank: "9" + n.rank }))], [...hubs, ...pills, ...taken]);
+  // #region pinned cards (map-card.ts)
+  // Important first, so that it keeps its place and the lesser move. The controls along the top are kept clear.
+  const controls: Obstacle = { x0: narrow ? 0 : size.w - 360, y0: -size.h, x1: size.w + 360, y1: 52 };
+  const laidCards: (Box & Obstacle)[] = [], docked = new Map<string, number>(), marks_ = new Map<string, number>();
+  for (const i of cards.sort((a, b) => b.card! - a.card! || (a.id < b.id ? -1 : 1))) {
+    const hub = discs.get(i.hub)!, born = Math.min(fresh.get(i.id) ?? 1, i.born), ring = round.get(i.hub)!;
+    const s = cardShow(i.card as 1 | 2 | 3, k * boost(hub.r), hubOpen.get(i.hub)!, narrow), w = CARD_FACE.w * s.scale, h = CARD_FACE.h * s.scale;
+    const p = els.get(i.id), reach = (w + h) * u;
+    let x = (i.x - v.x) * k, y = (i.y - v.y) * k;
+    if (s.home < 1) { // over its project's mark, one above the other
+      const up = docked.get(i.hub) ?? 0;
+      docked.set(i.hub, up + h + 6);
+      x = lerp((ring.x - v.x) * k, x, s.home);
+      y = lerp((ring.y - ring.r - v.y) * k - 24 - h / 2 - up, y, s.home);
+    }
+    const onScreen = seen(v.x + x * u, v.y + y * u, reach);
+    let box: Obstacle = { x0: x - w / 2, y0: y - h / 2, x1: x + w / 2, y1: y + h / 2 };
+    if (s.card > 0.02 && onScreen) {
+      // one whose place is on the screen is not left cut by its side
+      const sides: Obstacle[] = x > 0 && x < size.w ? [{ x0: -size.w, y0: -size.h, x1: 0, y1: 2 * size.h }, { x0: size.w, y0: -size.h, x1: 2 * size.w, y1: 2 * size.h }] : [];
+      if (box.x0 < PAN_STEP || box.x1 > size.w - PAN_STEP) follows = true;
+      const by = keepOff(box, [...hubs.filter((b) => b.alpha > 0.2), ...pills.filter((b) => b.alpha > 0.2), ...laidCards, ...sides, controls], input.keep?.off?.get(i.id));
+      input.keep?.off?.set(i.id, by);
+      x += by.dx; y += by.dy;
+      box = { x0: box.x0 + by.dx, y0: box.y0 + by.dy, x1: box.x1 + by.dx, y1: box.y1 + by.dy };
+      if (box.y0 < 60 + PAN_STEP) follows = true; // the controls stay while the map is panned
+    }
+    const alpha = s.card * born, mark = s.mark * born, n = marks_.get(i.hub) ?? 0;
+    // its mark: on the right of the circle, where no name stands
+    const turn = n * 0.5 - 0.5, mx = ring.x + Math.cos(turn) * ring.r, my = ring.y + Math.sin(turn) * ring.r;
+    if (mark >= 0.02) marks_.set(i.hub, n + 1);
+    const shown = (alpha >= 0.02 && onScreen) || (mark >= 0.02 && seen(mx, my, MARK_PX * u));
+    const cx = v.x + x * u, cy = v.y + y * u;
+    // a mark has no wire to its chat: it stands on the circle, which says enough
+    const end = alpha >= mark ? { x: cx, y: cy, r: (h / 2) * u, alpha } : { x: mx, y: my, r: (MARK_PX / 2) * u, alpha: 0 };
+    round.set(i.id, end); border.set(i.id, end);
+    if (!shown) shut.set(i.id, i.hub);
+    const near = off(cx, cy, reach) <= 0.5 && (alpha >= 0.02 || mark >= 0.02);
+    need.set(i.id, { build: near ? BODY : 0, keep: near ? BODY : 0 });
+    put(p?.slot, "display", shown ? "" : "none");
+    if (alpha >= 0.02 && onScreen) laidCards.push({ ...box, alpha, of: i.id });
+    if (!p || !shown) continue;
+    spots.set(i.id, { x: cx, y: cy });
+    put(p.face, "transform", at(cx, cy, s.scale * u));
+    fade(p.face, alpha);
+    put(p.badge, "transform", at(mx, my, u));
+    fade(p.badge, mark);
+  }
+  // #endregion
+  const named = settle([...names.sort(byRank), ...kinds.sort(byRank).map((n) => ({ ...n, rank: "9" + n.rank }))], [...hubs, ...pills, ...laidCards, ...taken]);
 
   const stub = smooth(...STUB, k);
   const tied = new Map<string, Wire>(), linked = new Set<string>();
@@ -472,6 +524,6 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   const tags = alongNames(wires, covers, v, size, (id) => !!input.selected?.has(id), (id) => input.names?.get(id), input.hot, input.straight);
   if (hot) wires[wires.indexOf(hot)] = { ...hot, alphaA: 0.9, alphaB: 0.9, width: hot.width * 2, stub: 0 };
   ease.keep((key) => { const cut = key.indexOf("\n"), id = key.slice(0, cut); return SORTS.includes(id) ? true : need.has(id) || discs.has(id); });
-  const occupied = [...hubs, ...pills, ...taken, ...named].filter((b) => b.alpha > 0.2);
+  const occupied = [...hubs, ...pills, ...laidCards, ...taken, ...named].filter((b) => b.alpha > 0.2);
   return { follows: follows || tags.length > 0 || !!input.hot, occupied, inside, scene: { regions, lights: shownLights, wires, halos: shownHalos, sparks, covers, spots }, tails, here, tags, need };
 }
