@@ -8,7 +8,7 @@ import { writeFileSync, readdirSync, statSync, readFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
 import { replayTranscript } from "./app-runner";
-import { classifyUserRow } from "./user-rows";
+import { classifyUserRow, HIDDEN_STRIP } from "./user-rows";
 import { tmpTracker } from "./tmpdirs";
 const tmp = tmpTracker();
 afterAll(tmp.clean);
@@ -97,7 +97,7 @@ test("real transcripts: no automated row renders as a bubble", async () => {
       if (!text) continue;
       if (origin?.kind === "human") stamped = true;
       const ok = origin?.kind === "human" || (!origin && !meta && !stamped);
-      if (ok) allowed.add(text.replace(/\s*<(voice-mode|turn-context|title-request)>[\s\S]*?<\/\1>\s*/g, ""));
+      if (ok) allowed.add(text.replace(HIDDEN_STRIP, ""));
     }
     for (const b of await bubbles(lines.map((l) => { try { return JSON.parse(l); } catch { return {}; } }))) {
       if (!allowed.has(b)) console.log("NOT ALLOWED", p, JSON.stringify(b.slice(0, 200)));
