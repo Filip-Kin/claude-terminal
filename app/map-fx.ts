@@ -1,8 +1,9 @@
 // The map's light and motion, on two canvases under the DOM nodes. It also drifts the nodes, so that a wire
-// and its ends stay together. Behind: dust, project light and wires, redrawn a few times a second (at once
-// when a zoom moves them) and moved by CSS during a pan. In front: sparks and rings, at 60 fps while
-// something travels or the view moves, else 20. A machine that cannot keep up (or has no GPU) gets fewer
-// pixels, no dust and at last no drift. Nothing while the tab is hidden; still with prefers-reduced-motion.
+// and its ends stay together. Behind: dust, project light, halos and wires, drawn again only when they change
+// (the drift a few times a second) and moved by CSS during a pan. In front: sparks and rings, at 60 fps while
+// something travels or the view moves. When nothing moves the loop stops and the last frame stays. A machine
+// that cannot keep up (or has no GPU) gets fewer pixels, no dust and at last no drift and no ripples. Nothing
+// while the tab is hidden; still with prefers-reduced-motion.
 import type { Point } from "./chatmap-layout";
 
 export type Curve = { a: Point; c: Point; b: Point };
@@ -14,11 +15,12 @@ export type Cover = { id: string; x: number; y: number; w: number; h: number }; 
 export type Scene = { lights: Light[]; wires: Wire[]; halos: Halo[]; sparks: Spark[]; covers: Cover[]; spots: ReadonlyMap<string, Point> };
 export type ViewNow = { x: number; y: number; k: number };
 
-const TRAVEL_S = 0.6, LINGER_S = 1.2, COMET = 0.34, BLOOM_S = 0.55, DRIFT_PX = 2.6, WINDOW_DRIFT = 0.35, IDLE_MS = 48, MARGIN_PX = 96, STUB_PX = 120, UNDER = 0.9, DUST = 150;
+const TRAVEL_S = 0.6, LINGER_S = 1.2, COMET = 0.34, BLOOM_S = 0.55, DRIFT_PX = 2.6, WINDOW_DRIFT = 0.35, SLOW_STEP_MS = 66, MARGIN_PX = 96, STUB_PX = 120, UNDER = 0.9, DUST = 150;
 const GROUND = 0.25; // the light is soft: it is drawn at this share of the pixels
 const SLOW_MS = 24, WARMUP_MS = 3000, GOOD_SPELLS = 10, CLIMBS = 2;
 // what each level of quality draws: 0 all, 2 the least. layer: how often the back canvas follows the drift
-const LEVELS = [{ dpr: 2, layer: 42, dirty: 0 }, { dpr: 1, layer: 160, dirty: 200 }, { dpr: 0.75, layer: Infinity, dirty: 500 }];
+// (it moves under 3 px a second, so a step is under half a pixel)
+const LEVELS = [{ dpr: 2, layer: 125, dirty: 0 }, { dpr: 1, layer: 250, dirty: 200 }, { dpr: 0.75, layer: Infinity, dirty: 500 }];
 const LIT_FULL = 4, LIT_MAX = 8; // lit wires in one project: this many at full strength, never more than the second
 const VIOLET = "#a78bfa";
 
@@ -103,6 +105,15 @@ export function paceAfter(p: Pace, frames: readonly number[]): Pace {
   const good = middle < 18 ? p.good + 1 : 0;
   return good >= GOOD_SPELLS && p.level > 0 && p.climbs > 0 ? { level: p.level - 1, good: 0, climbs: p.climbs - 1 } : { ...p, good };
 }
+// When the loop runs next: 0 the next frame, else after that many ms, null not before something new arrives.
+// `ages`: seconds since each spark was born (under 0: not begun), `drift` and `wait`: ms to the next drift
+// step and to a redraw that was put off, Infinity for none.
+export function nextWake(b: { shifting: boolean; ages: readonly number[]; ripples: boolean; drift: number; wait: number }): number | null {
+  if (b.shifting || b.ages.some((a) => a < TRAVEL_S + BLOOM_S)) return 0;
+  const glowing = b.ages.some((a) => a <= TRAVEL_S + LINGER_S);
+  const ms = Math.min(glowing || b.ripples ? SLOW_STEP_MS : Infinity, b.drift, b.wait);
+  return ms === Infinity ? null : ms;
+}
 // A colour for strokes on paper: more saturated and darker than the one that glows on a dark ground.
 export function inkOf(r: number, g: number, b: number): [number, number, number] {
   const mean = (r + g + b) / 3, to = (c: number) => Math.round(Math.max(0, Math.min(255, (mean + (c - mean) * 1.35) * 0.78)));
@@ -142,7 +153,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
   let scene: Scene = { lights: [], wires: [], halos: [], sparks: [], covers: [], spots: new Map() };
   let moving: { el: HTMLElement; id: string; at?: string }[] = [];
   let covers = new Map<string, Cover>();
-  let size = { w: 0, h: 0, dpr: 1 }, frame = 0, last = 0, dirty = true, shifted = false, seenView = "", themeAt = -1e9, dark = true;
+  let size = { w: 0, h: 0, dpr: 1 }, frame = 0, timer: ReturnType<typeof setTimeout> | undefined, painted = false, dirty = true, shifted = false, seenView = "", themeAt = -1e9, dark = true;
   let layer: { at: number; x: number; y: number; k: number } | null = null; // when and for which view `under` was drawn
   const bare = noGpu();
   let level = bare ? 2 : 0, speed = { level, good: 0, climbs: bare ? 0 : CLIMBS }, built = 0, stale = false, places = "", looks = ""; // stale: `under` shows an older look
@@ -313,6 +324,15 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     }
     layer = { at: t, x: v.x, y: v.y, k: v.k };
     built = performance.now(); stale = false;
+    // the nodes float with their wires, in the same step; only those on screen are touched
+    for (const m of moving) {
+      const spot = scene.spots.get(m.id);
+      if (!spot || !seen(spot.x, spot.y, 200, 150)) continue;
+      const d = off(m.id);
+      if (fixed) { if (m.el.style.translate) m.el.style.translate = ""; continue; }
+      const step = 0.5 * px, to = `${(Math.round(d.x / step) * step).toFixed(2)}px ${(Math.round(d.y / step) * step).toFixed(2)}px`;
+      if (to !== m.at) m.el.style.translate = m.at = to;
+    }
   };
   // #endregion
 
@@ -328,13 +348,23 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
 
   const draw = (now: number, fresh: boolean) => {
     theme(now);
-    const g = main, v = view(), t = now / 1000, { px, still, fixed, off, seen, moved, onScreen } = sight(v, t), q_ = LEVELS[level];
+    const v = view(), q_ = LEVELS[level], fixed = calm.matches || level > 1;
     stale ||= fresh;
     const shoved = shifted;
     shifted = false;
     const gone = !layer || Math.abs(v.k / layer.k - 1) > (level ? 0.3 : 0.12) || Math.abs(v.x - layer.x) * v.k > MARGIN_PX || Math.abs(v.y - layer.y) * v.k > MARGIN_PX;
     const settled = !!layer && level > 0 && !shifting && (layer.x !== v.x || layer.y !== v.y || layer.k !== v.k); // redrawn sharp once a pan ends
-    if (gone || settled || shoved || (stale && now - built >= q_.dirty) || (!fixed && (t - layer!.at) * 1000 >= q_.layer)) drawUnder(v, t);
+    if (gone || settled || shoved || (stale && now - built >= q_.dirty) || (!fixed && now - layer!.at * 1000 >= q_.layer - 4)) drawUnder(v, now / 1000);
+    // the back canvas was drawn for the view of a moment ago: it is moved to this one
+    const l = layer!, zoom = v.k / l.k;
+    const shift = `translate(${((l.x - v.x) * v.k - MARGIN_PX * zoom).toFixed(2)}px, ${((l.y - v.y) * v.k - MARGIN_PX * zoom).toFixed(2)}px) scale(${zoom})`;
+    if (shift !== under.style.transform) under.style.transform = shift;
+    // in front, everything stands where the layer has it
+    const g = main, t = now / 1000, { px, still, off, seen, moved, onScreen } = sight(v, l.at), quiet = still || level > 1;
+    const ringed = scene.halos.some((h) => h.ring && seen(h.x, h.y, h.rx * 2, h.ry * 2));
+    const content = ringed || scene.sparks.some((s) => sparkAt((now - s.born) / 1000));
+    if (!content && !painted) return false; // nothing in front, and nothing to take away
+    painted = content;
     g.setTransform(1, 0, 0, 1, 0, 0); g.globalCompositeOperation = "source-over"; g.clearRect(0, 0, canvas.width, canvas.height);
     toWorld(g, v, 0);
     g.globalCompositeOperation = dark ? "lighter" : "source-over";
@@ -387,9 +417,6 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
       g.beginPath(); g.arc(tip.x, tip.y, 4 * scale * px, 0, 6.2832); g.fillStyle = dark ? pale(s.tint, 0.88) : rgba(s.tint, 1); g.fill();
     }
     if (live.length) wipe(g, v, off, seen); // only the sparks are here to be wiped, and a window is a lot of pixels
-    // the back canvas was drawn for the view of a moment ago: it is moved to this one
-    const l = layer!, zoom = v.k / l.k;
-    under.style.transform = `translate(${((l.x - v.x) * v.k - MARGIN_PX * zoom).toFixed(2)}px, ${((l.y - v.y) * v.k - MARGIN_PX * zoom).toFixed(2)}px) scale(${zoom})`;
     g.globalCompositeOperation = dark ? "lighter" : "source-over";
     for (const h of scene.halos) {
       const d = off(h.id), x = h.x + d.x, y = h.y + d.y;
@@ -403,7 +430,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
       };
       if (h.ring === "ready") { // a steady warm ring, a soft light going round it
         for (const [width, alpha] of [[11, 0.1], [6, 0.18], [2.2, 0.85]]) { around(6); g.strokeStyle = rgba("--accent", alpha); g.lineWidth = width * px; g.stroke(); }
-        if (still) continue;
+        if (quiet) continue;
         const turn = ((t / 4.5 + (hashOf(h.id) % 100) / 100) % 1) * 6.2832, reach = box ? Math.hypot(box.w, box.h) / 2 : h.rx / 2.2 + 6 * px;
         g.save(); around(6);
         const sheen = g.createRadialGradient(x + Math.cos(turn) * reach, y + Math.sin(turn) * reach, 0, x + Math.cos(turn) * reach, y + Math.sin(turn) * reach, reach * 0.9);
@@ -411,9 +438,9 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
         g.strokeStyle = sheen; g.lineWidth = 2.6 * px; g.stroke(); g.restore();
         continue;
       }
-      const tint = h.ring === "waiting" ? VIOLET : "--text", rings = still ? 1 : 3;
+      const tint = h.ring === "waiting" ? VIOLET : "--text", rings = quiet ? 1 : 3;
       for (let i = 0; i < rings; i++) { // ripples that ease outward
-        const f = still ? 0.25 : (t / 2.4 + i / rings + (hashOf(h.id) % 100) / 100) % 1, out = 3 + (1 - (1 - f) * (1 - f)) * 36, a = (1 - f) ** 1.4 * Math.min(1, f * 8);
+        const f = quiet ? 0.25 : (t / 2.4 + i / rings + (hashOf(h.id) % 100) / 100) % 1, out = 3 + (1 - (1 - f) * (1 - f)) * 36, a = (1 - f) ** 1.4 * Math.min(1, f * 8);
         around(out); g.strokeStyle = rgba(tint, a * 0.16); g.lineWidth = 8 * px; g.stroke();
         g.strokeStyle = rgba(tint, a * 0.85); g.lineWidth = 2 * px; g.stroke();
       }
@@ -439,15 +466,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
       stamp(g, s.tint, spot.x + d.x, spot.y + d.y, r * 1.6, r * 1.6, at.glow * 0.45);
     }
     g.globalCompositeOperation = "source-over";
-    // the nodes float with their wires; only those on screen are touched
-    for (const m of moving) {
-      const spot = scene.spots.get(m.id);
-      if (!spot || !seen(spot.x, spot.y, 200, 150)) continue;
-      const d = off(m.id);
-      if (fixed) { if (m.el.style.translate) m.el.style.translate = ""; continue; }
-      const step = 0.5 * px, to = `${(Math.round(d.x / step) * step).toFixed(2)}px ${(Math.round(d.y / step) * step).toFixed(2)}px`;
-      if (to !== m.at) m.el.style.translate = m.at = to;
-    }
+    return ringed && !quiet; // the ripples go on
   };
   // #endregion
 
@@ -458,15 +477,16 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     under.width = Math.round((size.w + 2 * MARGIN_PX) * dpr); under.height = Math.round((size.h + 2 * MARGIN_PX) * dpr);
     under.style.width = `${size.w + 2 * MARGIN_PX}px`; under.style.height = `${size.h + 2 * MARGIN_PX}px`;
     ground.width = Math.ceil(under.width * GROUND); ground.height = Math.ceil(under.height * GROUND);
-    layer = null; dirty = true;
+    layer = null; dirty = true; painted = false;
+    wake();
   };
   let shifting = false, spent: number[] = [];
 
   const tick = (now: number) => {
-    frame = requestAnimationFrame(tick);
+    frame = 0;
+    // only frames that follow one another say how fast the machine is: a loop that slept says nothing
     const gap = now - prev;
-    prev = now;
-    if (gap < 1000 && now - began > WARMUP_MS) { pace.push(gap); paced += gap; }
+    if (prev && gap < 1000 && now - began > WARMUP_MS) { pace.push(gap); paced += gap; }
     if (paced >= 1000) {
       speed = paceAfter(speed, pace);
       pace = []; paced = 0;
@@ -475,18 +495,36 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
       if (spent.length) canvas.dataset.fx = `level ${level} draw ${[...spent].sort((a, b) => a - b)[spent.length >> 1].toFixed(2)} ms`;
       spent = [];
     }
-    const v = view(), key = `${v.x} ${v.y} ${v.k}`, live = scene.sparks.some((s) => sparkAt((now - s.born) / 1000));
-    const ended = shifting && key === seenView;
+    const v = view(), key = `${v.x} ${v.y} ${v.k}`;
     shifting = key !== seenView;
-    const busy = dirty || shifted || live || shifting || ended;
-    if (!busy && (calm.matches ? !stale : now - last < IDLE_MS)) return;
     const fresh = dirty;
-    last = now; seenView = key; dirty = false;
+    seenView = key; dirty = false;
     const t0 = performance.now();
-    draw(now, fresh);
+    const ripples = draw(now, fresh);
     spent.push(performance.now() - t0);
+    if (spent.length > 240) spent.shift();
+    const next = nextWake({
+      shifting, ripples, ages: scene.sparks.map((s) => (now - s.born) / 1000),
+      drift: calm.matches || level > 1 ? Infinity : LEVELS[level].layer, wait: stale ? Math.max(0, built + LEVELS[level].dirty - now) : Infinity,
+    });
+    cancelAnimationFrame(frame); clearTimeout(timer); // fit() above may have asked for a frame already
+    frame = 0; timer = undefined; prev = 0;
+    if (next === 0) { prev = now; frame = requestAnimationFrame(tick); }
+    else if (next !== null) timer = setTimeout(wake, next);
+    canvas.dataset.loop = next === null ? "asleep" : next === 0 ? "running" : "waiting";
   };
-  const run = () => { cancelAnimationFrame(frame); if (!document.hidden) frame = requestAnimationFrame(tick); };
+  function wake() {
+    if (frame || document.hidden) return;
+    clearTimeout(timer); timer = undefined;
+    frame = requestAnimationFrame(tick);
+  }
+  const halt = () => { cancelAnimationFrame(frame); clearTimeout(timer); frame = 0; timer = undefined; prev = 0; };
+  const run = () => { halt(); wake(); };
+  // what can change the look while the loop sleeps and no new scene comes
+  const restyle = () => { themeAt = -1e9; dirty = true; wake(); };
+  const paper = window.matchMedia("(prefers-color-scheme: light)"), themed = new MutationObserver(restyle);
+  themed.observe(document.documentElement, { attributes: true });
+  paper.addEventListener("change", restyle); calm.addEventListener("change", restyle);
   document.addEventListener("visibilitychange", run);
   run();
 
@@ -506,11 +544,18 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
       const how = `${next.lights.map((l) => [l.tint, l.power])};${next.wires.map((w) => [w.tint, at(w.alphaA * 25), at(w.alphaB * 25), w.width, w.stub])};${next.halos.map((h) => [h.tint, at(h.power * 25), h.ring])}`;
       if (where !== places) { places = where; shifted = true; }
       if (how !== looks) { looks = how; dirty = true; }
+      const v = view(), now = performance.now();
+      if (dirty || shifted || `${v.x} ${v.y} ${v.k}` !== seenView || next.sparks.some((s) => (now - s.born) / 1000 <= TRAVEL_S + LINGER_S)) wake();
+      else if (now - themeAt > 1000) { const was = dark; theme(now); if (dark !== was) { dirty = true; wake(); } }
     },
     resize(w: number, h: number) {
       size = { ...size, w, h };
       fit();
     },
-    stop() { cancelAnimationFrame(frame); document.removeEventListener("visibilitychange", run); under.remove(); },
+    stop() {
+      halt(); themed.disconnect();
+      paper.removeEventListener("change", restyle); calm.removeEventListener("change", restyle);
+      document.removeEventListener("visibilitychange", run); under.remove();
+    },
   };
 }

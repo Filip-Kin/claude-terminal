@@ -1,5 +1,5 @@
-import { test, expect } from "bun:test";
-import { along, breathOf, driftOf, dustAt, groupOf, inkOf, paceAfter, litOf, parseCurve, segment, sparkAt, stubOf } from "./map-fx";
+import { test, expect, afterEach } from "bun:test";
+import { along, breathOf, driftOf, dustAt, groupOf, inkOf, paceAfter, litOf, parseCurve, segment, sparkAt, stubOf, createFx, nextWake, type Scene } from "./map-fx";
 
 test("a wire's path, a point on it, a spark's life and a slow small drift", () => {
   const q = parseCurve("M0 0Q50 100 100 0")!;
@@ -67,3 +67,115 @@ test("a slow machine steps down, a fast one stays; paper gets darker strokes", (
   expect(r - b).toBeGreaterThan(80); // saturated
   expect(g).toBeLessThan(138);
 });
+
+// #region the loop, on a stand-in page: a clock, frames, timers and canvases that count what is drawn
+const real = { window: globalThis.window, document: globalThis.document, raf: globalThis.requestAnimationFrame, caf: globalThis.cancelAnimationFrame,
+  st: globalThis.setTimeout, ct: globalThis.clearTimeout, now: performance.now.bind(performance), style: globalThis.getComputedStyle, css: globalThis.CSS, mo: globalThis.MutationObserver };
+function page(gpu: boolean) {
+  let clock = 10_000, ids = 0, draws = 0;
+  const due = new Map<number, { at: number; run: (now: number) => void }>();
+  const later = (run: (now: number) => void, ms: number) => { due.set(++ids, { at: clock + ms, run }); return ids; };
+  const context = () => new Proxy({ fillStyle: "" } as Record<string, unknown>, { get: (o, k: string) => k in o ? o[k]
+    : k.startsWith("create") ? () => ({ addColorStop() {} }) : () => { if (k === "clearRect") draws++; } });
+  const element = () => {
+    const g = context();
+    return { width: 0, height: 0, className: "", style: {} as Record<string, string>, dataset: {} as Record<string, string>, setAttribute() {}, before() {}, remove() {},
+      getContext: (kind: string) => kind !== "webgl" ? g : gpu ? { getExtension: () => null, getParameter: () => "a card", RENDERER: 1 } : null };
+  };
+  const quiet = { matches: false, addEventListener() {}, removeEventListener() {} };
+  Object.assign(globalThis, {
+    window: { matchMedia: () => quiet, devicePixelRatio: 1 },
+    document: { createElement: element, hidden: false, documentElement: {}, addEventListener() {}, removeEventListener() {} },
+    requestAnimationFrame: (f: (now: number) => void) => later(f, 16), cancelAnimationFrame: (id: number) => due.delete(id),
+    setTimeout: (f: () => void, ms: number) => later(f, ms), clearTimeout: (id: number) => due.delete(id),
+    getComputedStyle: () => ({ getPropertyValue: () => "#101010" }), CSS: { registerProperty() {} }, MutationObserver: class { observe() {} disconnect() {} },
+  });
+  performance.now = () => clock;
+  const canvas = element(), view = { x: 0, y: 0, k: 1 };
+  const fx = createFx(canvas as unknown as HTMLCanvasElement, { querySelectorAll: () => [] } as unknown as HTMLElement, () => view);
+  fx.resize(800, 600);
+  const run = (ms: number) => {
+    const end = clock + ms;
+    for (;;) {
+      const next = [...due].sort((a, b) => a[1].at - b[1].at)[0];
+      if (!next || next[1].at > end) break;
+      due.delete(next[0]); clock = next[1].at; next[1].run(clock);
+    }
+    clock = end;
+  };
+  return { fx, canvas, view, run, pending: () => due.size, draws: () => draws, now: () => clock };
+}
+afterEach(() => {
+  Object.assign(globalThis, { window: real.window, document: real.document, requestAnimationFrame: real.raf, cancelAnimationFrame: real.caf,
+    setTimeout: real.st, clearTimeout: real.ct, getComputedStyle: real.style, CSS: real.css, MutationObserver: real.mo });
+  performance.now = real.now;
+});
+const curve = { a: { x: 10, y: 10 }, c: { x: 200, y: 60 }, b: { x: 400, y: 100 } };
+const still: Scene = { lights: [{ x: 100, y: 100, r: 200, tint: "#a00", power: 0.2 }], wires: [{ from: "a", to: "b", curve, tint: "#a00", alphaA: 0.2, alphaB: 0.2, width: 1 }],
+  halos: [{ id: "a", x: 10, y: 10, rx: 30, ry: 30, tint: "#a00", power: 0.3 }], sparks: [], covers: [], spots: new Map() };
+
+test("with nothing moving the loop stops; a pulse wakes it; it stops again", () => {
+  const p = page(false);
+  p.fx.scene(still);
+  p.run(2000);
+  expect(p.pending()).toBe(0);
+  expect(p.canvas.dataset.loop).toBe("asleep");
+  const before = p.draws();
+  p.fx.scene(still); // the same scene again: no reason to wake
+  expect(p.pending()).toBe(0);
+  p.run(10_000);
+  expect(p.draws()).toBe(before);
+  p.fx.scene({ ...still, sparks: [{ key: "s", from: "a", to: "b", curve, born: p.now() + 5, tint: "#a00" }] }); // born a moment after the frame's time
+  p.run(100);
+  expect(p.canvas.dataset.loop).toBe("running");
+  expect(p.draws()).toBeGreaterThan(before);
+  p.run(2500);
+  expect(p.pending()).toBe(0);
+  p.view.x = 40; // a pan
+  p.fx.scene(still);
+  expect(p.pending()).toBe(1);
+  p.run(500);
+  expect(p.pending()).toBe(0);
+  p.fx.stop();
+});
+
+test("with a GPU the drift steps a few times a second, and the front is left alone", () => {
+  const p = page(true);
+  p.fx.scene(still);
+  p.run(1000);
+  expect(p.canvas.dataset.loop).toBe("waiting");
+  const before = p.draws();
+  p.run(10_000);
+  const steps = p.draws() - before; // two clears a step, of the layer and of its light
+  expect(steps).toBeGreaterThan(100);
+  expect(steps).toBeLessThanOrEqual(2 * 80);
+  expect(p.canvas.dataset.fx).toBeUndefined(); // an idle page is never measured, so it never steps down
+  p.fx.stop();
+  expect(p.pending()).toBe(0);
+});
+
+test("ripples stand still on a weak machine, and move slowly on a strong one", () => {
+  const ringed = { ...still, halos: [{ ...still.halos[0], ring: "waiting" as const }] };
+  const weak = page(false);
+  weak.fx.scene(ringed);
+  weak.run(2000);
+  expect(weak.pending()).toBe(0);
+  weak.fx.stop();
+  const strong = page(true);
+  strong.fx.scene(ringed);
+  strong.run(2000);
+  expect(strong.canvas.dataset.loop).toBe("waiting");
+  strong.fx.stop();
+});
+
+test("when the loop runs next", () => {
+  const b = { shifting: false, ages: [] as number[], ripples: false, drift: Infinity, wait: Infinity };
+  expect(nextWake(b)).toBeNull();
+  expect(nextWake({ ...b, shifting: true })).toBe(0);
+  expect(nextWake({ ...b, ages: [-0.01] })).toBe(0);
+  expect(nextWake({ ...b, ages: [0.3] })).toBe(0);
+  expect(nextWake({ ...b, ages: [1.5] })).toBe(66); // only the glow fades
+  expect(nextWake({ ...b, ages: [5] })).toBeNull();
+  expect(nextWake({ ...b, drift: 125, wait: 40 })).toBe(40);
+});
+// #endregion
