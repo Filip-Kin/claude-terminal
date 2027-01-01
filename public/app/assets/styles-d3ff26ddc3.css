@@ -422,7 +422,7 @@ a { color: var(--accent-2); }
    block, margin 0 0 12px), and that bottom margin lifted the dot 6px above the title. */
 .conv-item .conv-status { margin: 0; font-style: normal; }
 .conv-status::after { content: ""; width: 8px; height: 8px; border-radius: 50%; }
-.conv-status.thinking::after { background: var(--accent); animation: ctdot 1.4s ease-in-out infinite; }
+.conv-status.thinking::after { background: var(--accent); animation: ctdot 1.333s steps(10) infinite; }
 /* Driven from a terminal tab, not the app: the terminal's violet (#7C3AED). */
 .conv-status.thinking.terminal::after, .conv-status.terminal::after { background: #7C3AED; }
 @keyframes ctdot { 0%, 100% { opacity: 1; } 50% { opacity: .4; } }
@@ -1376,8 +1376,8 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-item.direct .cm-face > .cm-disc { outline: 1.5px solid color-mix(in srgb, var(--tint) 55%, transparent); outline-offset: 4px; }
 .cm-item:focus-visible .cm-disc { border-color: var(--text); }
 /* rings that come and go are always there on what can have them, so that they fade both ways; their motion
-   stands still while they are not shown */
-.cm-item[data-kind="chat"] .cm-face > .cm-disc::after, .cm-hub .cm-face > .cm-disc::after { content: ""; position: absolute; inset: -14%; border-radius: 50%; border: 3px solid transparent; border-top-color: var(--tint); border-right-color: var(--tint); animation: cm-spin 1.6s linear infinite paused; opacity: 0; visibility: hidden; transition: opacity .3s, visibility .3s; }
+   stands still while they are not shown. Every step of a repeating one is 1/15 s (BEAT_MS, map-sleep.ts) */
+.cm-item[data-kind="chat"] .cm-face > .cm-disc::after, .cm-hub .cm-face > .cm-disc::after { content: ""; position: absolute; inset: -14%; border-radius: 50%; border: 3px solid transparent; border-top-color: var(--tint); border-right-color: var(--tint); animation: cm-spin 1.6s steps(24) infinite paused; opacity: 0; visibility: hidden; transition: opacity .3s, visibility .3s; }
 .cm-item.busy .cm-face > .cm-disc::after { animation-play-state: running; opacity: 1; visibility: visible; }
 @keyframes cm-spin { to { rotate: 1turn; } }
 .cm-hub .cm-label .cm-name { font-size: 14px; font-weight: 700; }
