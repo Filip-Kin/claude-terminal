@@ -1336,6 +1336,7 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
   .mc-panel { position: fixed; z-index: 30; left: 0; right: 0; bottom: auto; border-left: 0; border-top: 1px solid var(--line); border-radius: 16px 16px 0 0; box-shadow: 0 -10px 30px rgba(0, 0, 0, .35); overflow: hidden; }
   .mc-head { padding-top: 6px; }
   .mc-grip { display: none; }
+  .mc-model { display: none; } /* the model pill under the box says it; the head's width is the title's */
   .mc-close, .mc-full, .mc-head .icon-btn { width: 44px; height: 44px; }
   :root[data-mc="full"] .mc-panel .as-strip, :root[data-mc="full"] .mc-panel .td-panel { display: none; } /* keyboard up: the height is the messages' */
   :root[data-mc="full"] .mc-panel { border-radius: 0; }
