@@ -3062,7 +3062,7 @@ function App() {
     if (listIn.current !== list) { listIn.current = list; forceBottom.current = true; landAsk.current = list && "chat" in list ? Date.now() + ASK_LAND_MS : 0; } // the list moved into or out of the panel
     // Written in: the view is left where it is, whatever arrives (a switch of chat still goes to its end).
     const open = items[openAskAt(items)], ask = open?.kind === "ask" ? open.askId : open?.kind === "widget" ? open.widgetId : null;
-    if (typingNow && ask && !(ask in typedOver.current) && !el.querySelector("[data-open-ask]")) typedOver.current[ask] = null; // it came while the box was written in
+    if (typingNow && ask && !(ask in typedOver.current) && draftStartRef.current < (askSeenRef.current[ask] ?? Date.now())) typedOver.current[ask] = null; // it came while the box was written in
     if (typingNow && !forceBottom.current) { if (ask && !heldAsk.current) heldAsk.current = ask; return; }
     if (heldAsk.current) { if (ask) landAsk.current = Date.now() + ASK_LAND_MS; heldAsk.current = null; } // sent or cleared
     // The composer opens on the question its chat waits on. The card may come after the list does (the

@@ -1225,7 +1225,7 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 /* a phone's top bar lies over the map: it fades out under the pills, so that nothing runs between them */
 /* names fade under the controls along the top */
 .cm-root::before { content: ""; position: absolute; left: 0; right: 0; top: 0; z-index: 1; height: calc(64px + env(safe-area-inset-top)); pointer-events: none; background: linear-gradient(var(--bg) calc(22px + env(safe-area-inset-top)), transparent); }
-@media (max-width: 640px) { .cm-root::before { height: calc(84px + env(safe-area-inset-top)); background: linear-gradient(var(--bg) calc(50px + env(safe-area-inset-top)), transparent); } }
+@media (max-width: 640px) { .cm-root::before { height: calc(62px + env(safe-area-inset-top)); background: linear-gradient(var(--bg) calc(38px + env(safe-area-inset-top)), transparent); } }
 @media (max-width: 640px) {
   .cm-root .cm-menu { width: 40px; height: 40px; }
   .cm-root .cm-layers button { min-height: 40px; padding: 0 12px; }
