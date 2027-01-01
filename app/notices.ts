@@ -1,18 +1,16 @@
-// The page's side of notices (chat-notices.ts): the tray kept on this device, which toasts show, and the
-// finish bells. No React here: intake() and its friends are pure, the store below is what reads the server.
-// For the map: useWatched(), toggleWatch(id).
+// The page's side of notices (chat-notices.ts): the tray kept on this device and which toasts show. No React
+// here: intake() and its friends are pure, the store below is what reads the server.
 import { useSyncExternalStore } from "react";
 import type { Notice, PushPrefs } from "../chat-notices.ts";
 
 export type { Notice, PushPrefs };
-export type Held = Notice & { gone?: boolean }; // gone: its toast was closed or timed out on this device
+export type Held = Notice & { gone?: boolean }; // gone: too old for a toast on this device
 export interface Tray { since: number; list: Held[] } // newest first
-export interface Answer { user: string; seq: number; notices: Notice[]; seen: string[]; watched: string[]; push: PushPrefs }
+export interface Answer { user: string; seq: number; notices: Notice[]; seen: string[]; push: PushPrefs }
 
 export const KEEP = 50;
 const STALE_MS = 24 * 3600_000; // older ones are in the tray only: a new device is not greeted with a pile
-export const LABEL: Record<Notice["kind"], string> = { notice: "Notice", question: "Question", finished: "Finished", stopped: "Stopped" };
-export const FINISH_MS = 12_000;
+export const LABEL: Record<Notice["kind"], string> = { notice: "Notice", question: "Question" };
 
 // `open`: the chat on screen in a focused window, else null. `ack`: what the server is to mark seen.
 export function intake(tray: Tray, a: Pick<Answer, "seq" | "notices" | "seen">, open: string | null, now: number): { tray: Tray; ack: string[] } {
@@ -39,15 +37,15 @@ export const noticedIn = (t: Tray): string => {
 export const mark = (t: Tray, ids: string[], patch: { seen?: true; gone?: true }): Tray => ({ ...t, list: t.list.map((n) => (ids.includes(n.id) ? { ...n, ...patch } : n)) });
 
 // #region store
-interface Store { tray: Tray; watched: ReadonlySet<string>; push: PushPrefs | null; user: string; error: string }
-let store: Store = { tray: { since: 0, list: [] }, watched: new Set(), push: null, user: "", error: "" };
+interface Store { tray: Tray; push: PushPrefs | null; user: string; error: string }
+let store: Store = { tray: { since: 0, list: [] }, push: null, user: "", error: "" };
 const subs = new Set<() => void>();
 const set = (patch: Partial<Store>) => { store = { ...store, ...patch }; for (const s of subs) s(); };
 const subscribe = (cb: () => void) => { subs.add(cb); return () => { subs.delete(cb); }; };
 const key = (user: string) => "ct-app-notices:" + user;
 const save = () => { if (store.user) try { localStorage.setItem(key(store.user), JSON.stringify(store.tray)); } catch (e) { console.error("[notices] tray not saved:", e); } };
 function load(user: string): Tray {
-  try { const t = JSON.parse(localStorage.getItem(key(user)) || "null") as Tray | null; if (t && typeof t.since === "number" && Array.isArray(t.list)) return t; }
+  try { const t = JSON.parse(localStorage.getItem(key(user)) || "null") as Tray | null; if (t && typeof t.since === "number" && Array.isArray(t.list)) return { ...t, list: t.list.filter((n) => n.kind in LABEL) }; }
   catch (e) { console.error("[notices] tray not read:", e); }
   return { since: 0, list: [] };
 }
@@ -61,11 +59,9 @@ async function call(path: string, body?: object): Promise<Answer> {
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   return (await r.json()) as Answer;
 }
-let writes = 0; // an answer read before a write of ours says nothing about it
 function write(body: object): void {
-  writes++;
   call("/app/api/notices", body)
-    .then((a) => set({ watched: new Set(a.watched), push: a.push, error: "" }))
+    .then((a) => set({ push: a.push, error: "" }))
     .catch((e) => { console.error("[notices] not saved:", e); set({ error: "Not saved: " + (e as Error).message }); });
 }
 const ack = (ids: string[]) => { if (ids.length) write({ seen: ids }); };
@@ -75,14 +71,13 @@ export async function pullNotices(): Promise<void> {
   if (pulling) return;
   pulling = true;
   try {
-    const before = writes;
     let a = await call(`/app/api/notices?since=${store.tray.since}`);
     if (a.user !== store.user) { // the tray is per person: read theirs, then ask from where it ended
       set({ user: a.user, tray: load(a.user) });
       a = await call(`/app/api/notices?since=${store.tray.since}`);
     }
     const r = intake(store.tray, a, onScreen(), Date.now());
-    set({ tray: r.tray, push: a.push, ...(before === writes ? { watched: new Set(a.watched) } : {}) });
+    set({ tray: r.tray, push: a.push });
     save();
     ack(r.ack);
   } catch (e) { console.error("[notices] not read:", e); }
@@ -97,21 +92,12 @@ export function seeOpen(): void {
   if (ids.length) { setTray(mark(store.tray, ids, { seen: true })); ack(ids); }
 }
 export function seeNotices(ids: string[]): void { setTray(mark(store.tray, ids, { seen: true })); ack(ids); }
-export function hideToast(id: string): void { setTray(mark(store.tray, [id], { gone: true })); }
 export function clearTray(): void { ack(store.tray.list.filter((n) => !n.seen).map((n) => n.id)); setTray({ ...store.tray, list: [] }); }
-export const isWatched = (id: string): boolean => store.watched.has(id);
-export function toggleWatch(id: string): void {
-  const on = !store.watched.has(id), watched = new Set(store.watched);
-  if (on) watched.add(id); else watched.delete(id);
-  set({ watched });
-  write({ watch: { id, on } });
-}
 export function setPush(patch: Partial<PushPrefs>): void {
   if (store.push) set({ push: { ...store.push, ...patch } });
   write({ push: patch });
 }
 export const useNoticeStore = (): Store => useSyncExternalStore(subscribe, () => store);
-export const useWatched = (): ReadonlySet<string> => useSyncExternalStore(subscribe, () => store.watched);
 export const useNoticed = (): string => useSyncExternalStore(subscribe, () => noticedIn(store.tray));
 // Notices nobody has seen while this page is hidden: added to the app icon's badge.
 export function useHiddenUnseen(): number {

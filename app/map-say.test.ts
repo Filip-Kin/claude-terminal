@@ -22,8 +22,8 @@ test("what came of a send: taken, queued, or the real reason", () => {
   expect(sendOutcome(null, null, { kind: "user", text: "hi" })).toEqual({ error: "not sent" });
 });
 
-test("while the row has the focus the map takes neither its keys nor the wheel", () => {
-  expect(map).toContain("if (typing.current) return; // a zoom would close");
+test("while the row has the focus the map takes none of its keys, and still zooms under the wheel", () => {
+  expect(map).not.toContain("if (typing.current) return; // a zoom would close");
   expect(map).toContain('el.closest("button, .cm-say")');
   const row = (status: string) => renderToStaticMarkup(React.createElement(SayContext.Provider, { value: {} as SayHere }, React.createElement(Say, { chat: "c", id: "c", status, onSent: () => {} })));
   expect(row("idle")).toContain('placeholder="Message"');

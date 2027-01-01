@@ -10,11 +10,11 @@ import type { Point } from "./chatmap-layout";
 export type Curve = { a: Point; c: Point; b: Point };
 export type Wire = { from: string; to: string; curve: Curve; tint: string; alphaA: number; alphaB: number; width: number; stub?: number }; // stub: 0 the whole wire, 1 only its two ends when long
 export type Light = { x: number; y: number; r: number; tint: string; power: number };
-export type Halo = { id: string; x: number; y: number; rx: number; ry: number; tint: string; power: number; ring?: "waiting" | "notice" | "ready" | "found" };
+export type Halo = { id: string; x: number; y: number; rx: number; ry: number; tint: string; power: number; ring?: "waiting" | "notice" | "ready" | "found"; born?: number }; // born: performance.now() when it began to ask
 export type Spark = { key: string; from: string; to: string; curve: Curve; born: number; tint: string; group?: string }; // born: performance.now(); group: its project, else the nearest light
 export type Cover = { id: string; x: number; y: number; w: number; h: number; form?: number }; // a window: wires pass under it; form: how much of one it is yet, 0 to 1 (none: all)
 // A project's border: a soft circle. fill and line: their strengths. glow: what asks or how loaded it is.
-export type Region = { id: string; x: number; y: number; r: number; tint: string; fill: number; line: number; glow: number; ring?: "waiting" | "notice" | "ready" | "found" };
+export type Region = { id: string; x: number; y: number; r: number; tint: string; fill: number; line: number; glow: number; ring?: "waiting" | "notice" | "ready" | "found"; mark?: boolean }; // mark: a far outline, which is the project to a tap
 export type Scene = { regions?: Region[]; lights: Light[]; wires: Wire[]; halos: Halo[]; sparks: Spark[]; covers: Cover[]; spots: ReadonlyMap<string, Point> };
 export type ViewNow = { x: number; y: number; k: number };
 
@@ -67,6 +67,15 @@ export function driftOf(id: string, t: number, amp = DRIFT_PX): Point {
   const h = hashOf(id), turns = 2 + (h % 3), phase = (h % 628) / 100;
   return { x: Math.sin((t * 6.283 * turns) / 30 + phase) * amp, y: Math.cos((t * 6.283 * (turns + 1)) / 30 + phase * 1.7) * amp };
 }
+export const RIPPLE_S = 1.6;
+// The one ripple of an arrival, `age` seconds after it: how far off the ring it is (px) and how strong.
+export function rippleAt(age: number): { out: number; alpha: number } | null {
+  if (!(age >= 0 && age < RIPPLE_S)) return null;
+  const f = age / RIPPLE_S;
+  return { out: 3 + (1 - (1 - f) * (1 - f)) * 44, alpha: (1 - f) ** 1.4 * Math.min(1, f * 8) };
+}
+// Is any ripple still on its way (milliseconds, performance.now())? Steady rings ask for no frames.
+export const rippling = (halos: readonly Pick<Halo, "born" | "ring">[], now: number): boolean => halos.some((h) => h.ring && h.born !== undefined && now - h.born < RIPPLE_S * 1000);
 // A halo's breath at second `t`, -1 to 1: 4 to 6 seconds a breath, each object at its own point in it.
 export function breathOf(id: string, t: number): number {
   const h = hashOf(id);
@@ -322,7 +331,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
     for (const h of scene.halos) { // the glow of each node, close round it
       const d = off(h.id), x = h.x + d.x, y = h.y + d.y;
       if (!seen(x, y, h.rx * 2, h.ry * 2)) continue;
-      const breath = fixed ? 0 : breathOf(h.id, t), swell = 1 + 0.12 * breath, soft = lamp * (dark ? 1 : 1.35);
+      const breath = fixed || h.ring ? 0 : breathOf(h.id, t), swell = 1 + 0.12 * breath, soft = lamp * (dark ? 1 : 1.35);
       stamp(f, h.tint, x, y, h.rx * swell, h.ry * swell, h.power * (1 + 0.22 * breath) * soft);
       stamp(f, h.tint, x, y, h.rx * 0.68 * swell, h.ry * 0.68 * swell, h.power * 0.5 * soft * (1 - formOf(h.id)));
     }
@@ -444,21 +453,13 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
         if (box) frameOf(g, box, d, out, px);
         else g.ellipse(x, y, h.rx / 2.2 + out * px, h.ry / 2.2 + out * px, 0, 0, 6.2832);
       };
-      if (h.ring === "ready") { // a steady warm ring, a soft light going round it
-        for (const [width, alpha] of [[11, 0.1], [6, 0.18], [2.2, 0.85]]) { around(6); g.strokeStyle = rgba("--accent", alpha); g.lineWidth = width * px; g.stroke(); }
-        if (quiet) continue;
-        const turn = ((t / 4.5 + (hashOf(h.id) % 100) / 100) % 1) * 6.2832, reach = box ? Math.hypot(box.w, box.h) / 2 : h.rx / 2.2 + 6 * px;
-        g.save(); around(6);
-        const sheen = g.createRadialGradient(x + Math.cos(turn) * reach, y + Math.sin(turn) * reach, 0, x + Math.cos(turn) * reach, y + Math.sin(turn) * reach, reach * 0.9);
-        sheen.addColorStop(0, dark ? "rgba(255,222,204,.55)" : "rgba(255,255,255,.9)"); sheen.addColorStop(1, "rgba(255,236,224,0)");
-        g.strokeStyle = sheen; g.lineWidth = 2.6 * px; g.stroke(); g.restore();
-        continue;
-      }
-      const tint = h.ring === "waiting" ? VIOLET : h.ring === "notice" ? SKY : "--text", rings = quiet ? 1 : 3;
-      for (let i = 0; i < rings; i++) { // ripples that ease outward
-        const f = quiet ? 0.25 : (t / 2.4 + i / rings + (hashOf(h.id) % 100) / 100) % 1, out = 3 + (1 - (1 - f) * (1 - f)) * 36, a = (1 - f) ** 1.4 * Math.min(1, f * 8);
-        around(out); g.strokeStyle = rgba(tint, a * 0.16); g.lineWidth = 8 * px; g.stroke();
-        g.strokeStyle = rgba(tint, a * 0.85); g.lineWidth = 2 * px; g.stroke();
+      // a steady glow in its colour, and once, as it arrives, a ripple off it
+      const tint = h.ring === "ready" ? "--accent" : h.ring === "waiting" ? VIOLET : h.ring === "notice" ? SKY : "--text";
+      for (const [width, alpha] of [[16, 0.12], [9, 0.24], [2.4, 0.9]]) { around(6); g.strokeStyle = rgba(tint, alpha); g.lineWidth = width * px; g.stroke(); }
+      const wave = quiet || h.born === undefined ? null : rippleAt((now - h.born) / 1000);
+      if (wave) {
+        around(6 + wave.out); g.strokeStyle = rgba(tint, wave.alpha * 0.2); g.lineWidth = 9 * px; g.stroke();
+        g.strokeStyle = rgba(tint, wave.alpha * 0.9); g.lineWidth = 2.2 * px; g.stroke();
       }
     }
     for (const { s, q } of live) { // arrival: a small bloom on what received it
@@ -484,7 +485,7 @@ export function createFx(canvas: HTMLCanvasElement, world: HTMLElement, view: ()
       stamp(g, s.tint, spot.x + d.x, spot.y + d.y, r * 1.6, r * 1.6, at.glow * 0.45);
     }
     g.globalCompositeOperation = "source-over";
-    return ringed && !quiet; // the ripples go on
+    return !quiet && rippling(scene.halos, now);
   };
   // #endregion
 

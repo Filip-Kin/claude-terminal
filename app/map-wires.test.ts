@@ -1,3 +1,5 @@
+import { readFileSync } from "fs";
+import { join } from "path";
 import { test, expect } from "bun:test";
 import { alongNames, flipped, flyEnd, hitWire, wireKey, HIT_MOUSE, HIT_TOUCH, type EndName } from "./map-wires";
 import { along, type Wire } from "./map-fx";
@@ -87,11 +89,18 @@ test("two wires that leave one end side by side are both named", () => {
   expect(named.map((n) => n.text).sort()).toEqual(["Army choice", "coc-bot"]);
 });
 
-test("no name is written on a window's title bar", () => {
+test("a name mostly under a window moves along its wire to what shows, or is not drawn", () => {
   const out = [wire("win", "far", [300, 300], [900, 300])];
   const named = (covers: { id: string; x: number; y: number; w: number; h: number }[]) => alongNames(out, covers, v, size, (id) => id === "win", (id) => ({ label: id, rank: 1, group: id }));
-  const bar = { id: "other", x: 300, y: 280, w: 220, h: 160 };
   const start = (d: string) => Number(d.slice(1).split(" ")[0]);
   expect(start(named([])[0].d)).toBeLessThan(330);
-  for (const n of named([bar])) expect(start(n.d) >= bar.x + bar.w || Number(n.d.slice(1).split(" ")[1].split("L")[0]) > bar.y + 32).toBe(true);
+  expect(start(named([{ id: "other", x: 300, y: 260, w: 220, h: 160 }])[0].d)).toBeGreaterThanOrEqual(500);
+  expect(named([{ id: "other", x: 200, y: 200, w: 800, h: 200 }])).toEqual([]);
+});
+
+
+test("the names are stacked with the wires: before the world in the page, and with no level of their own", () => {
+  const map = readFileSync(join(import.meta.dir, "chatmap.tsx"), "utf8"), css = readFileSync(join(import.meta.dir, "styles.css"), "utf8");
+  expect(map.indexOf("<WireNames ")).toBeLessThan(map.indexOf('className="cm-world"'));
+  expect(/\.cm-names \{[^}]*\}/.exec(css)![0]).not.toContain("z-index");
 });
