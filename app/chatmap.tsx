@@ -12,7 +12,7 @@ import {
 } from "./chatmap-layout";
 import { DIAL_R, kindOf, linkOf, stackPlace, stackRadius, tintOf, type Look } from "./map-kinds";
 import { Glyph, hasGlyph } from "./map-icons";
-import { ProjectIcon } from "./map-project-icon";
+import { ProjectIcon, ProjectMark, retryIcons } from "./map-project-icon";
 import { projectCssTint, projectFxTint } from "./map-icon-mask";
 import { createFx, type Scene } from "./map-fx";
 import { createGate, keepBeat, type Gate } from "./map-sleep";
@@ -366,7 +366,7 @@ const Hub = React.memo(function Hub({ object: h, state, noticed, found, picked, 
         </span>
         <span className="cm-hit" data-el="hit" data-tap={"hub:" + h.id} />
         <span className="cm-label" data-el="label" data-tap={"hub:" + h.id} role="button" tabIndex={0} aria-label={h.label} onKeyDown={(e) => { if (e.key === "Enter") onZoom(h.id); }}>
-          <span className="cm-name">{h.label}</span>
+          <span className="cm-name"><ProjectMark image={h.image} />{h.label}</span>
         </span>
         <span className="cm-badge" data-el="badge" data-tap={"badge:" + h.id}><Pill status={state} noticed={noticed} /></span>
       </div>
@@ -529,6 +529,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
   const { data: live, error, pull } = useMapData(tails, asked);
   const [hidden, setHidden] = useState(readHidden);
   const data = useMemo(() => (live ? withoutLayers(live, hidden) : null), [live, hidden]);
+  useEffect(() => { retryIcons(); }, [live]);
   const { pulses, last: flows } = usePulses(data);
   const toggle = (layer: string) => setHidden((h) => { const next = new Set(h); if (!next.delete(layer)) next.add(layer); saveHidden(next); return next; });
   const stageRef = useRef<HTMLDivElement>(null), worldRef = useRef<HTMLDivElement>(null);
@@ -1218,7 +1219,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
     const paintHubs = hubs.flatMap((h): PaintHub[] => {
       const at = laid.hubs.get(h.id);
       return at ? [{ id: h.id, chars: h.label.length, x: at.x, y: at.y, r: at.r, top: at.y, count: (members.get(h.id) ?? []).filter((o) => !o.dim).length, weight: h.weight,
-        ring: h.load !== undefined, load: h.load, status: hubState.get(h.id)!.urgent, noticed: hubState.get(h.id)!.noticed, lively: active.has(h.id) || (members.get(h.id) ?? []).some((o) => active.has(o.id)), dials: !!kindOf(h.kind).rows && !!h.detail?.rows?.length, ...(h.color ? { tint: projectFxTint(h.id, h.color, tintOf) } : {}) }] : [];
+        ring: h.load !== undefined, mark: !!h.image, load: h.load, status: hubState.get(h.id)!.urgent, noticed: hubState.get(h.id)!.noticed, lively: active.has(h.id) || (members.get(h.id) ?? []).some((o) => active.has(o.id)), dials: !!kindOf(h.kind).rows && !!h.detail?.rows?.length, ...(h.color ? { tint: projectFxTint(h.id, h.color, tintOf) } : {}) }] : [];
     });
     const groupOf = (id: string) => byId.get(id)?.group ?? id;
     const link = (a: string, b: string, alpha: number, tint: string, tie: boolean, back = false): PaintLink => {
@@ -1344,6 +1345,7 @@ export default function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpa
       </div>
       {here && byId.get(here) && (
         <div ref={title} data-hub={here} className={`cm-title here ${hubState.get(here)?.urgent ?? "off"}`} style={tint(here, byId.get(here)?.color) as React.CSSProperties} {...(["waiting", "ready"].includes(hubState.get(here)?.urgent ?? "") ? { role: "button", tabIndex: 0, onClick: () => { goAsking(here); }, onKeyDown: (e: React.KeyboardEvent) => { if (e.key === "Enter") goAsking(here); } } : {})}>
+          <ProjectMark image={byId.get(here)!.image} />
           <span>{byId.get(here)!.label}</span>
         </div>
       )}

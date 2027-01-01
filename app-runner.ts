@@ -1774,11 +1774,11 @@ export class Conversation {
         ),
         tool(
           "set_project_look",
-          "Sets the monochrome icon and the colour the user's map shows for a project; pick a colour that fits the project and differs from its neighbours; use when the user asks or when a project you work in has none.",
+          "Sets the monochrome icon and the colour the user's map shows for a project; pick a colour that fits the project and differs from its neighbours; use when the user asks or when a project you work in has none. With only `project` (or nothing) it returns the current look: colour, icon source and whether the map could use the image.",
           {
-            project: z.string().optional().describe("Project circle id (defaults to this chat's own project circle)"),
+            project: z.string().optional().describe("Project name, id or folder name (defaults to this chat's own project)"),
             path: z.string().optional().describe("Path to an image file (png, jpeg, webp, svg, ico, max 1 MB)"),
-            svg: z.string().optional().describe("Inline SVG markup for a simple monochrome glyph (max 20 KB, no script/foreignObject/external href/event attributes)"),
+            svg: z.string().optional().describe("Inline SVG for a simple monochrome glyph (max 20 KB): svg, g, path, circle, ellipse, rect, line, polyline, polygon, defs, clipPath, mask, title; shape, paint and transform attributes only; no style, comments or links"),
             color: z.string().optional().describe(`Project color: hue 0-359 or one of ${PROJECT_COLORS.join(", ")}`),
             clear: z.boolean().optional().describe("Remove custom icon and colour overrides and revert to defaults"),
           },

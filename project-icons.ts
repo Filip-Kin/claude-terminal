@@ -1,42 +1,75 @@
 // Custom and automatic project icons + project colors for the chat map.
 // Automatic finder: checks ordered well-known paths (max depth 3, bounded, never walks the whole tree),
-// caches per project root in memory and rescans in the background at most every 10 minutes.
-// Overrides: one JSON file per user beside claude-app-map-places.json, with stored image copies beside it.
-// Only writers: automatic finder + the chat MCP tool `set_project_look`. HTTP exposes read-only GET only.
-import { mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
+// async, one project at a time with a time limit, cached per root and rescanned at most every 10 minutes.
+// Looks: per user, beside claude-app-map-places.json: overrides (with stored image copies) and what the map
+// made of each image (mask result). Loaded once, then answered from memory.
+// Writers: the chat MCP tool `set_project_look` and the map's mask result report.
+import { mkdir, open, readdir, readFile, realpath, rename, stat, unlink, writeFile } from "fs/promises";
 import { dirname, extname, isAbsolute, join, normalize, resolve, sep } from "path";
 import { homedir } from "os";
+import { createHash } from "crypto";
 import { limiter } from "./map-run.ts";
+import { MAX_INLINE_SVG_BYTES, rebuildSvg, SvgError } from "./project-icon-svg.ts";
 import { normalizeProjectColor, PROJECT_COLORS } from "./app/map-icon-mask.ts";
 
-export { normalizeProjectColor, PROJECT_COLORS };
+export { MAX_INLINE_SVG_BYTES, normalizeProjectColor, PROJECT_COLORS };
 
 export const MIN_ICON_BYTES = 100;
 export const MAX_ICON_BYTES = 1024 * 1024; // 1 MB
-export const MAX_INLINE_SVG_BYTES = 20 * 1024; // 20 KB
 export const RESCAN_MS = 10 * 60_000;
+export const SCAN_TIMEOUT_MS = 2000;
 const UNUSED_MS = 30 * 60_000;
 const MAX_MANIFEST_BYTES = 256 * 1024;
-const SCAN_CONCURRENCY = 4;
+const MAX_HUNG = 2; // scans that never came back; each holds a file thread
+const MAX_CANDIDATES = 8;
 const MAX_DEPTH = 3;
 const MAX_WALK_DIRS = 64;
+const MAX_RESULTS = 12;
+const SNIFF_BYTES = 4096;
 const PROJECT_ID_MAX = 300;
 const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "build", ".venv", "target"]);
 
-export const MIME_BY_EXT: Record<string, string> = {
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".webp": "image/webp",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".ico": "image/x-icon",
-};
+// #region framework default icons: a template's picture says nothing about the project
+const DEFAULT_NAMES = new Set(["vite.svg", "react.svg", "next.svg", "vercel.svg", "astro.svg", "svelte.svg", "typescript.svg", "solid.svg", "preact.svg", "qwik.svg", "lit.svg", "vue.svg"]);
+// sha256 of the files in create-vite 2/4/5/9, create-next-app 13/16, cra-template 1.3, sv 1.13, create-svelte 7, astro's examples
+const DEFAULT_HASHES = new Set([
+  "2d7a310283d6f9cc753210d83224cd6db6348cb82a5536348884e5831d46203f", // astro-favicon.svg astro-favicon.svg
+  "09d2ac08d8cca9b6e1f90221f345a8c4dd0371c64a0dc52b6f96fc589b1e3d67", // astro-minimal.ico astro-minimal.ico
+  "3d10f7da6c603178340081668c4ac5b3ae9743ca9a262ab0fcd312fbb9f48bdd", // cra favicon.ico
+  "c386396ec70db3608075b5fbfaac4ab1ccaa86ba05a68ab393ec551eb66c3e00", // cra logo192.png
+  "9ea4f4da7050c0cc408926f6a39c253624e9babb1d43c7977cd821445a60b461", // cra logo512.png
+  "6000b0e9b0b05b3f112de04f0d039768a1db63588ff9b6ef7099dbd71632f383", // cra logo.svg
+  "2b8ad2d33455a8f736fc3a8ebf8f0bdea8848ad4c0db48a2833bd0f9cd775932", // next13 favicon.ico
+  "55995dfad6ecb4945a1e856ddca03c5e16aa5bf13fd21b4df6a74ae79357bcfc", // next13 next.svg
+  "3fa5cd757b418e18afc68ddebad55f443206e410327921ddb2bf1be731658880", // next13 vercel.svg
+  "c28fdd2a4f31e2dc64f653962286da5c82a4cdfc518b242d32812c624e9a19a4", // next favicon.ico
+  "f081337b2fee635b455b63275406a3e7f39d6a014e25ad90dab5a67e62a12ac4", // next vercel.svg
+  "d7d9227f0fe5bfb4189fb6ba4dd9e2d524f6a1dfd02bd901c65330987675c0b3", // sv favicon.svg
+  "87df40b8fbb4afb4d720b517c369f7e5f23fb818efc62ad581cb734765c54e1a", // sv svelte-logo.svg
+  "61bc9a161de58248288e6905425d7180f0624c2865007b97d763fdac12043a66", // sv favicon.svg
+  "a39f39b75032527099aa1ede54ff2a507065e32e7329a1460a35a3a4d6ea88fe", // sv svelte.svg
+  "5be21acd42eb7b896e517f4e0f0f11eb5c5d9e54fbbcebe9453f033008fcca6f", // sv vite.svg
+  "17e50649ce0babbf448e8a728d4475192b60b4d096a7d9414df727128435519e", // vite2 favicon.svg
+  "ecc203fbd1d0b912e7653108ff7d6e4f98da8a17b94d9f7045d06eccfad93a85", // vite2 logo.svg
+  "83618713e523a5efce0bd5c393126ee1b214d3f52c8e9821eec2de18b480e338", // vite2 favicon.ico
+  "db74ab0b78338c1f778f8398c45f4103c99aea0e845a3118a7750b4eeafd3445", // vite2 favicon.ico
+  "4a748afd443918bb16591c834c401dae33e87861ab5dbad0811c3a3b4a9214fb", // vite4 vite.svg
+  "c8dae599cd2c134aff51503c0f77f6f486b59372f44afdfbd12490daee6c34c2", // vite4 lit.svg
+  "48177e6fc4ded13c83c10fc748f80fc7e83efc6ef7b7eb9ebc095386d67f9bc7", // vite4 preact.svg
+  "840bed5cc87031158ddde1bb1ca0d9b6f9475c35b31a8efec8f1185c9560e47f", // vite4 qwik.svg
+  "35ef61ed53b323ae94a16a8ec659b3d0af3880698791133f23b084085ab1c2e5", // vite4 react.svg
+  "123b04bc6a1241b3115f86de09908c019f25d4f0d88916ab49c2487121d3dfb5", // vite4 solid.svg
+  "f6ead1af17acc3f55ad857f3bc936df8754281e2932c1b472dbb9b36ab873f1c", // vite4 typescript.svg
+  "5532db34f1c52841881bab8aeca6c3e8d092bd21a689a65f4d8f8cf8041eef9d", // vite4 vue.svg
+  "ceeac38434be7a3b4d0f68b8cd8aa2b9ae78c260d6343087c6e095f8031ce4ff", // vite favicon.svg
+  "e45b2f008f0a40c1011b0fd460081f8bb00df063a41240449159da164724d96c", // vite typescript.svg
+]);
+// #endregion
 
 export type FoundIcon = {
   path: string;
   mtimeMs: number;
   size: number;
-  ext: string;
   mime: string;
   hash: string;
 };
@@ -47,6 +80,12 @@ export type LookOverride = {
 };
 
 export type OverridesMap = Record<string, LookOverride>;
+export type MaskVerdict = { ok: boolean; reason?: string; at: number };
+export type Looks = {
+  overrides: OverridesMap;
+  results: Record<string, Record<string, MaskVerdict>>; // circle -> image version -> what the map made of it
+  broken: Set<string>; // stored override files that are gone or no image
+};
 
 export class IconError extends Error {
   status: number;
@@ -56,7 +95,34 @@ export class IconError extends Error {
   }
 }
 
-// #region image sniffing, SVG sanitization, and validation
+// #region the disk, as the finder sees it (a test gives its own)
+export type IconStat = { isFile(): boolean; isDirectory(): boolean; size: number; mtimeMs: number };
+export type IconDirent = { name: string; isDirectory(): boolean };
+export interface IconFs {
+  stat(path: string): Promise<IconStat>;
+  realpath(path: string): Promise<string>;
+  readdir(path: string): Promise<IconDirent[]>;
+  readFile(path: string): Promise<Uint8Array>;
+  readHead(path: string, bytes: number): Promise<Uint8Array>;
+}
+export const diskFs: IconFs = {
+  stat: (p) => stat(p),
+  realpath: (p) => realpath(p),
+  readdir: (p) => readdir(p, { withFileTypes: true }),
+  readFile: async (p) => new Uint8Array(await readFile(p)),
+  readHead: async (p, n) => {
+    const file = await open(p, "r");
+    try {
+      const out = new Uint8Array(n);
+      const { bytesRead } = await file.read(out, 0, n, 0);
+      return out.subarray(0, bytesRead);
+    } finally { await file.close(); }
+  },
+};
+// #endregion
+
+// #region image sniffing, SVG rebuild, and validation
+// What the bytes are, whatever the file is called. null: not an image.
 export function sniffImage(bytes: Uint8Array): { ext: string; mime: string } | null {
   if (bytes.byteLength < 4) return null;
   // PNG: 89 50 4E 47 0D 0A 1A 0A
@@ -77,60 +143,20 @@ export function sniffImage(bytes: Uint8Array): { ext: string; mime: string } | n
   if (bytes[0] === 0x00 && bytes[1] === 0x00 && bytes[2] === 0x01 && bytes[3] === 0x00) {
     return { ext: ".ico", mime: "image/x-icon" };
   }
-  // SVG: text XML containing root <svg ...>
-  const headLen = Math.min(bytes.byteLength, 4096);
-  for (let i = 0; i < headLen; i++) if (bytes[i] === 0) return null;
-  const head = new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(0, headLen));
-  const stripped = head
-    .replace(/^\uFEFF/, "")
-    .replace(/^(?:\s|<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!DOCTYPE[^>]*>)+/i, "");
-  if (/^<svg(?:\s|>|\/)/i.test(stripped)) return { ext: ".svg", mime: "image/svg+xml" };
-  return null;
+  // SVG: starts with <svg, or with <?xml and then has <svg as its root
+  const head = new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(0, SNIFF_BYTES));
+  if (head.includes("\0")) return null;
+  let text = head.replace(/^\uFEFF/, "").trimStart();
+  if (text.startsWith("<?xml")) text = text.replace(/^(?:\s|<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!DOCTYPE[^>\[]*(?:\[[\s\S]*?\])?\s*>)+/, "");
+  return /^<svg(?:\s|>|\/)/.test(text) ? { ext: ".svg", mime: "image/svg+xml" } : null;
 }
 
-// Strict sanitizer for inline SVG markup provided via the set_project_look tool:
-// max 20 KB, root <svg>, no <script>, no <foreignObject>, no external href/xlink:href, no event attributes.
 export function sanitizeInlineSvg(raw: string): Uint8Array {
-  const trimmed = raw.replace(/^\uFEFF/, "").trim();
-  if (!trimmed) throw new IconError(400, "Icon not saved: empty SVG");
-  const bytes = new TextEncoder().encode(trimmed);
-  if (bytes.byteLength > MAX_INLINE_SVG_BYTES) {
-    throw new IconError(413, "Icon not saved: SVG over 20 KB");
+  try { return new TextEncoder().encode(rebuildSvg(raw)); }
+  catch (e) {
+    if (!(e instanceof SvgError)) throw e;
+    throw new IconError(e.message === "SVG over 20 KB" ? 413 : 400, `Icon not saved: ${e.message}`);
   }
-  if (trimmed.includes("\0")) throw new IconError(400, "Icon not saved: unsafe SVG");
-
-  // Strip optional XML declaration / comments / DOCTYPE at start to verify root <svg>
-  const head = trimmed.replace(/^(?:\s|<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!DOCTYPE[^>]*>)+/i, "");
-  if (!/^<svg(?:\s|>|\/)/i.test(head) || !/(?:<\/svg\s*>|\/>)\s*$/i.test(trimmed)) {
-    throw new IconError(400, "Icon not saved: not an SVG");
-  }
-  if (/<\s*(?:script|foreignobject|iframe|object|embed|applet|meta|link|base)\b/i.test(trimmed)) {
-    throw new IconError(400, "Icon not saved: forbidden SVG element");
-  }
-  if (/\s+on[a-z]+\s*=/i.test(trimmed)) {
-    throw new IconError(400, "Icon not saved: SVG event attribute");
-  }
-  if (/(?:javascript|vbscript)\s*:/i.test(trimmed)) {
-    throw new IconError(400, "Icon not saved: unsafe SVG URI");
-  }
-  // Check every href / xlink:href attribute: only local #fragment references allowed
-  for (const m of trimmed.matchAll(/(?:\b(?:xlink:)?href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
-    const val = (m[1] ?? m[2] ?? m[3] ?? "").trim();
-    if (!val.startsWith("#")) {
-      throw new IconError(400, "Icon not saved: external SVG href");
-    }
-  }
-  // Refuse external url(...) or @import inside styles/attributes
-  if (/@import\b/i.test(trimmed)) {
-    throw new IconError(400, "Icon not saved: SVG @import");
-  }
-  for (const m of trimmed.matchAll(/url\(\s*['"]?([^)'"\s]+)['"]?\s*\)/gi)) {
-    const val = m[1].trim();
-    if (!val.startsWith("#")) {
-      throw new IconError(400, "Icon not saved: external SVG url");
-    }
-  }
-  return bytes;
 }
 
 export function normalizeProjectId(raw: string): string {
@@ -169,36 +195,6 @@ const ANDROID_DIRECT = [
   "android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png",
 ] as const;
 
-function insideRoot(realRoot: string, realTarget: string): boolean {
-  return realTarget === realRoot || realTarget.startsWith(realRoot.endsWith(sep) ? realRoot : realRoot + sep);
-}
-
-function hashIcon(realPath: string, mtimeMs: number, size: number): string {
-  return Bun.hash(`${realPath}\0${mtimeMs}\0${size}`).toString(16).slice(0, 12);
-}
-
-function checkCandidate(realRoot: string, candidatePath: string): FoundIcon | null {
-  const ext = extname(candidatePath).toLowerCase();
-  const mime = MIME_BY_EXT[ext];
-  if (!mime) return null;
-  let st;
-  try { st = statSync(candidatePath); } catch { return null; }
-  if (!st.isFile() || st.size < MIN_ICON_BYTES || st.size > MAX_ICON_BYTES) return null;
-  let real: string;
-  try { real = realpathSync(candidatePath); } catch { return null; }
-  if (!insideRoot(realRoot, real)) return null;
-  const realExt = extname(real).toLowerCase();
-  const realMime = MIME_BY_EXT[realExt] ?? mime;
-  return { path: real, mtimeMs: st.mtimeMs, size: st.size, ext: realExt || ext, mime: realMime, hash: hashIcon(real, st.mtimeMs, st.size) };
-}
-
-function safeDir(realRoot: string, dirPath: string): string | null {
-  try { if (!statSync(dirPath).isDirectory()) return null; } catch { return null; }
-  let real: string;
-  try { real = realpathSync(dirPath); } catch { return null; }
-  return insideRoot(realRoot, real) ? real : null;
-}
-
 function parseManifestSize(sizes: unknown, src: string): number {
   if (typeof sizes === "string") {
     if (/\bany\b/i.test(sizes)) return 1_000_000;
@@ -212,239 +208,240 @@ function parseManifestSize(sizes: unknown, src: string): number {
   return src.toLowerCase().endsWith(".svg") ? 1_000_000 : 1;
 }
 
-// Safely resolve a manifest icon `src` strictly inside `realRoot`.
-// Refuses URLs, absolute filesystem paths, `..` escapes, and symlinks leaving `realRoot`.
-function resolveManifestIcon(realRoot: string, manifestDir: string, rawSrc: string): FoundIcon | null {
-  const clean = rawSrc.trim().split(/[?#]/)[0];
-  if (!clean || clean.includes("\0")) return null;
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(clean) || clean.startsWith("//")) return null;
-  if (clean.startsWith("/")) {
-    if (clean === realRoot || clean.startsWith(realRoot + "/")) return null;
-    const rel = clean.replace(/^\/+/, "");
-    const norm = normalize(rel);
-    if (!norm || norm === "." || norm.startsWith("..") || isAbsolute(norm)) return null;
-    const fromManifest = resolve(manifestDir, norm);
-    if (insideRoot(realRoot, fromManifest)) {
-      const a = checkCandidate(realRoot, fromManifest);
-      if (a) return a;
-    }
-    if (manifestDir !== realRoot) {
-      const fromRoot = resolve(realRoot, norm);
-      if (insideRoot(realRoot, fromRoot)) return checkCandidate(realRoot, fromRoot);
-    }
-    return null;
-  }
-  const resolved = resolve(manifestDir, clean);
-  if (!insideRoot(realRoot, resolved)) return null;
-  return checkCandidate(realRoot, resolved);
+function insideRoot(realRoot: string, realTarget: string): boolean {
+  return realTarget === realRoot || realTarget.startsWith(realRoot.endsWith(sep) ? realRoot : realRoot + sep);
 }
 
-function findInManifest(realRoot: string, manifestPath: string): FoundIcon | null {
-  let st;
-  try { st = statSync(manifestPath); } catch { return null; }
-  if (!st.isFile() || st.size === 0 || st.size > MAX_MANIFEST_BYTES) return null;
-  let real: string;
-  try { real = realpathSync(manifestPath); } catch { return null; }
-  if (!insideRoot(realRoot, real)) return null;
-  let parsed: unknown;
-  try { parsed = JSON.parse(readFileSync(real, "utf8")); } catch { return null; }
-  if (!parsed || typeof parsed !== "object" || !Array.isArray((parsed as { icons?: unknown }).icons)) return null;
-  const manifestDir = dirname(real);
-  const icons = (parsed as { icons: unknown[] }).icons
-    .filter((i): i is { src: string; sizes?: string } => !!i && typeof i === "object" && typeof (i as { src?: unknown }).src === "string")
-    .map((i) => ({ src: i.src, score: parseManifestSize(i.sizes, i.src) }))
-    .sort((a, b) => b.score - a.score);
-  for (const entry of icons) {
-    const found = resolveManifestIcon(realRoot, manifestDir, entry.src);
-    if (found) return found;
-  }
-  return null;
-}
+const hashIcon = (realPath: string, mtimeMs: number, size: number): string =>
+  Bun.hash(`${realPath}\0${mtimeMs}\0${size}`).toString(16).slice(0, 12);
+const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 
-function largestAppIconPng(realRoot: string, appiconsetDir: string): FoundIcon | null {
-  const realDir = safeDir(realRoot, appiconsetDir);
-  if (!realDir) return null;
-  let entries: string[];
-  try { entries = readdirSync(realDir); } catch { return null; }
-  const declared = new Map<string, number>();
-  try {
-    const cPath = join(realDir, "Contents.json");
-    const cReal = realpathSync(cPath);
-    if (insideRoot(realRoot, cReal) && statSync(cReal).size <= MAX_MANIFEST_BYTES) {
-      const json = JSON.parse(readFileSync(cReal, "utf8")) as { images?: { filename?: string; size?: string; scale?: string }[] };
-      for (const img of json.images ?? []) {
-        if (!img.filename) continue;
-        const m = /^(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)$/.exec(img.size ?? "");
-        const scale = Number((img.scale ?? "1x").replace(/x$/i, "")) || 1;
-        if (m) declared.set(img.filename, Number(m[1]) * Number(m[2]) * scale * scale);
-      }
-    }
-  } catch { /* optional Contents.json */ }
-  let best: { icon: FoundIcon; score: number } | null = null;
-  for (const name of entries) {
-    if (!name.toLowerCase().endsWith(".png")) continue;
-    const icon = checkCandidate(realRoot, join(realDir, name));
-    if (!icon) continue;
-    const score = declared.get(name) ?? icon.size;
-    if (!best || score > best.score) best = { icon, score };
-  }
-  return best?.icon ?? null;
-}
+export type ScanSignal = { aborted: boolean };
 
-// Shallow bounded walk (max depth 3, max MAX_WALK_DIRS dirs) looking only for Android mipmap-xxxhdpi and iOS AppIcon.appiconset.
-function walkMobileIcons(realRoot: string): { android: FoundIcon | null; ios: FoundIcon | null } {
-  let android: FoundIcon | null = null;
-  let ios: FoundIcon | null = null;
-  let visited = 0;
+// The icons a project folder has, best first. The first is shown; the map moves on when it cannot use one.
+export async function findProjectIcons(root: string, fs: IconFs = diskFs, signal: ScanSignal = { aborted: false }): Promise<FoundIcon[]> {
+  const live = () => { if (signal.aborted) throw new Error("scan abandoned"); };
+  const realRoot = await fs.realpath(root);
+  if (!(await fs.stat(realRoot)).isDirectory()) return [];
 
-  const visit = (dir: string, depth: number) => {
-    if (depth > MAX_DEPTH || visited >= MAX_WALK_DIRS || (android && ios)) return;
-    visited++;
-    let entries;
-    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    for (const ent of entries) {
-      if (visited >= MAX_WALK_DIRS || (android && ios)) return;
-      if (!ent.isDirectory()) continue;
-      const name = ent.name;
-      if (name.startsWith(".") || SKIP_DIRS.has(name)) continue;
-      const child = join(dir, name);
-      if (name === "mipmap-xxxhdpi" && !android) {
-        android = checkCandidate(realRoot, join(child, "ic_launcher.png"));
-        continue;
-      }
-      if (name === "AppIcon.appiconset" && !ios) {
-        ios = largestAppIconPng(realRoot, child);
-        continue;
-      }
-      if (depth < MAX_DEPTH) visit(child, depth + 1);
-    }
+  const found: FoundIcon[] = [];
+  const paths = new Set<string>(), contents = new Set<string>();
+  const templates = new Set(DEFAULT_HASHES);
+  const full = () => found.length >= MAX_CANDIDATES;
+
+  // A file that resolves inside the root, within the size limits.
+  const inside = async (path: string, min: number, max: number): Promise<{ real: string; st: IconStat } | null> => {
+    live();
+    try {
+      const st = await fs.stat(path);
+      if (!st.isFile() || st.size < min || st.size > max) return null;
+      const real = await fs.realpath(path);
+      return insideRoot(realRoot, real) ? { real, st } : null;
+    } catch { return null; }
   };
-  visit(realRoot, 1);
-  return { android, ios };
-}
+  const safeDir = async (path: string): Promise<string | null> => {
+    live();
+    try {
+      if (!(await fs.stat(path)).isDirectory()) return null;
+      const real = await fs.realpath(path);
+      return insideRoot(realRoot, real) ? real : null;
+    } catch { return null; }
+  };
+  const list = async (path: string): Promise<IconDirent[]> => {
+    live();
+    try { return await fs.readdir(path); } catch { return []; }
+  };
+  const text = async (path: string): Promise<unknown> => {
+    const hit = await inside(path, 1, MAX_MANIFEST_BYTES);
+    if (!hit) return null;
+    try { return JSON.parse(new TextDecoder().decode(await fs.readFile(hit.real))); } catch { return null; }
+  };
 
-export function findProjectIcon(root: string): FoundIcon | null {
-  const realRoot = realpathSync(root);
-  if (!statSync(realRoot).isDirectory()) return null;
+  // true: taken as a candidate
+  const take = async (path: string): Promise<boolean> => {
+    if (full() || DEFAULT_NAMES.has(path.slice(path.lastIndexOf("/") + 1).toLowerCase())) return false;
+    const hit = await inside(path, MIN_ICON_BYTES, MAX_ICON_BYTES);
+    if (!hit || paths.has(hit.real)) return false;
+    paths.add(hit.real);
+    const linked = hit.real.slice(hit.real.lastIndexOf("/") + 1).toLowerCase();
+    if (DEFAULT_NAMES.has(linked)) return false;
+    let bytes: Uint8Array;
+    try { bytes = await fs.readFile(hit.real); } catch { return false; }
+    const kind = sniffImage(bytes), sum = sha256(bytes);
+    if (!kind || templates.has(sum) || contents.has(sum)) return false;
+    contents.add(sum);
+    found.push({ path: hit.real, mtimeMs: hit.st.mtimeMs, size: hit.st.size, mime: kind.mime, hash: hashIcon(hit.real, hit.st.mtimeMs, hit.st.size) });
+    return true;
+  };
 
-  // 1. Explicit project dotfile override at root
-  for (const name of [".claude-icon.svg", ".claude-icon.png", ".claude-icon.webp", ".claude-icon.jpg"]) {
-    const hit = checkCandidate(realRoot, join(realRoot, name));
-    if (hit) return hit;
+  const assetDirs: string[] = [];
+  for (const rel of ASSET_DIRS) {
+    const dir = await safeDir(join(realRoot, rel));
+    if (dir) assetDirs.push(dir);
+  }
+  // the template files the project still carries, under any other name too
+  for (const dir of assetDirs) {
+    for (const ent of await list(dir)) {
+      if (!DEFAULT_NAMES.has(ent.name.toLowerCase())) continue;
+      const hit = await inside(join(dir, ent.name), 1, MAX_ICON_BYTES);
+      if (hit) try { templates.add(sha256(await fs.readFile(hit.real))); } catch { /* unreadable */ }
+    }
   }
 
-  // 2. Root icon / logo
-  for (const name of ["icon.svg", "icon.png", "logo.svg", "logo.png"]) {
-    const hit = checkCandidate(realRoot, join(realRoot, name));
-    if (hit) return hit;
+  // 1. Explicit project dotfile override at root; 2. root icon / logo
+  for (const name of [".claude-icon.svg", ".claude-icon.png", ".claude-icon.webp", ".claude-icon.jpg", "icon.svg", "icon.png", "logo.svg", "logo.png"]) {
+    await take(join(realRoot, name));
   }
 
   // 3 & 4. public/, static/, assets/, app/, src/assets/, web/public/, frontend/public/, etc.
-  const existingAssetDirs: string[] = [];
-  for (const relDir of ASSET_DIRS) {
-    const dir = safeDir(realRoot, join(realRoot, relDir));
-    if (!dir) continue;
-    existingAssetDirs.push(dir);
-    for (const name of WEB_NAMES) {
-      const hit = checkCandidate(realRoot, join(dir, name));
-      if (hit) return hit;
-    }
-  }
+  for (const dir of assetDirs) for (const name of WEB_NAMES) if (!full()) await take(join(dir, name));
 
-  // 5. Web manifest's largest icon (root + existing asset dirs)
-  for (const dir of [realRoot, ...existingAssetDirs]) {
+  // 5. Web manifest's icons, largest first (root + existing asset dirs). `src` stays strictly inside the root:
+  // URLs, `..` escapes and symlinks out are refused; an absolute one is read from the manifest's folder, then the root.
+  for (const dir of [realRoot, ...assetDirs]) {
     for (const mName of MANIFEST_NAMES) {
-      const hit = findInManifest(realRoot, join(dir, mName));
-      if (hit) return hit;
+      if (full()) break;
+      const parsed = await text(join(dir, mName));
+      const icons = (parsed as { icons?: unknown } | null)?.icons;
+      if (!Array.isArray(icons)) continue;
+      const ranked = icons
+        .filter((i): i is { src: string; sizes?: unknown } => !!i && typeof i === "object" && typeof (i as { src?: unknown }).src === "string")
+        .map((i) => ({ src: i.src, score: parseManifestSize(i.sizes, i.src) }))
+        .sort((a, b) => b.score - a.score);
+      for (const { src } of ranked) {
+        const clean = src.trim().split(/[?#]/)[0];
+        if (!clean || clean.includes("\0") || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(clean) || clean.startsWith("//")) continue;
+        if (!clean.startsWith("/")) { const at = resolve(dir, clean); if (insideRoot(realRoot, at)) await take(at); continue; }
+        if (insideRoot(realRoot, clean)) continue;
+        const rel = normalize(clean.replace(/^\/+/, ""));
+        if (!rel || rel === "." || rel.startsWith("..") || isAbsolute(rel)) continue;
+        if (!(await take(resolve(dir, rel))) && dir !== realRoot) await take(resolve(realRoot, rel));
+      }
     }
   }
 
-  // 6. Android mipmap-xxxhdpi/ic_launcher.png (direct standard paths + bounded depth-3 scan)
-  for (const rel of ANDROID_DIRECT) {
-    const hit = checkCandidate(realRoot, join(realRoot, rel));
-    if (hit) return hit;
-  }
-  const mobile = walkMobileIcons(realRoot);
-  if (mobile.android) return mobile.android;
+  // 6. Android mipmap-xxxhdpi/ic_launcher.png (standard paths, then a bounded depth-3 walk)
+  for (const rel of ANDROID_DIRECT) if (!full()) await take(join(realRoot, rel));
 
-  // 7. iOS AppIcon.appiconset largest png (depth-3 scan + standard ios/<App>/*.xcassets)
-  if (mobile.ios) return mobile.ios;
-  const iosDir = safeDir(realRoot, join(realRoot, "ios"));
-  if (iosDir) {
-    try {
-      for (const ent of readdirSync(iosDir, { withFileTypes: true })) {
-        if (!ent.isDirectory() || ent.name.startsWith(".") || SKIP_DIRS.has(ent.name)) continue;
-        for (const xc of ["Assets.xcassets", "Images.xcassets"]) {
-          const hit = largestAppIconPng(realRoot, join(iosDir, ent.name, xc, "AppIcon.appiconset"));
-          if (hit) return hit;
-        }
-      }
-    } catch { /* unreadable ios dir */ }
-  }
+  const appIcon = async (appiconset: string): Promise<void> => {
+    const dir = await safeDir(appiconset);
+    if (!dir) return;
+    const declared = new Map<string, number>();
+    const json = (await text(join(dir, "Contents.json"))) as { images?: { filename?: string; size?: string; scale?: string }[] } | null;
+    for (const img of json?.images ?? []) {
+      const m = /^(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)$/.exec(img.size ?? "");
+      const scale = Number((img.scale ?? "1x").replace(/x$/i, "")) || 1;
+      if (img.filename && m) declared.set(img.filename, Number(m[1]) * Number(m[2]) * scale * scale);
+    }
+    const pngs: { name: string; score: number }[] = [];
+    for (const ent of await list(dir)) {
+      if (!ent.name.toLowerCase().endsWith(".png")) continue;
+      const hit = await inside(join(dir, ent.name), MIN_ICON_BYTES, MAX_ICON_BYTES);
+      if (hit) pngs.push({ name: ent.name, score: declared.get(ent.name) ?? hit.st.size });
+    }
+    const best = pngs.sort((a, b) => b.score - a.score)[0];
+    if (best) await take(join(dir, best.name));
+  };
 
-  return null;
+  // 7. iOS AppIcon.appiconset largest png: after any Android icon
+  const ios: string[] = [];
+  let visited = 0;
+  const visit = async (dir: string, depth: number): Promise<void> => {
+    if (depth > MAX_DEPTH || visited >= MAX_WALK_DIRS || full()) return;
+    visited++;
+    for (const ent of await list(dir)) {
+      if (visited >= MAX_WALK_DIRS || full()) return;
+      if (!ent.isDirectory() || ent.name.startsWith(".") || SKIP_DIRS.has(ent.name)) continue;
+      const child = join(dir, ent.name);
+      if (ent.name === "mipmap-xxxhdpi") await take(join(child, "ic_launcher.png"));
+      else if (ent.name === "AppIcon.appiconset") ios.push(child);
+      else if (depth < MAX_DEPTH) await visit(child, depth + 1);
+    }
+  };
+  await visit(realRoot, 1);
+  for (const dir of ios) await appIcon(dir);
+  const iosDir = await safeDir(join(realRoot, "ios"));
+  if (iosDir && !full()) {
+    for (const ent of await list(iosDir)) {
+      if (!ent.isDirectory() || ent.name.startsWith(".") || SKIP_DIRS.has(ent.name)) continue;
+      for (const xc of ["Assets.xcassets", "Images.xcassets"]) await appIcon(join(iosDir, ent.name, xc, "AppIcon.appiconset"));
+    }
+  }
+  return found;
 }
 // #endregion
 
-// #region background cache store (mirrors map-git.ts repoStore)
+// #region background cache store
 type CacheEntry = {
   at: number;
   used: number;
-  icon: FoundIcon | null | undefined;
+  icons: FoundIcon[] | undefined;
   busy: Promise<void> | null;
   loggedErr: boolean;
 };
+export type IconStoreOpts = { clock?: () => number; fs?: IconFs; timeoutMs?: number; finder?: (root: string, signal: ScanSignal) => Promise<FoundIcon[]> };
 
-export function projectIconStore(clock: () => number = Date.now, finder: (root: string) => FoundIcon | null = findProjectIcon) {
-  const pool = limiter(SCAN_CONCURRENCY);
+export function projectIconStore(opts: IconStoreOpts = {}) {
+  const clock = opts.clock ?? Date.now, fs = opts.fs ?? diskFs, timeoutMs = opts.timeoutMs ?? SCAN_TIMEOUT_MS;
+  const finder = opts.finder ?? ((root: string, signal: ScanSignal) => findProjectIcons(root, fs, signal));
+  const pool = limiter(1); // one project at a time
   const cache = new Map<string, CacheEntry>();
+  const hung = new Set<string>(); // roots whose abandoned scan has not come back
 
-  const scan = async (root: string, entry: CacheEntry) => {
-    try {
-      entry.icon = await pool(async () => finder(root));
-      entry.loggedErr = false;
-    } catch (e) {
-      entry.icon = null;
-      const code = (e as NodeJS.ErrnoException).code;
-      if (code !== "ENOENT" && !entry.loggedErr) {
-        entry.loggedErr = true;
-        console.error("[project-icons]", root, e instanceof Error ? e.message : String(e));
-      }
-    } finally {
-      entry.at = clock();
-      entry.busy = null;
-    }
+  const logOnce = (root: string, entry: CacheEntry, why: string) => {
+    if (entry.loggedErr) return;
+    entry.loggedErr = true;
+    console.error("[project-icons]", root, why);
   };
+  const scan = (root: string, entry: CacheEntry) => pool(async () => {
+    if (hung.has(root) || hung.size >= MAX_HUNG) { entry.icons = []; return; }
+    const signal: ScanSignal = { aborted: false };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const run = finder(root, signal);
+    try {
+      const got = await Promise.race([run, new Promise<null>((go) => { timer = setTimeout(() => go(null), timeoutMs); })]);
+      if (got) { entry.icons = got; entry.loggedErr = false; return; }
+      signal.aborted = true;
+      hung.add(root);
+      const back = () => { hung.delete(root); };
+      run.then(back, back);
+      entry.icons = [];
+      logOnce(root, entry, `scan over ${timeoutMs} ms`);
+    } catch (e) {
+      entry.icons = [];
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") logOnce(root, entry, e instanceof Error ? e.message : String(e));
+    } finally {
+      clearTimeout(timer);
+    }
+  }).finally(() => { entry.at = clock(); entry.busy = null; });
 
-  // Non-blocking read for chat-map polls: returns whatever is cached and schedules a background scan when stale.
-  const read = (root: string): FoundIcon | null | undefined => {
+  // Non-blocking read for chat-map polls: returns what is cached and schedules a background scan when stale.
+  const read = (root: string): FoundIcon[] | undefined => {
     const now = clock();
     for (const [k, old] of cache) if (!old.busy && now - old.used > UNUSED_MS) cache.delete(k);
     let entry = cache.get(root);
     if (!entry) {
-      entry = { at: -Infinity, used: now, icon: undefined, busy: null, loggedErr: false };
+      entry = { at: -Infinity, used: now, icons: undefined, busy: null, loggedErr: false };
       cache.set(root, entry);
     }
     entry.used = now;
     if (!entry.busy && now - entry.at >= RESCAN_MS) {
-      entry.busy = new Promise<void>((go) => setTimeout(go, 0)).then(() => scan(root, entry!));
+      const mine = entry;
+      mine.busy = new Promise<void>((go) => setTimeout(go, 0)).then(() => scan(root, mine));
     }
-    return entry.icon;
-  };
-
-  // Awaited resolution for serving GET /app/api/project-icon when cache is cold.
-  const resolveNow = async (root: string): Promise<FoundIcon | null> => {
-    const hit = read(root);
-    const entry = cache.get(root);
-    if (hit !== undefined) return hit;
-    if (entry?.busy) await entry.busy;
-    return cache.get(root)?.icon ?? null;
+    return entry.icons;
   };
 
   return {
     read,
-    peek: (root: string): FoundIcon | null | undefined => cache.get(root)?.icon,
-    resolveNow,
+    peek: (root: string): FoundIcon[] | undefined => cache.get(root)?.icons,
+    // for the chat tool, which may wait; never for a route
+    resolveNow: async (root: string): Promise<FoundIcon[]> => {
+      const hit = read(root);
+      if (hit !== undefined) return hit;
+      await cache.get(root)?.busy;
+      return cache.get(root)?.icons ?? [];
+    },
     settled: (root: string): Promise<void> => cache.get(root)?.busy ?? Promise.resolve(),
     invalidate: (root: string): void => { cache.delete(root); },
   };
@@ -452,194 +449,231 @@ export function projectIconStore(clock: () => number = Date.now, finder: (root: 
 export type ProjectIconStore = ReturnType<typeof projectIconStore>;
 // #endregion
 
-// #region per-user overrides store (atomic JSON + stored image copies)
+// #region per-user looks (atomic JSON + stored image copies), held in memory
 export const projectIconsFile = (readsOrMcpFile: string): string =>
   join(dirname(readsOrMcpFile), "claude-app-project-icons.json");
-
 export const projectIconsDir = (file: string): string =>
   join(dirname(file), "claude-app-project-icons");
+const resultsFile = (file: string): string => join(dirname(file), "claude-app-project-icon-results.json");
 
-const overrideCache = new Map<string, { key: string; data: OverridesMap }>();
+const loaded = new Map<string, Promise<Looks>>();
+export const noLooks = (): Looks => ({ overrides: {}, results: {}, broken: new Set() });
+export const forgetLooks = (file: string): void => { loaded.delete(file); };
 
-export function readOverrides(file: string): OverridesMap {
-  if (!file) return {};
+async function readJson(file: string): Promise<Record<string, unknown>> {
   try {
-    const st = statSync(file);
-    const key = `${st.mtimeMs} ${st.size}`;
-    const hit = overrideCache.get(file);
-    if (hit?.key === key) return hit.data;
-    const raw: unknown = JSON.parse(readFileSync(file, "utf8"));
-    const data: OverridesMap = {};
-    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-        if (!v || typeof v !== "object" || Array.isArray(v)) continue;
-        const o = v as Record<string, unknown>;
-        const entry: LookOverride = {};
-        if (typeof o.file === "string" && o.file && !o.file.includes("/") && !o.file.includes("\\") && !o.file.includes("..")) {
-          entry.file = o.file;
-        }
-        if (typeof o.color === "string") {
-          const norm = normalizeProjectColor(o.color);
-          if (norm) entry.color = norm;
-        }
-        if (entry.file || entry.color) data[k] = entry;
-      }
-    }
-    overrideCache.set(file, { key, data });
-    return data;
+    const raw: unknown = JSON.parse(await readFile(file, "utf8"));
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
-      console.error("[project-icons] overrides not read:", file, e instanceof Error ? e.message : String(e));
-    }
-    overrideCache.delete(file);
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") console.error("[project-icons] not read:", file, e instanceof Error ? e.message : String(e));
     return {};
   }
 }
+const record = (v: unknown): Record<string, unknown> | null => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
 
-function saveOverrides(file: string, data: OverridesMap): void {
-  mkdirSync(dirname(file), { recursive: true });
-  const tmp = file + ".tmp";
-  writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
-  renameSync(tmp, file);
-  try {
-    const st = statSync(file);
-    overrideCache.set(file, { key: `${st.mtimeMs} ${st.size}`, data });
-  } catch {
-    overrideCache.delete(file);
+async function load(file: string): Promise<Looks> {
+  const looks = noLooks();
+  for (const [k, v] of Object.entries(await readJson(file))) {
+    const o = record(v);
+    if (!o) continue;
+    const entry: LookOverride = {};
+    if (typeof o.file === "string" && o.file && !o.file.includes("/") && !o.file.includes("\\") && !o.file.includes("..")) entry.file = o.file;
+    const color = typeof o.color === "string" ? normalizeProjectColor(o.color) : null;
+    if (color) entry.color = color;
+    if (entry.file || entry.color) looks.overrides[k] = entry;
   }
+  for (const [k, v] of Object.entries(await readJson(resultsFile(file)))) {
+    for (const [version, r] of Object.entries(record(v) ?? {})) {
+      const o = record(r);
+      if (!o || typeof o.ok !== "boolean") continue;
+      (looks.results[k] ??= {})[version] = { ok: o.ok, at: Number(o.at) || 0, ...(typeof o.reason === "string" ? { reason: o.reason } : {}) };
+    }
+  }
+  for (const { file: name } of Object.values(looks.overrides)) {
+    if (!name) continue;
+    try { if (!sniffImage(await diskFs.readHead(join(projectIconsDir(file), name), SNIFF_BYTES))) looks.broken.add(name); }
+    catch { looks.broken.add(name); }
+  }
+  return looks;
+}
+// Read once per file; every later ask is answered from memory. "": no store.
+export function loadLooks(file: string): Promise<Looks> {
+  if (!file) return Promise.resolve(noLooks());
+  let hit = loaded.get(file);
+  if (!hit) loaded.set(file, (hit = load(file)));
+  return hit;
+}
+export const readOverrides = async (file: string): Promise<OverridesMap> => (await loadLooks(file)).overrides;
+
+const writing = new Map<string, Promise<void>>();
+let tmpCount = 0;
+// one write of a file at a time, each of what is in memory when it starts
+function saveJson(file: string, data: () => unknown): Promise<void> {
+  const next = (writing.get(file) ?? Promise.resolve()).catch(() => {}).then(async () => {
+    await mkdir(dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.${++tmpCount}.tmp`;
+    await writeFile(tmp, JSON.stringify(data(), null, 2), { mode: 0o600 });
+    await rename(tmp, file);
+  });
+  writing.set(file, next);
+  return next;
 }
 
-function removeStoredFileIfUnused(file: string, data: OverridesMap, oldName: string | undefined): void {
-  if (!oldName) return;
-  if (Object.values(data).some((v) => v.file === oldName)) return;
-  try { unlinkSync(join(projectIconsDir(file), oldName)); } catch { /* already gone */ }
+const storedVersion = (name: string): string => /-([0-9a-f]{8,16})\.[a-z]+$/i.exec(name)?.[1] ?? Bun.hash(name).toString(16).slice(0, 12);
+
+async function removeStoredFileIfUnused(file: string, looks: Looks, oldName: string | undefined): Promise<void> {
+  if (!oldName || Object.values(looks.overrides).some((v) => v.file === oldName)) return;
+  try { await unlink(join(projectIconsDir(file), oldName)); } catch { /* already gone */ }
 }
 
-function versionOfStoredFile(name: string, absPath: string): string | null {
-  let st;
-  try { st = statSync(absPath); } catch { return null; }
-  if (!st.isFile() || st.size === 0 || st.size > MAX_ICON_BYTES) return null;
-  const m = /-([0-9a-f]{8,16})\.[a-z]+$/i.exec(name);
-  return m ? m[1] : Bun.hash(`${absPath}\0${st.mtimeMs}\0${st.size}`).toString(16).slice(0, 12);
-}
-
-function writeStoredIconBytes(file: string, circleId: string, bytes: Uint8Array, ext: string): { name: string; v: string } {
-  const dir = projectIconsDir(file);
-  mkdirSync(dir, { recursive: true });
+async function storeIcon(file: string, circleId: string, bytes: Uint8Array, ext: string): Promise<string> {
+  const looks = await loadLooks(file), dir = projectIconsDir(file);
+  await mkdir(dir, { recursive: true });
   const v = Bun.hash(bytes).toString(16).slice(0, 12);
   const name = `${Bun.hash(circleId).toString(16).slice(0, 8)}-${v}${ext}`;
-  const dest = join(dir, name);
-  const tmp = dest + ".tmp";
-  writeFileSync(tmp, bytes, { mode: 0o600 });
-  renameSync(tmp, dest);
-  return { name, v };
+  const tmp = join(dir, `${name}.${process.pid}.${++tmpCount}.tmp`);
+  await writeFile(tmp, bytes, { mode: 0o600 });
+  await rename(tmp, join(dir, name));
+  const prev = looks.overrides[circleId]?.file;
+  looks.overrides[circleId] = { ...looks.overrides[circleId], file: name };
+  looks.broken.delete(name);
+  await saveJson(file, () => looks.overrides);
+  if (prev !== name) await removeStoredFileIfUnused(file, looks, prev);
+  return v;
 }
 
-export function setProjectIconImage(
-  file: string,
-  project: string,
-  bytes: Uint8Array,
-): { project: string; image: string; v: string; mime: string } {
+export async function setProjectIconImage(file: string, project: string, bytes: Uint8Array): Promise<{ project: string; image: string; v: string; mime: string }> {
   const circleId = normalizeProjectId(project);
   if (bytes.byteLength === 0) throw new IconError(400, "Icon not saved: empty file");
   if (bytes.byteLength > MAX_ICON_BYTES) throw new IconError(413, "Icon not saved: file over 1 MB");
   const kind = sniffImage(bytes);
   if (!kind) throw new IconError(400, "Icon not saved: unsupported image type");
-
-  const { name, v } = writeStoredIconBytes(file, circleId, bytes, kind.ext);
-  const data = { ...readOverrides(file) };
-  const prev = data[circleId]?.file;
-  data[circleId] = { ...data[circleId], file: name };
-  saveOverrides(file, data);
-  if (prev && prev !== name) removeStoredFileIfUnused(file, data, prev);
+  const v = await storeIcon(file, circleId, bytes, kind.ext);
   return { project: circleId, image: projectIconUrl(circleId, v), v, mime: kind.mime };
 }
 
-export function setProjectIconSvg(
-  file: string,
-  project: string,
-  rawSvg: string,
-): { project: string; image: string; v: string; mime: string } {
+export async function setProjectIconSvg(file: string, project: string, rawSvg: string): Promise<{ project: string; image: string; v: string; mime: string }> {
   const circleId = normalizeProjectId(project);
-  const bytes = sanitizeInlineSvg(rawSvg);
-  const { name, v } = writeStoredIconBytes(file, circleId, bytes, ".svg");
-  const data = { ...readOverrides(file) };
-  const prev = data[circleId]?.file;
-  data[circleId] = { ...data[circleId], file: name };
-  saveOverrides(file, data);
-  if (prev && prev !== name) removeStoredFileIfUnused(file, data, prev);
+  const v = await storeIcon(file, circleId, sanitizeInlineSvg(rawSvg), ".svg");
   return { project: circleId, image: projectIconUrl(circleId, v), v, mime: "image/svg+xml" };
 }
 
-export function setProjectColor(file: string, project: string, rawColor: string): { project: string; color: string } {
-  const circleId = normalizeProjectId(project);
+export function requireColor(rawColor: string): string {
   const color = normalizeProjectColor(rawColor);
-  if (!color) {
-    throw new IconError(400, `Color not saved: use a hue 0-359 or one of ${PROJECT_COLORS.join(", ")}`);
-  }
-  const data = { ...readOverrides(file) };
-  data[circleId] = { ...data[circleId], color };
-  saveOverrides(file, data);
+  if (!color) throw new IconError(400, `Color not saved: use a hue 0-359 or one of ${PROJECT_COLORS.join(", ")}`);
+  return color;
+}
+
+export async function setProjectColor(file: string, project: string, rawColor: string): Promise<{ project: string; color: string }> {
+  const circleId = normalizeProjectId(project), color = requireColor(rawColor);
+  const looks = await loadLooks(file);
+  looks.overrides[circleId] = { ...looks.overrides[circleId], color };
+  await saveJson(file, () => looks.overrides);
   return { project: circleId, color };
 }
 
-export function clearProjectLook(file: string, project: string): { project: string; cleared: boolean } {
+export async function clearProjectLook(file: string, project: string): Promise<{ project: string; cleared: boolean }> {
   const circleId = normalizeProjectId(project);
-  const data = { ...readOverrides(file) };
-  const had = Object.hasOwn(data, circleId);
-  const prev = data[circleId]?.file;
-  if (had) {
-    delete data[circleId];
-    saveOverrides(file, data);
-    removeStoredFileIfUnused(file, data, prev);
-  }
-  return { project: circleId, cleared: had };
+  const looks = await loadLooks(file);
+  if (!Object.hasOwn(looks.overrides, circleId)) return { project: circleId, cleared: false };
+  const prev = looks.overrides[circleId]?.file;
+  delete looks.overrides[circleId];
+  await saveJson(file, () => looks.overrides);
+  await removeStoredFileIfUnused(file, looks, prev);
+  return { project: circleId, cleared: true };
 }
 
-export function setProjectIconFromPath(
-  file: string,
-  project: string,
-  rawPath: string,
-  cwd: string,
-): { project: string; image: string; v: string; mime: string } {
+export async function setProjectIconFromPath(file: string, project: string, rawPath: string, cwd: string): Promise<{ project: string; image: string; v: string; mime: string }> {
   const expanded = /^~(\/|$)/.test(rawPath.trim())
     ? join(process.env.HOME || homedir(), rawPath.trim().slice(1))
     : rawPath.trim();
   if (!expanded || expanded.includes("\0")) throw new IconError(400, "Icon not saved: path missing");
   const abs = isAbsolute(expanded) ? expanded : resolve(cwd, expanded);
   let st;
-  try { st = statSync(abs); } catch { throw new IconError(404, "Icon not saved: file not found"); }
+  try { st = await stat(abs); } catch { throw new IconError(404, "Icon not saved: file not found"); }
   if (!st.isFile()) throw new IconError(400, "Icon not saved: not a file");
   if (st.size === 0) throw new IconError(400, "Icon not saved: empty file");
   if (st.size > MAX_ICON_BYTES) throw new IconError(413, "Icon not saved: file over 1 MB");
-  const bytes = new Uint8Array(readFileSync(abs));
-  return setProjectIconImage(file, project, bytes);
+  return setProjectIconImage(file, project, new Uint8Array(await readFile(abs)));
+}
+// #endregion
+
+// #region which image a project shows
+export type ChosenIcon = { source: "override" | "auto"; v: string; path: string };
+const rejected = (looks: Looks, circleId: string, v: string): boolean => looks.results[circleId]?.[v]?.ok === false;
+
+const overrideOf = (looks: Looks, overridesFile: string, circleId: string): ChosenIcon | null => {
+  const name = looks.overrides[circleId]?.file;
+  if (!name || looks.broken.has(name)) return null;
+  return { source: "override", v: storedVersion(name), path: join(projectIconsDir(overridesFile), name) };
+};
+
+// The override, unless the map could not use it; then the best automatic icon it can use.
+export function chooseIcon(looks: Looks, overridesFile: string, circleId: string, candidates: readonly FoundIcon[]): ChosenIcon | null {
+  const over = overrideOf(looks, overridesFile, circleId);
+  if (over && !rejected(looks, circleId, over.v)) return over;
+  const auto = candidates.find((c) => !rejected(looks, circleId, c.hash));
+  return auto ? { source: "auto", v: auto.hash, path: auto.path } : null;
 }
 
-// Fields added to each `kind: "project"` MapObject in chatMap(). Never blocks.
+// Fields added to each `kind: "project"` MapObject in chatMap(). Touches no disk and never waits.
 export function projectIconFields(
   store: ProjectIconStore,
+  looks: Looks,
   overridesFile: string,
   circleId: string,
   root: string | null,
 ): { image?: string; color?: string } {
-  const over = readOverrides(overridesFile)[circleId];
-  const out: { image?: string; color?: string } = {};
-  if (over?.color) out.color = over.color;
-  if (over?.file) {
-    const abs = join(projectIconsDir(overridesFile), over.file);
-    const v = versionOfStoredFile(over.file, abs);
-    if (v) { out.image = projectIconUrl(circleId, v); return out; }
-  }
-  if (root) {
-    const auto = store.read(root);
-    if (auto) out.image = projectIconUrl(circleId, auto.hash);
-  }
-  return out;
+  const color = looks.overrides[circleId]?.color;
+  const chosen = chooseIcon(looks, overridesFile, circleId, (root ? store.read(root) : undefined) ?? []);
+  return { ...(chosen ? { image: projectIconUrl(circleId, chosen.v) } : {}), ...(color ? { color } : {}) };
+}
+
+// What the map made of one image. false: not one of this project's images.
+export async function recordMaskResult(
+  store: ProjectIconStore, overridesFile: string, circleId: string, root: string | null, v: string, ok: boolean, reason?: string,
+): Promise<boolean> {
+  const looks = await loadLooks(overridesFile);
+  const known = overrideOf(looks, overridesFile, circleId)?.v === v || !!(root && store.peek(root)?.some((c) => c.hash === v));
+  if (!known) return false;
+  const mine = (looks.results[circleId] ??= {});
+  if (mine[v]?.ok || mine[v]?.ok === ok) return true; // one page that could draw it is enough
+  mine[v] = { ok, at: Date.now(), ...(!ok && reason ? { reason: reason.replace(/[^\w .:%()-]/g, "").slice(0, 100) } : {}) };
+  for (const old of Object.keys(mine).sort((a, b) => mine[b].at - mine[a].at).slice(MAX_RESULTS)) delete mine[old];
+  await saveJson(resultsFile(overridesFile), () => looks.results);
+  return true;
+}
+
+// The current look in words, for the chat tool.
+export async function describeLook(store: ProjectIconStore, overridesFile: string, circleId: string, root: string | null): Promise<string> {
+  const looks = await loadLooks(overridesFile), candidates = root ? await store.resolveNow(root) : [];
+  const chosen = chooseIcon(looks, overridesFile, circleId, candidates), over = overrideOf(looks, overridesFile, circleId);
+  const said = (v: string) => { const r = looks.results[circleId]?.[v]; return !r ? "not checked yet" : r.ok ? "ok" : `rejected: ${r.reason ?? "no usable silhouette"}`; };
+  const icon = !chosen ? "none" : chosen.source === "override" ? "override" : `automatic ${chosen.path}`;
+  const lines = [`colour: ${looks.overrides[circleId]?.color ?? "default"}`, `icon: ${icon}`, `mask: ${chosen ? said(chosen.v) : "none"}`];
+  if (over && chosen?.source !== "override") lines.push(`override: ${said(over.v)}`);
+  const refused = candidates.filter((c) => rejected(looks, circleId, c.hash));
+  for (const c of refused) lines.push(`${c.path}: ${said(c.hash)}`);
+  return lines.join("\n");
 }
 // #endregion
 
-// #region HTTP read-only GET route
+// #region project names
+export type KnownProject = { id: string; label: string; folders: string[] };
+// A circle by its id, label or folder name, in any case. null: no such project.
+export function resolveProject(raw: string, known: readonly KnownProject[]): string | null {
+  const wanted = raw.trim().replace(/^project:/, "").toLowerCase();
+  if (!wanted) return null;
+  const by = (names: (p: KnownProject) => string[]) => known.find((p) => names(p).some((n) => n.toLowerCase() === wanted))?.id;
+  return by((p) => [p.id]) ?? by((p) => [p.label]) ?? by((p) => p.folders) ?? null;
+}
+export const projectNotFound = (raw: string, known: readonly KnownProject[]): string =>
+  `Project not found: ${raw.trim().slice(0, 80)}. Known: ${[...new Set(known.map((p) => p.label))].slice(0, 12).join(", ")}`;
+// #endregion
+
+// #region HTTP routes
+const NOT_FOUND = (cors: Record<string, string>) => new Response("Not Found", { status: 404, headers: { ...cors, "Cache-Control": "no-store" } });
+
 function serveIconBytes(bytes: Uint8Array, mime: string, cors: Record<string, string>): Response {
   const headers: Record<string, string> = {
     ...cors,
@@ -654,65 +688,44 @@ function serveIconBytes(bytes: Uint8Array, mime: string, cors: Record<string, st
 export interface ProjectIconRouteOpts {
   store: ProjectIconStore;
   overridesFile: string;
-  resolveRoot: (circleId: string) => string | null;
+  projects: ReadonlyMap<string, string | null>; // the circles on this user's map, with their roots
   cors: Record<string, string>;
+  fs?: IconFs;
 }
 
-export async function handleProjectIconRoute(
-  req: Request,
-  path: string,
-  opts: ProjectIconRouteOpts,
-): Promise<Response | null> {
-  if (req.method !== "GET" || path !== "/app/api/project-icon") return null;
-
-  const q = new URL(req.url).searchParams;
-  const rawProject = q.get("project") ?? "";
-  let circleId: string;
-  try { circleId = normalizeProjectId(rawProject); }
-  catch (e) {
-    return new Response(JSON.stringify({ error: (e as Error).message }), {
-      status: e instanceof IconError ? e.status : 400,
-      headers: { ...opts.cors, "Content-Type": "application/json", "Cache-Control": "no-store" },
-    });
-  }
-
-  const over = readOverrides(opts.overridesFile)[circleId];
-  if (over?.file) {
-    const dir = projectIconsDir(opts.overridesFile);
-    const target = join(dir, over.file);
-    try {
-      const realDir = realpathSync(dir);
-      const realFile = realpathSync(target);
-      if (!insideRoot(realDir, realFile)) return new Response("Not Found", { status: 404, headers: opts.cors });
-      const st = statSync(realFile);
-      if (!st.isFile() || st.size === 0 || st.size > MAX_ICON_BYTES) return new Response("Not Found", { status: 404, headers: opts.cors });
-      const bytes = new Uint8Array(readFileSync(realFile));
-      const mime = MIME_BY_EXT[extname(realFile).toLowerCase()] ?? sniffImage(bytes)?.mime ?? "application/octet-stream";
-      return serveIconBytes(bytes, mime, opts.cors);
-    } catch {
-      return new Response("Not Found", { status: 404, headers: opts.cors });
-    }
-  }
-
-  const root = opts.resolveRoot(circleId);
-  if (!root) return new Response("Not Found", { status: 404, headers: opts.cors });
-  const found = await opts.store.resolveNow(root);
-  if (!found) return new Response("Not Found", { status: 404, headers: opts.cors });
+// The bytes of a chosen file, checked again now: still inside its folder, still small, still an image.
+async function iconBytes(fs: IconFs, folder: string, path: string): Promise<{ bytes: Uint8Array; mime: string } | null> {
   try {
-    const realRoot = realpathSync(root);
-    const realFile = realpathSync(found.path);
-    if (!insideRoot(realRoot, realFile)) return new Response("Not Found", { status: 404, headers: opts.cors });
-    const st = statSync(realFile);
-    if (!st.isFile() || st.size < MIN_ICON_BYTES || st.size > MAX_ICON_BYTES) {
-      opts.store.invalidate(root);
-      return new Response("Not Found", { status: 404, headers: opts.cors });
-    }
-    const bytes = new Uint8Array(readFileSync(realFile));
-    return serveIconBytes(bytes, found.mime, opts.cors);
-  } catch {
-    opts.store.invalidate(root);
-    return new Response("Not Found", { status: 404, headers: opts.cors });
-  }
+    const realFolder = await fs.realpath(folder), real = await fs.realpath(path);
+    if (!insideRoot(realFolder, real)) return null;
+    const st = await fs.stat(real);
+    if (!st.isFile() || st.size === 0 || st.size > MAX_ICON_BYTES) return null;
+    const bytes = await fs.readFile(real), kind = sniffImage(bytes);
+    return kind ? { bytes, mime: kind.mime } : null;
+  } catch { return null; }
+}
+
+// GET one image. It starts no scan: only what the map's own read has found.
+export async function handleProjectIconRoute(req: Request, path: string, opts: ProjectIconRouteOpts): Promise<Response | null> {
+  if (req.method !== "GET" || path !== "/app/api/project-icon") return null;
+  const q = new URL(req.url).searchParams;
+  const circleId = (q.get("project") ?? "").replace(/^project:/, "");
+  const root = opts.projects.get(circleId);
+  if (root === undefined) return NOT_FOUND(opts.cors);
+
+  const looks = await loadLooks(opts.overridesFile);
+  const candidates = (root ? opts.store.peek(root) : undefined) ?? [];
+  const v = q.get("v"), over = overrideOf(looks, opts.overridesFile, circleId);
+  const auto = candidates.find((c) => c.hash === v);
+  const chosen: ChosenIcon | null = !v ? chooseIcon(looks, opts.overridesFile, circleId, candidates)
+    : over?.v === v ? over : auto ? { source: "auto", v, path: auto.path } : null;
+  if (!chosen) return NOT_FOUND(opts.cors);
+
+  const folder = chosen.source === "override" ? projectIconsDir(opts.overridesFile) : root!;
+  const got = await iconBytes(opts.fs ?? diskFs, folder, chosen.path);
+  if (got) return serveIconBytes(got.bytes, got.mime, opts.cors);
+  if (chosen.source === "auto") opts.store.invalidate(root!);
+  return NOT_FOUND(opts.cors);
 }
 // #endregion
 
