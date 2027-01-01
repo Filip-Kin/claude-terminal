@@ -1,35 +1,36 @@
 // One frame of the map: where everything is drawn at this zoom (map-zoom.ts), written straight onto the
 // elements (transforms, opacity and clipping only, so a zoom lays nothing out and renders nothing), and the
 // same places handed to the canvas for wires and light.
-import { openness, BLOOM, DOT_PX, FORM, KIND, METERS, NAME, STUB, boost, counter, curveBetween, lerp, narrowOpen, restBy, smooth, unfold, type Disc, type Item, type Role } from "./map-zoom";
-import { tintOf } from "./map-kinds";
+import { BLOOM, DOT_PX, FORM, HUB_DISC, KIND, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, narrowOpen, restBy, smooth, unfold, type Drawn, type Item, type Role } from "./map-zoom";
+import { DIAL_R, stackDrawn, stackSpread, tintOf } from "./map-kinds";
+import { DIALS_R, SHOW, dialScale } from "./map-gauge";
 import { clearOf, nameSize, type Box } from "./map-labels";
 import { BODY, FRAME, LABEL, type Need } from "./map-built";
 import { createTrail, type Ease, type Trail } from "./map-ease";
 import { alongNames, wireKey, type Along, type EndName } from "./map-wires";
 import type { Cover, Halo, Light, Region, Scene, Spark, Wire } from "./map-fx";
-import { hubAt, type Point, type Size, type View } from "./chatmap-layout";
+import { farRadius, spreadFactor, type Disc, type Point, type Size, type View } from "./chatmap-layout";
 import type { MapStatus } from "./map-model";
 
 // What there is to draw: fixed between two renders.
 // window: one now; morph: of a kind that can be
 export const WAITING = "#a78bfa", NOTICE = "#38bdf8"; // a question; a notice (styles.css has the same)
-export type PaintItem = Item & { chars: number; w: number; h: number; window: boolean; morph: boolean; disc: number; ring: boolean; dot?: number; circle?: number; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role; noticed?: boolean };
-export type PaintHub = Disc & { far?: Point & { r: number }; lit?: number; chars: number; id: string; top: number; count: number; weight: number; status: MapStatus; noticed?: boolean; lively: boolean; ring: boolean; meters: boolean; load?: number };
+export type PaintItem = Item & { chars: number; w: number; h: number; window: boolean; morph: boolean; disc: number; ring: boolean; dot?: number; circle?: number; held?: number; win?: number; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role; noticed?: boolean };
+export type PaintHub = Disc & { px?: number; g?: number; chars: number; id: string; top: number; count: number; weight: number; status: MapStatus; noticed?: boolean; lively: boolean; ring: boolean; dials: boolean; load?: number };
 export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean; until?: number }; // until: a message's wire, faded out by then
 export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string };
 export type PaintInput = { items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; rest: boolean; ease: Ease; names?: ReadonlyMap<string, EndName>; hot?: string | null; selected?: ReadonlySet<string>; straight?: boolean; typing?: string | null }; // typing: the window written in, held open. // hot: the wire pointed at. now: the server's clock; at: the frame's; rest: the zoom stands
-export type Painted = { scene: Scene; tails: boolean; here: Here | null; need: Map<string, Need>; spread: Map<string, number>; tags: Along[]; inside: Map<string, number> }; // inside: how many of each stack's members show. spread: by hub, for a drag. tags: names at the ends of wires
+export type Painted = { scene: Scene; tails: boolean; here: Here | null; need: Map<string, Need>; tags: Along[]; inside: Map<string, number> }; // inside: how many of each stack's members show. tags: names at the ends of wires
 export type Here = { id: string; alpha: number }; // the project the screen is in, and how far its pinned name shows
 
 // How many of a stack's members there is room for at this zoom: a handful, then dozens.
-export const stackShown = (ke: number): number => (ke < 0.27 ? 0 : [6, 12, 24, 48, 96].filter((n) => ke >= 0.34 * Math.cbrt(n / 6)).pop() ?? 3);
+export const stackShown = (ke: number): number => (ke < 0.22 ? 0 : [24, 48, 96].filter((n) => ke >= 0.3 * Math.cbrt(n / 12)).pop() ?? 12);
 // #region elements
-type Parts = { slot: HTMLElement; face?: HTMLElement; disc?: HTMLElement; label?: HTMLElement; kind?: HTMLElement; frame?: HTMLElement; say?: HTMLElement; region?: HTMLElement; badge?: HTMLElement; hit?: HTMLElement; stk?: HTMLElement; rows?: HTMLElement; lines: HTMLElement[] };
+type Parts = { slot: HTMLElement; face?: HTMLElement; disc?: HTMLElement; label?: HTMLElement; kind?: HTMLElement; frame?: HTMLElement; say?: HTMLElement; region?: HTMLElement; badge?: HTMLElement; hit?: HTMLElement; stk?: HTMLElement; lines: HTMLElement[]; nums?: HTMLElement; caps?: HTMLElement; io?: HTMLElement };
 export type Elements = Map<string, Parts>;
 export function partsOf(slot: HTMLElement): Parts {
   const parts: Parts = { slot, lines: [...slot.querySelectorAll<HTMLElement>(".cm-line")] };
-  for (const el of slot.querySelectorAll<HTMLElement>("[data-el]")) parts[el.dataset.el as Exclude<keyof Parts, "slot" | "lines">] = el;
+  for (const el of slot.querySelectorAll<HTMLElement>("[data-el]")) /* a dial's groups are SVG, styled the same way */ parts[el.dataset.el as Exclude<keyof Parts, "slot" | "lines">] = el;
   return parts;
 }
 const pictured = new WeakSet<Ease>(); // those that have had a first picture: after it, what is new comes up
@@ -63,20 +64,64 @@ function fade(el: HTMLElement | undefined, alpha: number): void {
 // #endregion
 
 const tintVar = (hub: string) => `--cm-p${tintOf(hub)}`;
-
-// Each project, and what is in it, where this zoom has it: between its far place and its open one. `lit`:
-// the radius of its light there; `r` stays the open one, which says when things come out.
-export function placed(input: Pick<PaintInput, "items" | "hubs">, k: number): Pick<PaintInput, "items" | "hubs"> {
-  const t = openness(k);
-  if (t >= 1) return input;
-  const by = new Map<string, Point>();
-  const hubs = input.hubs.map((h) => {
-    const at = hubAt(h, t), dx = at.x - h.x, dy = at.y - h.y;
-    by.set(h.id, { x: dx, y: dy });
-    return { ...h, x: at.x, y: at.y, top: h.top + dy, lit: at.r };
-  });
-  return { hubs, items: input.items.map((i) => { const d = by.get(i.hub); return d ? { ...i, x: i.x + d.x, y: i.y + d.y } : i; }) };
+// A stack's ring at this radius: the element is built at its full size, and its members stand as far apart
+// as fills the ring with those that show.
+function stretch(p: Parts, r: number, full: number, n: number): void {
+  put(p.region, "transform", `scale(${(r / full).toFixed(4)})`);
+  const sp = stackSpread(r, n).toFixed(3), line = (Math.round(Math.min(6, full / r) * 4) / 4).toString(); // its line stays seen while it is small
+  if (p.slot.style.getPropertyValue("--ring") !== line) p.slot.style.setProperty("--ring", line);
+  if (p.slot.style.getPropertyValue("--sp") !== sp) p.slot.style.setProperty("--sp", sp);
 }
+
+// #region where everything is at a zoom
+// rim: the radius of the hub's mark; r: of all of it settled. R: the circle as drawn, born: how far it has
+// become one (0: only the mark, as from far out).
+export type Circle = PaintHub & { markR: number; R: number; born: number; early: number };
+export type Arranged = { hubs: Circle[]; items: PaintItem[]; drawn: Map<string, Drawn>; spread: number };
+const MARK_MOST = 0.55; // of a hub's far room: no mark grows into its neighbour's
+// How big an item is drawn: its dot, its window or its ring, out to where it reaches.
+function extent(i: PaintItem, d: Drawn, k: number, ke: number): number {
+  if (i.circle) return (stackDrawn(i.circle, ke) + 18 / k) * Math.max(0.05, d.scale);
+  const g = i.grow, live = Number(i.live ?? 0);
+  const full = g * counter(i.disc * g, k, 18, 96), scale = lerp(full * d.scale, lerp((i.dot ?? DOT_PX) / (i.disc * k), full, d.bloom), live), R0 = (i.disc * scale) / 2;
+  const node = R0 * (i.ring ? 1.33 : 1) + (18 / k) * smooth(...NAME, ke);
+  return i.morph ? lerp(node, Math.hypot(i.w * g, i.h * g) / 2, smooth(0, 0.5, d.form) * Number(i.win ?? (i.window ? 1 : 0))) : node;
+}
+// Every hub's circle is the hug of what it shows at `k`; then the map is spread until no two meet.
+export function arrange(input: Pick<PaintInput, "items" | "hubs" | "size" | "narrow">, k: number): Arranged {
+  const marks = new Map<string, Circle>(input.hubs.map((h) => {
+    const calls = h.lively || h.status === "waiting" || h.status === "ready";
+    const markR = h.dials ? DIAL_R * dialScale(k, input.narrow)
+      : Math.min(hubDisc(h.px ?? farPx(h.count) * (0.7 + 0.3 * h.weight) * (calls ? 1.35 : 1), h.g ?? 0.85 + 0.15 * h.weight, k, h.r) / 2, MARK_MOST * farRadius(h.id));
+    const early = input.narrow ? narrowOpen((h.r * k) / input.size.w).early : 1;
+    return [h.id, { ...h, markR, R: markR, born: 0, early }];
+  }));
+  const drawn = unfold(input.items, new Map([...marks].map(([id, h]) => [id, { x: h.x, y: h.y, r: h.r, rim: h.markR, early: h.early, centre: h.y }])), k);
+  const mine = new Map<string, PaintItem[]>();
+  for (const i of input.items) mine.get(i.hub)?.push(i) ?? mine.set(i.hub, [i]);
+  const margin = Math.max(26, 10 / k);
+  for (const h of marks.values()) {
+    const items = mine.get(h.id);
+    if (!items) continue;
+    const ke = k * boost(h.r);
+    h.born = smooth(0.03, 0.3, Math.max(...items.map((i) => drawn.get(i.id)!.bloom)));
+    if (!h.born) continue;
+    const io = h.dials ? smooth(...SHOW.io, 2 * h.markR * k) : 0;
+    const base = h.markR * (h.dials ? lerp(1, DIALS_R / DIAL_R, io) : 1) + margin;
+    let hug = base;
+    for (const i of items) {
+      const d = drawn.get(i.id)!, out = Math.max(smooth(0, 0.12, d.bloom), Number(i.live ?? 0));
+      if (out) hug = Math.max(hug, base + out * (Math.hypot(d.x - h.x, d.y - h.y) + extent(i, d, k, ke) + margin - base));
+    }
+    h.R = lerp(h.markR, hug, h.born);
+  }
+  const s = spreadFactor([...marks.values()].map((h) => ({ x: h.x, y: h.y, r: h.R })));
+  const moved = <T extends Point>(o: T, h: Point): T => (s === 1 ? o : { ...o, x: o.x + h.x * (s - 1), y: o.y + h.y * (s - 1) });
+  const items = input.items.map((i) => { const h = marks.get(i.hub); return h ? moved(i, h) : i; });
+  for (const i of input.items) { const h = marks.get(i.hub), d = drawn.get(i.id); if (h && d) drawn.set(i.id, moved(d, h)); }
+  return { hubs: [...marks.values()].map((h) => ({ ...moved(h, h), top: h.top + h.y * (s - 1) })), items, drawn, spread: s };
+}
+// #endregion
 
 export function paint(input: PaintInput, v: View, els: Elements, fresh: ReadonlyMap<string, number>): Painted {
   const k = v.k, u = 1 / k, { size, narrow, ease, at: now } = input;
@@ -84,21 +129,17 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   const seenBefore = pictured.has(ease);
   if (input.items.length) pictured.add(ease);
   const eased = (key: string, to: number) => ease.to(key, to, now);
-  const here_ = placed(input, k);
-  const items = here_.items.map((i) => {
+  const coming = input.items.map((i) => {
     const ramp = BLOOM[i.role];
     return { ...i, live: eased(i.id + "\nl", i.live ? 1 : 0), ramp: [eased(i.id + "\na", ramp[0]), eased(i.id + "\nb", ramp[1])] as const,
       grow: eased(i.id + "\ng", i.grow), win: eased(i.id + "\nw", i.window ? 1 : 0), born: ease.to(i.id + "\nn", 1, now, seenBefore ? 0 : 1) };
   });
-  // a project's circle: far out as big as it matters, on the way in its own room
-  const t = openness(k);
-  const discs = new Map(here_.hubs.map((h) => {
+  const sized = input.hubs.map((h) => {
     const calls = h.lively || h.status === "waiting" || h.status === "ready";
-    const far = eased(h.id + "\nf", Math.min(1.05, 0.62 + 0.3 * h.weight + (calls ? 0.22 : 0)));
-    const R = (h.lit ?? h.r) * lerp(far, 1, t);
-    const open = narrow ? narrowOpen((h.r * k) / size.w) : { early: 1, spread: 1 };
-    return [h.id, { ...h, early: open.early, spread: 1, R, rim: 6 / k, centre: h.y }];
-  })), drawn = unfold(items, discs, k);
+    return { ...h, px: eased(h.id + "\nf", farPx(h.count) * (0.7 + 0.3 * h.weight) * (calls ? 1.35 : 1)), g: eased(h.id + "\ng", 0.85 + 0.15 * h.weight) };
+  });
+  const laid = arrange({ hubs: sized, items: coming, size, narrow }, k);
+  const items = laid.items as typeof coming, drawn = laid.drawn, discs = new Map(laid.hubs.map((h) => [h.id, h]));
   const badge = counter(11, k, 10, 16); // a status badge stays readable at every zoom
   const regions: Region[] = [], spots = new Map<string, Point>(), lights: Light[] = [], halos: Halo[] = [], wires: Wire[] = [], sparks: Spark[] = [], covers: Cover[] = [];
   const round = new Map<string, { x: number; y: number; r: number; alpha: number }>(); // where a wire ends on each
@@ -123,39 +164,56 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   let tails = false;
   const pinned: Here[] = [];
 
-  for (const h of here_.hubs) {
-    const ke = k * boost(h.r), R = discs.get(h.id)!.R, y = h.y;
+  for (const h of laid.hubs) {
+    const ke = k * boost(h.r), { R, born: open, markR, y } = h, mark = 1 - open;
     const born = ease.to(h.id + "\nn", 1, now, seenBefore ? 0 : 1);
     round.set(h.id, { x: h.x, y, r: R, alpha: born });
     const tint = h.status === "waiting" ? asking(h) : tintVar(h.id), ring = ringOf(h.id, h.status, h.noticed);
     // the border and the fill go as the circle grows past the screen: inside it is the project's own space
     const past = smooth(0.55, 1.5, (R * k) / Math.min(size.w, size.h));
-    lights.push({ x: h.x, y, r: R, tint: tintVar(h.id), power: (h.status === "off" ? 0.05 : h.lively ? 0.2 : 0.1) * (1 - 0.6 * past) });
-    regions.push({ id: h.id, x: h.x, y, r: R, tint, fill: born * lerp(0.07, 0.015, past), line: born * lerp(h.status === "off" ? 0.22 : 0.5, 0.12, past), glow: born * Math.max(ring ? 0.8 : h.lively ? 0.4 : 0, 0.9 * (h.load ?? 0)) * (1 - 0.7 * past), ...(ring ? { ring } : {}) });
-    // the name is on the border, at the top: once that is off the screen it is pinned there
-    const topY = (y - R - v.y) * k, inside = 1 - smooth(0.85, 1.1, Math.hypot(h.x - v.x - size.w / 2 / k, y - v.y - size.h / 2 / k) / R);
-    const alpha = inside * smooth(-15, 15, 20 - topY);
+    lights.push({ x: h.x, y, r: lerp(farRadius(h.id), R, open), tint: tintVar(h.id), power: lerp(h.status === "off" ? 0.07 : h.lively ? 0.24 : 0.14, (h.status === "off" ? 0.05 : h.lively ? 0.2 : 0.1) * (1 - 0.6 * past), open) });
+    if (open > 0.02) regions.push({ id: h.id, x: h.x, y, r: R, tint, fill: born * open * lerp(0.07, 0.015, past), line: born * open * lerp(h.status === "off" ? 0.22 : 0.5, 0.12, past), glow: born * open * Math.max(ring ? 0.8 : h.lively ? 0.4 : 0, h.dials ? 0 : 0.9 * (h.load ?? 0)) * (1 - 0.7 * past), ...(ring ? { ring } : {}) });
+    // the mark's own glow, until the circle takes its place
+    if (mark > 0.02) halos.push({ id: h.id, x: h.x, y, rx: markR * 2.1, ry: markR * 2.1, tint, power: born * mark * (h.status === "off" ? 0.12 : h.lively ? 0.6 : 0.36) * (h.dials ? 0.5 : 1), ...(ring && mark > 0.5 ? { ring } : {}) });
+    const ls = counter(14, k, 12, 16), name = nameSize(h.chars, 14), tall = name.h * ls;
+    // the name: under the mark from far out (over a machine's dials), on the circle's top once there is one;
+    // once that is off the screen it is pinned there
+    const far = h.dials ? y - markR - tall - 4 / k : y + markR * (h.ring ? 1.33 : 1) + 5 * ls;
+    const top = lerp(far, y - R - tall / 2, open);
+    const inside = 1 - smooth(0.85, 1.1, Math.hypot(h.x - v.x - size.w / 2 / k, y - v.y - size.h / 2 / k) / R);
+    const alpha = open * inside * smooth(-15, 15, 20 - (y - R - v.y) * k);
     if (alpha > 0) pinned.push({ id: h.id, alpha });
-    const p = els.get(h.id), shown = seen(h.x, y, R + 60 / k);
+    const p = els.get(h.id), shown = seen(h.x, y, Math.max(R, markR * 1.4) + 60 / k);
     put(p?.slot, "display", shown ? "" : "none");
     if (!p || !shown) continue;
-    const ls = counter(14, k, 12, 16), name = nameSize(h.chars, 14), top = y - R - (name.h * ls) / 2;
     put(p.slot, "transform", at(h.x, y, 1));
+    p.slot.classList.toggle("round", open > 0.5); // its name takes a border once it stands on one
     put(p.slot, "opacity", born > 0.995 ? "" : num(born));
-    put(p.label, "transform", at(0, -R - (name.h * ls) / 2, ls));
-    const pill = top - y - 2 * badge;
-    if (h.status === "waiting" || h.status === "ready") hubTaken.push(badgeAt(h.x, y + pill, born, h.id));
+    put(p.label, "transform", at(0, top - y, ls));
+    const d = 2 * markR;
+    if (h.dials) {
+      put(p.face, "transform", at(0, 0, markR / DIAL_R));
+      const across = d * k;
+      fade(p.nums, smooth(...SHOW.numbers, across));
+      fade(p.caps, smooth(...SHOW.names, across));
+      fade(p.io, smooth(...SHOW.io, across));
+    } else {
+      put(p.face, "transform", at(0, 0, d / HUB_DISC));
+      fade(p.face, mark);
+    }
+    if (h.dials || mark > 0.5) hubTaken.push({ ...boxAt(h.x, y - markR, d * k, d * k, born), of: h.id });
+    const over = h.dials ? top - y - 2 * badge : lerp(-markR - 4 * badge, top - y - 2 * badge, open);
+    if (h.status === "waiting" || h.status === "ready") hubTaken.push(badgeAt(h.x, y + over, born, h.id));
     if (p.label) {
       const asks = h.status === "waiting" || h.status === "ready" || h.status === "busy";
-      const box = { ...boxAt(h.x, top, name.w * 1.08 * ls * k, name.h * ls * k, born), of: h.id };
+      const box = { ...boxAt(h.x, top, name.w * 1.08 * ls * k, tall * k, born), of: h.id };
       // of two quiet ones the fuller wins
       (asks ? urgent : quiet).push({ el: p.label, shows: 1 - alpha, box, key: h.id + "\nc", rank: `${h.status === "waiting" ? 0 : h.status === "ready" ? 1 : h.lively ? 2 : 3}${String(1e6 - h.count).padStart(7, "0")}${h.id}` });
     }
-    put(p.badge, "transform", at(0, pill, badge));
-    const meters = smooth(...METERS, ke);
-    fade(p.rows, meters);
-    if (h.meters && meters > 0.02) hubTaken.push({ ...boxAt(h.x, top + name.h * ls, 160 * ls * k, 34 * ls * k, born * meters), of: h.id });
-    if (p.hit) { put(p.hit, "display", narrow ? "" : "none"); put(p.hit, "transform", at(0, -R - (name.h * ls) / 2, u)); }
+    put(p.badge, "transform", at(0, over, badge));
+    if (p.hit) { put(p.hit, "display", narrow ? "" : "none"); put(p.hit, "transform", at(0, top - y, u)); }
+    // a tap on a mark that has gone is a tap in the circle
+    put(p.face, "pointerEvents", !h.dials && mark < 0.5 ? "none" : "");
   }
   // two projects at once: the one further in, fading through nothing where they are even
   pinned.sort((a, b) => b.alpha - a.alpha);
@@ -166,7 +224,8 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     if (!hub) continue;
     const alpha = d.alpha * born, g = i.grow, W = i.w * g, H = i.h * g, f = i.morph ? Math.min(1, Math.max(0, d.form + eased(i.id + "\ns", restBy(d.form, input.rest)))) * i.win : 0, y = d.y - 10 * (1 - i.win) * d.bloom; // a node stands a little above the middle of its window
     const full = g * counter(i.disc * g, k, 18, 96), discScale = lerp(full * d.scale, lerp((i.dot ?? DOT_PX) / (i.disc * k), full, d.bloom), i.live), R0 = (i.disc * discScale) / 2;
-    const own = i.circle ?? lerp(R0, Math.min(W, H) / 2, f), outer = round.get(i.hub)!;
+    const ringR = i.circle ? stackDrawn(i.circle, k * boost(hub.r)) : 0;
+    const own = ringR || lerp(R0, Math.min(W, H) / 2, f), outer = round.get(i.hub)!;
     const inW = Math.min(1, d.alpha);
     round.set(i.id, { x: lerp(outer.x, d.x, inW), y: lerp(outer.y, y, inW), r: lerp(outer.r, own, inW), alpha });
     // a wire from outside reaches what is not yet out at its project's border
@@ -183,17 +242,19 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
         halos.push({ id: i.id, x: d.x, y: y, rx: lerp(R0 * 2.3, i.w * 0.75, f), ry: lerp(R0 * 2.3, i.h * 0.8, f), tint: i.status === "waiting" ? asking(i) : tintVar(i.hub), power, ...(ring ? { ring } : {}) });
       }
     }
-    if (i.circle) { // a stack: its ring, and as many of its members as there is room for
-      const out = alpha >= 0.02 && seen(d.x, y, i.circle);
+    if (i.circle) { // a stack: its ring, as big as what it shows, and as many of its members as there is room for
+      const out = alpha >= 0.02 && seen(d.x, y, ringR), n = out ? stackShown(k * boost(hub.r)) : 0;
       if (out) spots.set(i.id, { x: d.x, y });
       put(p?.slot, "display", out ? "" : "none");
       need.set(i.id, { build: out && d.bloom > 0.02 ? BODY : 0, keep: out ? BODY : 0 });
-      inside.set(i.id, out ? stackShown(k * boost(hub.r)) : 0);
+      inside.set(i.id, n);
       if (!p || !out) continue;
       put(p.slot, "transform", at(d.x, y, Math.max(0.05, d.scale)));
       put(p.slot, "opacity", alpha > 0.995 ? "" : num(alpha));
-      put(p.label, "transform", at(0, -i.circle - 9 * counter(12, k, 11, 15), counter(12, k, 11, 15)));
-      taken.push({ ...boxAt(d.x, y - i.circle - 18 * counter(12, k, 11, 15), 150 * counter(12, k, 11, 15) * k, 20 * counter(12, k, 11, 15) * k, alpha), of: i.id });
+      stretch(p, ringR, i.circle, Math.min(n, i.held ?? n));
+      const ls = counter(12, k, 11, 15);
+      put(p.label, "transform", at(0, -ringR - 9 * ls, ls));
+      taken.push({ ...boxAt(d.x, y - ringR - 18 * ls, 150 * ls * k, 20 * ls * k, alpha), of: i.id });
       continue;
     }
     if (!p || !shown) continue;
@@ -276,7 +337,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   for (const { value, share } of trails.wires(now, tied, linked)) wires.push(share >= 1 ? value : { ...value, alphaA: value.alphaA * share, alphaB: value.alphaB * share });
   // light comes and goes with what casts it
   const there = new Set<string>([...items.map((i) => i.id), ...discs.keys()]);
-  const halod = new Map(halos.map((h) => [h.id, h])), lit = new Map(lights.map((l, j) => [here_.hubs[j].id, l]));
+  const halod = new Map(halos.map((h) => [h.id, h])), lit = new Map(lights.map((l, j) => [laid.hubs[j].id, l]));
   const shownHalos = trails.halos(now, halod, there).map(({ value, share }) => (share >= 1 ? value : { ...value, power: value.power * share }));
   const shownLights = trails.lights(now, lit, there).map(({ value, share }) => (share >= 1 ? value : { ...value, power: value.power * share }));
   for (const s of input.sparks) {
@@ -293,5 +354,5 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   const tags = alongNames(wires, covers, v, size, (id) => !!input.selected?.has(id), (id) => input.names?.get(id), input.hot, input.straight);
   if (hot) wires[wires.indexOf(hot)] = { ...hot, alphaA: 0.9, alphaB: 0.9, width: hot.width * 2, stub: 0 };
   ease.keep((key) => { const cut = key.indexOf("\n"), id = key.slice(0, cut); return SORTS.includes(id) ? true : need.has(id) || discs.has(id); });
-  return { inside, scene: { regions, lights: shownLights, wires, halos: shownHalos, sparks, covers, spots }, tails, here, tags, need, spread: new Map([...discs].map(([id, d]) => [id, d.spread])) };
+  return { inside, scene: { regions, lights: shownLights, wires, halos: shownHalos, sparks, covers, spots }, tails, here, tags, need };
 }

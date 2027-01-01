@@ -1129,7 +1129,9 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 .cm-ask { flex: none; max-height: 44px; margin: 0 8px 6px; overflow: hidden; font-size: 11px; line-height: 14px; color: #a78bfa; }
 .cm-line.you { color: var(--accent); }
 /* a stack: a ring in its project, its members in it */
-.cm-ring { position: absolute; pointer-events: auto; border-radius: 50%; box-sizing: border-box; border: 2px solid color-mix(in srgb, var(--tint) 45%, transparent); background: color-mix(in srgb, var(--tint) 5%, transparent); cursor: pointer; }
+.cm-ring { position: absolute; pointer-events: auto; border-radius: 50%; box-sizing: border-box; border: calc(2px * var(--ring, 1)) solid color-mix(in srgb, var(--tint) 45%, transparent); background: color-mix(in srgb, var(--tint) 5%, transparent); cursor: pointer; }
+.cm-ring { background-image: radial-gradient(circle, color-mix(in srgb, var(--tint) 34%, transparent) calc(5px * var(--ring, 1)), transparent calc(6.5px * var(--ring, 1))); background-size: 62px 62px; background-position: center; }
+.cm-stack.out .cm-ring { background-image: none; }
 .cm-stack.dim .cm-ring { border-style: dashed; border-color: color-mix(in srgb, var(--tint) 28%, transparent); }
 .cm-ring-name { position: absolute; pointer-events: auto; left: -110px; top: 0; width: 220px; text-align: center; white-space: nowrap; font-size: 12px; transform-origin: 50% 0; color: var(--text-2); cursor: pointer; }
 .cm-ring-name b { color: var(--text); }
@@ -1228,7 +1230,8 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-p0: #c25a3c; --cm-p1: #9a70
 /* #endregion */
 /* a project is a region: its name sits on its border */
 .cm-hub .cm-label { top: -10px; }
-.cm-hub .cm-label > .cm-name { padding: 2px 9px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--tint) 55%, transparent); background: var(--bg); cursor: pointer; }
+.cm-hub .cm-label > .cm-name { padding: 2px 9px; border-radius: 999px; border: 1px solid transparent; cursor: pointer; transition: border-color .3s, background-color .3s; }
+.cm-slot.round .cm-hub .cm-label > .cm-name { border-color: color-mix(in srgb, var(--tint) 55%, transparent); background: var(--bg); }
 .cm-hub .cm-hit { position: absolute; left: -45px; top: -22px; width: 90px; height: 44px; pointer-events: auto; }
 .cm-item.cm-stack.dim { opacity: 1; }
 /* a device: a bright ring while it is held, how long is left round it, how many are queued on it */

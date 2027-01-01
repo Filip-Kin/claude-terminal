@@ -7,17 +7,17 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   hubSize, stackCount, awake, between, boundsOf, neighbours, carryKeys, causeOf, clustersFor, fitRect, keepIn, layoutGraph, lookAt, readPlaces, savePlaces, slotOf, K_MIN, mostUrgent, newEvents,
-  statusOf, topLinks, wires, zoomAt, hubAt, slide, discRect, INNER, PAD,
+  statusOf, topLinks, wires, zoomAt, slide, discRect, farRadius, INNER, PAD,
   type Disc, type GraphLayout, type Point, type Rect, type Settled, type Size, type TailLine, type View,
 } from "./chatmap-layout";
-import { HUB_H, HUB_W, kindOf, linkOf, stackPlace, stackRadius, tintOf, type Look } from "./map-kinds";
+import { kindOf, linkOf, stackPlace, stackRadius, tintOf, type Look } from "./map-kinds";
 import { Glyph, hasGlyph } from "./map-icons";
 import { createFx, type Scene } from "./map-fx";
 import { flyEnd, hitWire, wireKey, HIT_MOUSE, HIT_TOUCH, type Along, type EndName } from "./map-wires";
 import { watchStack } from "./map-stack";
 import { sideOf, tapEmpty, tapObject } from "./map-select";
-import { partsOf, paint, type Elements, type Here, type PaintHub, type PaintInput, type PaintItem, type PaintLink, type PaintSpark } from "./map-paint";
-import { openness, BLOOM, FORM, HUB_DISC, READ, REST_MS, boost, roles } from "./map-zoom";
+import { partsOf, paint, arrange, type Elements, type Here, type PaintHub, type PaintInput, type PaintItem, type PaintLink, type PaintSpark } from "./map-paint";
+import { BLOOM, FORM, HUB_DISC, READ, REST_MS, boost, roles } from "./map-zoom";
 import { BODY, FRAME, LABEL, createBuilt, levelOf, type Built } from "./map-built";
 import { shared } from "./map-share";
 import { EASE_MS, createEase } from "./map-ease";
@@ -28,7 +28,17 @@ import { holdsKind, hubUnder, itemObject, matching, noteRows, tapAction, TAP_MS,
 import { inUse, LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
 import { WEIGHTS, type MapData, type MapEvent, type MapItem, type MapObject, type MapStatus } from "./map-model";
 
-const SENT_MS = 120_000, NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 450, SETTLE_MS = 450, ROW_K = 0.5, DEVICE_DOT = 22, FAR_K = 0.09, NARROW_FAR_K = 0.07, FAILS = 3, READABLE_K = 0.055, PLACES = "ct-map-places-2", PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000, AGE_MS = 60_000, FADE_MS = 2000;
+const SENT_MS = 120_000, NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, TAP_PX = 6, DOUBLE_MS = 350, DOUBLE_PX = 30, HOLD_MS = 450, FLY_MS = 450, FLY_LEAST = 0.3, FLY_MOST = 2.4, SETTLE_MS = 450, ROW_K = 0.5, DEVICE_DOT = 22, FAR_K = 0.09, NARROW_FAR_K = 0.07, FAILS = 3, READABLE_K = 0.055, PLACES = "ct-map-places-3", PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000, AGE_MS = 60_000, FADE_MS = 2000;
+
+// the map as it is at a zoom, worked out once for each that is asked for
+const arrangements = new WeakMap<PaintInput, Map<number, ReturnType<typeof arrange>>>();
+function arranged(input: PaintInput, k: number): ReturnType<typeof arrange> {
+  let had = arrangements.get(input);
+  if (!had) arrangements.set(input, (had = new Map()));
+  let out = had.get(k);
+  if (!out) { if (had.size > 40) had.clear(); had.set(k, (out = arrange(input, k))); }
+  return out;
+}
 
 // What the map was when it was last left (a chat opened from it, the list mode): it comes back as it was.
 type Kept = { data: MapData; view: View; laid: GraphLayout; size: Size; fitted: boolean; moved: boolean };
@@ -198,13 +208,13 @@ function Stack({ object, status, found, picked, onTap }: NodeProps) {
   const members: { id?: string; label: string; open?: MapObject["open"] }[] = all ?? object.items ?? [...(object.detail?.lines ?? [])].reverse().filter((l) => !/^\+\d+$/.test(l)).map((label) => ({ label }));
   return (
     <div ref={slot} data-id={id} data-drift={id} className={`cm-slot${picked ? " picked" : ""}${found ? " found" : ""}`} style={{ zIndex: 1, ...tint(object.group ?? id) } as React.CSSProperties}>
-      <div className={"cm-item cm-stack" + (object.dim ? " dim" : "") + (status === "waiting" ? " waiting" : "") + (object.noticed ? " noticed" : "")} data-kind={object.kind}>
+      <div className={"cm-item cm-stack" + (shown && members.length ? " out" : "") + (object.dim ? " dim" : "") + (status === "waiting" ? " waiting" : "") + (object.noticed ? " noticed" : "")} data-kind={object.kind}>
         <div className="cm-ring" data-el="region" data-tap={"object:" + id} role="button" tabIndex={0} aria-label={object.label} style={{ width: 2 * R, height: 2 * R, left: -R, top: -R }} onKeyDown={(e) => { if (e.key === "Enter") onTap(id); }} />
         <span className="cm-ring-name" data-el="label" data-tap={"object:" + id}>{object.label} <b>{object.sub}</b>{status === "waiting" && <Pill status={status} noticed={object.noticed} />}</span>
         {members.slice(0, shown).map((m, i) => {
           const p = stackPlace(i);
           return (
-            <span key={m.id ?? i} className="cm-member" style={{ left: p.x, top: p.y }} title={m.label} {...(m.id ? { "data-tap": `item:${id}\t${m.id}`, role: "button", tabIndex: 0 } : {})}>
+            <span key={m.id ?? i} className="cm-member" style={{ left: `calc(${p.x.toFixed(1)}px * var(--sp, 1))`, top: `calc(${p.y.toFixed(1)}px * var(--sp, 1))` }} title={m.label} {...(m.id ? { "data-tap": `item:${id}\t${m.id}`, role: "button", tabIndex: 0 } : {})}>
               <span className="cm-member-dot"><Glyph name={kindOf(of).icon} /></span>
               <span className="cm-member-name">{m.label}</span>
             </span>
@@ -282,10 +292,13 @@ const Hub = React.memo(function Hub({ object: h, state, noticed, found, picked, 
   return (
     <div ref={slot} data-id={h.id} className={"cm-slot" + (picked ? " picked" : "") + (found ? " found" : "")} style={{ zIndex: 15, ...tint(h.id) } as React.CSSProperties}>
       <div className={`cm-item cm-hub ${state}${noticed ? " noticed" : ""}`}>
+        <span className="cm-face" data-el="face" data-tap={"hub:" + h.id}>
+          <Disc_ object={h} size={HUB_DISC} load={h.load} />
+        </span>
         <span className="cm-hit" data-el="hit" data-tap={"hub:" + h.id} />
         <span className="cm-label" data-el="label" data-tap={"hub:" + h.id} role="button" tabIndex={0} aria-label={h.label} onKeyDown={(e) => { if (e.key === "Enter") onZoom(h.id); }}>
           <span className="cm-name">{h.label}</span>
-          {kindOf(h.kind).rows && !!h.detail?.rows?.length && <span className="cm-rows" data-el="rows">{h.detail.rows.map((r) => <span key={r.label}>{r.label} <b>{r.value}</b></span>)}</span>}
+          {kindOf(h.kind).rows && !!h.detail?.rows?.length && <span className="cm-rows">{h.detail.rows.map((r) => <span key={r.label}>{r.label} <b>{r.value}</b></span>)}</span>}
         </span>
         <span className="cm-badge" data-el="badge" data-tap={"badge:" + h.id}><Pill status={state} noticed={noticed} /></span>
       </div>
@@ -417,7 +430,6 @@ let serial = 0;
 const idOf = (o: MapObject): number => { let n = ids.get(o); if (n === undefined) ids.set(o, (n = ++serial)); return n; };
 const lastAwake = new Map<string, number>(); // when each object last had reason for a window
 const pins = new Map<string, Point>(); // objects a person dragged, from their hub's centre: for the session
-const hubBox = (h: Disc, s: Size = { w: HUB_W, h: HUB_H }): Rect => ({ x: h.x - s.w / 2, y: h.y - s.h / 2, w: s.w, h: s.h });
 
 export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpawned, unread, markOf, say, fit, goTo, query, enter, viewRef, at, onJump }: Props) {
   const [tails, setTails] = useState(false); // a window is open enough to be read
@@ -434,7 +446,6 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
   const bounds = useRef<{ scene: (k: number) => Rect; min: number } | null>(null);
   const settled = useRef<Settled>(new Map());
   const input = useRef<PaintInput | null>(null), dirty = useRef(true), ease = useRef(createEase());
-  const spread = useRef(new Map<string, number>()); // how far out of its layout place each project's members are drawn
   const zoomed = useRef(-Infinity), resting = useRef<ReturnType<typeof setTimeout> | undefined>(undefined); // when the zoom last changed
   const tween = useRef<{ from: Map<string, Point>; began: number } | null>(null), last = useRef(new Map<string, Point>()); // where each was last drawn settled
   const [composer, setComposer] = useState<string | null>(null); // the hub a new chat is being written for
@@ -523,7 +534,6 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
     if (base.ease.turn()) dirty.current = true;
     for (const [id, need] of out.need) built.set(id, levelOf(built.get(id), need)); // what renders for it paints again
     for (const [id, n] of out.inside) built.set(id + "#n", n);
-    spread.current = out.spread;
     // A new layout (a chat or a process appearing) moves places. The view goes with the one being written
     // in, so that it stays where it is on the screen.
     const id = typing.current, at = id ? /translate\((-?[\d.]+)px, *(-?[\d.]+)px\)/.exec(els.get(id)?.slot?.style.transform ?? "") : null;
@@ -586,7 +596,8 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
   // a zoom about a screen point: what is under it stays, also while the projects round it make room
   const zoomOn = useCallback((v: View, p: Point, factor: number): View => {
     const out = zoomAt(v, p.x, p.y, factor, bounds.current?.min ?? K_MIN);
-    const d = slide(places.current?.laid.hubs.values() ?? [], { x: v.x + p.x / v.k, y: v.y + p.y / v.k }, openness(v.k), openness(out.k));
+    const now = input.current;
+    const d = now ? slide(now.hubs, { x: v.x + p.x / v.k, y: v.y + p.y / v.k }, arranged(now, v.k).spread, arranged(now, out.k).spread) : { x: 0, y: 0 };
     return { ...out, x: out.x + d.x, y: out.y + d.y };
   }, []);
   useEffect(() => () => clearTimeout(resting.current), []);
@@ -688,8 +699,11 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
     return (shown.current = out);
   }, [shape, tall, pinned]);
   const fitted = useRef<boolean | null>(kept?.fitted ?? null); // the screen's shape the view was last fitted to
-  const hubsAt = (k: number): [string, Disc][] => [...laid.hubs].map(([id, h]) => [id, hubAt(h, openness(k))]);
-  const world = (k: number) => boundsOf(hubsAt(k).map(([, h]) => discRect(h)));
+  // where the hubs and their circles are at `k`; 0: as the far marks they are, each with its room round it
+  const farDiscs = (): [string, Disc][] => [...laid.hubs].map(([id, h]) => [id, { x: h.x, y: h.y, r: farRadius(id) }]);
+  const hubsAt = (k: number): [string, Disc][] => (k && input.current ? arranged(input.current, k).hubs.map((h) => [h.id, { x: h.x, y: h.y, r: h.R }]) : farDiscs());
+  // the scene: every hub with at least the light round it
+  const world = (k: number) => boundsOf(hubsAt(k).map(([id, h]) => discRect({ ...h, r: Math.max(h.r, farRadius(id)) })));
   // A fitted view keeps clear of the fixed controls on a narrow screen: menu and layers above, counts below.
   const fitClear = (rect: Rect, min: number, max: number): View => {
     const narrow = size.w <= NARROW, top = narrow ? 56 : 0, v = fitRect(rect, { w: size.w, h: size.h - (narrow ? top + 44 : 0) }, min, max);
@@ -704,23 +718,30 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
   };
   // no further out than the whole scene, and never so far off it that the screen is empty
   bounds.current = laid.hubs.size ? { scene: world, min: fitAll().k } : null;
-  const clusterRect = (id: string): Rect => {
-    const hub = laid.hubs.get(id)!;
-    return boundsOf([hubBox(hub, hubSize(byId.get(id)!)), ...(members.get(id) ?? []).flatMap((o) => { const p = laid.at.get(o.id), l = slotOf(o); return p && l ? [{ ...p, w: l.w, h: l.h }] : []; })]);
-  };
   const roleOf = useMemo(() => roles(objects, links), [objects, links]);
-  // The view that shows a hub's chats, or one object in it: at the zoom where its coming out is complete.
+  // Where the map has spread to at `k`, for what stands in this hub.
+  const shift = (id: string, k: number): Point => {
+    const h = laid.hubs.get(id), s = input.current ? arranged(input.current, k).spread - 1 : 0;
+    return h ? { x: h.x * s, y: h.y * s } : { x: 0, y: 0 };
+  };
+  const area = () => ({ w: size.w - 2 * PAD.side, h: size.h - PAD.top - PAD.bottom });
+  // The view that shows a hub's circle filled with what is in it, or one object in it: at the zoom where its
+  // coming out is complete.
   const target = (hub: string, object?: string): View | null => {
     const h = laid.hubs.get(hub);
     if (!h) return null;
     const o = object ? byId.get(object) : undefined, p = object ? laid.at.get(object) : undefined, l = o ? slotOf(o) : null;
-    if (o && p && l?.circle) return fitClear({ x: p.x, y: p.y - 70, w: l.w, h: l.h + 70 }, 0.5, 1.6); // with its name
     if (o && p && l) {
-      const open = (l.shape === "window" ? FORM[1] : Math.max(READ, BLOOM[roleOf.get(o.id)?.role ?? "member"][1])) / boost(h.r);
-      return fitClear({ ...p, w: l.w, h: l.h }, open, Math.max(open, 1.1));
+      // the spread goes with the zoom: the view is worked out again at the zoom it lands on
+      const least = l.circle ? 0.5 : (l.shape === "window" ? FORM[1] : Math.max(READ, BLOOM[roleOf.get(o.id)?.role ?? "member"][1])) / boost(h.r);
+      const over = l.circle ? 70 : 0, at = (k: number) => { const d = shift(hub, k); return { x: p.x + d.x, y: p.y + d.y - over, w: l.w, h: l.h + over }; };
+      const first = fitClear(at(1), least, Math.max(least, l.circle ? 1.6 : 1.1));
+      return fitClear(at(first.k), least, Math.max(least, l.circle ? 1.6 : 1.1));
     }
-    // the project's circle in the view, no further out than what is in it is out
-    return fitClear(discRect(h), BLOOM.satellite[1] * 0.85 / boost(h.r), READ / boost(h.r) * 2);
+    const circle = (k: number): Disc => hubsAt(k).find(([id]) => id === hub)?.[1] ?? h;
+    let k = 0.6;
+    for (let i = 0; i < 4; i++) { const r = circle(k).r, a = area(); k = Math.min(FLY_MOST, Math.max(FLY_LEAST, Math.min(a.w, a.h) / (2 * r))); }
+    return fitClear(discRect(circle(k)), k, k);
   };
   const zoomTo = (hub: string, object?: string) => {
     const v = target(hub, object);
@@ -732,7 +753,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
   const reveal = (id: string) => {
     const o = byId.get(id), p = laid.at.get(id), slot = o ? slotOf(o) : null, h = laid.hubs.get(o?.group ?? "");
     if (!p || !slot || !h) return;
-    const v = view.current, k = Math.max(v.k, READ / boost(h.r)), x = p.x + slot.w / 2, y = p.y + slot.h / 2, sx = (x - v.x) * v.k, sy = (y - v.y) * v.k;
+    const v = view.current, k = Math.max(v.k, READ / boost(h.r)), by = shift(o!.group!, k), x = p.x + by.x + slot.w / 2, y = p.y + by.y + slot.h / 2, sx = (x - v.x) * v.k, sy = (y - v.y) * v.k;
     const seen = k === v.k && sx > 60 && sx < size.w - 60 && sy > 80 && sy < size.h * 0.55;
     if (!seen) { moved.current = true; fly({ x: x - size.w / 2 / k, y: y - size.h / 2 / k, k }); }
   };
@@ -808,8 +829,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
     g.moved = true;
     clearTimeout(hold.current);
     g.at.set(e.pointerId, p);
-    const wide = g.node ? spread.current.get(byId.get(g.node)?.group ?? "") ?? 1 : 1; // the finger keeps hold of what it drags
-    if (g.node) setDrag({ id: g.node, x: g.origin.x + (p.x - g.start.x) / v.k / wide, y: g.origin.y + (p.y - g.start.y) / v.k / wide });
+    if (g.node) setDrag({ id: g.node, x: g.origin.x + (p.x - g.start.x) / v.k, y: g.origin.y + (p.y - g.start.y) / v.k });
     else { moved.current = true; show({ ...v, x: v.x - (p.x - from.x) / v.k, y: v.y - (p.y - from.y) / v.k }); }
   };
   const onPointerEnd = (e: React.PointerEvent) => {
@@ -987,7 +1007,7 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
       if (!look || !c) return [];
       const window_ = look.shape === "window", r = roleOf.get(o.id)!, full = slotOf(o)!;
       return [{ o, look, id: o.id, hub: o.group!, chars: o.label.length, role: r.role, from: r.from, live: inUse(o) || ((!!o.open || !!o.inner) && o.kind === "chat" && !o.dim && (o.status === "busy" || o.status === "waiting" || o.status === "ready")), dot: inUse(o) ? DEVICE_DOT : undefined, x: c.x, y: c.y, w: full.w, h: full.h, window: window_, morph: full.shape === "window",
-        ring: o.load !== undefined, circle: look.circle ? look.w / 2 : undefined, disc: (kind.node?.disc ?? 0) * (o.inner ? INNER : 1) || look.disc || 44, grow: look.grow[0] + (look.grow[1] - look.grow[0]) * o.weight, weight: o.weight, dim: !!o.dim, status: o.status, noticed: o.noticed }];
+        ring: o.load !== undefined, circle: look.circle ? look.w / 2 : undefined, disc: (kind.node?.disc ?? 0) * (o.inner ? INNER : 1) || look.disc || 44, grow: look.grow[0] + (look.grow[1] - look.grow[0]) * o.weight, weight: o.weight, dim: !!o.dim, status: o.status, noticed: o.noticed, ...(look.circle ? { held: stackCount(o) } : {}) }];
     });
     const piles = new Set(items.filter((i) => i.from && (i.role === "worker" || i.role === "deep")).map((i) => i.from!));
     // a branch just merged: how far it is from the branch that took it
@@ -999,8 +1019,8 @@ export default function ChatMapOverlay({ onMenu, onOpen, onStart, onView, onSpaw
     for (const p of pulses) { active.add(p.event.from); active.add(p.event.to); }
     const paintHubs = hubs.flatMap((h): PaintHub[] => {
       const at = laid.hubs.get(h.id);
-      return at ? [{ id: h.id, chars: h.label.length, x: at.x, y: at.y, r: at.r, far: at.far, top: at.y - hubSize(h).h / 2 + HUB_DISC / 2 + 4, count: (members.get(h.id) ?? []).filter((o) => !o.dim).length, weight: h.weight,
-        ring: h.load !== undefined, load: h.load, status: hubState.get(h.id)!.urgent, noticed: hubState.get(h.id)!.noticed, lively: active.has(h.id) || (members.get(h.id) ?? []).some((o) => active.has(o.id)), meters: !!h.detail?.rows?.length }] : [];
+      return at ? [{ id: h.id, chars: h.label.length, x: at.x, y: at.y, r: at.r, top: at.y, count: (members.get(h.id) ?? []).filter((o) => !o.dim).length, weight: h.weight,
+        ring: h.load !== undefined, load: h.load, status: hubState.get(h.id)!.urgent, noticed: hubState.get(h.id)!.noticed, lively: active.has(h.id) || (members.get(h.id) ?? []).some((o) => active.has(o.id)), dials: false }] : [];
     });
     const groupOf = (id: string) => byId.get(id)?.group ?? id;
     const link = (a: string, b: string, alpha: number, tint: string, tie: boolean, back = false): PaintLink => {

@@ -1,8 +1,8 @@
 import { test, expect } from "bun:test";
-import { clustersFor, hubAt, layoutGraph, slotOf, stackCount } from "./chatmap-layout";
-import { openness, unfold, roles, boost } from "./map-zoom";
+import { clustersFor, layoutGraph, slotOf, stackCount } from "./chatmap-layout";
+import { roles, boost } from "./map-zoom";
 import { borderAt, isMembership } from "./chatmap";
-import { stackShown, placed } from "./map-paint";
+import { stackShown, arrange } from "./map-paint";
 import { stackPlace, stackRadius } from "./map-kinds";
 import { hubUnder, itemObject, tapAction, ageOf } from "./map-tap";
 import type { MapObject } from "./map-model";
@@ -23,17 +23,18 @@ const role = roles(objects, links);
 
 test("a member is inside its project's circle at every zoom, and nothing jumps", () => {
   const h = g.hubs.get("project:a")!;
-  const items = objects.filter((o) => o.group).map((o) => { const p = g.at.get(o.id)!, l = slotOf(o)!; return { id: o.id, hub: o.group!, from: role.get(o.id)!.from, role: role.get(o.id)!.role, x: p.x + l.w / 2, y: p.y + l.h / 2, live: o.status === "busy" }; });
+  const items = objects.filter((o) => o.group).map((o) => { const p = g.at.get(o.id)!, l = slotOf(o)!; return { id: o.id, hub: o.group!, from: role.get(o.id)!.from, role: role.get(o.id)!.role, x: p.x + l.w / 2, y: p.y + l.h / 2, live: o.status === "busy", w: l.w, h: l.h, disc: 44, grow: 1, ring: false, window: false, morph: false, ...(l.circle ? { circle: l.w / 2 } : {}) }; });
+  const hub = { ...h, id: "project:a", count: items.length, weight: 0.5, status: "idle", lively: true, dials: false };
   let was: Map<string, { x: number; y: number }> | null = null;
   for (let i = 0; i <= 300; i++) {
-    const k = 0.04 * Math.pow(3 / 0.04, i / 300), c = hubAt(h, openness(k));
-    const { hubs, items: now } = placed({ hubs: [{ ...h, id: "project:a" } as never], items: items as never }, k);
-    const at = unfold(now, new Map(hubs.map((x) => [x.id, { ...x, rim: 6 / k, centre: x.y }])), k);
-    for (const [id, d] of at) {
-      expect(Math.hypot(d.x - c.x, d.y - c.y)).toBeLessThanOrEqual(Math.max(c.r, 22 / k));
-      if (was) expect(Math.hypot(d.x - was.get(id)!.x, d.y - was.get(id)!.y)).toBeLessThan(h.r * 0.12);
+    const k = 0.04 * Math.pow(3 / 0.04, i / 300);
+    const out = arrange({ hubs: [hub as never], items: items as never, size: { w: 1440, h: 900 }, narrow: false }, k), c = out.hubs[0];
+    for (const [id, d] of out.drawn) {
+      // a busy chat's dot stands just off the mark until the circle is there
+      if (c.born === 1) expect(Math.hypot(d.x - c.x, d.y - c.y)).toBeLessThanOrEqual(c.R);
+      if (was) expect(Math.hypot(d.x - was.get(id)!.x, d.y - was.get(id)!.y) * k).toBeLessThan(40);
     }
-    was = at;
+    was = out.drawn;
   }
 });
 

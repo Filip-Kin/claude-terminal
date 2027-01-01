@@ -1,7 +1,7 @@
 // The chat map's geometry (app/chatmap.tsx): the force-directed cluster and the view (pan and zoom). It
 // works on objects and links (map-model.ts); what a kind looks like is map-kinds.ts's to say, what a zoom
 // does to it map-zoom.ts's.
-import { kindOf, linkOf, stackRadius, HUB_H, HUB_W, PANEL_H, PANEL_W, type Look } from "./map-kinds";
+import { kindOf, linkOf, stackRadius, HUB_H, HUB_W, MACHINE_BOX, type Look } from "./map-kinds";
 import type { MapEvent, MapLink, MapObject, MapStatus } from "./map-model";
 export type Point = { x: number; y: number };
 export type View = { x: number; y: number; k: number }; // x, y: the scene point at the top left of the screen
@@ -11,10 +11,10 @@ export const BODY_GAP = 18;
 export const K_MIN = 0.02, K_MAX = 3;
 
 // #region graph
-// The map is a force-directed cluster: a hub per project, its chats and notes held to it (and a chat to the
-// chat that started it) by springs, everything pushed apart by the size of the box it is drawn as. Each
-// project settles by itself, then the projects settle against each other. Nothing is random and nothing
-// moves on screen while it settles: the same input gives the same places.
+// A hub per project and machine, its things packed round it: the most important nearest the middle. Then the
+// hubs are placed against each other as the small marks they are from far out. A circle is only as big as
+// what it shows at a zoom (map-paint.ts), and where two would meet the whole map spreads by one factor, so
+// the cluster keeps its shape. Nothing is random: the same input gives the same places.
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 export function boundsOf(rects: Rect[]): Rect {
   if (!rects.length) return { x: 0, y: 0, w: 0, h: 0 };
@@ -24,69 +24,57 @@ export function boundsOf(rects: Rect[]): Rect {
 }
 const seedOf = (s: string): number => { let h = 2166136261; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619); return (h >>> 0) / 4294967296; };
 
-export type Body = { key: string; w: number; h: number; gap?: number; pin?: Point; near?: string }; // pin and positions: the centre, from the hub. near: the body it starts beside
+export type Body = { key: string; w: number; h: number; gap?: number; pin?: Point; near?: string; round?: boolean; tier?: number }; // pin and positions: the centre, from the hub. near: the body it stands beside. round: a circle of width w. tier: the lower, the nearer the middle
 export type Spring = [string, string]; // two bodies, or a body and the hub
-type Dot = { x: number; y: number; w: number; h: number; q: number; gap: number; fixed: boolean };
+type Spot = { x: number; y: number; w: number; h: number; gap: number; round: boolean };
 
-// Pushes two overlapping boxes apart along the shorter way out; false: they do not overlap.
-function part(a: Dot, b: Dot): boolean {
-  const dx = b.x - a.x, dy = b.y - a.y;
-  const gap = Math.max(a.gap, b.gap), ox = (a.w + b.w) / 2 + gap - Math.abs(dx), oy = (a.h + b.h) / 2 + gap - Math.abs(dy);
-  if (ox <= 0.01 || oy <= 0.01 || (a.fixed && b.fixed)) return false;
-  const sa = a.fixed ? 0 : b.fixed ? 1 : 0.5, sb = 1 - sa;
-  if (ox < oy) { const push = (dx < 0 ? -1 : 1) * ox; a.x -= push * sa; b.x += push * sb; }
-  else { const push = (dy < 0 ? -1 : 1) * oy; a.y -= push * sa; b.y += push * sb; }
-  return true;
+// Do two things, with the room kept between them, share any space?
+function meets(a: Spot, b: Spot): boolean {
+  const gap = Math.max(a.gap, b.gap), dx = Math.abs(b.x - a.x), dy = Math.abs(b.y - a.y);
+  if (a.round && b.round) return Math.hypot(dx, dy) < (a.w + b.w) / 2 + gap - 0.01;
+  if (a.round !== b.round) {
+    const c = a.round ? a : b, box = a.round ? b : a;
+    return Math.hypot(Math.max(0, dx - box.w / 2), Math.max(0, dy - box.h / 2)) < c.w / 2 + gap - 0.01;
+  }
+  return dx < (a.w + b.w) / 2 + gap - 0.01 && dy < (a.h + b.h) / 2 + gap - 0.01;
 }
-const touches = (a: Dot, b: Dot) => Math.abs(b.x - a.x) < (a.w + b.w) / 2 && Math.abs(b.y - a.y) < (a.h + b.h) / 2;
+const reach = (d: Spot): number => (d.round ? Math.hypot(d.x, d.y) + d.w / 2 : Math.hypot(Math.abs(d.x) + d.w / 2, Math.abs(d.y) + d.h / 2));
 
-// One project: its hub at 0,0. Every link is a spring, so what has more links sits nearer the middle.
-// `from`: where the bodies were, so a change moves little. A pinned body stays.
-// The place a hub itself takes; one with meters takes their panel too.
-// A hub is a region, not a thing in it: only the numbers of a machine take room at its middle.
+// The place a hub itself takes among its things: nothing for a project, whose mark goes as its circle opens;
+// a machine's dials stay.
 export const hubSize = (o: Pick<MapObject, "kind" | "detail">): Size =>
-  (kindOf(o.kind).rows && o.detail?.rows?.length ? { w: PANEL_W, h: PANEL_H } : { w: 60, h: 60 });
+  (kindOf(o.kind).rows && o.detail?.rows?.length ? { w: MACHINE_BOX, h: MACHINE_BOX } : { w: 0, h: 0 });
+
+const STEP = 16, ARC = 28; // how finely places are tried
+// The free place nearest `to`, on rings round it. `min`: a ring inside of which nothing was free before.
+function place(b: Spot, placed: readonly Spot[], to: Point, min: number, turn: number): number {
+  for (let d = min; ; d += STEP) {
+    const n = Math.max(1, Math.ceil((2 * Math.PI * d) / ARC));
+    for (let i = 0; i < n; i++) {
+      const t = turn + (2 * Math.PI * i) / n;
+      b.x = to.x + Math.cos(t) * d; b.y = to.y + Math.sin(t) * d * 0.9; // a little wider than high, as screens are
+      if (!placed.some((p) => meets(b, p))) return d;
+    }
+  }
+}
+// One project: its hub at 0,0, the rest packed round it in order of tier, then of links. A pinned body stays,
+// one that had a place (`from`) looks for the free place nearest to it, and one with a `near` starts beside it.
 export function settleCluster(hub: string, bodies: Body[], springs: Spring[] = [], from: ReadonlyMap<string, Point> = new Map(), size: Size = { w: HUB_W, h: HUB_H }): { at: Map<string, Point>; r: number } {
-  const index = new Map([[hub, 0], ...bodies.map((b, i): [string, number] => [b.key, i + 1])]);
-  const ties = springs.flatMap(([a, b]) => { const i = index.get(a), j = index.get(b); return i !== undefined && j !== undefined && i !== j ? [[i, j] as const] : []; });
-  const dots: Dot[] = [{ x: 0, y: 0, w: size.w, h: size.h, q: 60, gap: BODY_GAP, fixed: true }, ...bodies.map((b, i) => {
-    const turn = i * 2.399963 + seedOf(b.key), out = 170 + 46 * Math.sqrt(i); // golden angle: an even first spread
-    const by = b.near ? bodies.find((o) => o.key === b.near)?.pin : undefined;
-    const start = b.pin ?? from.get(b.key) ?? (by ? { x: by.x * 1.15, y: by.y * 1.15 + 20 } : undefined) ?? { x: Math.cos(turn) * out * 1.3, y: Math.sin(turn) * out };
-    return { x: start.x, y: start.y, w: b.w, h: b.h, q: Math.sqrt(b.w * b.h) / 2, gap: b.gap ?? BODY_GAP, fixed: !!b.pin };
-  })];
-  const n = dots.length, ticks = from.size ? 80 : 220;
-  for (let t = 0; t < ticks; t++) {
-    const alpha = 1 - t / ticks;
-    for (const [i, j] of ties) {
-      const a = dots[i], b = dots[j], dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 1;
-      const pull = ((d - (a.q + b.q) * 0.9 - 40) / d) * 0.05 * alpha;
-      if (!a.fixed) { a.x += dx * pull; a.y += dy * pull; }
-      if (!b.fixed) { b.x -= dx * pull; b.y -= dy * pull; }
-    }
-    for (const a of dots) if (!a.fixed) { a.x -= a.x * 0.012 * alpha; a.y -= a.y * 0.016 * alpha; } // a weak, even gravity
-    for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
-      const a = dots[i], b = dots[j], dx = b.x - a.x, dy = b.y - a.y, d2 = Math.max(400, dx * dx + dy * dy);
-      const push = (a.q * b.q * 0.9 * alpha) / (d2 * Math.sqrt(d2));
-      if (!a.fixed) { a.x -= dx * push; a.y -= dy * push; }
-      if (!b.fixed) { b.x += dx * push; b.y += dy * push; }
-      part(a, b);
-    }
+  const links = new Map<string, number>();
+  for (const [a, b] of springs) if (a !== b) { links.set(a, (links.get(a) ?? 0) + 1); links.set(b, (links.get(b) ?? 0) + 1); }
+  const spot = (b: Body): Spot => ({ x: 0, y: 0, w: b.w, h: b.h, gap: b.gap ?? BODY_GAP, round: !!b.round });
+  const order = [...bodies].sort((a, b) => Number(!!b.pin) - Number(!!a.pin) || (a.tier ?? 0) - (b.tier ?? 0) || (links.get(b.key) ?? 0) - (links.get(a.key) ?? 0) || (a.key < b.key ? -1 : 1));
+  const placed: Spot[] = size.w ? [{ x: 0, y: 0, w: size.w, h: size.h, gap: BODY_GAP, round: size.w === MACHINE_BOX }] : [];
+  const at = new Map<string, Point>(), done = new Map<string, number>(); // done: by size, how far out the last one went
+  for (const b of order) {
+    const d = spot(b), was = b.pin ?? from.get(b.key), beside = b.near ? at.get(b.near) : undefined;
+    if (b.pin) { d.x = b.pin.x; d.y = b.pin.y; }
+    else if (was || beside) place(d, placed, was ?? beside!, 0, seedOf(b.key) * 2 * Math.PI);
+    else { const like = `${b.w}x${b.h}`; done.set(like, place(d, placed, { x: 0, y: 0 }, done.get(like) ?? 0, seedOf(b.key) * 2 * Math.PI)); }
+    placed.push(d);
+    at.set(b.key, { x: d.x, y: d.y });
   }
-  for (let pass = 0, moved = true; moved && pass < 120; pass++) {
-    moved = false;
-    for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) if (part(dots[i], dots[j])) moved = true;
-  }
-  // a crowd that will not give way: the later body walks outwards to free room
-  for (let i = 1; i < n; i++) {
-    const a = dots[i];
-    if (a.fixed || !dots.slice(0, i).some((b) => touches(a, b))) continue;
-    const turn = Math.atan2(a.y, a.x);
-    for (let d = Math.hypot(a.x, a.y); dots.slice(0, i).some((b) => touches(a, b)); d += 24) { a.x = Math.cos(turn) * d; a.y = Math.sin(turn) * d; }
-  }
-  const at = new Map(bodies.map((b, i) => [b.key, { x: dots[i + 1].x, y: dots[i + 1].y }]));
-  const r = Math.max(0, ...dots.map((d) => Math.hypot(Math.abs(d.x) + d.w / 2, Math.abs(d.y) + d.h / 2)));
-  return { at, r };
+  return { at: new Map(bodies.map((b) => [b.key, at.get(b.key)!])), r: Math.max(0, ...placed.map(reach)) };
 }
 
 export const HUB_GAP = 90;
@@ -118,53 +106,39 @@ export function settleHubs(items: HubIn[], aspect: number, from: ReadonlyMap<str
   return out;
 }
 
-// x, y: the centre, r: the radius, with everything in it out. far: both as it is seen from far out, where
-// only the hub, its name and a few dots show.
-export type Disc = Point & { r: number; far?: Point & { r: number } };
+// x, y: where the hub stands, seen from far out; r: the radius of all of it out.
+export type Disc = Point & { r: number };
 
 // #region room by what shows
-// Two settled places for the same hubs. Far out every project takes the same room, whatever it holds. Open,
-// it takes its own: that layout is the far one with overlapping projects pushed apart, so nothing changes
-// sides on the way between them and only what is round a large project moves.
+// Far out every hub takes the same room, whatever it holds.
 export const FAR_R = 600;
 const FAR_WIDE = 1.25; // names are wide: far places stand further apart sideways than up and down
 export const farRadius = (id: string): number => Math.round(FAR_R * (0.87 + 0.26 * seedOf(id))); // a little uneven: no grid
-export function spreadHubs(items: HubIn[], from: ReadonlyMap<string, Point>): Map<string, Point> {
-  const all = [...items].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).map((c) => ({ ...c, ...(from.get(c.id) ?? { x: 0, y: 0 }) }));
-  const own = (p: (typeof all)[number], other: Point) => p.members.every((m) => Math.hypot(m.x, m.y) < Math.hypot(p.x + m.x - other.x, p.y + m.y - other.y));
-  for (let pass = 0, moved = true; moved && pass < 600; pass++) {
-    moved = false;
-    for (let i = 0; i < all.length; i++) for (let j = i + 1; j < all.length; j++) {
-      const a = all[i], b = all[j], d = Math.hypot(b.x - a.x, b.y - a.y);
-      const short = a.r + b.r + HUB_GAP - d, mixed = short <= 0.01 && d <= 2 * Math.max(a.r, b.r) && !(own(a, b) && own(b, a));
-      if (short <= 0.01 && !mixed) continue;
-      moved = true;
-      const by = mixed ? 40 : short + 0.5, turn = d > 1 ? Math.atan2(b.y - a.y, b.x - a.x) : seedOf(a.id + b.id) * 2 * Math.PI;
-      const sa = (b.r * b.r) / (a.r * a.r + b.r * b.r); // the larger one gives way less
-      a.x -= Math.cos(turn) * by * sa; a.y -= Math.sin(turn) * by * sa;
-      b.x += Math.cos(turn) * by * (1 - sa); b.y += Math.sin(turn) * by * (1 - sa);
-    }
+export const ROOM_GAP = 40; // kept between two circles
+// How far the map is spread, so that no two of these circles (at their far places, as big as they are drawn)
+// come closer than ROOM_GAP: one factor for all of it, so the cluster keeps its shape. It moves as evenly as
+// the radii do.
+export function spreadFactor(discs: readonly Disc[]): number {
+  let s = 1;
+  for (let i = 0; i < discs.length; i++) for (let j = i + 1; j < discs.length; j++) {
+    const a = discs[i], b = discs[j], d = Math.hypot(a.x - b.x, a.y - b.y);
+    if (d > 1) s = Math.max(s, (a.r + b.r + ROOM_GAP) / d);
   }
-  return new Map(all.map((c) => [c.id, { x: c.x, y: c.y }]));
+  return s;
 }
-// A hub `t` of the way from its far place to its open one.
-export function hubAt(h: Disc, t: number): Point & { r: number } {
-  const f = h.far;
-  return !f || t >= 1 ? { x: h.x, y: h.y, r: h.r } : { x: f.x + (h.x - f.x) * t, y: f.y + (h.y - f.y) * t, r: f.r + (h.r - f.r) * t };
-}
-// How far the scene under `p` moves when the hubs go from `t0` to `t1` of the way: what the hubs round it
-// do, the nearest counting most. A zoom that adds this keeps what it points at under the pointer.
-export function slide(hubs: Iterable<Disc>, p: Point, t0: number, t1: number): Point {
+// How far the scene under `p` moves when the spread goes from `s0` to `s1`: what the hubs round it do, the
+// nearest counting most. A zoom that adds this keeps what it points at under the pointer.
+export function slide(hubs: Iterable<Point>, p: Point, s0: number, s1: number): Point {
   let x = 0, y = 0, all = 0;
-  if (t0 !== t1) for (const h of hubs) {
-    const a = hubAt(h, t0), b = hubAt(h, t1), w = 1 / (Math.hypot(p.x - a.x, p.y - a.y) ** 2 + 100 ** 2) ** 2;
-    x += w * (b.x - a.x); y += w * (b.y - a.y); all += w;
+  if (s0 !== s1) for (const h of hubs) {
+    const w = 1 / (Math.hypot(p.x - h.x * s0, p.y - h.y * s0) ** 2 + 100 ** 2) ** 2;
+    x += w * h.x * (s1 - s0); y += w * h.y * (s1 - s0); all += w;
   }
   return all ? { x: x / all, y: y / all } : { x: 0, y: 0 };
 }
 // #endregion
 export type Cluster = { id: string; bodies: Body[]; springs: Spring[]; hub?: Size };
-export type GraphLayout = { hubs: Map<string, Disc>; at: Map<string, Point> }; // at: top left corners
+export type GraphLayout = { hubs: Map<string, Disc>; at: Map<string, Point> }; // at: top left corners, with the hubs at their far places
 
 export const attention = (status: MapStatus | undefined): boolean => status === "waiting" || status === "ready";
 // The room the layout keeps for an object: its kind's open size, whatever it is doing now, so that a chat
@@ -211,10 +185,11 @@ export function clustersFor(objects: MapObject[], links: MapLink[], pins: Readon
     const bodies = (members.get(hub.id) ?? []).flatMap((o): Body[] => {
       const look = slotOf(o);
       const parent = o.inner ? ties.find((l) => l[1] === o.id && l[0] !== hub.id)?.[0] : undefined; // a subagent starts beside its chat
-      return look ? [{ key: o.id, w: look.w, h: look.h, ...(parent ? { near: parent } : {}), ...(look.gap ? { gap: look.gap } : {}), ...(pins.has(o.id) ? { pin: pins.get(o.id) } : {}) }] : [];
+      const kind = kindOf(o.kind), tier = look?.circle ? 1 : kind.satellite ? 2 : 0;
+      return look ? [{ key: o.id, w: look.w, h: look.h, tier, ...(look.circle ? { round: true } : {}), ...(parent ? { near: parent } : {}), ...(look.gap ? { gap: look.gap } : {}), ...(pins.has(o.id) ? { pin: pins.get(o.id) } : {}) }] : [];
     });
     const here = new Set([hub.id, ...bodies.map((b) => b.key)]);
-    return { id: hub.id, bodies, springs: ties.filter(([a, b]) => here.has(a) && here.has(b)), hub: hubSize(hub) };
+    return { id: hub.id, bodies, springs: ties.filter(([a, b]) => here.has(a) && here.has(b) && a !== hub.id && b !== hub.id), hub: hubSize(hub) };
   });
 }
 
@@ -226,7 +201,7 @@ const sigOf = (c: Cluster): string => JSON.stringify([c.bodies, c.springs, c.hub
 function held(c: Cluster, prev: GraphLayout): Body[] {
   const hub = prev.hubs.get(c.id);
   if (!hub) return c.bodies;
-  const size = c.hub ?? { w: HUB_W, h: HUB_H }, taken: Rect[] = [{ x: -size.w / 2, y: -size.h / 2, ...size }];
+  const size = c.hub ?? { w: 0, h: 0 }, taken: Rect[] = size.w ? [{ x: -size.w / 2, y: -size.h / 2, ...size }] : [];
   return c.bodies.map((b) => {
     const was = prev.at.get(b.key), pin = b.pin ?? (was ? { x: was.x + b.w / 2 - hub.x, y: was.y + b.h / 2 - hub.y } : undefined);
     if (!pin) return b;
@@ -236,24 +211,22 @@ function held(c: Cluster, prev: GraphLayout): Body[] {
     return { ...b, pin };
   });
 }
-const R_STEP = 100; // a project's radius grows in steps, so a small change moves no neighbour
+const R_LEAST = 110; // of a project with next to nothing in it
 export function layoutGraph(clusters: Cluster[], aspect: number, prev?: GraphLayout, settled?: Settled): GraphLayout {
   const parts = clusters.map((c) => {
     const sig = settled ? sigOf(c) : "", had = settled?.get(c.id);
-    if (had && had.sig === sig) return { ...c, at: had.at, r: Math.max(had.r, farRadius(c.id)) };
-    const s = settleCluster(c.id, prev ? held(c, prev) : c.bodies, c.springs, new Map(), c.hub), r = Math.max(220, Math.ceil(s.r / R_STEP) * R_STEP);
+    if (had && had.sig === sig) return { ...c, at: had.at, r: had.r };
+    const s = settleCluster(c.id, prev ? held(c, prev) : c.bodies, c.springs, new Map(), c.hub), r = Math.max(R_LEAST, Math.round(s.r));
     settled?.set(c.id, { sig, at: s.at, r });
-    return { ...c, at: s.at, r: Math.max(r, farRadius(c.id)) }; // a region only ever grows as it is gone into
+    return { ...c, at: s.at, r };
   });
-  // a project stays where it was far out for as long as that place is free; its open place follows from that
-  const from = new Map(parts.flatMap((p): [string, Point][] => { const h = prev?.hubs.get(p.id)?.far; return h ? [[p.id, { x: h.x / FAR_WIDE, y: h.y }]] : []; }));
-  const narrow = settleHubs(parts.map((p) => ({ id: p.id, r: farRadius(p.id), members: [] })), aspect / FAR_WIDE, from);
-  const far = new Map([...narrow].map(([id, q]): [string, Point] => [id, { x: q.x * FAR_WIDE, y: q.y }]));
-  const spots = spreadHubs(parts.map((p) => ({ id: p.id, r: p.r, members: [...p.at.values()] })), far);
+  // a hub stays where it was for as long as that place is free
+  const from = new Map(parts.flatMap((p): [string, Point][] => { const h = prev?.hubs.get(p.id); return h ? [[p.id, { x: h.x / FAR_WIDE, y: h.y }]] : []; }));
+  const spots = settleHubs(parts.map((p) => ({ id: p.id, r: farRadius(p.id), members: [] })), aspect / FAR_WIDE, from);
   const out: GraphLayout = { hubs: new Map(), at: new Map() };
   for (const p of parts) {
-    const c = spots.get(p.id)!;
-    out.hubs.set(p.id, { x: c.x, y: c.y, r: p.r, far: { ...far.get(p.id)!, r: farRadius(p.id) } });
+    const q0 = spots.get(p.id)!, c = { x: q0.x * FAR_WIDE, y: q0.y };
+    out.hubs.set(p.id, { ...c, r: p.r });
     for (const b of p.bodies) { const q = p.at.get(b.key)!; out.at.set(b.key, { x: c.x + q.x - b.w / 2, y: c.y + q.y - b.h / 2 }); }
   }
   return out;

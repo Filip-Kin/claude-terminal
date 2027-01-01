@@ -20,7 +20,9 @@ export type Kind = {
   compose?: (id: string) => string;    // a new chat can be started in it: the circle it goes to
 };
 export const CARD_W = 220, CARD_H = 160, HUB_W = 190, HUB_H = 150;
-export const PANEL_W = 250, PANEL_H = 250; // a hub with meters under its name
+// A machine is its dials (map-gauge.ts): the room they take among what runs on it, and the world radius of the
+// two main ones.
+export const MACHINE_BOX = 370, DIAL_R = 150;
 export const AGENT_W = 170, AGENT_H = 116, LEAF_W = 130, LEAF_H = 92;
 
 // A window is only for what matters now (chatmap-layout.ts lookAt): else the object stays a node.
@@ -30,6 +32,11 @@ const leaf: Look = { shape: "node", w: LEAF_W, h: LEAF_H, disc: 44, grow: [0.7, 
 const stack: Look = { shape: "node", circle: true, w: 300, h: 300, disc: 44, grow: [1, 1], gap: 30 };
 export const STACK_MOST = 96, STACK_STEP = 58; // members drawn at most, and how far apart they stand
 export const stackRadius = (n: number): number => Math.round(Math.max(130, STACK_STEP * 0.62 * Math.sqrt(Math.min(n, STACK_MOST) + 0.7) + 60));
+// A stack's ring at this zoom (`ke`): a small mark until it is gone into, then all of it.
+export const STACK_MARK = 56;
+export const stackDrawn = (full: number, ke: number): number => { const t = Math.min(1, Math.max(0, (ke - 0.1) / 0.2)); return STACK_MARK + (full - STACK_MARK) * t * t * (3 - 2 * t); };
+// How much wider than their places the `n` that show stand, to fill a ring of radius `r`.
+export const stackSpread = (r: number, n: number): number => (n > 1 ? Math.min(2.6, Math.max(0.3, (r - 38) / (STACK_STEP * 0.62 * Math.sqrt(n - 0.7)))) : 1);
 // Where member `i` of a stack stands, from its centre: a sunflower, the first in the middle.
 export const stackPlace = (i: number): { x: number; y: number } => {
   const r = STACK_STEP * 0.62 * Math.sqrt(i + 0.3), t = i * 2.399963;
