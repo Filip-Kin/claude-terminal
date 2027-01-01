@@ -4,7 +4,7 @@
 // comes and goes as the zoom moves them apart; its node stays either way.
 import { smooth } from "./map-zoom";
 
-export type Box = { x0: number; y0: number; x1: number; y1: number; alpha: number; of?: string; round?: boolean; alt?: Box; moved?: boolean }; // on screen, px; of: whose, which it does not give way to. round: the circle in the box
+export type Box = { x0: number; y0: number; x1: number; y1: number; alpha: number; of?: string; round?: boolean; alt?: Box; moved?: boolean; el?: HTMLElement /* the name it is the room of */ }; // on screen, px; of: whose, which it does not give way to. round: the circle in the box
 const CLEAR = 3, COVERED = 4; // a gap this wide is free; this deep into one another, hidden
 // how deep a name reaches into a circle
 const into = (n: Box, b: Box): number => {

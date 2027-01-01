@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { BESIDE_GAP, besideDisc, CARD_FACE, CARD_SLOT, CARD_SMALL, cardShow, clockText, etaText, keepOff, lastValue, progressText, spanText, sparkline, type Card, type Obstacle } from "./map-card";
+import { BESIDE_GAP, besideDisc, CARD_FACE, CARD_SLOT, CARD_SMALL, arcRadius, cardOrMark, cardShow, covered, dotSpot, MARK_LINE, clockText, etaText, keepOff, lastValue, progressText, spanText, sparkline, type Card, type Obstacle } from "./map-card";
 import { clustersFor, layoutGraph } from "./chatmap-layout";
 import { tapAction } from "./map-tap";
 import { arrange, type PaintHub, type PaintItem } from "./map-paint";
@@ -39,26 +39,48 @@ test("a card's own place lies on no other object", () => {
   }
 });
 
-test("importance 3 keeps a readable size at any zoom and never exceeds its full size", () => {
-  for (const narrow of [false, true]) for (const ke of [0.01, 0.1, 0.5, 1, 3]) {
-    const s = cardShow(3, ke, 0, narrow);
-    expect(s.card).toBe(1);
-    expect(s.scale).toBeGreaterThanOrEqual(narrow ? 0.68 : 0.8);
-    expect(s.scale * CARD_FACE.w).toBeLessThanOrEqual(170);
-  }
+const decide = (importance: Card["importance"], ke: number, open: number, fits: boolean) => {
+  const s = cardShow(importance, ke, open);
+  return cardOrMark(importance, s.gate, open, fits ? 1 : 0);
+};
+test("readable and fits is a card, else the mark", () => {
+  expect(decide(3, 0.05, 0, true)).toEqual({ card: 1, mark: 0 });
+  expect(decide(3, 0.05, 0, false)).toEqual({ card: 0, mark: 1 });
+  expect(decide(3, 2, 1, false)).toEqual({ card: 0, mark: 1 });
+  expect(decide(2, 1, 1, true)).toEqual({ card: 1, mark: 0 });
+  expect(decide(2, 1, 1, false)).toEqual({ card: 0, mark: 1 });
 });
-test("importance 2 is a mark until it can be read, importance 1 shows only in an open circle", () => {
-  expect(cardShow(2, 0.2, 1, false)).toMatchObject({ card: 0, mark: 1 });
-  expect(cardShow(2, 1, 1, false)).toMatchObject({ card: 1, mark: 0 });
-  expect(cardShow(2, 1, 0, false)).toMatchObject({ card: 0, mark: 1 });
-  expect(cardShow(1, 1, 0, false)).toMatchObject({ card: 0, mark: 0 });
-  expect(cardShow(1, 1, 1, false)).toMatchObject({ card: 1, mark: 0 });
+test("importance: 3 a card as far out as it fits, 2 from where the zoom brings it, 1 only in an open circle", () => {
+  expect(decide(2, 0.2, 1, true)).toEqual({ card: 0, mark: 1 });
+  expect(decide(2, 1, 0, true)).toEqual({ card: 0, mark: 1 });
+  expect(decide(1, 1, 0, true)).toEqual({ card: 0, mark: 0 });
+  expect(decide(1, 1, 1, false)).toEqual({ card: 0, mark: 1 });
+  expect(decide(1, 1, 1, true)).toEqual({ card: 1, mark: 0 });
+  expect(MARK_LINE[3]).toBeGreaterThan(MARK_LINE[2]);
 });
-test("every size and share blends with the zoom, with no step", () => {
+test("a card is never smaller than its short form, and grows with no step to the whole", () => {
   for (const imp of [1, 2, 3] as const) for (let ke = 0.05; ke < 2; ke += 0.005) {
-    const a = cardShow(imp, ke, 1, false), b = cardShow(imp, ke + 0.005, 1, false);
-    for (const k of ["scale", "card", "mark", "home"] as const) expect(Math.abs(a[k] - b[k])).toBeLessThan(0.08);
+    const a = cardShow(imp, ke, 1), b = cardShow(imp, ke + 0.005, 1);
+    expect(a.full).toBeGreaterThanOrEqual(0);
+    expect(a.full).toBeLessThanOrEqual(1);
+    for (const k of ["gate", "full", "home"] as const) expect(Math.abs(a[k] - b[k])).toBeLessThan(0.08);
   }
+});
+test("covered: any name or disc under the box", () => {
+  const b = { x0: 0, y0: 0, x1: 100, y1: 40 };
+  expect(covered(b, [{ x0: 100, y0: 0, x1: 150, y1: 10 }], [{ x: 120, y: 20, r: 20 }])).toBe(0);
+  expect(covered(b, [{ x0: 99, y0: 0, x1: 150, y1: 10 }], [])).toBeGreaterThan(0);
+  expect(covered(b, [], [{ x: 110, y: 20, r: 11 }])).toBeGreaterThan(0);
+});
+
+test("a mark lies on nothing: its arc draws in, and where there is no room round the disc it goes beside it", () => {
+  const at = { x: 0, y: 0 };
+  expect(arcRadius(10, 10, 2, 0, at, [], [])).toEqual({ r: 12.5, tight: false });
+  expect(arcRadius(10, 40, 2, 0, at, [{ x0: 30, y0: -5, x1: 60, y1: 5 }], [])).toEqual({ r: 28.5, tight: false });
+  expect(arcRadius(10, 10, 2, 0, at, [{ x0: -20, y0: -30, x1: 20, y1: -9 }], []).tight).toBe(true);
+  const spot = dotSpot(10, 10, 8, 0, at, [{ x0: -40, y0: -40, x1: 40, y1: -2 }], []); // a name over it: the dot goes below
+  expect(spot.a).toBeGreaterThan(0);
+  expect(dotSpot(10, 10, 8, 0, at, [{ x0: -40, y0: -40, x1: 40, y1: 40 }], []).r).toBeLessThan(10);
 });
 
 const box = (x0: number, y0: number): Obstacle => ({ x0, y0, x1: x0 + 100, y1: y0 + 60 });
@@ -107,18 +129,22 @@ test("an open circle is drawn round its card; spread, pushes and every other pla
   expect(without.hubs[0].R).toBeLessThan(600);
 });
 
-test("beside its disc: touching, off every name and disc, short and then smaller only where nothing else will do", () => {
-  const base = { x: 0, y: 0, r: 30, reach: 30, side: 1 as const, scale: 0.8, boxes: [] as Obstacle[], discs: [] };
-  const w = (b: ReturnType<typeof besideDisc>) => (b.small ? CARD_SMALL : CARD_FACE).w * b.scale, h = (b: ReturnType<typeof besideDisc>) => (b.small ? CARD_SMALL : CARD_FACE).h * b.scale;
+test("beside its disc: touching, off every name, disc and edge, and no place is said when there is none", () => {
+  const base = { x: 0, y: 0, r: 30, reach: 30, side: 1 as const, ...CARD_FACE, small: false, boxes: [] as Obstacle[], discs: [] };
+  const box = (b: ReturnType<typeof besideDisc>) => ({ x0: b.x - b.w / 2, y0: b.y - b.h / 2, x1: b.x + b.w / 2, y1: b.y + b.h / 2 });
   const open = besideDisc(base);
-  expect([open.small, open.scale, Math.round(open.x - w(open) / 2 - 30), open.y]).toEqual([false, 0.8, BESIDE_GAP, 0]);
+  expect([open.small, open.w, Math.round(open.x - open.w / 2 - 30), open.y]).toEqual([false, CARD_FACE.w, BESIDE_GAP, 0]);
   expect(besideDisc({ ...base, side: -1 }).x).toBe(-open.x);
   const turned = besideDisc({ ...base, boxes: [{ x0: -60, y0: 25, x1: 200, y1: 60 }] }); // its own name below: the card goes up
-  expect([turned.small, turned.scale]).toEqual([false, 0.8]);
-  expect(turned.y + h(turned) / 2).toBeLessThanOrEqual(23);
-  const tight = besideDisc({ ...base, boxes: [{ x0: -300, y0: -300, x1: 300, y1: -34 }, { x0: -300, y0: 34, x1: 300, y1: 300 }] });
-  expect(tight.small).toBe(true);
-  expect(Math.round(tight.x - w(tight) / 2)).toBe(30 + BESIDE_GAP);
+  expect(turned.y + turned.h / 2).toBeLessThanOrEqual(21);
+  const edge = [{ x0: 60, y0: -999, x1: 999, y1: 999 }]; // the side of the screen: it goes round to the other side
+  const round = besideDisc({ ...base, boxes: edge });
+  expect(round.x).toBeLessThan(0);
+  expect(covered(box(round), edge, [])).toBe(0);
+  const tight = besideDisc({ ...base, boxes: [{ x0: -300, y0: -300, x1: 300, y1: -36 }, { x0: -300, y0: 36, x1: 300, y1: 300 }] });
+  expect([tight.small, tight.w]).toEqual([true, CARD_SMALL.w]);
+  const walls = [{ x0: -999, y0: -999, x1: 999, y1: 999 }];
+  expect(covered(box(besideDisc({ ...base, boxes: walls })), walls, [])).toBeGreaterThan(0);
 });
 test("the side is the roomier one, and once stored it stays", () => {
   const hubs = new Map([["project:a", { x: 0, y: 0 }], ["project:b", { x: 100, y: 0 }], ["project:c", { x: -500, y: 0 }]]);

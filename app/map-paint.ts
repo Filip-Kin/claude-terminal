@@ -14,19 +14,20 @@ import { farRadius, spreadFactor, type Disc, type Point, type Size, type View } 
 import type { MapStatus } from "./map-model";
 import { HUB_OPENS, STACK_OPENS, openSet, presence } from "./map-open";
 import { PAN_STEP } from "./map-pan";
-import { CARD_FACE, CARD_SMALL, MARK_PX, besideDisc, cardShow, keepOff, type Beside, type Move, type Obstacle } from "./map-card";
+import { CARD_FACE, CARD_SMALL, CARD_TINY, MARK_DOT, MARK_LINE, MINI_ARC, arcRadius, dotSpot, besideDisc, cardOrMark, cardShow, covered, keepOff, type Beside, type Move, type Obstacle } from "./map-card";
 
 // What there is to draw: fixed between two renders.
 // window: one now; morph: of a kind that can be
 export const WAITING = "#a78bfa", NOTICE = "#38bdf8"; // a question; a notice (styles.css has the same)
-export type PaintItem = Item & { chars: number; w: number; h: number; window: boolean; morph: boolean; disc: number; ring: boolean; dot?: number; circle?: number; held?: number; win?: number; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role; noticed?: boolean; kindChars?: number; card?: number; side?: 1 | -1 }; // card: a pinned card's importance; side: of its project's disc. kindChars: the length of the small label under its name
+export type PaintItem = Item & { chars: number; w: number; h: number; window: boolean; morph: boolean; disc: number; ring: boolean; dot?: number; circle?: number; held?: number; win?: number; grow: number; weight: number; dim: boolean; status: MapStatus; role: Role; noticed?: boolean; kindChars?: number; card?: number; side?: 1 | -1; arc?: boolean }; // card: a pinned card's importance; side: of its project's disc; arc: its mark is a progress arc. kindChars: the length of the small label under its name
 export type PaintHub = Disc & { px?: number; g?: number; chars: number; id: string; top: number; count: number; weight: number; status: MapStatus; noticed?: boolean; lively: boolean; ring: boolean; dials: boolean; load?: number; tint?: string; mark?: boolean }; // mark: it has its own silhouette
 export type PaintLink = { a: string; b: string; tint: string; alpha: number; width: number; back?: boolean; tie: boolean; cross: boolean; focused: boolean; until?: number }; // until: a message's wire, faded out by then
 export type PaintSpark = { key: string; group: string; from: string; to: string; born: number; tint: string };
 // What the map was drawn with at the zoom it stands at. While the zoom stands, what arrives changes no spread and
 // makes no mark smaller; a project moves only out of a circle grown into it (push), and stays there.
-export type Keep = { k: number; s: number; rim: Map<string, number>; push: Map<string, Point>; shown: Map<string, Point>; fixed: Set<string>; side?: Set<string> /* names standing in their second place */; off?: Map<string, Move> /* how far a pinned card stands from its own place */; beside?: Map<string, Beside> /* how it stands at its project's disc */ }; // fixed: projects that are not moved (picked, or read in view)
-export const createKeep = (): Keep => ({ k: 0, s: 1, rim: new Map(), push: new Map(), shown: new Map(), fixed: new Set(), side: new Set(), off: new Map(), beside: new Map() });
+export type Keep = { k: number; s: number; rim: Map<string, number>; push: Map<string, Point>; shown: Map<string, Point>; fixed: Set<string>; side?: Set<string> /* names standing in their second place */; off?: Map<string, Move> /* how far a pinned card stands from its own place */; beside?: Map<string, Beside> /* how it stands at its project's disc */; held?: Map<string, CardPlace> /* where it last had room, from its project's disc */; spot?: Map<string, number> /* the angle of its dot */ };
+type CardPlace = { dx: number; dy: number; w: number; h: number; small: boolean }; // fixed: projects that are not moved (picked, or read in view)
+export const createKeep = (): Keep => ({ k: 0, s: 1, rim: new Map(), push: new Map(), shown: new Map(), fixed: new Set(), side: new Set(), off: new Map(), beside: new Map(), held: new Map(), spot: new Map() });
 export type PaintInput = { keep?: Keep; items: PaintItem[]; hubs: PaintHub[]; links: PaintLink[]; sparks: PaintSpark[]; marked: ReadonlySet<string>; active: ReadonlySet<string>; size: Size; narrow: boolean; now: number; held: number; at: number; rest: boolean; ease: Ease; names?: ReadonlyMap<string, EndName>; hot?: string | null; selected?: ReadonlySet<string>; straight?: boolean; typing?: string | null; lead?: string | null; foot?: number /* what a sheet over the map leaves of it */; arrived?: ReadonlyMap<string, number> }; // arrived: when each began to ask, for its one ripple. // typing: the window written in, held open. // hot: the wire pointed at. now: the server's clock; at: the frame's; rest: the zoom stands
 export type Painted = { follows: boolean; occupied: Box[]; scene: Scene; tails: boolean; here: Here | null; need: Map<string, Need>; tags: Along[]; inside: Map<string, number> }; // inside: how many of each stack's members show. tags: names at the ends of wires
 export type Here = { id: string; alpha: number }; // the project the screen is in, and how far its pinned name shows
@@ -59,15 +60,25 @@ function needOf(i: PaintItem, ke: number, sooner: number, f: number, off: number
 }
 // A style is written only when it changes.
 const written = new WeakMap<HTMLElement, Record<string, string>>();
-function put(el: HTMLElement | undefined, prop: "transform" | "opacity" | "display" | "clipPath" | "pointerEvents" | "--bare" | "--open", value: string): void {
+function put(el: HTMLElement | undefined, prop: "transform" | "opacity" | "display" | "clipPath" | "pointerEvents" | "width" | "height" | "left" | "top" | "padding" | "gap" | "--bare" | "--open" | "--mk-r" | "--mk-a" | "--mk-w" | "--mk-d", value: string): void {
   if (!el) return;
   let had = written.get(el);
   if (!had) written.set(el, (had = {}));
   if (had[prop] === value) return;
   had[prop] = value;
-  if (prop === "--bare" || prop === "--open") el.style.setProperty(prop, value); else el.style[prop] = value;
+  if (prop.startsWith("--")) el.style.setProperty(prop, value); else el.style[prop] = value;
 }
 const num = (v: number) => v.toFixed(3);
+// The size of a hub's name in its own px. Read from the page once for each: it does not change with the view.
+const sizes = new WeakMap<HTMLElement, { w: number; h: number }>();
+function drawnSize(label: HTMLElement): { w: number; h: number } | undefined {
+  const had = sizes.get(label);
+  if (had) return had;
+  const name = label.querySelector<HTMLElement>(".cm-name"), size = name && { w: name.offsetWidth, h: name.offsetHeight };
+  if (!size?.w) return undefined; // not on the page yet
+  sizes.set(label, size);
+  return size;
+}
 const at = (x: number, y: number, scale: number) => `translate(${x.toFixed(2)}px, ${y.toFixed(2)}px) scale(${scale.toFixed(4)})`;
 // faded away entirely: taken out, so it takes no tap and costs no paint
 function fade(el: HTMLElement | undefined, alpha: number): void {
@@ -305,12 +316,12 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     if (p.label) {
       const asks = h.status === "waiting" || h.status === "ready" || h.status === "busy";
       const wide = Math.min(180, name.w + beside) * 1.08 * ls * k;
-      const box = { ...boxAt(h.x + dx * u, top, wide, tall * k, born), of: h.id };
+      const box: Box = { ...boxAt(h.x + dx * u, top, wide, tall * k, born), of: h.id, el: p.label };
       // of two quiet ones the fuller wins
       // its second place while it is a mark, for where the first is taken: under a machine's dials, over a
       // project's mark and badge
       const below = h.dials ? y + markR * 1.08 + 2 / k : y + Math.min(over, -lerp(markR * (h.ring ? 1.33 : 1), R, live)) - (h.status === "waiting" || h.status === "ready" ? 18 * badge : 0) - tall, second = open < 0.5;
-      if (second) box.alt = { ...boxAt(h.x + dx * u, below, wide, tall * k, born), of: h.id };
+      if (second) box.alt = { ...boxAt(h.x + dx * u, below, wide, tall * k, born), of: h.id, el: p.label };
       (h.dials ? machines : asks ? urgent : quiet).push({ el: p.label, shows: 1 - alpha, box, ...(second ? { place: [at(dx * u, top - y, ls), at(dx * u, below - y, ls)] as [string, string] } : {}), key: h.id + "\nc", rank: `${h.status === "waiting" ? 0 : h.status === "ready" ? 1 : h.lively ? 2 : 3}${String(1e6 - h.count).padStart(7, "0")}${h.id}` });
     }
     put(p.badge, "transform", at(0, over, badge));
@@ -446,60 +457,84 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   // #region pinned cards (map-card.ts)
   // Important first, so that it keeps its place and the lesser move. The controls along the top are kept clear.
   const controls: Obstacle = { x0: narrow ? 0 : size.w - 360, y0: -size.h, x1: size.w + 360, y1: 52 };
-  const laidCards: (Box & Obstacle)[] = [], leaders: { hub: string; id: string; alpha: number }[] = [], marks_ = new Map<string, number>(), cardCovers: Cover[] = [];
+  const laidCards: (Box & Obstacle)[] = [], leaders: { hub: string; id: string; alpha: number }[] = [], cardCovers: Cover[] = [];
+  const marked = new Map<string, { arcs: number; dots: number }>(); // the marks each project already carries
   const foot = input.foot ?? size.h;
   for (const i of cards.sort((a, b) => b.card! - a.card! || (a.id < b.id ? -1 : 1))) {
-    const hub = discs.get(i.hub)!, born = Math.min(fresh.get(i.id) ?? 1, i.born), ring = round.get(i.hub)!;
-    const s = cardShow(i.card as 1 | 2 | 3, k * boost(hub.r), hubOpen.get(i.hub)!, narrow);
-    let w = CARD_FACE.w * s.scale, h = CARD_FACE.h * s.scale, scale = s.scale, small = false;
-    const p = els.get(i.id), reach = (w + h) * u;
+    const hub = discs.get(i.hub)!, born = Math.min(fresh.get(i.id) ?? 1, i.born), ring = round.get(i.hub)!, importance = i.card as 1 | 2 | 3;
+    const open = hubOpen.get(i.hub)!, s = cardShow(importance, k * boost(hub.r), open);
     const own = drawn.get(i.id)!; // where its slot is drawn: on a narrow screen further out, as its chat is
-    let x = (own.x - v.x) * k, y = (own.y - v.y) * k;
-    // its chat, as drawn: while that is in view, no side of the screen or sheet over it cuts the card
-    const chats = input.links.flatMap((l) => (l.b === i.id && l.a !== i.hub ? [drawn.get(l.a)] : []));
-    const inView = [chats[0] ?? ring].some((c) => c && (c.x - v.x) * k > 0 && (c.x - v.x) * k < size.w && (c.y - v.y) * k > 0 && (c.y - v.y) * k < foot);
-    let onScreen = inView || seen(v.x + x * u, v.y + y * u, reach);
-    const names_ = [...hubs, ...pills].filter((b) => b.alpha > 0.2);
-    if (s.card > 0.02 && onScreen) {
-      // one whose place is on the screen is not left cut by its side
-      const sides: Obstacle[] = inView || (x > 0 && x < size.w) ? [{ x0: -size.w, y0: -size.h, x1: 0, y1: 2 * size.h }, { x0: size.w, y0: -size.h, x1: 2 * size.w, y1: 2 * size.h }] : [];
-      if (x - w / 2 < PAN_STEP || x + w / 2 > size.w - PAN_STEP) follows = true;
+    const hx = (ring.x - v.x) * k, hy = (ring.y - v.y) * k, discR = hub.markR * (hub.mark ? BARE_R : 1) * k;
+    const inView = hx > 0 && hx < size.w && hy > 0 && hy < foot; // at least half of its project is on the screen
+    let w = lerp(CARD_SMALL.w, CARD_FACE.w, s.full), h = lerp(CARD_SMALL.h, CARD_FACE.h, s.full), small = s.full < 0.5;
+    let x = (own.x - v.x) * k, y = (own.y - v.y) * k, fits = false;
+    const onScreen = inView || seen(own.x, own.y, (w + h) * u) || seen(ring.x, ring.y, (w + h) * u);
+    // a name as large as it is really drawn: the box it was placed with is an estimate, and short of it
+    const names_ = [...hubs, ...pills].filter((b) => b.alpha > 0.1).map((b) => {
+      const real = b.el && drawnSize(b.el);
+      if (!real) return b;
+      const ls = counter(14, k, 12, 16) * k, mid = (b.x0 + b.x1) / 2, w = Math.max(b.x1 - b.x0, real.w * ls), h = Math.max(b.y1 - b.y0, real.h * ls);
+      return { ...b, x0: mid - w / 2 - 1, x1: mid + w / 2 + 1, y1: b.y0 + h };
+    });
+    const others = [...discs].flatMap(([id, d]) => { const at = round.get(id); return id !== i.hub && at ? [{ x: (at.x - v.x) * k, y: (at.y - v.y) * k, r: d.markR * (d.mark ? BARE_R : 1) * k }] : []; });
+    if (s.gate > 0.02 && onScreen) {
+      // while its project is in view, no side of the screen or sheet over it cuts the card
+      const edges: Obstacle[] = inView ? [{ x0: -size.w, y0: -size.h, x1: 0, y1: 2 * size.h }, { x0: size.w, y0: -size.h, x1: 2 * size.w, y1: 2 * size.h }, { x0: -size.w, y0: foot, x1: 2 * size.w, y1: 2 * size.h }] : [];
+      const clear = [...names_, ...laidCards, controls];
       if (s.home > 0) {
-        const by = keepOff({ x0: x - w / 2, y0: y - h / 2, x1: x + w / 2, y1: y + h / 2 }, [...names_, ...laidCards, ...sides, controls], input.keep?.off?.get(i.id));
+        const by = keepOff({ x0: x - w / 2, y0: y - h / 2, x1: x + w / 2, y1: y + h / 2 }, [...clear, ...edges, ...others.map((d) => ({ x0: d.x - d.r, y0: d.y - d.r, x1: d.x + d.r, y1: d.y + d.r }))], input.keep?.off?.get(i.id));
         input.keep?.off?.set(i.id, by);
         x += by.dx; y += by.dy;
       }
+      if (s.home < 1) { // touching its own project
+        const b = besideDisc({ x: hx, y: hy, r: discR, reach: ring.r * k, side: i.side ?? 1, w, h, small, boxes: [...clear, ...taken.filter((t) => t.alpha > 0.2), ...edges], discs: others, was: input.keep?.beside?.get(i.id) });
+        input.keep?.beside?.set(i.id, b.at);
+        x = lerp(b.x, x, s.home); y = lerp(b.y, y, s.home);
+        if (s.home < 0.5) ({ w, h, small } = b);
+      }
+      if (inView) {
+        x = Math.max(w / 2 + 4, Math.min(size.w - w / 2 - 4, x));
+        y = Math.max(h / 2 + 4, Math.min(foot - h / 2 - 4, y));
+      }
+      fits = !covered({ x0: x - w / 2, y0: y - h / 2, x1: x + w / 2, y1: y + h / 2 }, clear, others, 1);
     }
-    if (s.home < 1) { // touching its own project
-      const others = [...discs].flatMap(([id, d]) => { const at = round.get(id); return id !== i.hub && at ? [{ x: (at.x - v.x) * k, y: (at.y - v.y) * k, r: d.markR * (d.mark ? BARE_R : 1) * k }] : []; });
-      const b = besideDisc({ x: (ring.x - v.x) * k, y: (ring.y - v.y) * k, r: hub.markR * (hub.mark ? BARE_R : 1) * k, reach: ring.r * k, side: i.side ?? 1, scale: s.scale,
-        boxes: [...names_, ...taken.filter((t) => t.alpha > 0.2), ...laidCards, controls], discs: others, was: input.keep?.beside?.get(i.id) });
-      input.keep?.beside?.set(i.id, b.at);
-      small = b.small && s.home < 0.5;
-      const face = small ? CARD_SMALL : CARD_FACE;
-      x = lerp(b.x, x, s.home); y = lerp(b.y, y, s.home);
-      scale = lerp(b.scale, small ? 1 : s.scale, s.home);
-      w = face.w * scale; h = face.h * scale;
-      onScreen = inView || seen(v.x + x * u, v.y + y * u, reach);
-    }
-    if (inView && s.card > 0.02) {
-      x = Math.max(w / 2 + 4, Math.min(size.w - w / 2 - 4, x));
-      y = Math.max(h / 2 + 4, Math.min(foot - h / 2 - 4, y));
-    }
+    // it goes over between card and mark in a moment, from where it last had room
+    const fit = ease.toward(i.id + "\nfit", fits ? 1 : 0, now);
+    if (fits) input.keep?.held?.set(i.id, { dx: x - hx, dy: y - hy, w, h, small });
+    else { const was = input.keep?.held?.get(i.id); if (was && fit > 0) ({ w, h, small } = was, x = hx + was.dx, y = hy + was.dy); }
+    const show = cardOrMark(importance, s.gate, open, fit), alpha = show.card * born, mark = show.mark * born;
     const box: Obstacle = { x0: x - w / 2, y0: y - h / 2, x1: x + w / 2, y1: y + h / 2 };
-    if (box.y0 < 60 + PAN_STEP && s.card > 0.02) follows = true; // the controls stay while the map is panned
-    const alpha = s.card * born, mark = s.mark * born, n = marks_.get(i.hub) ?? 0;
-    // its mark: on the right of the circle, where no name stands
-    const turn = n * 0.5 - 0.5, mx = ring.x + Math.cos(turn) * ring.r, my = ring.y + Math.sin(turn) * ring.r;
-    if (mark >= 0.02) marks_.set(i.hub, n + 1);
-    const shown = (alpha >= 0.02 && onScreen) || (mark >= 0.02 && seen(mx, my, MARK_PX * u));
+    if (s.gate > 0.02 && onScreen && (box.x0 < PAN_STEP || box.x1 > size.w - PAN_STEP || box.y0 < 60 + PAN_STEP || box.y1 > foot - PAN_STEP)) follows = true; // placed again while the map is panned
+    // its mark: on its project's circle; arcs one outside the other, dots and ticks side by side
+    const arc = i.arc === true, n = marked.get(i.hub) ?? { arcs: 0, dots: 0 }, line = MARK_LINE[importance];
+    // round its disc while its circle is shut, on the circle's outline once it is open
+    const disc = discR * (hub.ring ? 1.33 : 1), want = lerp(disc, Math.max(disc, ring.r * k), open);
+    let mr = disc, angle = -35, mx = ring.x, my = ring.y;
+    if (mark >= 0.02) {
+      const theirs = names_.filter((b) => b.of !== i.hub && discs.has(b.of ?? ""));
+      // an arc goes round its disc; where something is too near for that, it is a small ring of its own beside it
+      const round_ = arc ? arcRadius(disc, want, line, n.arcs, { x: hx, y: hy }, theirs, others) : null;
+      const small = round_ ? ease.toward(i.id + "\ntight", round_.tight ? 1 : 0, now) : 1;
+      let off_ = { x: 0, y: 0 };
+      if (small > 0) {
+        const dot = arc ? MINI_ARC * 2 + line : MARK_DOT[importance];
+        const spot = dotSpot(discR, want, dot, n.dots, { x: hx, y: hy }, theirs, others, input.keep?.spot?.get(i.id));
+        input.keep?.spot?.set(i.id, spot.a);
+        if (arc) { const t = (spot.a * Math.PI) / 180; off_ = { x: Math.cos(t) * spot.r, y: Math.sin(t) * spot.r }; }
+        else { mr = spot.r; angle = spot.a; }
+      }
+      if (round_) { mr = lerp(round_.r, MINI_ARC, small); mx += off_.x * small * u; my += off_.y * small * u; }
+      marked.set(i.hub, { arcs: n.arcs + (round_ && !round_.tight ? 1 : 0), dots: n.dots + (!round_ || round_.tight ? 1 : 0) });
+    }
+    const shown = (alpha >= 0.02 && onScreen) || (mark >= 0.02 && seen(mx, my, (mr + 8) * u));
     const cx = v.x + x * u, cy = v.y + y * u;
     // a mark has no wire to its chat: it stands on the circle, which says enough
-    const end = alpha >= mark ? { x: cx, y: cy, r: (h / 2) * u, alpha } : { x: mx, y: my, r: (MARK_PX / 2) * u, alpha: 0 };
+    const end = alpha >= mark ? { x: cx, y: cy, r: (h / 2) * u, alpha } : { x: mx, y: my, r: mr * u, alpha: 0 };
     round.set(i.id, end); border.set(i.id, end);
     if (!shown) shut.set(i.id, i.hub);
-    const near = off(cx, cy, reach) <= 0.5 && (alpha >= 0.02 || mark >= 0.02);
+    const near = off(cx, cy, (w + h) * u) <= 0.5 && (alpha >= 0.02 || mark >= 0.02);
     need.set(i.id, { build: near ? BODY : 0, keep: near ? BODY : 0 });
+    const p = els.get(i.id);
     put(p?.slot, "display", shown ? "" : "none");
     if (alpha >= 0.02 && onScreen) laidCards.push({ ...box, alpha, of: i.id });
     if (alpha >= 0.5 && onScreen) cardCovers.push({ id: i.id, x: cx - (w / 2) * u, y: cy - (h / 2) * u, w: w * u, h: h * u, form: 1 });
@@ -509,14 +544,18 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const said = Math.max(0, ...input.links.flatMap((l) => (l.b === i.id && l.a !== i.hub ? [drawn.get(l.a)?.alpha ?? 0] : [])));
     if (alpha * astray * (1 - said) > 0.02) leaders.push({ hub: i.hub, id: i.id, alpha: 0.4 * alpha * astray * (1 - said) });
     spots.set(i.id, { x: cx, y: cy });
-    const face = small ? CARD_SMALL : CARD_FACE;
-    put(p.face, "width", face.w + "px"); put(p.face, "height", face.h + "px");
-    put(p.face, "left", -face.w / 2 + "px"); put(p.face, "top", -face.h / 2 + "px");
-    put(p.face, "padding", small ? "4px 7px" : ""); put(p.face, "gap", small ? "2px" : "");
+    put(p.face, "width", w.toFixed(1) + "px"); put(p.face, "height", h.toFixed(1) + "px");
+    put(p.face, "left", (-w / 2).toFixed(1) + "px"); put(p.face, "top", (-h / 2).toFixed(1) + "px");
+    put(p.face, "padding", w <= CARD_TINY.w ? "2px 5px" : small ? "4px 7px" : ""); put(p.face, "gap", small ? "2px" : "");
     p.slot.classList.toggle("cm-short", small);
-    put(p.face, "transform", at(cx, cy, scale * u));
+    p.slot.classList.toggle("cm-tiny", w <= CARD_TINY.w);
+    put(p.face, "transform", at(cx, cy, u));
     fade(p.face, alpha);
     put(p.badge, "transform", at(mx, my, u));
+    put(p.badge, "--mk-r", mr.toFixed(1) + "px");
+    put(p.badge, "--mk-a", `${angle}deg`);
+    put(p.badge, "--mk-w", `${line}px`);
+    put(p.badge, "--mk-d", `${MARK_DOT[importance]}px`);
     fade(p.badge, mark);
   }
   // #endregion
