@@ -167,11 +167,13 @@ export type GraphLayout = { hubs: Map<string, Disc>; at: Map<string, Point> }; /
 export const attention = (status: MapStatus | undefined): boolean => status === "waiting" || status === "ready";
 // The room the layout keeps for an object: its kind's open size, whatever it is doing now, so that a chat
 // turning quiet or busy moves nothing.
-export const slotOf = (o: Pick<MapObject, "kind">): Look | null => { const k = kindOf(o.kind); return k.full ?? k.node ?? null; };
+export const INNER = 0.8; // a subagent inside a chat is drawn this much smaller
+const sized = (o: Pick<MapObject, "inner">, l: Look | null): Look | null => (l && o.inner ? { ...l, w: l.w * INNER, h: l.h * INNER, disc: l.disc * INNER, ...(l.gap ? { gap: l.gap * INNER } : {}) } : l);
+export const slotOf = (o: Pick<MapObject, "kind" | "inner">): Look | null => { const k = kindOf(o.kind); return sized(o, k.full ?? k.node ?? null); };
 // How an object is drawn fully open. A window only while it matters.
-export function lookAt(o: Pick<MapObject, "kind"> & { awake?: boolean }): Look | null {
+export function lookAt(o: Pick<MapObject, "kind" | "inner"> & { awake?: boolean }): Look | null {
   const k = kindOf(o.kind), look = k.full ?? k.node ?? null;
-  return look?.shape === "window" && !look.always && o.awake === false && k.node ? k.node : look;
+  return sized(o, look?.shape === "window" && !look.always && o.awake === false && k.node ? k.node : look);
 }
 export const AWAKE_MS = 10 * 60_000;
 // Does it deserve a window now: it works, waits or has a result, or a person writes to it and it is open. Once

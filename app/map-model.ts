@@ -14,6 +14,7 @@ export type MapObject = {
   weight: number;          // 0..1: how much it matters now; drives size and glow, never position
   at?: number;             // last activity, ms
   direct?: boolean;        // a person writes to it: its result is "ready" until it is read
+  inner?: boolean;         // a subagent running inside its parent chat: drawn as a chat, smaller; nothing is written to it
   open?: { chat: string; artifact?: string }; // artifact: one the chat wrote, by its key
   items?: MapItem[];      // a stack: what it holds, newest first
   detail?: { lines?: string[]; ops?: string[]; rows?: { label: string; value: string }[] };
