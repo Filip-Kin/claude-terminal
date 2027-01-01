@@ -3,7 +3,7 @@ import { test, expect, afterAll } from "bun:test";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpTracker } from "./tmpdirs";
-import { HOME_ID, circleContext, circleInfo, circleOf, circlePaths, dirCircle, noteCircle, noteLabel, parseRoots, readNotes, readRoots, recordStore, setCircleContext, stateRoots, placeIn, ownFolders, type CircleSources, type Work } from "./circles";
+import { HOME_ID, circleContext, circleInfo, circleOf, circlePaths, dirCircle, noteCircle, noteLabel, parseRoots, readNotes, readRoots, recordStore, setCircleContext, stateRoots, placeIn, ownFolders, joinedByName, type CircleSources, type Work } from "./circles";
 import { segments, workIn, workStore } from "./map-scan";
 import { pendingContext } from "./provider-handoff";
 import { HIDDEN_STRIP, shortTitle } from "./user-rows";
@@ -255,20 +255,39 @@ test("coc-data joins coc-bot by name; an own folder under Projects/ never does",
   expect(place(d.at("Projects/garage-controller/a.ino"))).toBe("dir:" + d.at("Projects/garage-controller"));
 });
 
-test("an unlisted folder is a circle with two chats or under Projects/, else the chat goes next best", async () => {
+test("a folder joins by the project's whole name or its own first word, never by \"claude\"", () => {
+  const defs = parseRoots("/p/claude-terminal\n/p/coc-bot\n/p/fta-buddy\n");
+  expect(joinedByName("claude-terminal-lab", defs)).toBe("claude-terminal");
+  expect(joinedByName("coc-data", defs)).toBe("coc-bot");
+  expect(joinedByName("ftabuddy-research", defs)).toBe("fta-buddy");
+  for (const name of ["claude-frustration-review", "claude-setup-backup-20261118", "claude-instr-backup-20261120", "old-claude-terminal", "gh-runner-ftabuddy"]) expect(joinedByName(name, defs)).toBeNull();
+});
+
+test("an unlisted folder is a circle with two chats or under Projects/", async () => {
   const d = disk();
   for (const f of ["one", "two"]) mkdirSync(d.at(f));
   const one = "dir:" + d.at("one"), two = "dir:" + d.at("two"), house = "dir:" + d.at("Projects/dream-house-walk");
-  const work: Record<string, Work> = { a: { [one]: [9, 0], wiki: [1, 0] }, b: { [two]: [9, 0] }, c: { [two]: [5, 0], [one]: [1, 0] }, h: { [house]: [3, 0] }, n: { [one]: [4, 0] } };
+  const work: Record<string, Work> = { b: { [two]: [9, 0] }, c: { [two]: [5, 0], [one]: [1, 0] }, h: { [house]: [3, 0] }, n: { [one]: [4, 0] } };
   const file = (id: string) => (own: (f: string) => boolean) =>
     circleOf(id, { defs: d.defs, homes: d.homes, record: () => undefined, roots: () => [], work: () => work[id], own, cwd: async () => d.home, parent: () => null });
-  const own = ownFolders([work.a, work.b, work.c, work.h], d.defs);
+  const own = ownFolders([work.b, work.c, work.h], d.defs);
   expect([own(one), own(two), own(house)]).toEqual([false, true, true]); // c only passed through "one"
-  expect(await file("a")(own)).toBe("wiki");
   expect(await file("b")(own)).toBe(two);
   expect(await file("h")(own)).toBe(house);
   expect(await file("n")(own)).toBe(HOME_ID);
-  expect(await file("n")(ownFolders([work.a, work.n], d.defs))).toBe(one); // the second chat makes it one
+  expect(await file("n")(ownFolders([work.n, work.n], d.defs))).toBe(one); // the second chat makes it one
+});
+
+test("the top folder is no circle: a circle with half its work, else Home", async () => {
+  const d = disk(), one = "dir:" + d.at("one"), two = "dir:" + d.at("two"), wiki = [d.at("Projects/wiki")];
+  const file = (work: Work) => circleOf("c", { defs: d.defs, homes: d.homes, record: () => undefined, roots: () => wiki, work: () => work, own: (f) => f === two, cwd: async () => wiki[0], parent: () => null });
+  expect(await file({ [one]: [198, 0], term: [4, 0] })).toBe(HOME_ID);
+  expect(await file({ [one]: [7, 2], wiki: [0, 40] })).toBe(HOME_ID); // only read, whatever the chat's folder
+  expect(await file({ [one]: [10, 0], term: [6, 0] })).toBe("term");
+  expect(await file({ [one]: [10, 0], term: [5, 0] })).toBe("term"); // half is enough
+  expect(await file({ [one]: [10, 0], term: [4, 0] })).toBe(HOME_ID);
+  expect(await file({ [one]: [10, 0], [two]: [6, 0], term: [5, 0] })).toBe(two);
+  expect(await file({ wiki: [0, 3], [one]: [0, 9] })).toBe("wiki"); // wrote nowhere
 });
 
 test("a transcript is counted from where it was left; another beginning or a shorter file is counted again", async () => {

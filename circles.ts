@@ -83,7 +83,15 @@ const HOLDING = new Set(["uploads", "downloads", "documents", "desktop", "pictur
 const isDir = (p: string) => { try { return statSync(p).isDirectory(); } catch { return false; } };
 export type Place = (path: string) => string | null;
 const inProjects = (folder: string) => basename(dirname(folder)) === "Projects";
-export const joinedByName = (name: string, defs: CircleDef[]): string | null => namedIn([name], defs) ?? firstWordOf(name, defs);
+// The project a folder's name says: it starts with the project's whole name (`claude-terminal-lab`), else
+// with the first word that one project alone starts with (`coc-data`), as a memory note is matched. "claude"
+// says the tool, not the app: setup and backup folders start with it.
+export function joinedByName(name: string, defs: CircleDef[]): string | null {
+  const w = words(name), starts = new Set(w.map((_, i) => w.slice(0, i + 1).join("")));
+  let best: string | null = null, length = 0;
+  for (const d of defs) for (const n of namesOf(d)) if (n.length > length && starts.has(n)) { best = d.id; length = n.length; }
+  return best ?? (w[0] === "claude" ? null : firstWordOf(name, defs));
+}
 // The circle a file or folder is in: the known project that holds it, else the folder of its own, which is
 // the child of the nearest folder that holds projects (a home, a folder with a known root, and those above
 // them). A git worktree is its main checkout. A folder outside Projects/ that is named after a known project
@@ -136,14 +144,20 @@ export interface CircleSources {
   parent: (id: string) => string | null;
 }
 export type Work = Record<string, [acted: number, read: number]>; // circle id -> tool calls that wrote or ran there, that only read
-// Where most of a chat's work was. A circle it wrote or ran commands in beats every circle it only read;
-// reads break a tie. A chat that only read counts for known projects alone: a screenshot or another
-// folder looked at is no topic. A tie goes to the root it touched first.
+// Where most of a chat's work was: the circle it wrote or ran commands in most, reads breaking a tie. Where
+// that is a folder that is no circle, a circle with at least half as many writes and runs takes the chat,
+// else it is Home: a wrong project is worse than none, so it never goes to one it mostly only looked at.
+// A chat that wrote nowhere counts for the known project it read most (a screenshot or another folder
+// looked at is no topic). A tie goes to the root it touched first.
 function mostWorked(work: Work, roots: string[], defs: CircleDef[], own: (folder: string) => boolean = () => true): string | null {
   const first = (id: string) => { const at = roots.findIndex((r) => projectAt(defs, r)?.id === id); return at < 0 ? roots.length : at; };
   const known = (id: string) => defs.some((d) => d.id === id);
-  const found = Object.entries(work).filter(([id, [acted, read]]) => (acted > 0 && (known(id) || (id.startsWith(DIR) && own(id)))) || (read > 0 && known(id)));
-  return found.sort(([a, [aa, ar]], [b, [ba, br]]) => ba - aa || br - ar || first(a) - first(b))[0]?.[0] ?? null;
+  const found = Object.entries(work).filter(([id]) => known(id) || id.startsWith(DIR))
+    .sort(([a, [aa, ar]], [b, [ba, br]]) => ba - aa || br - ar || first(a) - first(b));
+  const acted = found.filter(([, [n]]) => n > 0);
+  if (!acted.length) return found.find(([id, [, read]]) => read > 0 && known(id))?.[0] ?? null;
+  const half = acted[0][1][0] / 2;
+  return acted.find(([id, [n]]) => n >= half && (known(id) || own(id)))?.[0] ?? HOME_ID;
 }
 // Which unlisted folders are circles: those under Projects/, and those where two or more chats worked most.
 // One chat's scratch folder is no circle. Decided from every stored count, not from the chats in view.
