@@ -2,10 +2,12 @@
 // The server plug-in and the `phone` command both write it, so every change runs under a mkdir mutex.
 import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { join } from "path";
+import { alive, otherCopy } from "./copy.ts";
 
 export type Settings = { laptop: string; serial: string };
 // wake: the owner is an app chat, so a message can be sent to it. A command-line owner polls instead.
-export type Waiter = { owner: string; wake: boolean; minutes: number; note: string };
+// copy: which process of that chat (copy.ts). Unknown for the bot, a timer and a terminal: then the owner alone decides.
+export type Waiter = { owner: string; wake: boolean; minutes: number; note: string; copy?: string };
 export type Lock = Waiter & { since: number; until: number };
 export type Sub = { chat: string; once: boolean; note: string };
 export type Msg = { id: string; chat: string; text: string; tries: number };
@@ -13,7 +15,7 @@ export type State = { connected: boolean; changedAt: number; lock: Lock | null; 
 
 export const DEFAULT_MIN = 15, MAX_MIN = 60;
 // The lock file sessions used before this plug-in. Ours is written there too, and another one's is honoured.
-export const LEGACY = "/tmp/phone-screen.lock", LEGACY_MARK = "phone-plugin ", LEGACY_MS = 60 * 60_000;
+export const LEGACY = process.env.PHONE_LEGACY || "/tmp/phone-screen.lock", LEGACY_MARK = "phone-plugin ", LEGACY_MS = 60 * 60_000;
 
 export const empty = (): State => ({ connected: false, changedAt: 0, lock: null, queue: [], subs: [], outbox: [] });
 export const clock = (t: number): string => new Date(t).toTimeString().slice(0, 5);
@@ -84,15 +86,19 @@ export function advance(s: State, foreign: string | null, now = Date.now()): voi
   if (next.wake) post(s, next.owner, `Your turn on the phone: the lock is yours until ${clock(lock.until)}${next.note ? ` (${next.note})` : ""}. Check the screen before you tap. Call phone_unlock when done.`);
 }
 
-export function acquire(s: State, foreign: string | null, w: Waiter, now = Date.now()): string {
+export function acquire(s: State, foreign: string | null, w: Waiter, now = Date.now(), living = alive): string {
   const had = s.lock?.owner === w.owner && s.lock.until > now, sent = s.outbox.length;
   advance(s, foreign, now);
+  if (s.lock && otherCopy(s.lock, w.owner, w.copy, living)) return `Refused: held by another copy of this chat until ${clock(s.lock.until)}.`;
+  if (otherCopy(s.queue.find((q) => q.owner === w.owner), w.owner, w.copy, living)) return "Refused: another copy of this chat is in line.";
   if (!had && s.lock?.owner === w.owner) { // it was first in line: this answer says so, no message
     s.outbox.splice(sent);
+    s.lock.copy = w.copy ?? s.lock.copy;
     return `Lock is yours until ${clock(s.lock.until)}.`;
   }
   if (s.lock?.owner === w.owner) {
     s.lock.until = now + w.minutes * 60_000;
+    s.lock.copy = w.copy ?? s.lock.copy;
     return `Lock renewed until ${clock(s.lock.until)}.`;
   }
   const at = s.queue.findIndex((q) => q.owner === w.owner);
@@ -105,7 +111,8 @@ export function acquire(s: State, foreign: string | null, w: Waiter, now = Date.
   return `Queued, number ${s.queue.findIndex((q) => q.owner === w.owner) + 1}: ${why}.`;
 }
 
-export function release(s: State, foreign: string | null, owner: string, now = Date.now()): string {
+export function release(s: State, foreign: string | null, owner: string, now = Date.now(), copy?: string, living = alive): string {
+  if (otherCopy(s.lock, owner, copy, living) || otherCopy(s.queue.find((q) => q.owner === owner), owner, copy, living)) return "Refused: it belongs to another copy of this chat.";
   const held = s.lock?.owner === owner, queued = s.queue.some((q) => q.owner === owner);
   if (held) s.lock = null;
   s.queue = s.queue.filter((q) => q.owner !== owner);
