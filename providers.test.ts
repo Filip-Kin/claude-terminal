@@ -1,6 +1,6 @@
 // Multi-provider usage: Claude + Gemini chats of local users and a peer's GPT rows, through the real
 // collector, external importer, ration reads and usage board.
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -15,10 +15,14 @@ import { createUsageBoard } from "./usage-board.ts";
 import { sampleExternalPeers } from "./external-collector.ts";
 
 const tmp = tmpTracker();
-afterAll(tmp.clean);
+afterAll(() => { setSystemTime(); tmp.clean(); });
 
 // #region fixture
-const T0 = Date.now() - 2 * 3600e3;
+// The board reads "this month" (UTC) off the clock, so rows and board share a fixed mid-month instant:
+// with rows dated from the real clock they fell in the previous month for 2 h after each month began.
+const NOW = Date.parse("2026-12-15T16:00:00Z");
+setSystemTime(new Date(NOW));
+const T0 = NOW - 2 * 3600e3;
 const iso = (min: number) => new Date(T0 + min * 60_000).toISOString();
 const MONTH = iso(1).slice(0, 7);
 const prompt = JSON.stringify({ type: "user", timestamp: iso(0), message: { role: "user", content: "go" } });
