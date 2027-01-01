@@ -939,20 +939,9 @@ export class Conversation {
     return out;
   }
 
-  // #region notices (chat-notices.ts)
-  private lastReply = ""; // the newest reply text of the running turn
-  private halted = false; // the person pressed stop: they know it ended, the bell waits for the next turn
-  private resumes = false; // the limit cut this turn off and a resume is armed: not finished yet
-  private noticeEnd(ok: boolean, line: string) {
-    const halted = this.halted, resumes = this.resumes;
-    this.halted = this.resumes = false;
-    if (!halted && !resumes) void appNotices()?.turnEnded(this.id, { ok, line, holds: this.holdsWork() }).catch((e) => console.error("[notices] turn end failed:", this.id, e));
-  }
-  // #endregion
   private emit(e: AppEvent) {
     (e as any)._seq = this.seqCounter++;
-    if (e.t === "user") { this.noteSaid(e.text); this.lastReply = ""; }
-    if (e.t === "result") this.noticeEnd(e.subtype === "success", e.subtype === "success" ? this.lastReply : e.error || this.lastReply);
+    if (e.t === "user") this.noteSaid(e.text);
     if (e.t === "user" || e.t === "text" || e.t === "text_delta" || e.t === "thinking" || e.t === "thinking_delta") e.at ??= Date.now();
     if ((e.t === "text_delta" || e.t === "thinking_delta") && e.bid) {
       const kind = e.t === "text_delta" ? "text" : "thinking";
@@ -1193,7 +1182,6 @@ export class Conversation {
     const now = Date.now();
     if (now - this.lastRecycleAt < 30_000) {
       this.emit({ t: "error", message: "The session stopped responding and couldn't be revived automatically. Reload to retry." });
-      this.noticeEnd(false, "The session stopped responding");
       this.setPhase("idle");
       return;
     }
@@ -1341,7 +1329,6 @@ export class Conversation {
       return;
     }
     this.dropSwitchNext(); // stopped by the person: nothing starts by itself after it
-    this.halted = this.midTurn;
     // Drop every pending ask (approvals -> Deny, ask_user -> unanswered) and open widget so the
     // chat does not remain "Waiting" with a dead question or widget after an interrupt.
     for (const askId of [...this.pendingAsks.keys()]) {
@@ -2018,7 +2005,7 @@ export class Conversation {
     try {
       for await (const m of this.q) this.handle(m);
     } catch (e: any) {
-      if (myGen === this.runGen) { tlog("error", { conv: this.id, msg: JSON.stringify(String(e?.message || e).slice(0, 200)) }); this.emit({ t: "error", message: String(e?.message || e) }); this.noticeEnd(false, String(e?.message || e)); }
+      if (myGen === this.runGen) { tlog("error", { conv: this.id, msg: JSON.stringify(String(e?.message || e).slice(0, 200)) }); this.emit({ t: "error", message: String(e?.message || e) }); }
       this.armRateLimitedResume(); // backstop: the query threw while rate-limited -> still auto-resume
     } finally {
       bridge?.close();
@@ -2053,7 +2040,6 @@ export class Conversation {
     if (!rl || !this.currentTurnText || !this.id) return;
     try {
       armResume({ convId: this.id, text: this.currentTurnText, resumeAt: rl.resumeAt, rateLimitType: rl.type, createdAt: Date.now() });
-      this.resumes = true;
       this.emit({ t: "notice", kind: "info", text: limitNoticeText(rl.resumeAt) });
     } catch { /* */ }
   }
@@ -2284,10 +2270,6 @@ export class Conversation {
         // text + thinking are streamed above via stream_event; from the aggregated
         // message we only need tool_use (its input is complete here).
         const blocks = (anyM.message?.content as any[]) || [];
-        if (!anyM.parent_tool_use_id) {
-          const said = blocks.flatMap((b) => (b?.type === "text" && b.text ? [String(b.text)] : [])).join("\n");
-          if (said) this.lastReply = said;
-        }
         for (const b of blocks) {
           if (b?.type !== "tool_use") continue;
           if (b.name === "mcp__app-ui__ask_user" || b.name === "mcp__app-ui__show_widget") { this.askToolUseIds.add(b.id); continue; } // the ask/widget card renders this, not a raw tool card

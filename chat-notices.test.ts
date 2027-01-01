@@ -61,10 +61,7 @@ if (!process.env.CT_NOTICES_CHILD) {
     expect(n.since(0).seen).toEqual([q!.id]);
   });
 
-  test("a turn's end raises nothing, and a state file from the finish bell's time is read without it", async () => {
-    const { n } = make();
-    expect(await n.turnEnded("c1", { ok: true, line: "Done", holds: false })).toBeNull();
-    expect(n.since(0).notices).toEqual([]);
+  test("a state file from the finish bell's time is read without it", async () => {
     const file = join(tmp.dir("ct-notices-old-"), "n.json");
     await Bun.write(file, JSON.stringify({ seq: 2, watch: ["c1"], push: {}, list: [{ id: "a", seq: 1, chat: "c1", kind: "finished" }, { id: "b", seq: 2, chat: "c1", kind: "notice" }] }));
     const old = createNotices({ file, user: "filip", title: async () => "", worker: async () => false, push: () => {} });
