@@ -91,6 +91,10 @@ export const narrowOpen = (share: number): { early: number; spread: number } =>
 // `close`: the width it comes to (a machine's dials are wider than a project's node).
 export const hubDisc = (farPx: number, grow: number, k: number, r: number, close = HUB_DISC): number => lerp(farPx / k, close * grow, smooth(...HUB, k * boost(r)));
 export const farPx = (count: number): number => clamp(14 + 6 * Math.sqrt(count), 14, 56);
+// A closed project's mark: `px` on screen from far out, and from CLOSED_K on as large as the map draws it, so that
+// it grows with the zoom and its silhouette can be made out. Never narrower on screen than from far out.
+export const CLOSED_K = 0.1, CLOSED_MOST = 220; // the widest it gets, in world px
+export const closedDisc = (px: number, k: number): number => Math.max(px / k, Math.min(px / CLOSED_K, CLOSED_MOST));
 
 // A project with its own silhouette, by how wide its disc is on screen: while it is small the silhouette is
 // the mark (1: fills the disc, no ring, no plate); a large disc has it inside the ring (0).
