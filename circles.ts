@@ -2,6 +2,7 @@
 // context of a chat started inside a circle. Every source is optional: a server without them (a guest)
 // gets circles from the chats' folders only.
 import { readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "fs";
+import { realpath } from "fs/promises";
 import { homedir } from "os";
 import { basename, dirname, join } from "path";
 
@@ -25,6 +26,7 @@ export function circlePaths(cfg: CircleConfig = {}, home = process.env.HOME || h
 function byMtime<T>(read: (text: string) => T, empty: T): (path: string) => T {
   const cache = new Map<string, { key: string; value: T }>();
   return (path) => {
+    const had = cache.get(path);
     try {
       const st = statSync(path), key = `${st.mtimeMs} ${st.size}`, hit = cache.get(path);
       if (hit?.key === key) return hit.value;
@@ -32,9 +34,9 @@ function byMtime<T>(read: (text: string) => T, empty: T): (path: string) => T {
       cache.set(path, { key, value });
       return value;
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "ENOENT") console.error(`[circles] not read: ${path}`, (e as Error).message);
-      cache.delete(path);
-      return empty;
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") { cache.delete(path); return empty; }
+      console.error(`[circles] not read: ${path}`, (e as Error).message);
+      return had?.value ?? empty; // gone is an answer, unreadable is not
     }
   };
 }
@@ -139,11 +141,24 @@ export interface CircleSources {
   record: (id: string) => string | undefined; // chats started in a circle
   roots: (id: string) => string[];
   work?: (id: string) => Work | undefined; // tool calls per circle (map-scan.ts)
+  same?: Same; // one folder under two paths is one circle (folderLinks); none: as written
   own?: (folder: string) => boolean; // whether an unlisted folder is a circle (ownFolders); none: every one
   cwd: (id: string) => Promise<string | null>;
   parent: (id: string) => string | null;
 }
 export type Work = Record<string, [acted: number, read: number]>; // circle id -> tool calls that wrote or ran there, that only read
+export type Same = (circle: string) => string;
+const asWritten: Same = (circle) => circle;
+// The counts of the ids that are one circle, added up.
+export function foldWork(work: Work, same: Same): Work {
+  if (Object.keys(work).every((id) => same(id) === id)) return work;
+  const out: Work = {};
+  for (const [id, [acted, read]] of Object.entries(work)) {
+    const to = same(id), n = Object.hasOwn(out, to) ? out[to] : (out[to] = [0, 0]);
+    n[0] += acted; n[1] += read;
+  }
+  return out;
+}
 // Where most of a chat's work was: the circle it wrote or ran commands in most, reads breaking a tie. Where
 // that is a folder that is no circle, a circle with at least half as many writes and runs takes the chat,
 // else it is Home: a wrong project is worse than none, so it never goes to one it mostly only looked at.
@@ -161,10 +176,10 @@ function mostWorked(work: Work, roots: string[], defs: CircleDef[], own: (folder
 }
 // Which unlisted folders are circles: those under Projects/, and those where two or more chats worked most.
 // One chat's scratch folder is no circle. Decided from every stored count, not from the chats in view.
-export function ownFolders(works: Iterable<Work>, defs: CircleDef[]): (folder: string) => boolean {
+export function ownFolders(works: Iterable<Work>, defs: CircleDef[], same: Same = asWritten): (folder: string) => boolean {
   const chats = new Map<string, number>();
   for (const work of works) {
-    const top = mostWorked(work, [], defs);
+    const top = mostWorked(foldWork(work, same), [], defs);
     if (top?.startsWith(DIR)) chats.set(top, (chats.get(top) ?? 0) + 1);
   }
   return (folder) => inProjects(folder.slice(DIR.length)) || (chats.get(folder) ?? 0) >= 2;
@@ -174,10 +189,11 @@ export function ownFolders(works: Iterable<Work>, defs: CircleDef[]): (folder: s
 // circle, else Home.
 export async function circleOf(id: string, src: CircleSources, seen = new Set<string>()): Promise<string> {
   seen.add(id);
+  const same = src.same ?? asWritten;
   const recorded = src.record(id);
-  if (recorded) return recorded;
+  if (recorded) return same(recorded);
   const roots = src.roots(id);
-  const most = mostWorked(src.work?.(id) ?? {}, roots, src.defs, src.own);
+  const most = mostWorked(foldWork(src.work?.(id) ?? {}, same), roots, src.defs, src.own);
   if (most) return most;
   const touched = roots[0] ? projectAt(src.defs, roots[0]) : null;
   if (touched) return touched.id;
@@ -189,8 +205,46 @@ export async function circleOf(id: string, src: CircleSources, seen = new Set<st
     const above = await circleOf(parent, src, seen);
     if (above !== HOME_ID) return above;
   }
-  return dirCircle(cwd, src.homes) ?? HOME_ID;
+  return same(dirCircle(cwd, src.homes) ?? HOME_ID);
 }
+// #region one folder under two paths
+const LINK_RETRY_MS = 10 * 60_000;
+// A `dir:` circle whose folder is reached through a symlink (~/cc23-edit -> /media/nas/filip/cc23-edit) is the
+// circle of the folder itself. Each path is resolved once, off the caller's way: `want` starts it, `same`
+// answers from what is known and never touches the disk. A folder that is gone keeps its own circle: a
+// folder of the same name elsewhere is not taken for it.
+export function folderLinks(resolvePath: (path: string) => Promise<string> = (p) => realpath(p), clock: () => number = Date.now) {
+  const real = new Map<string, string>(), pending = new Map<string, Promise<void>>(), failed = new Map<string, number>();
+  let version = 0;
+  // null: nothing to wait for
+  const want = (circles: Iterable<string>): Promise<void> | null => {
+    const waits: Promise<void>[] = [];
+    for (const circle of circles) {
+      if (!circle.startsWith(DIR)) continue;
+      const path = circle.slice(DIR.length);
+      if (real.has(path)) continue;
+      let busy = pending.get(path);
+      if (!busy) {
+        if (clock() - (failed.get(path) ?? -Infinity) < LINK_RETRY_MS) continue;
+        busy = resolvePath(path).then((to) => { real.set(path, trim(to)); if (trim(to) !== path) version++; }, (e: NodeJS.ErrnoException) => {
+          failed.set(path, clock());
+          if (e.code !== "ENOENT" && e.code !== "ENOTDIR") console.error(`[circles] not resolved: ${path}`, e.message);
+        }).finally(() => { pending.delete(path); });
+        pending.set(path, busy);
+      }
+      waits.push(busy);
+    }
+    return waits.length ? Promise.all(waits).then(() => {}) : null;
+  };
+  const same = (circle: string, defs: CircleDef[], homes: string[]): string => {
+    if (!circle.startsWith(DIR)) return circle;
+    const path = circle.slice(DIR.length), to = real.get(path);
+    if (to === undefined) { void want([circle]); return circle; }
+    return to === path ? circle : projectAt(defs, to)?.id ?? dirCircle(to, homes) ?? circle;
+  };
+  return { want, same, version: (): number => version };
+}
+// #endregion
 // Name and root of a circle id; null: no such circle.
 export function circleInfo(id: string, defs: CircleDef[], defaultCwd: string): { id: string; name: string; root: string } | null {
   if (id === HOME_ID) return { id, name: HOME_NAME, root: defaultCwd };
@@ -202,12 +256,13 @@ export function circleInfo(id: string, defs: CircleDef[], defaultCwd: string): {
 }
 
 // claude-app-circles.json: chat id -> circle, written for a chat started on the map.
-export function recordStore(file: string): { get: (id: string) => string | undefined; set: (id: string, circle: string) => void } {
+export function recordStore(file: string): { get: (id: string) => string | undefined; set: (id: string, circle: string) => void; circles: () => string[] } {
   let all: Record<string, string> = {};
   try { const o: unknown = JSON.parse(readFileSync(file, "utf8")); if (o && typeof o === "object" && !Array.isArray(o)) all = o as Record<string, string>; }
   catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") console.error("[circles] records not read:", e); }
   return {
     get: (id) => (Object.hasOwn(all, id) ? all[id] : undefined),
+    circles: () => Object.values(all),
     set: (id, circle) => {
       all[id] = circle;
       try { writeFileSync(file, JSON.stringify(all)); } catch (e) { console.error("[circles] record not written:", e); }
@@ -287,14 +342,16 @@ const NOTES_MS = 5000;
 let listed: { key: string; at: number; notes: Map<string, CircleNote[]> } | null = null;
 export function recentNotes(dir: string, defs: CircleDef[], now = Date.now()): Map<string, CircleNote[]> {
   const key = `${dir} ${defs.map((d) => d.id).join(" ")}`;
-  if (listed?.key !== key || now - listed.at >= NOTES_MS) listed = { key, at: now, notes: readNotes(dir, defs) };
+  if (listed?.key !== key || now - listed.at >= NOTES_MS) listed = { key, at: now, notes: readNotes(dir, defs, listed?.key === key ? listed.notes : undefined) };
   return listed.notes;
 }
 // Circle -> its notes, newest first. MEMORY.md (the index) and the .pNN.md parts are no notes of their own.
-export function readNotes(dir: string, defs: CircleDef[]): Map<string, CircleNote[]> {
+export function readNotes(dir: string, defs: CircleDef[], had: Map<string, CircleNote[]> = new Map()): Map<string, CircleNote[]> {
   let files: string[] = [];
   try { files = readdirSync(dir); }
-  catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") console.error(`[circles] notes not listed: ${dir}`, (e as Error).message); }
+  catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") { console.error(`[circles] notes not listed: ${dir}`, (e as Error).message); return had; }
+  }
   const found: { note: CircleNote; project: string; paths: string[]; at: number }[] = [];
   const hooks = indexHooks(join(dir, "MEMORY.md"));
   for (const file of files) {

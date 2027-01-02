@@ -1,9 +1,9 @@
 // The chat map's circles (circles.ts): which circle a chat or a note is in, and the hidden context block.
 import { test, expect, afterAll } from "bun:test";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpTracker } from "./tmpdirs";
-import { HOME_ID, circleContext, circleInfo, circleOf, circlePaths, dirCircle, noteCircle, noteLabel, parseRoots, readNotes, readRoots, recordStore, setCircleContext, stateRoots, placeIn, ownFolders, joinedByName, type CircleSources, type Work } from "./circles";
+import { HOME_ID, circleContext, circleInfo, circleOf, circlePaths, dirCircle, noteCircle, noteLabel, parseRoots, readNotes, readRoots, recordStore, setCircleContext, stateRoots, placeIn, ownFolders, joinedByName, folderLinks, foldWork, type CircleSources, type Work } from "./circles";
 import { segments, workIn, workStore } from "./map-scan";
 import { pendingContext } from "./provider-handoff";
 import { HIDDEN_STRIP, shortTitle } from "./user-rows";
@@ -334,3 +334,32 @@ test("counts reach the disk while other chats still wait", async () => {
   expect([...seen]).toContain("a");
 });
 // #endregion
+
+test("a folder and a symlink to it are one circle; a gone folder of the same name is its own", async () => {
+  const top = tmp.dir("ct-links-", "/var/tmp"), home = join(top, "home"), nas = join(top, "nas");
+  mkdirSync(join(nas, "cc23-edit"), { recursive: true }); mkdirSync(home, { recursive: true });
+  symlinkSync(join(nas, "cc23-edit"), join(home, "cc23-edit"));
+  const old = `dir:${join(home, "cc23-edit")}`, real = `dir:${join(nas, "cc23-edit")}`, gone = `dir:${join(top, "gone", "cc23-edit")}`;
+  const links = folderLinks();
+  await links.want([old, real, gone]);
+  const same = (c: string) => links.same(c, [], [home]);
+  expect(same(old)).toBe(real);
+  expect(same(real)).toBe(real);
+  expect(same(gone)).toBe(gone);
+  expect(foldWork({ [old]: [2, 1], [real]: [3, 0], home: [1, 0] }, same)).toEqual({ [real]: [5, 1], home: [1, 0] });
+  // two chats, each under one of the paths, make it a circle; both are filed in it
+  const works: Record<string, Work> = { a: { [old]: [4, 0] }, b: { [real]: [4, 0] }, c: {} };
+  const own = ownFolders(Object.values(works), [], same);
+  const src = { defs: [], homes: [home], record: (id: string) => (id === "c" ? old : undefined), roots: () => [], work: (id: string) => works[id], same, own, cwd: async () => join(home, "cc23-edit"), parent: () => null };
+  expect(await Promise.all(["a", "b", "c", "d"].map((id) => circleOf(id, src)))).toEqual([real, real, real, real]);
+});
+
+test("a symlink into a listed project is that project, and nothing is resolved on the way of a caller", async () => {
+  const defs = [{ id: "coc-bot", roots: ["/srv/coc-bot"], rules: [] }];
+  let asked = 0;
+  const links = folderLinks(async () => { asked++; return "/srv/coc-bot"; });
+  expect(links.same("dir:/home/x/coc", defs, [])).toBe("dir:/home/x/coc"); // not known yet: as written
+  await links.want(["dir:/home/x/coc"]);
+  expect(links.same("dir:/home/x/coc", defs, [])).toBe("coc-bot");
+  expect(asked).toBe(1);
+});

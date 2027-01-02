@@ -42,7 +42,7 @@ import { sessionHolders, heldMessage } from "./session-lock";
 import { folded, typedStore, type TypedStore } from "./app-typed";
 import { appNotices } from "./chat-notices.ts";
 import { family, parentOf } from "./self-usage.ts";
-import { HOME_ID, circleContext, circleInfo, circleOf, ownFolders, circlePaths, readNotes, readRoots, recentNotes, recordStore, setCircleContext, stateRoots, projectAt, type CircleConfig, type CircleDef } from "./circles.ts";
+import { HOME_ID, circleContext, circleInfo, circleOf, dirCircle, folderLinks, ownFolders, circlePaths, readNotes, readRoots, recentNotes, recordStore, setCircleContext, stateRoots, projectAt, type CircleConfig, type CircleDef } from "./circles.ts";
 import type { ChatTail } from "./chat-tail.ts";
 import { chatScan, workStore } from "./map-scan.ts";
 import { failed, ok } from "./map-run.ts";
@@ -482,21 +482,29 @@ function workOfClosed(ctx: AppCtx) {
 // The circle of a chat: `cwd` answers for the chats whose folder is known without reading a transcript.
 // Which unlisted folders are circles, worked out again only when a count changed.
 const owned = new WeakMap<ReturnType<typeof workStore>, { key: string; own: (folder: string) => boolean }>();
-function ownedFolders(store: ReturnType<typeof workStore>, defs: CircleDef[]): (folder: string) => boolean {
-  const key = `${store.version()} ${defs.map((d) => d.id).join(" ")}`;
+function ownedFolders(store: ReturnType<typeof workStore>, defs: CircleDef[], homes: string[]): (folder: string) => boolean {
+  const key = `${store.version()} ${dirLinks.version()} ${defs.map((d) => d.id).join(" ")}`;
   let k = owned.get(store);
-  if (k?.key !== key) owned.set(store, (k = { key, own: ownFolders(store.works(), defs) }));
+  if (k?.key !== key) owned.set(store, (k = { key, own: ownFolders(store.works(), defs, (c) => dirLinks.same(c, defs, homes)) }));
   return k.own;
 }
+// One folder under two paths is one circle (circles.ts). Resolved off the poll: this starts what is not known.
+const dirLinks = folderLinks();
+const wantFolders = (ctx: AppCtx, cwds: readonly (string | undefined)[] = []): Promise<void> | null => {
+  const homes = circleHomes(ctx);
+  return dirLinks.want(new Set([...workOfClosed(ctx).works().flatMap((w) => Object.keys(w)), ...circlesOfChats(ctx).circles(),
+    ...cwds.flatMap((cwd) => dirCircle(cwd ?? null, homes) ?? [])]));
+};
 // A chat that is not on the map has its count looked at this often.
 const RECOUNT_MS = 10 * 60_000;
 // The folders that are no topic themselves: what is in them is.
 const circleHomes = (ctx: AppCtx) => [...new Set([process.env.HOME ?? "", ctx.defaultCwd ?? ""].filter(Boolean))];
 function circleResolver(ctx: AppCtx, defs: CircleDef[], cwd: (id: string) => string | null | undefined, records: Record<string, string> = {}, folderOf?: (id: string) => Promise<string | null>) {
   const paths = circlePaths(ctx.circles), store = circlesOfChats(ctx), counts = workOfClosed(ctx);
-  const own = ownedFolders(counts, defs); // one answer for all the chats filed with it
+  const homes = circleHomes(ctx), own = ownedFolders(counts, defs, homes); // one answer for all the chats filed with it
   const sources = {
-    defs, homes: circleHomes(ctx),
+    defs, homes,
+    same: (circle: string) => dirLinks.same(circle, defs, homes),
     record: (id: string) => records[id] ?? store.get(id),
     roots: (id: string) => stateRoots(paths.state, id),
     work: counts.get,
@@ -547,7 +555,12 @@ async function scanPast(ctx: AppCtx): Promise<Past> {
   const agents = { ...chosenNames(ctx), ...loadSpawned(ctx) }, typed = typedChats(ctx);
   const rows = await listConversations(ctx);
   const homes = circleHomes(ctx), next: typeof endsRead = new Map(), paths_ = new Map(rows.map((r) => [r.sessionId, r.path]));
-  const circleFor = circleResolver(ctx, defs, () => undefined, {}, async (id) => { const p = paths_.get(id); return p ? (await endsMeta(p, next)).cwd : null; });
+  await wantFolders(ctx);
+  const circleFor = circleResolver(ctx, defs, () => undefined, {}, async (id) => {
+    const p = paths_.get(id), cwd = p ? (await endsMeta(p, next)).cwd : null;
+    await dirLinks.want([dirCircle(cwd, homes) ?? ""]);
+    return cwd;
+  });
   // one listing of the hook's folder, not a failed stat per chat
   let touchedRoots = new Set<string>();
   try { touchedRoots = new Set(readdirSync(paths.state)); }
@@ -724,6 +737,8 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     const first = inner.read(id, found.path);
     if (first && firstLook(`inner ${found.path}`)) scans.push(first);
   }
+  const resolving = wantFolders(ctx, [...rows.values()].map((r) => r.cwd));
+  if (resolving) scans.push(resolving);
   if (scans.length) await Promise.race([Promise.all(scans), new Promise((done) => setTimeout(done, ARTIFACT_WAIT))]);
   // filed once the transcripts are read: where a chat worked is in them
   const circleFor = circleResolver(ctx, defs, (id) => rows.get(id)?.cwd, from.records);
@@ -809,7 +824,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
       return p;
     };
     for (const c of liveCards) {
-      const circle = c.project.startsWith("project:") ? c.project.slice(8) : c.project;
+      const circle = dirLinks.same(c.project.startsWith("project:") ? c.project.slice(8) : c.project, defs, circleHomes(ctx));
       circles.add(circle);
       const full: Card = { ...c, chatTitle: await titleOf(c.chat) };
       objects.push(cardMapObject(full, hubId(circle)));
