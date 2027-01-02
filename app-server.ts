@@ -6,7 +6,7 @@
 // or null to let server.ts keep matching its own routes.
 
 import { addMapPlaces, readMapPlaces, seenOnMap } from "./map-places.ts";
-import { clearProjectLook, describeLook, handleProjectIconRoute, loadLooks, projectIconFields, projectIconsFile, projectIconStore, projectNotFound, recordMaskResult, requireColor, resolveProject, setProjectColor, setProjectIconFromPath, setProjectIconSvg, setProjectIconsHost, type KnownProject } from "./project-icons.ts";
+import { clearProjectLook, describeLook, handleProjectIconRoute, loadLooks, projectIconFields, projectIconsFile, projectIconsFoundFile, projectIconStore, projectNotFound, recordMaskResult, requireColor, resolveProject, setProjectColor, setProjectIconFromPath, setProjectIconSvg, setProjectIconsHost, type KnownProject } from "./project-icons.ts";
 import { dismissCard, initCards, readCardsForMap, toMapCard, updateCard, type Card, type CardImportance, type MapCard, type StoredCard } from "./cards.ts";
 import { browserRoute } from "./browser.ts";
 import { terminalRoute } from "./terminal.ts";
@@ -827,6 +827,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   for (const o of objects) if (o.group && !o.dim) members.set(o.group, (members.get(o.group) ?? 0) + 1);
   const iconsOverrideFile = iconsFile(ctx), looks = await loadLooks(iconsOverrideFile), shown = new Map<string, string | null>();
   mapProjects.set(ctx, shown);
+  if (iconsOverrideFile) await projectIcons.restore(projectIconsFoundFile(iconsOverrideFile));
   for (const circle of circles) {
     const id = hubId(circle); // a recorded circle whose project left the list keeps its id as name
     const info = circleInfo(circle, defs, ctx.defaultCwd);

@@ -1,6 +1,8 @@
 // Custom and automatic project icons + project colors for the chat map.
 // Automatic finder: checks ordered well-known paths (max depth 3, bounded, never walks the whole tree),
 // async, one project at a time with a time limit, cached per root and rescanned at most every 10 minutes.
+// A scan that ran out of time or failed changes nothing: the last good answer stays (also on disk, over a restart)
+// and the scan is tried again with a longer limit.
 // Looks: per user, beside claude-app-map-places.json: overrides (with stored image copies) and what the map
 // made of each image (mask result). Loaded once, then answered from memory.
 // Writers: the chat MCP tool `set_project_look` and the map's mask result report.
@@ -18,6 +20,10 @@ export const MIN_ICON_BYTES = 100;
 export const MAX_ICON_BYTES = 1024 * 1024; // 1 MB
 export const RESCAN_MS = 10 * 60_000;
 export const SCAN_TIMEOUT_MS = 2000;
+export const SCAN_LIMITS_MS = [SCAN_TIMEOUT_MS, 8000, 30_000] as const; // one step longer after each timeout
+export const RETRY_MS = 60_000; // after a timeout or failure, before the next try (the longest limit: RESCAN_MS)
+const LOG_EVERY_MS = 60 * 60_000;
+const KEPT_MAX = 500; // projects in one saved file
 const UNUSED_MS = 30 * 60_000;
 const MAX_MANIFEST_BYTES = 256 * 1024;
 const MAX_HUNG = 2; // scans that never came back; each holds a file thread
@@ -218,6 +224,14 @@ const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes)
 
 export type ScanSignal = { aborted: boolean };
 
+// "Not there" or "not for us": an answer. Anything else (too many open files, a mount that broke) is not one,
+// and fails the scan.
+const ABSENT = new Set(["ENOENT", "ENOTDIR", "EACCES", "EPERM", "ELOOP", "ENAMETOOLONG", "EISDIR"]);
+function absent<T>(e: unknown, none: T): T {
+  if (ABSENT.has((e as NodeJS.ErrnoException).code ?? "")) return none;
+  throw e;
+}
+
 // The icons a project folder has, best first. The first is shown; the map moves on when it cannot use one.
 export async function findProjectIcons(root: string, fs: IconFs = diskFs, signal: ScanSignal = { aborted: false }): Promise<FoundIcon[]> {
   const live = () => { if (signal.aborted) throw new Error("scan abandoned"); };
@@ -237,7 +251,7 @@ export async function findProjectIcons(root: string, fs: IconFs = diskFs, signal
       if (!st.isFile() || st.size < min || st.size > max) return null;
       const real = await fs.realpath(path);
       return insideRoot(realRoot, real) ? { real, st } : null;
-    } catch { return null; }
+    } catch (e) { return absent(e, null); }
   };
   const safeDir = async (path: string): Promise<string | null> => {
     live();
@@ -245,16 +259,18 @@ export async function findProjectIcons(root: string, fs: IconFs = diskFs, signal
       if (!(await fs.stat(path)).isDirectory()) return null;
       const real = await fs.realpath(path);
       return insideRoot(realRoot, real) ? real : null;
-    } catch { return null; }
+    } catch (e) { return absent(e, null); }
   };
   const list = async (path: string): Promise<IconDirent[]> => {
     live();
-    try { return await fs.readdir(path); } catch { return []; }
+    try { return await fs.readdir(path); } catch (e) { return absent(e, []); }
   };
   const text = async (path: string): Promise<unknown> => {
     const hit = await inside(path, 1, MAX_MANIFEST_BYTES);
     if (!hit) return null;
-    try { return JSON.parse(new TextDecoder().decode(await fs.readFile(hit.real))); } catch { return null; }
+    let raw: Uint8Array;
+    try { raw = await fs.readFile(hit.real); } catch (e) { return absent(e, null); }
+    try { return JSON.parse(new TextDecoder().decode(raw)); } catch { return null; } // not JSON: it names no icon
   };
 
   // true: taken as a candidate
@@ -266,7 +282,7 @@ export async function findProjectIcons(root: string, fs: IconFs = diskFs, signal
     const linked = hit.real.slice(hit.real.lastIndexOf("/") + 1).toLowerCase();
     if (DEFAULT_NAMES.has(linked)) return false;
     let bytes: Uint8Array;
-    try { bytes = await fs.readFile(hit.real); } catch { return false; }
+    try { bytes = await fs.readFile(hit.real); } catch (e) { return absent(e, false); }
     const kind = sniffImage(bytes), sum = sha256(bytes);
     if (!kind || templates.has(sum) || contents.has(sum)) return false;
     contents.add(sum);
@@ -284,7 +300,7 @@ export async function findProjectIcons(root: string, fs: IconFs = diskFs, signal
     for (const ent of await list(dir)) {
       if (!DEFAULT_NAMES.has(ent.name.toLowerCase())) continue;
       const hit = await inside(join(dir, ent.name), 1, MAX_ICON_BYTES);
-      if (hit) try { templates.add(sha256(await fs.readFile(hit.real))); } catch { /* unreadable */ }
+      if (hit) try { templates.add(sha256(await fs.readFile(hit.real))); } catch (e) { absent(e, null); }
     }
   }
 
@@ -372,60 +388,115 @@ export async function findProjectIcons(root: string, fs: IconFs = diskFs, signal
 // #endregion
 
 // #region background cache store
+// What each scan found, beside the other per-user icon state: served from at once after a restart.
+export const projectIconsFoundFile = (overridesFile: string): string => join(dirname(overridesFile), "claude-app-project-icons-found.json");
+
 type CacheEntry = {
-  at: number;
+  due: number; // when the next scan may start
   used: number;
-  icons: FoundIcon[] | undefined;
+  level: number; // index into the limits
+  icons: FoundIcon[] | undefined; // the last good answer; undefined: none yet
+  scanned: boolean; // `icons` is from a scan of this run
   busy: Promise<void> | null;
-  loggedErr: boolean;
+  keeps: Set<string>; // the saved files this root belongs in
 };
-export type IconStoreOpts = { clock?: () => number; fs?: IconFs; timeoutMs?: number; finder?: (root: string, signal: ScanSignal) => Promise<FoundIcon[]> };
+export type IconStoreOpts = { clock?: () => number; fs?: IconFs; timeoutMs?: number; limits?: readonly number[]; finder?: (root: string, signal: ScanSignal) => Promise<FoundIcon[]> };
+
+const isFound = (v: unknown): v is FoundIcon => {
+  const o = v as Partial<FoundIcon> | null;
+  return !!o && typeof o.path === "string" && typeof o.mtimeMs === "number" && typeof o.size === "number" && typeof o.mime === "string" && typeof o.hash === "string";
+};
 
 export function projectIconStore(opts: IconStoreOpts = {}) {
-  const clock = opts.clock ?? Date.now, fs = opts.fs ?? diskFs, timeoutMs = opts.timeoutMs ?? SCAN_TIMEOUT_MS;
+  const clock = opts.clock ?? Date.now, fs = opts.fs ?? diskFs;
+  const limits = opts.limits ?? (opts.timeoutMs === undefined ? SCAN_LIMITS_MS : [opts.timeoutMs]);
   const finder = opts.finder ?? ((root: string, signal: ScanSignal) => findProjectIcons(root, fs, signal));
   const pool = limiter(1); // one project at a time
   const cache = new Map<string, CacheEntry>();
   const hung = new Set<string>(); // roots whose abandoned scan has not come back
+  const logged = new Map<string, number>();
+  const kept = new Map<string, Map<string, FoundIcon[]>>(); // saved file -> root -> what was found
+  const restoring = new Map<string, Promise<void>>();
+  let writes: Promise<void> = Promise.resolve();
 
-  const logOnce = (root: string, entry: CacheEntry, why: string) => {
-    if (entry.loggedErr) return;
-    entry.loggedErr = true;
+  const log = (root: string, why: string) => {
+    const now = clock();
+    if (now - (logged.get(root) ?? -Infinity) < LOG_EVERY_MS) return;
+    logged.set(root, now);
     console.error("[project-icons]", root, why);
   };
+  const save = (file: string, root: string, icons: FoundIcon[]) => {
+    const all = kept.get(file) ?? new Map<string, FoundIcon[]>();
+    kept.set(file, all);
+    if (JSON.stringify(all.get(root)) === JSON.stringify(icons)) return;
+    all.delete(root);
+    all.set(root, icons);
+    for (const old of all.keys()) { if (all.size <= KEPT_MAX) break; all.delete(old); }
+    const write = saveJson(file, () => Object.fromEntries(all)).catch((e) => console.error("[project-icons] not saved:", file, e instanceof Error ? e.message : String(e)));
+    writes = Promise.all([writes, write]).then(() => {});
+  };
+  // Reads a saved file once; what it holds is served until a scan says otherwise.
+  const restore = (file: string): Promise<void> => {
+    let busy = restoring.get(file);
+    if (!busy) {
+      busy = readJson(file).then((raw) => {
+        const all = kept.get(file) ?? new Map<string, FoundIcon[]>();
+        kept.set(file, all);
+        for (const [root, icons] of Object.entries(raw)) if (!all.has(root) && Array.isArray(icons)) all.set(root, icons.filter(isFound));
+        for (const [root, entry] of cache) if (entry.keeps.has(file)) entry.icons ??= all.get(root);
+      });
+      restoring.set(file, busy);
+    }
+    return busy;
+  };
+
+  // No usable answer: what was there stays, and the next try has a longer limit.
+  const missed = (root: string, entry: CacheEntry, why: string) => {
+    entry.due = clock() + (entry.level < limits.length - 1 ? RETRY_MS : RESCAN_MS);
+    log(root, why);
+  };
   const scan = (root: string, entry: CacheEntry) => pool(async () => {
-    if (hung.has(root) || hung.size >= MAX_HUNG) { entry.icons = []; return; }
-    const signal: ScanSignal = { aborted: false };
+    if (hung.has(root) || hung.size >= MAX_HUNG) { entry.due = clock() + RETRY_MS; return; }
+    const signal: ScanSignal = { aborted: false }, limit = limits[entry.level];
     let timer: ReturnType<typeof setTimeout> | undefined;
     const run = finder(root, signal);
     try {
-      const got = await Promise.race([run, new Promise<null>((go) => { timer = setTimeout(() => go(null), timeoutMs); })]);
-      if (got) { entry.icons = got; entry.loggedErr = false; return; }
+      const got = await Promise.race([run, new Promise<null>((go) => { timer = setTimeout(() => go(null), limit); })]);
+      if (got) {
+        entry.icons = got; entry.scanned = true; entry.level = 0; entry.due = clock() + RESCAN_MS;
+        for (const file of entry.keeps) save(file, root, got);
+        return;
+      }
       signal.aborted = true;
       hung.add(root);
       const back = () => { hung.delete(root); };
       run.then(back, back);
-      entry.icons = [];
-      logOnce(root, entry, `scan over ${timeoutMs} ms`);
+      missed(root, entry, `scan over ${limit} ms`);
+      entry.level = Math.min(entry.level + 1, limits.length - 1);
     } catch (e) {
-      entry.icons = [];
-      if ((e as NodeJS.ErrnoException).code !== "ENOENT") logOnce(root, entry, e instanceof Error ? e.message : String(e));
+      missed(root, entry, e instanceof Error ? e.message : String(e));
     } finally {
       clearTimeout(timer);
     }
-  }).finally(() => { entry.at = clock(); entry.busy = null; });
+  }).finally(() => { entry.busy = null; });
 
-  // Non-blocking read for chat-map polls: returns what is cached and schedules a background scan when stale.
-  const read = (root: string): FoundIcon[] | undefined => {
+  // Non-blocking read for chat-map polls: returns what is cached and schedules a background scan when due.
+  // `keep`: the saved file this root's answer belongs in.
+  const read = (root: string, keep?: string): FoundIcon[] | undefined => {
     const now = clock();
     for (const [k, old] of cache) if (!old.busy && now - old.used > UNUSED_MS) cache.delete(k);
     let entry = cache.get(root);
     if (!entry) {
-      entry = { at: -Infinity, used: now, icons: undefined, busy: null, loggedErr: false };
+      entry = { due: -Infinity, used: now, level: 0, icons: undefined, scanned: false, busy: null, keeps: new Set() };
       cache.set(root, entry);
     }
     entry.used = now;
-    if (!entry.busy && now - entry.at >= RESCAN_MS) {
+    if (keep && !entry.keeps.has(keep)) {
+      entry.keeps.add(keep);
+      if (entry.scanned) save(keep, root, entry.icons!);
+    }
+    if (entry.icons === undefined) for (const file of entry.keeps) entry.icons ??= kept.get(file)?.get(root);
+    if (!entry.busy && now >= entry.due) {
       const mine = entry;
       mine.busy = new Promise<void>((go) => setTimeout(go, 0)).then(() => scan(root, mine));
     }
@@ -434,6 +505,7 @@ export function projectIconStore(opts: IconStoreOpts = {}) {
 
   return {
     read,
+    restore,
     peek: (root: string): FoundIcon[] | undefined => cache.get(root)?.icons,
     // for the chat tool, which may wait; never for a route
     resolveNow: async (root: string): Promise<FoundIcon[]> => {
@@ -443,7 +515,9 @@ export function projectIconStore(opts: IconStoreOpts = {}) {
       return cache.get(root)?.icons ?? [];
     },
     settled: (root: string): Promise<void> => cache.get(root)?.busy ?? Promise.resolve(),
-    invalidate: (root: string): void => { cache.delete(root); },
+    flushed: (): Promise<void> => writes,
+    // a file of it was gone or no image: scanned again at the next read, served from until then
+    invalidate: (root: string): void => { const entry = cache.get(root); if (entry) entry.due = -Infinity; },
   };
 }
 export type ProjectIconStore = ReturnType<typeof projectIconStore>;
@@ -625,7 +699,8 @@ export function projectIconFields(
   root: string | null,
 ): { image?: string; color?: string } {
   const color = looks.overrides[circleId]?.color;
-  const chosen = chooseIcon(looks, overridesFile, circleId, (root ? store.read(root) : undefined) ?? []);
+  const keep = overridesFile ? projectIconsFoundFile(overridesFile) : undefined;
+  const chosen = chooseIcon(looks, overridesFile, circleId, (root ? store.read(root, keep) : undefined) ?? []);
   return { ...(chosen ? { image: projectIconUrl(circleId, chosen.v) } : {}), ...(color ? { color } : {}) };
 }
 

@@ -3,7 +3,7 @@
 // color validation, overrides, read-only GET route (auth 403, SVG CSP sandbox, no POST upload routes),
 // chat-map fields, and set_project_look MCP tool.
 import { test, expect, afterAll } from "bun:test";
-import { mkdirSync, symlinkSync, writeFileSync, readFileSync, existsSync } from "fs";
+import { mkdirSync, symlinkSync, writeFileSync, readFileSync, existsSync, rmSync } from "fs";
 import { join } from "path";
 import { tmpTracker } from "./tmpdirs";
 import {
@@ -19,6 +19,8 @@ import {
   resolveProject,
   projectNotFound,
   projectIconStore,
+  projectIconsFoundFile,
+  RETRY_MS,
   setProjectIconImage,
   setProjectIconSvg,
   setProjectColor,
@@ -375,7 +377,7 @@ test("a folder that never answers costs one time limit, stalls nothing and is no
     expect(performance.now() - at).toBeLessThan(10);
     store.read(ok);
     await store.settled("/hung/a");
-    expect(store.peek("/hung/a")).toEqual([]);
+    expect(store.peek("/hung/a")).toBeUndefined(); // no answer is not "no icon"
     await store.settled(ok);
     expect(store.peek(ok)).toHaveLength(1);
     const before = calls;
@@ -595,3 +597,85 @@ test("set_project_look is in app-ui MCP server and OWN_TOOLS needs no approval c
   expect(runnerSrc).toContain('"set_project_look"');
   expect(runnerSrc).not.toContain('"set_project_icon"');
 });
+
+// #region a slow or broken scan changes nothing (the box at load 60: nine projects lost their icon)
+const quiet = async <T>(run: (lines: string[]) => Promise<T>): Promise<T> => {
+  const err = console.error, lines: string[] = [];
+  console.error = (...a: unknown[]) => { lines.push(a.join(" ")); };
+  try { return await run(lines); } finally { console.error = err; }
+};
+
+test("a scan slower than its limit keeps the image field and the route's answer, and is retried longer", async () => {
+  const dir = tmp.dir("ct-ico-slow-"), overrides = join(tmp.dir("ct-ico-slow-state-"), "claude-app-project-icons.json");
+  writeRel(dir, "icon.png", makePng(200));
+  let now = 1_000_000, slow = 0;
+  const fs = { ...diskFs, stat: async (p: string) => { if (slow) await Bun.sleep(slow); return diskFs.stat(p); } };
+  const store = projectIconStore({ clock: () => now, fs, limits: [40, 2000] });
+  const fields = () => projectIconFields(store, noLooks(), overrides, "a", dir);
+  await quiet(async (lines) => {
+    fields();
+    await store.settled(dir);
+    const before = fields();
+    expect(before.image).toBeDefined();
+    slow = 60;
+    now += RESCAN_MS + 1;
+    expect(fields()).toEqual(before);
+    await store.settled(dir);
+    expect(fields()).toEqual(before);
+    const res = await ask(store, overrides, new Map([["a", dir]]), before.image!.split("?")[1]);
+    expect(res.status).toBe(200);
+    expect(lines.filter((l) => l.includes("scan over 40 ms"))).toHaveLength(1);
+    // the longer limit gets it through, once the abandoned scan has come back
+    slow = 1;
+    await Bun.sleep(150);
+    now += RETRY_MS + 1;
+    fields();
+    await store.settled(dir);
+    expect(fields()).toEqual(before);
+    expect(lines).toHaveLength(1);
+  });
+});
+
+test("a scan that errors keeps the last answer; 'none' is stored only after a scan that completed", async () => {
+  const dir = tmp.dir("ct-ico-err-");
+  writeRel(dir, "icon.png", makePng(200));
+  let now = 1_000_000, broken = false;
+  const fail = () => Object.assign(new Error("too many open files"), { code: "EMFILE" });
+  const store = projectIconStore({ clock: () => now, fs: { ...diskFs, readFile: async (p) => { if (broken) throw fail(); return diskFs.readFile(p); } } });
+  await quiet(async (lines) => {
+    store.read(dir);
+    await store.settled(dir);
+    expect(store.peek(dir)).toHaveLength(1);
+    broken = true;
+    for (let i = 0; i < 3; i++) { now += RESCAN_MS + 1; store.read(dir); await store.settled(dir); }
+    expect(store.peek(dir)).toHaveLength(1);
+    expect(lines).toHaveLength(1); // once an hour per project
+    broken = false;
+    rmSync(join(dir, "icon.png"));
+    now += RESCAN_MS + 1;
+    store.read(dir);
+    await store.settled(dir);
+    expect(store.peek(dir)).toEqual([]);
+  });
+});
+
+test("the last answers are served at once after a restart, also while the rescan is too slow", async () => {
+  const dir = tmp.dir("ct-ico-restart-"), overrides = join(tmp.dir("ct-ico-restart-state-"), "claude-app-project-icons.json");
+  writeRel(dir, "icon.png", makePng(200));
+  const first = projectIconStore();
+  projectIconFields(first, noLooks(), overrides, "a", dir);
+  await first.settled(dir);
+  const before = projectIconFields(first, noLooks(), overrides, "a", dir);
+  await first.flushed();
+  expect(Object.keys(JSON.parse(readFileSync(projectIconsFoundFile(overrides), "utf8")))).toEqual([dir]);
+
+  const after = projectIconStore({ timeoutMs: 20, finder: () => new Promise<never>(() => {}) });
+  await after.restore(projectIconsFoundFile(overrides));
+  await quiet(async () => {
+    expect(projectIconFields(after, noLooks(), overrides, "a", dir)).toEqual(before);
+    await after.settled(dir);
+    expect(projectIconFields(after, noLooks(), overrides, "a", dir)).toEqual(before);
+    expect((await ask(after, overrides, new Map([["a", dir]]), before.image!.split("?")[1])).status).toBe(200);
+  });
+});
+// #endregion
