@@ -224,3 +224,16 @@ describe("history on its way", () => {
   test("a subagent's transcript has the line until it is there", () => expect(sub).toContain("read.failed ? null : <LoadLine since={since} />"));
 });
 // #endregion
+
+// #region the history request starts at the click
+test("nothing is awaited before the history is asked for", () => {
+  const load = between("  const loadConv = useCallback", "  loadConvRef.current = loadConv;");
+  const asked = load.indexOf("const early = navigator.onLine ? read(asked) : null;");
+  expect(asked).toBeGreaterThan(0);
+  expect(load.slice(0, asked).replace(/\/\/.*$/gm, "")).not.toContain("await ");
+  for (const later of ["offline.getConv", "offline.takePendingEvents", "flushCache()", "setActiveStore(s)"]) expect(load.indexOf(later)).toBeGreaterThan(asked);
+});
+test("the copy on disk never holds the rows back", () => {
+  expect(main).toContain("await Promise.race([copy, new Promise((done) => setTimeout(done, 500))]);");
+});
+// #endregion
