@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { angleOf, arcPath, dialsOf, levelOf, rateParts, rateShare, useOf, RATE_EMPTY, RATE_FULL, SHOW, SWEEP } from "./map-gauge";
+import { angleOf, arcPath, captionsAt, dialsOf, levelOf, rateParts, rateShare, useOf, RATE_EMPTY, RATE_FULL, SHOW, SWEEP } from "./map-gauge";
 import { DIAL_R } from "./map-kinds";
 import { arrange, type PaintHub } from "./map-paint";
 import { HUB } from "./map-zoom";
@@ -66,4 +66,19 @@ test("no least size: from where it stands by itself a machine's size on screen g
   }
   expect(across(true, 1, false)).toBeLessThanOrEqual(2 * DIAL_R);
   expect(across(true, 1, false)).toBeGreaterThanOrEqual(SHOW.io[1]); // close up disk and network are whole
+});
+
+const css = await Bun.file(new URL("./styles.css", import.meta.url)).text();
+const size = (rule: string): number => Number(new RegExp(rule.replace(/[.]/g, "\\.") + " \\{[^}]*font-size: (\\d+)px").exec(css)![1]);
+
+test("a number never stands without its name, and the name is 8px or more", () => {
+  const [from] = SHOW.numbers;
+  expect([from - 1, from, SHOW.stack - 1, SHOW.stack, SHOW.names[0] - 1, SHOW.names[0], 600].map(captionsAt)).toEqual(["none", "one", "one", "stack", "stack", "beside", "beside"]);
+  // a name's size on screen at the narrowest dials of its place: units of a 2 * DIAL_R wide drawing
+  const px = (units: number, across: number) => (units * across) / (2 * DIAL_R);
+  expect(px(size(".cm-slot.cap-one .cm-dials .cm-over"), from)).toBeGreaterThanOrEqual(8);
+  expect(px(size(".cm-slot.cap-stack .cm-dials .cm-over"), SHOW.stack)).toBeGreaterThanOrEqual(8);
+  expect(px(size(".cm-dials .cm-cap"), SHOW.names[0])).toBeGreaterThanOrEqual(8);
+  // alone, it is the first number: the processor
+  expect(css).toContain(".cm-slot.cap-one .cm-dials .first ~ .second { display: none; }");
 });

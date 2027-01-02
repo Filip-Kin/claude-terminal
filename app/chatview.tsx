@@ -1,7 +1,7 @@
 // The chat view. One component for both places a chat is shown: the page ("full") and the panel beside the
 // chat map ("panel", a sheet on a phone). Head, limit bars, connection line, message list, composer and the
 // scroll keys are all here or passed in once, so neither place can lack what the other has.
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { GlobeIcon } from "./browser-panel";
 import { TerminalIcon } from "./terminal-panel";
 import { Expand } from "./map-say";
@@ -141,6 +141,42 @@ function ChatHead({ box, title, renaming, onRename, browser, terminal, model, pa
       {panel && <button type="button" className="mc-close" aria-label="Close" title="Close" onClick={onClose}>×</button>}
     </div>
   );
+}
+// #endregion
+
+// #region history on its way
+// What stands where a chat's rows will be, and over rows that are being read again. `since`: when the load
+// began (null: none). `failed`: why the last one did not arrive.
+export const SLOW_MS = 15_000;
+export const loadText = (waited: number): string => (waited < SLOW_MS ? "Loading conversation" : "Loading conversation: over 15 s");
+
+function useWaited(since: number | null): number {
+  const [, again] = useState(0);
+  useEffect(() => {
+    if (since === null) return;
+    const left = since + SLOW_MS - Date.now();
+    if (left <= 0) return;
+    const t = setTimeout(() => again((n) => n + 1), left + 20);
+    return () => clearTimeout(t);
+  }, [since]);
+  return since === null ? 0 : Date.now() - since;
+}
+
+export function LoadLine({ since }: { since: number }) {
+  return <div className="load-line" role="status">{loadText(useWaited(since))}</div>;
+}
+export const NoMessages = () => <div className="load-line">No messages</div>;
+// A thread with no rows: on its way, failed (LoadStatus says why) or empty.
+export function EmptyThread({ since, failed, panelChat, children }: { since: number | null; failed: string; panelChat: boolean; children: React.ReactNode }) {
+  if (since !== null) return <LoadLine since={since} />;
+  if (failed) return null;
+  return panelChat ? <NoMessages /> : <>{children}</>; // the panel hides the new chat's welcome
+}
+export function LoadStatus({ since, failed, rows }: { since: number | null; failed: string; rows: boolean }) {
+  const slow = useWaited(since) >= SLOW_MS;
+  if (failed) return <div className="net-banner warn" role="alert">Load failed: {failed}</div>;
+  if (since === null || !rows) return null; // no rows: the thread has the line
+  return slow ? <LoadLine since={since} /> : <div className="load-bar" aria-label="Loading conversation" />;
 }
 // #endregion
 

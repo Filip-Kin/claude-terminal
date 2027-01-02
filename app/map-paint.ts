@@ -3,7 +3,7 @@
 // same places handed to the canvas for wires and light.
 import { BLOOM, DOT_PX, bareness, closedDisc, FORM, HUB_DISC, KIND, NAME, STUB, boost, counter, curveBetween, farPx, hubDisc, lerp, narrowOpen, restBy, smooth, unfold, type Drawn, type Item, type Role } from "./map-zoom";
 import { DIAL_R, stackDrawn, stackSpread, tintOf } from "./map-kinds";
-import { DIALS_R, IO_R, IO_X, IO_Y, SHOW, dialRadius } from "./map-gauge";
+import { DIALS_R, IO_R, IO_X, IO_Y, SHOW, captionsAt, dialRadius } from "./map-gauge";
 import { clearOf, fromSecond, nameSize, type Box, farNamed } from "./map-labels";
 import { BODY, FRAME, LABEL, type Need } from "./map-built";
 import { ringFor } from "./map-attention";
@@ -318,7 +318,10 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
       const across = 2 * dialR * k;
       fade(p.nums, smooth(...SHOW.numbers, across));
       p.slot.classList.toggle("bare", across < SHOW.numbers[0]); // too small for numbers: its icon fills it
-      p.slot.classList.toggle("named", across >= SHOW.names[0]); // each number takes its name in front of it, in the same line of text
+      const captions = captionsAt(across); // where each number's name stands
+      p.slot.classList.toggle("cap-one", captions === "one");
+      p.slot.classList.toggle("cap-stack", captions === "stack");
+      p.slot.classList.toggle("named", captions === "beside");
       // disk and network stand outside the dials: they come once the dials are their own size
       fade(p.io, smooth(...SHOW.io, d * k) * smooth(0.85, 0.98, markR / dialR));
     } else {

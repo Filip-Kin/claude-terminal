@@ -150,6 +150,7 @@ a { color: var(--accent-2); }
 @keyframes ctpulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .35; transform: scale(.65); } }
 .load-bar { height: 2px; background: linear-gradient(90deg, transparent, var(--accent), transparent); background-size: 40% 100%; background-repeat: no-repeat; animation: loadslide 1.1s ease-in-out infinite; }
 @keyframes loadslide { 0% { background-position: -40% 0; } 100% { background-position: 140% 0; } }
+.load-line { flex: none; padding: 24px 16px; text-align: center; font-size: 13px; color: var(--text-3); }
 .compact-banner { margin: 10px 0; padding: 10px 14px; background: var(--bg-2); border: 1px solid var(--line); border-radius: 10px; }
 .compact-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-2); }
 .compact-secs { color: var(--text-3); font-variant-numeric: tabular-nums; }
@@ -1285,9 +1286,19 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-s: 52%; --cm-l: 43%; --cm-p
 .cm-slot.named .cm-dials .cm-num.second { font-size: 33px; translate: 0 -8px; }
 .cm-dials .cm-num.warm { fill: #e3a33c; }
 .cm-dials .cm-num.hot { fill: #ec5a4f; }
-.cm-dials .cm-cap { font-size: 17px; font-weight: 600; fill: var(--text-2); }
+.cm-dials .cm-cap { font-size: 19px; font-weight: 600; fill: var(--text-2); }
 .cm-dials .cm-num .cm-cap { display: none; }
 .cm-slot.named .cm-dials .cm-num .cm-cap { display: inline; }
+/* smaller than that: the name over its number, in the icon's place; smaller still, the first number alone */
+.cm-dials .cm-over { display: none; }
+.cm-slot.cap-stack .cm-dials .cm-over, .cm-slot.cap-one .cm-dials .cm-over { display: inline; }
+.cm-slot.cap-stack .cm-dials:has(.cm-num) .cm-dials-icon, .cm-slot.cap-one .cm-dials:has(.cm-num) .cm-dials-icon { display: none; }
+.cm-slot.cap-stack .cm-dials .cm-over { font-size: 30px; }
+.cm-slot.cap-stack .cm-dials .cm-num { font-size: 40px; }
+.cm-slot.cap-stack .cm-dials .cm-num.first { translate: 0 -26px; }
+.cm-slot.cap-one .cm-dials .cm-over { font-size: 44px; translate: 0 30px; }
+.cm-slot.cap-one .cm-dials .cm-num { font-size: 60px; translate: 0 26px; }
+.cm-slot.cap-one .cm-dials .first ~ .second { display: none; }
 .cm-dials .cm-io-n { font-size: 29px; }
 .cm-dials .cm-io-u { font-size: 18px; font-weight: 600; fill: var(--text); }
 .cm-dials [data-el="io"] .cm-cap { font-size: 22px; fill: var(--text); }

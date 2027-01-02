@@ -77,5 +77,9 @@ export function dialRadius({ markR, R, k, open, short, room = Infinity }: { mark
 }
 // What comes out as the dials grow on screen (`d`: the main ones' width in px): the arcs alone, then the
 // numbers, then their names, then disk and network, which are read as soon as they are there.
-export const SHOW = { numbers: [56, 72], names: [130, 156], io: [132, 148] } as const;
+export const SHOW = { numbers: [56, 72], stack: 82, names: [130, 156], io: [132, 148] } as const;
+// A number never stands without its name. By the dials' width: CPU alone with the name over it, then both so,
+// then each name in front of its number. The names' sizes (styles.css) keep them 8px or more.
+export type Captions = "none" | "one" | "stack" | "beside";
+export const captionsAt = (d: number): Captions => (d < SHOW.numbers[0] ? "none" : d < SHOW.stack ? "one" : d < SHOW.names[0] ? "stack" : "beside");
 // #endregion
