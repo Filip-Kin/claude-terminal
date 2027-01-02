@@ -15,7 +15,7 @@ import { HIDDEN_STRIP, shortTitle } from "./user-rows.ts";
 export type Inner = { agent: string; key: string; label: string; model: string; startedAt: number; at: number; endedAt?: number; lines: string[]; ops: LineKind[]; touches: Touch[]; cwd: string | null };
 
 const EVERY_MS = 2000, QUIET_MS = 15 * 60_000, UNUSED_MS = 10 * 60_000, EVENTS_KEPT = 200, TOUCHES_KEPT = 60, LINES = 48; // lines: as many as a large window shows (app-server.ts cuts)
-export const LINGER_MS = 2 * 60_000; // an ended one stays this long, dim
+export const LINGER_MS = 10 * 60_000; // an ended one stays this long, dim: long enough to see its result come in
 
 type Agent = { st: ReadState; events: AppEvent[]; touches: Touch[]; model: string; cwd: string | null; asked: string; ended: boolean };
 const newAgent = (): Agent => ({ st: newState(), events: [], touches: [], model: "", cwd: null, asked: "", ended: false });

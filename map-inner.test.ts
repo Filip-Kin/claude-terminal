@@ -9,7 +9,7 @@ const tmp = tmpTracker();
 afterAll(tmp.clean);
 const say = (text: string, stop: string | null = null) => JSON.stringify({ type: "assistant", cwd: "/p", message: { model: "claude-sonnet-5-6", stop_reason: stop, content: [{ type: "text", text }] } }) + "\n";
 
-test("two running subagents have their own lines; an ended one stays two minutes, then goes", async () => {
+test("two running subagents have their own lines; an ended one stays ten minutes, then goes", async () => {
   const dir = tmp.dir("ct-inner-"), parent = join(dir, "chat.jsonl"), sub = join(dir, "chat", "subagents");
   mkdirSync(sub, { recursive: true });
   writeFileSync(parent, "{}\n");
@@ -32,7 +32,9 @@ test("two running subagents have their own lines; an ended one stays two minutes
   const one = store.list("chat").find((a) => a.agent === "aaaa1")!;
   expect(one.lines).toEqual(["working on Map client", "done"]);
   expect(one.endedAt).toBeDefined();
-  expect(store.list("chat", t + LINGER_MS).map((a) => a.agent)).toEqual(["bbbb2"]);
+  // still there at nine minutes, gone after ten
+  expect(store.list("chat", t + 9 * 60_000).map((a) => a.agent).sort()).toEqual(["aaaa1", "bbbb2"]);
+  expect(store.list("chat", t + LINGER_MS + 1).map((a) => a.agent)).toEqual(["bbbb2"]);
 });
 
 test("an agent the parent was told had stopped is ended", async () => {
