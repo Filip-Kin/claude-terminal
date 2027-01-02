@@ -85,9 +85,9 @@ async function sendPlaces(places: Record<string, [number, number]>, then: () => 
 function useMapData(tails: boolean, asked: string | null): { data: MapData | null; error: string | null; pull: () => void } {
   const [data, setData] = useState<MapData | null>(kept?.data ?? null);
   const [error, setError] = useState<string | null>(null);
-  const pullRef = useRef<() => void>(() => {});
+  const pullRef = useRef<() => void>(() => {}), hadRef = useRef<MapData | null>(kept?.data ?? null);
   useEffect(() => {
-    let dead = false, busy = false, again = false, failed = 0, had: MapData | null = kept?.data ?? null;
+    let dead = false, busy = false, again = false, failed = 0;
     let last: Answer | null = null;
     const pull = async () => {
       if (busy) { again = true; return; }
@@ -101,6 +101,7 @@ function useMapData(tails: boolean, asked: string | null): { data: MapData | nul
         failed = 0;
         setError(null);
         // an answer that says what the last one said is not read again
+        const had = hadRef.current;
         const { shared: told, ...j }: Partial<MapData> & { shared?: Shared } = answer.same && had ? {} : (JSON.parse(answer.text) as MapData & { shared?: Shared });
         const moved_ = !!told && told.v !== sharedPlaces?.v;
         if (told) sharedPlaces = told;
@@ -108,7 +109,7 @@ function useMapData(tails: boolean, asked: string | null): { data: MapData | nul
         clock.server = answer.now; clock.at = performance.now();
         // what ages by the clock alone is timed where it is drawn (a window of a quiet chat)
         const out = nextData(had, answer.same && had ? null : (j as MapData), moved_);
-        if (out !== had) { had = out; setData(had); }
+        if (out !== had) { hadRef.current = out; setData(out); }
       } catch (e) {
         console.error("[chatmap] not loaded:", e);
         if (!dead && ++failed >= FAILS) setError((e as Error).message);
@@ -548,14 +549,17 @@ let asking: ReadonlyMap<string, Asking> = new Map(); // outlives the map: coming
 
 function ChatMapOverlay({ onMenu, onPanel, onStart, onView, unread, onRead, markOf, say, fit, goTo, onFocus, panel, onCompose, query, enter, viewRef, at, onJump }: Props) {
   const [tails, setTails] = useState(false); // a window is open enough to be read
-  const [asked, setAsked] = useState<string | null>(null); // a chat the map does not hold until it is asked for
-  const { data: live, error, pull } = useMapData(tails, asked);
+  const [asked, setAsked] = useState<string | null>(null); // a chat being gone to that the map does not hold
+  const [pickedChat, setPickedChat] = useState<string | null>(null); // the chat of what is picked
+  const wanted = useRef<{ id: string; n: number; stay?: boolean; quiet?: boolean; plain?: boolean; row?: string } | null>(null) /* stay: the zoom is left, the view only moves to show it */;
+  // the server is told which chat is read (`focus=`): it adds one the map lacks, and sends more of its project
+  const going = asked && wanted.current?.id === asked ? asked : null;
+  const reading = going ?? pickedChat ?? (panel ? panelFocus(panel) : null);
+  const { data: live, error, pull } = useMapData(tails, reading ? parseSub(reading)?.chat ?? reading : null);
   const [hidden, setHidden] = useState(readHidden);
   // only what is alive is drawn (map-archive.ts); what is picked, open, being gone to or brought back stays
   const revealed = useSyncExternalStore(watchRevealed, getRevealed);
   const [selected, setSelected] = useState<string | null>(null);
-  const wanted = useRef<{ id: string; n: number; stay?: boolean; quiet?: boolean; plain?: boolean; row?: string } | null>(null) /* stay: the zoom is left, the view only moves to show it */;
-  const panelChat = panel && "chat" in panel ? panel.chat : null;
   // a notice nobody has seen; with an unread result it keeps a closed chat on the map
   const noticedSig = useNoticed();
   const noticedChats = useMemo(() => new Map(noticedSig.split(" ").map((x) => x.split(":") as [string, string])), [noticedSig]);
@@ -564,8 +568,6 @@ function ChatMapOverlay({ onMenu, onPanel, onStart, onView, unread, onRead, mark
   const { data: alive, came } = useArchived(live, new Set([selected, panel ? panelFocus(panel) : null, wanted.current?.id ?? null].filter((x): x is string => !!x)), revealed, asks, typing.current);
   const data = useMemo(() => (alive ? withoutLayers(alive, hidden) : null), [alive, hidden]);
   useEffect(() => { if (live) sources.data = live; }, [live]);
-  // an old chat the map does not carry is asked for while its panel is open, and let go with it
-  useEffect(() => { if (panelChat && live && !live.objects.some((o) => o.id === panelChat || o.items?.some((m) => m.id === panelChat))) setAsked(panelChat); }, [panelChat, !!live]);
   useEffect(() => { retryIcons(); }, [live]);
   const { pulses, last: flows } = usePulses(data);
   const toggle = (layer: string) => setHidden((h) => { const next = new Set(h); if (!next.delete(layer)) next.add(layer); saveHidden(next); return next; });
@@ -977,7 +979,9 @@ function ChatMapOverlay({ onMenu, onPanel, onStart, onView, unread, onRead, mark
   };
   tell.current = (id, row, byPerson) => {
     const [stack, item] = row?.split("\t") ?? [];
-    onFocus(chatFocus(id ? byId.get(id) : undefined, row ? (lists.get(stack) ?? byId.get(stack)?.items)?.find((i) => i.id === item) : undefined), byPerson);
+    const chat = chatFocus(id ? byId.get(id) : undefined, row ? (lists.get(stack) ?? byId.get(stack)?.items)?.find((i) => i.id === item) : undefined);
+    setPickedChat(chat);
+    onFocus(chat, byPerson);
   };
   selectRef.current = (id) => { if (picked.current !== id) select(id); };
   const zoomTo = (hub: string, object?: string) => {
@@ -1285,7 +1289,7 @@ function ChatMapOverlay({ onMenu, onPanel, onStart, onView, unread, onRead, mark
     if (want.stay) reveal(o.id); else if (o.group) { zoomTo(o.group, o.id); select(o.id, null, !want.quiet); } else if (!want.plain && goAsking(o.id)) return; else zoomTo(o.id);
     setFound(o.id);
   }, [went, data, laid]);
-  useEffect(() => { if (asked && asked !== selected && asked !== panelChat && wanted.current?.id !== asked) setAsked(null); }, [asked, selected, panelChat, went]);
+  useEffect(() => { if (asked && wanted.current?.id !== asked) setAsked(null); }, [asked, selected, went]);
   useEffect(() => {
     if (!found) return;
     const t = setTimeout(() => setFound(null), FOUND_MS);

@@ -2,7 +2,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Glyph } from "./map-icons";
 import { allChats, loadChats, watchChats } from "./chat-links";
-import { clearRevealed, dayOf, found, holdFocus, keyAct, kindWord, rank, readSources, recentPast, sources, withHits, type Found, type Hit } from "./launcher.ts";
+import { clearRevealed, dayOf, found, holdFocus, keyAct, kindWord, rank, readSources, recentPast, searchNames, sources, withHits, withNamed, type Found, type Hit, type Named } from "./launcher.ts";
 
 const MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 const REMOTE = ".xterm, .browser-screen, .browser-view";
@@ -39,6 +39,7 @@ type PanelProps = Props & { ref_: React.MutableRefObject<{ key: (act: string) =>
 function Panel({ ref_, search, onGo, onEmpty, onClose }: PanelProps) {
   const [query, setQuery] = useState(""), [at, setAt] = useState(0), [read, setRead] = useState(0), [done, setDone] = useState(false);
   const [error, setError] = useState(""), [hits, setHits] = useState<{ q: string; list: Hit[] }>({ q: "", list: [] });
+  const [named, setNamed] = useState<{ q: string; list: Named[] }>({ q: "", list: [] });
   const field = useRef<HTMLInputElement>(null), list = useRef<HTMLUListElement>(null);
   const q = query.trim();
   useEffect(() => { field.current?.focus(); }, []);
@@ -56,11 +57,13 @@ function Panel({ ref_, search, onGo, onEmpty, onClose }: PanelProps) {
     const t = setTimeout(() => {
       search(q).then((d) => { if (!dead) setHits({ q, list: d.results ?? [] }); })
         .catch((e: Error) => { console.error("[launcher] messages not searched:", e); if (!dead) { setHits({ q, list: [] }); setError(`Search failed: ${e.message}`); } });
+      searchNames(q).then((list) => { if (!dead) setNamed({ q, list }); })
+        .catch((e: Error) => { console.error("[launcher] names not searched:", e); if (!dead) { setNamed({ q, list: [] }); setError(`Search failed: ${e.message}`); } });
     }, PAUSE_MS);
     return () => { dead = true; clearTimeout(t); };
   }, [q]);
   const all = useMemo(() => found(sources.data, sources.lists, allChats()), [read]);
-  const rows = useMemo(() => (q ? withHits(rank(all, q), all, hits.q === q ? hits.list : []) : recentPast(all)), [all, q, hits]);
+  const rows = useMemo(() => (q ? withHits(withNamed(rank(all, q), all, named.q === q ? named.list : [], sources.data), all, hits.q === q ? hits.list : []) : recentPast(all)), [all, q, named, hits]);
   const index = Math.min(at, Math.max(0, rows.length - 1));
   onEmpty(!query);
   ref_.current = { key: (act) => {
@@ -68,7 +71,7 @@ function Panel({ ref_, search, onGo, onEmpty, onClose }: PanelProps) {
     else if (act === "go" && rows[index]) onGo(rows[index], q);
   } };
   useEffect(() => { list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" }); }, [index, rows]);
-  const now = Date.now(), pending = !done || (q.length >= 2 && hits.q !== q);
+  const now = Date.now(), pending = !done || (q.length >= 2 && (hits.q !== q || named.q !== q));
   return (
     <div className="lx-scrim" onPointerDown={(e) => { if (e.target === e.currentTarget) { e.preventDefault(); onClose(); } }} onTouchStart={(e) => e.stopPropagation()}>
       <div className="lx" role="dialog" aria-modal="true" aria-label="Search">

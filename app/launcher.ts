@@ -111,6 +111,38 @@ export function withHits(ranked: readonly Found[], all: readonly Found[], hits: 
 }
 // #endregion
 
+// #region the server's search by name
+// Every branch and past chat, also those the map and its stacks do not carry (GET /app/api/map-search).
+export type Named = { id: string; kind: "branch" | "past-chat"; label: string; group: string; at: number };
+let unsearched = false; // a server without the route (404): not asked again
+export async function searchNames(q: string, get: Get = (url) => fetch(url)): Promise<Named[]> {
+  if (unsearched) return [];
+  const r = await get("/app/api/map-search?q=" + encodeURIComponent(q));
+  if (r.status === 404) { unsearched = true; return []; }
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return ((await r.json()) as { results?: Named[] }).results ?? [];
+}
+// Under what the page found itself; room is made for them among the weakest of those.
+export function withNamed(ranked: readonly Found[], all: readonly Found[], named: readonly Named[], data: MapData | null): Found[] {
+  const listed = new Set(ranked.map((f) => f.key)), known = new Map(all.map((f) => [f.key, f]));
+  const projects = new Map(data?.objects.filter((o) => !o.group).map((o) => [o.id, o.label]));
+  const where = new Map(named.map((n) => [n.kind === "past-chat" ? "chat:" + n.id : "branch:" + n.id, projects.get(n.group) ?? ""]));
+  const more = named.flatMap((n): Found[] => {
+    const key = n.kind === "past-chat" ? "chat:" + n.id : "branch:" + n.id;
+    if (listed.has(key)) return [];
+    listed.add(key);
+    const had = known.get(key);
+    if (had) return [had];
+    const base = { key, id: n.id, label: n.label, project: projects.get(n.group) ?? "", at: n.at || undefined, live: false };
+    if (n.kind === "past-chat") return [{ ...base, what: "past", icon: iconOf("past-chat"), chat: n.id }];
+    return [{ ...base, what: "branch", icon: iconOf("branch", "Branch"), object: { id: n.id, kind: "branch", label: n.label, sub: "Branch", group: n.group, at: n.at, weight: 0.1 } }];
+  });
+  // a chat of the sidebar has no project of its own here: the server knows it
+  const mine = ranked.map((f) => (f.project || !where.get(f.key) ? f : { ...f, project: where.get(f.key)! }));
+  return [...mine.slice(0, Math.max(0, MOST - more.length)), ...more];
+}
+// #endregion
+
 // #region words
 export const WHAT: Record<What, string> = { chat: "Chat", subagent: "Subagent", past: "Past chat", branch: "Branch", project: "Project", machine: "Machine", container: "Container", card: "Card", note: "Note", artifact: "Artifact" };
 export const kindWord = (f: Pick<Found, "what" | "object">): string => (f.what === "branch" && f.object?.sub === "Worktree" ? "Worktree" : WHAT[f.what]);

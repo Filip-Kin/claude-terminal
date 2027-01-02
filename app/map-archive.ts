@@ -118,8 +118,8 @@ export function archive(data: MapData, held: Held = NOTHING): MapData {
 }
 
 // #region finished subagents
-// The server lets a finished one go after two minutes (map-inner.ts LINGER_MS): what the page saw of it is
-// kept, for the map to show it for AGENT_STAY_MS and for the launcher to find it.
+// The server keeps a finished one for ten minutes (map-inner.ts LINGER_MS), as long as AGENT_STAY_MS, and
+// only while its chat is open: what the page saw of one is kept, for the map and for the launcher to find it.
 export type Agents = Map<string, MapObject>;
 export function withAgents(data: MapData, seen: Agents): MapData {
   const here = new Set(data.objects.map((o) => o.id)), hubs = new Set(data.objects.filter((o) => !o.group).map((o) => o.id));

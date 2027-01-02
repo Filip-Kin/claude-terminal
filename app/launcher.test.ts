@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { found, holdFocus, keyAct, rank, recentPast, reveal, clearRevealed, getRevealed, readSources, sources, withHits, type Press } from "./launcher.ts";
+import { found, holdFocus, keyAct, rank, recentPast, reveal, clearRevealed, getRevealed, readSources, sources, withHits, withNamed, searchNames, MOST, type Found, type Press } from "./launcher.ts";
 import type { MapData, MapObject } from "./map-model";
 
 const press = (key: string, over: Partial<Press> = {}): Press => ({ key, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, ...over });
@@ -86,3 +86,34 @@ test("the sources are the map and every stack's whole list", async () => {
   expect(asked.length).toBe(3);
   expect(sources.lists.get("past:coc")).toEqual([]);
 });
+
+// #region the server's search by name
+const answer = (status: number, body: unknown = {}) => async () => ({ ok: status === 200, status, json: async () => body });
+
+test("a server row is added under what the page found, once", () => {
+  const data = { objects: [{ id: "project:a", kind: "project", label: "Alpha", weight: 1 }], links: [], events: [], now: 0 } as unknown as MapData;
+  const mine: Found = { key: "branch:branch:a:fix", what: "branch", icon: "x", label: "fix", project: "Alpha", live: false, id: "branch:a:fix" };
+  const rows = withNamed([mine], [mine], [
+    { id: "branch:a:fix", kind: "branch", label: "fix", group: "project:a", at: 5 },
+    { id: "branch:a:fix-old", kind: "branch", label: "fix-old", group: "project:a", at: 4 },
+    { id: "0000-past", kind: "past-chat", label: "fix the pump", group: "", at: 3 },
+  ], data);
+  expect(rows.map((r) => r.label)).toEqual(["fix", "fix-old", "fix the pump"]);
+  expect(rows[1]).toMatchObject({ project: "Alpha", what: "branch", object: { id: "branch:a:fix-old", group: "project:a" } });
+  expect(rows[2]).toMatchObject({ what: "past", chat: "0000-past" });
+});
+
+test("server rows keep their room among many of the page's own", () => {
+  const many = Array.from({ length: MOST }, (_, i): Found => ({ key: "card:" + i, what: "card", icon: "x", label: "c" + i, project: "", live: false, id: String(i) }));
+  const rows = withNamed(many, many, [{ id: "0000-past", kind: "past-chat", label: "c", group: "", at: 1 }], null);
+  expect(rows).toHaveLength(MOST);
+  expect(rows.at(-1)!.chat).toBe("0000-past");
+});
+
+test("a server without the route is asked once and gives no rows", async () => {
+  await expect(searchNames("x", answer(500))).rejects.toThrow("HTTP 500");
+  expect(await searchNames("x", answer(200, { results: [{ id: "1" }] }))).toHaveLength(1);
+  expect(await searchNames("x", answer(404))).toEqual([]);
+  expect(await searchNames("x", async () => { throw new Error("asked again"); })).toEqual([]);
+});
+// #endregion
