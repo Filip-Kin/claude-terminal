@@ -13,7 +13,7 @@ type Obj = { icon?: string; image?: string; color?: string; sub?: string; id: st
 type Map_ = { objects: Obj[]; links: { from: string; to: string; kind: string }[]; events: { from: string; to: string }[]; now: number };
 interface Result { noted: Map_; seen: Map_;
   map: Map_; open: Map_; asked: Map_; block: { id: string; cwd: string; block: string } | null; unknown: unknown;
-  kept: number; first: number; recent: number; polled: Map_; withIcon: Map_; opened: { items: { id: string }[] }; none: number;
+  windows: Record<"none" | "one" | "four", Record<string, number>>; kept: number; first: number; recent: number; polled: Map_; withIcon: Map_; opened: { items: { id: string }[] }; none: number;
 }
 
 test("traffic window and ring cap; every edge end and parent is a node", async () => {
@@ -37,6 +37,9 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
     writeFileSync(join(subs, `agent-${agent}.meta.json`), JSON.stringify({ description: "task " + agent }));
     writeFileSync(join(subs, `agent-${agent}.jsonl`), JSON.stringify({ type: "assistant", message: { model: "claude-sonnet-5-6", stop_reason: "tool_use", content: [{ type: "text", text: "line of " + agent }] } }) + "\n");
   }
+  // chat 4, of another project, runs one with a long history
+  mkdirSync(join(repo, id(4), "subagents"), { recursive: true });
+  writeFileSync(join(repo, id(4), "subagents", "agent-cccc3.jsonl"), Array.from({ length: 60 }, (_, i) => JSON.stringify({ type: "assistant", message: { stop_reason: "tool_use", content: [{ type: "text", text: "step " + i }] } }) + "\n").join(""));
   // twenty notes of Home: eight on the map, twelve in one stack
   for (let n = 0; n < 20; n++) writeFileSync(join(memory, `personal_${n}.md`), `---\nname: thing ${n}\n---\n`);
   writeFileSync(join(home, ".claude", "claude-app-chat-names.json"), JSON.stringify({ [id(0)]: "sidebar-tree" }));
@@ -56,6 +59,10 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
     ctx.defaultCwd = process.env.HOME;
     const map = await chatMap(ctx, now);
     const open = await chatMap(ctx, now, { rows: [{ id: "${id(1)}", title: "one", provider: "claude", model: "claude-opus-5-6", busy: true, waiting: false, cwd: process.env.HOME, name: "one" }], edges: [], tail: () => ({ lines: ["hello"], phase: "thinking", detail: "" }) }, true);
+    const three = ["${id(0)}", "${id(1)}", "${id(4)}"].map((chat) => ({ id: chat, title: chat, provider: "claude", model: "", busy: false, waiting: false, cwd: process.env.HOME, name: chat }));
+    const many = (chat, n) => ({ lines: Array.from({ length: n }, (_, i) => "line " + i), phase: "idle", detail: "" });
+    const sizes = async (focus) => Object.fromEntries((await chatMap(ctx, now, { rows: three, edges: [], tail: many }, true, focus)).objects.filter((o) => o.detail?.lines && o.kind === "chat").map((o) => [o.id, o.detail.lines.length]));
+    const windows = { none: await sizes(""), one: await sizes("${id(1)}"), four: await sizes("${id(4)}") };
     const { circleStart } = await import("./app-server");
     const asked = await chatMap(ctx, now, {}, false, "${id(4)}");
     const block = await circleStart(ctx, "coc-bot"), unknown = await circleStart(ctx, "nope");
@@ -74,7 +81,7 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
     const recent = chats.recentTraffic(now - 60_000).length;
     for (let i = 0; i < chats.TRAFFIC_MAX + 5; i++) log(now + i, "a", "b");
     const all = chats.recentTraffic(0);
-    await Bun.write(h + "out.json", JSON.stringify({ noted, seen, map, open, asked, block, unknown, recent, polled, withIcon, opened, none, kept: all.length, first: all[0].ts - now }));
+    await Bun.write(h + "out.json", JSON.stringify({ windows, noted, seen, map, open, asked, block, unknown, recent, polled, withIcon, opened, none, kept: all.length, first: all[0].ts - now }));
     process.exit(0);
   `;
   const p = Bun.spawn([process.execPath, "-e", script], { cwd: import.meta.dir, env: { ...process.env, HOME: home }, stdout: "ignore", stderr: "pipe" });
@@ -82,6 +89,11 @@ test("traffic window and ring cap; every edge end and parent is a node", async (
   if (await p.exited) throw new Error(err);
   const r = (await Bun.file(join(home, ".claude", "out.json")).json()) as Result;
 
+  // windows: 12 lines; 48 for the project of the chat asked for, its subagents too
+  const sized = (w: Record<string, number>) => [w[id(0)], w[id(1)], w[id(4)], w[`sub:${id(4)}:cccc3`]];
+  expect(sized(r.windows.none)).toEqual([12, 12, 12, 12]);
+  expect(sized(r.windows.one)).toEqual([48, 48, 12, 12]);
+  expect(sized(r.windows.four)).toEqual([12, 12, 48, 48]);
   expect(r.recent).toBe(1);
   // a past chat with a notice nobody has seen is a chat of its own, and folds back once it is seen
   const kindOf4 = (m: Map_) => m.objects.find((o) => o.id === id(4))?.kind;

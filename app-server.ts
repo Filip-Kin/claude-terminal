@@ -452,7 +452,9 @@ export async function chatIndex(ctx: AppCtx, asked: string[] = [], open?: ChatRo
 
 // #region chat map (app/chatmap.tsx): projects, their chats and notes, and the last hour of messages between them
 const MAP_WINDOW_MS = 60 * 60_000;
-const TAIL_LINES = 12;
+// Lines of a chat's window on the map. A large one has room for many more: those of the chat asked for
+// (`focus`) and of the other chats in its project get TAIL_FULL. Not all, the map is polled.
+const TAIL_LINES = 12, TAIL_FULL = 48;
 const NOTES_SHOWN = 8; // per project; the rest is one stack
 const ranModels = new Map<string, { mtimeMs: number; model: string }>(); // a closed chat's transcript is read once
 const MAP_PATHS_MAX = 2000;
@@ -656,7 +658,7 @@ export type ChatMapSources = {
   rows?: ChatRow[]; // the open chats
   edges?: Traffic[];
   records?: Record<string, string>; // chat -> circle, over claude-app-circles.json
-  tail?: (id: string) => ChatTail | null;
+  tail?: (id: string, lines: number) => ChatTail | null;
   hosts?: Snapshot | null; // over the probes; null: no machines on the map
 };
 const PHASE_LABELS: Record<string, string> = { starting: "Starting", waiting: "Sent", thinking: "Thinking", writing: "Writing", tool: "Tool", retrying: "Retrying", limited: "Rate limited", compacting: "Compacting" };
@@ -700,7 +702,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   await loadModelChoices(join(dirname(ctx.mcpFile), "claude-app-models.json"));
   const store = typedChats(ctx);
   const paths = circlePaths(ctx.circles), defs = readRoots(paths.roots);
-  const tail = from.tail ?? ((id: string) => get(id)?.tail(TAIL_LINES) ?? null);
+  const tail = from.tail ?? ((id: string, lines: number) => get(id)?.tail(lines) ?? null);
   const weigh = (o: Stacked): MapObject => ({ ...o, weight: o.weight ?? weightOf({ status: o.status as MapObject["status"], direct: o.direct, idleMs: o.at === undefined ? 0 : now - o.at, events: traffic.get(o.id) }) }) as MapObject;
   const scans: Promise<void>[] = [];
   const chats = await Promise.all([...ids].map(async (id): Promise<{ object: MapObject; circle: string; named: Omit<Parameters<typeof mapLabel>[0], "typed"> }> => {
@@ -719,7 +721,7 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
     const meta = found ? await convMeta(found.path) : null;
     const title = row?.title ?? cleanTitle((meta ? pickTitle(id, meta, titles, autoTitles, provider) : titles[id]) ?? name);
     const model = row ? row.model : modelChoices?.[id] ?? (found ? closedModel(found.path) : "");
-    const lines = row && tails ? tail(id) : null, phase = lines ? PHASE_LABELS[lines.phase] : undefined;
+    const lines = row && tails ? tail(id, TAIL_LINES) : null, phase = lines ? PHASE_LABELS[lines.phase] : undefined;
     return { circle: HOME_ID, named: { id, provider, meta, titles, autos: autoTitles, title, agent: names[id] }, object: weigh({
       id, kind: "chat", label: title, icon: provider, ...(model ? { sub: familyLabel(model) } : {}),
       status: row?.waiting ? "waiting" : row?.busy ? "busy" : row ? "idle" : "off",
@@ -743,16 +745,22 @@ export async function chatMap(ctx: AppCtx, now = Date.now(), from: ChatMapSource
   // filed once the transcripts are read: where a chat worked is in them
   const circleFor = circleResolver(ctx, defs, (id) => rows.get(id)?.cwd, from.records);
   for (const c of chats) { c.circle = await circleFor(c.object.id); c.object.group = hubId(c.circle); c.object.label = mapLabel({ ...c.named, typed: store.has(c.object.id) }); }
+  const read = chats.find((c) => c.object.id === asked)?.object.group; // the project being read
+  if (tails && read) for (const { object } of chats) {
+    const lines = object.group === read && rows.has(object.id) ? tail(object.id, TAIL_FULL) : null;
+    if (lines) object.detail = { ...object.detail, lines: lines.lines, ...(lines.ops?.some(Boolean) ? { ops: lines.ops } : {}) };
+  }
   for (const { object } of chats) if (!object.direct && store.has(object.id)) Object.assign(object, weigh({ ...object, direct: true, weight: undefined }));
   // each is drawn as a chat, in its parent's project, wired to its parent
   const agents = running.flatMap((chat) => inner.list(chat, now).map((a) => ({ ...a, chat, id: `sub:${chat}:${a.agent}` })));
   const spawnLinks: MapLink[] = [], spoke: MapData["events"] = [];
   for (const a of agents) {
     const parent = objects.find((o) => o.id === a.chat)!, ended = a.endedAt !== undefined;
+    const kept = read && parent.group === read ? TAIL_FULL : TAIL_LINES, ops = a.ops.slice(-kept);
     objects.push(weigh({
       id: a.id, kind: "chat", label: a.label, icon: parent.icon, ...(a.model ? { sub: familyLabel(a.model) } : {}), group: parent.group,
       status: ended ? "off" : "busy", inner: true, open: { chat: a.chat, spawned: a.key }, at: a.at, ...(ended ? { dim: true } : {}),
-      ...(tails ? { detail: { lines: a.lines, ...(a.ops.some(Boolean) ? { ops: a.ops } : {}) } } : {}),
+      ...(tails ? { detail: { lines: a.lines.slice(-kept), ...(ops.some(Boolean) ? { ops } : {}) } } : {}),
     }));
     spawnLinks.push({ from: a.chat, to: a.id, kind: "parent" });
     spoke.push({ ts: a.startedAt, from: a.chat, to: a.id, kind: "message" }, ...(ended ? [{ ts: a.endedAt!, from: a.id, to: a.chat, kind: "message" }] : []));
