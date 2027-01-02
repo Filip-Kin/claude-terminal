@@ -47,6 +47,14 @@ const trailsOf = new WeakMap<Ease, Trails>();
 const SORTS = ["wire", "halo", "light", "sel"]; // ease keys that are no object's
 const NONE: Need = { build: 0, keep: 0 };
 // the circles that were open at the last frame, of hubs and of stacks
+const swept = new WeakMap<Ease, number>(), SWEEP_MS = 5000;
+// the keys one item is eased by, made once: a key made anew at each frame is hashed anew too
+const itemKeys = new Map<string, readonly [string, string, string, string, string, string]>();
+const keysOf = (id: string) => {
+  let k = itemKeys.get(id);
+  if (!k) itemKeys.set(id, (k = [id + "\nl", id + "\na", id + "\nb", id + "\ng", id + "\nw", id + "\nn"]));
+  return k;
+};
 const openOf = new WeakMap<Ease, { hubs: Set<string>; stacks: Set<string> }>();
 // The parts of an object the view needs (map-built.ts): built a little before they show (`early` times the zoom,
 // `rim` of a screen round it), kept a while after. Nothing further than about half a screen away is built.
@@ -187,8 +195,9 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   const eased = (key: string, to: number) => ease.to(key, to, now);
   const coming = input.items.map((i) => {
     const ramp = BLOOM[i.role];
-    return { ...i, live: eased(i.id + "\nl", i.live ? 1 : 0), ramp: [eased(i.id + "\na", ramp[0]), eased(i.id + "\nb", ramp[1])] as const,
-      grow: eased(i.id + "\ng", i.grow), win: eased(i.id + "\nw", i.window ? 1 : 0), born: ease.to(i.id + "\nn", 1, now, seenBefore ? 0 : 1) };
+    const [l, a, b, g, w, n] = keysOf(i.id);
+    return { ...i, live: eased(l, i.live ? 1 : 0), ramp: [eased(a, ramp[0]), eased(b, ramp[1])] as const,
+      grow: eased(g, i.grow), win: eased(w, i.window ? 1 : 0), born: ease.to(n, 1, now, seenBefore ? 0 : 1) };
   });
   const sized = input.hubs.map((h) => {
     return { ...h, px: eased(h.id + "\nf", markPx(h)), g: eased(h.id + "\ng", 0.85 + 0.15 * h.weight) };
@@ -580,7 +589,11 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   const hot = input.hot ? wires.find((w) => wireKey(w) === input.hot) : undefined;
   const tags = alongNames(wires, [...covers, ...cardCovers], v, size, (id) => !!input.selected?.has(id), (id) => input.names?.get(id), input.hot, input.straight);
   if (hot) wires[wires.indexOf(hot)] = { ...hot, alphaA: 0.9, alphaB: 0.9, width: hot.width * 2, stub: 0 };
-  ease.keep((key) => { const cut = key.indexOf("\n"), id = key.slice(0, cut); return SORTS.includes(id) ? true : need.has(id) || discs.has(id); });
+  // what has gone is forgotten now and then: a look at every key costs more than the keys do
+  if (now - (swept.get(ease) ?? -Infinity) >= SWEEP_MS) {
+    swept.set(ease, now);
+    ease.keep((key) => { const cut = key.indexOf("\n"), id = key.slice(0, cut); return SORTS.includes(id) ? true : need.has(id) || discs.has(id); });
+  }
   const occupied = [...hubs, ...pills, ...laidCards, ...taken, ...named].filter((b) => b.alpha > 0.2);
   return { follows: follows || tags.length > 0 || !!input.hot, occupied, inside, scene: { regions, lights: shownLights, wires, halos: shownHalos, sparks, covers, spots }, tails, here, tags, need };
 }
