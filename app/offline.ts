@@ -150,7 +150,7 @@ const HINT = "ct-cur:";
 export function cursorHint(cid: string): string | undefined {
   try { return localStorage.getItem(HINT + cid) || undefined; } catch { return undefined; }
 }
-function setCursorHint(cid: string, cur: string | undefined): void {
+export function setCursorHint(cid: string, cur: string | undefined): void {
   try { if (cur) localStorage.setItem(HINT + cid, cur); else localStorage.removeItem(HINT + cid); } catch { /* no storage: the request asks for all */ }
 }
 
@@ -177,7 +177,7 @@ export async function getConv(cid: string): Promise<{ items: any[]; busy: boolea
       t.onerror = () => resolve(null);
     });
     if (res) {
-      tx(CONVMETA_STORE, "readwrite", (s) => s.put({ ...res.meta, at: Date.now() })).catch(() => {}); // bump LRU
+      setTimeout(() => { tx(CONVMETA_STORE, "readwrite", (s) => s.put({ ...res.meta, at: Date.now() })).catch(() => {}); }, 3000); // bump LRU, out of the way of the load
       return { items: res.items, busy: !!res.meta.busy, cwd: res.meta.cwd ?? null, live: !!res.meta.live, cur: String(res.meta.cur || "") };
     }
     const legacy: any = await getCachedConversation(cid);

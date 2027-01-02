@@ -2,7 +2,6 @@
 // headless Agent SDK via the /app* routes in app-server.ts. The terminal stays one
 // click away (the "Terminal" link -> "/").
 import { CLAUDE_ICON } from "../model-icons.ts";
-import { HIDDEN_STRIP } from "../user-rows.ts";
 import "../bstats-client.js"; // first: patches EventSource/WebSocket/setInterval for battery diagnostics
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
@@ -50,6 +49,7 @@ import { MapComposer, useMapDrop, type PanelAt } from "./map-composer";
 import { SubChat } from "./subchat";
 import { MsgMenuItems } from "./msg-menu";
 import { readTimed, retryTimeout } from "./read-timed";
+import { metered, preload, readInWorker } from "./preload";
 import { ChatView, EmptyThread, LoadStatus, type ChatBox, type ChatViewProps } from "./chatview";
 import { rowPick } from "./map-row";
 import { Launcher } from "./launcher.tsx";
@@ -64,7 +64,8 @@ import { createNav, type Entry } from "./nav";
 import { listenForChatLinks, loadChats, setChatLook } from "./chat-links";
 import { ChatChip, ChatName } from "./chat-chip";
 import type { View } from "./chatmap-layout";
-import { foldInSlices, idle } from "./slice-fold";
+import { idle } from "./slice-fold";
+import { DEFAULT_CTX, applyEvent, findBlock, foldFor, freezeOpen, sanitizeUserText, type AppEvent, type Item, type Phase, type SendBody, type TurnUsage, type UserQuote } from "./fold";
 
 marked.setOptions({ gfm: true, breaks: true });
 
@@ -230,59 +231,11 @@ const runsModel = (m: Model, id: string): boolean => m.id === id || !!m.efforts?
 const modelAt = (m: Model, effort?: string): string => (m.efforts?.find((e) => e.id === effort) ?? m.efforts?.find((e) => e.id === m.effort) ?? m.efforts?.[0])?.model ?? m.id;
 
 type Conv = { sessionId: string; title: string; cwd: string | null; mtime: number; pending?: boolean; queuedText?: string; parent?: string; typed?: boolean; spawned?: boolean };
-type AppEvent =
-  | { t: "init"; sessionId: string; model: string; plan?: string; cwd: string; _seq?: number }
-  | { t: "text"; text: string; bid?: string; at?: number; _seq?: number }
-  | { t: "text_delta"; text: string; bid?: string; at?: number; _seq?: number }
-  | { t: "thinking"; text: string; bid?: string; at?: number; _seq?: number }
-  | { t: "thinking_delta"; text: string; bid?: string; at?: number; _seq?: number }
-  | { t: "thinking_progress"; tokens: number; bid?: string; _seq?: number }
-  | { t: "tool_use"; id: string; name: string; input: unknown; _seq?: number }
-  | { t: "tool_result"; id: string; content: unknown; isError: boolean; _seq?: number }
-  | { t: "agent_progress"; id: string; tokens?: number; toolUses?: number; durationMs?: number; lastTool?: string; subagentType?: string; description?: string; _seq?: number }
-  | { t: "compact"; trigger: string; preTokens?: number; postTokens?: number; durationMs?: number; _seq?: number }
-  | { t: "compacting"; active: boolean; _seq?: number }
-  | { t: "ask"; askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean; code?: string; approval?: boolean; _seq?: number }
-  | { t: "ask_done"; askId: string; answer: string; _seq?: number }
-  | { t: "widget"; widgetId: string; plugin: string; widget: string; props: Record<string, unknown>; title?: string; _seq?: number }
-  | { t: "widget_done"; widgetId: string; result: { data: unknown } | { cancelled: true }; _seq?: number }
-  | { t: "user"; text: string; cid?: string; midTurn?: boolean; uuid?: string; held?: boolean; wait?: "compact"; ranOn?: { model: string; plan: string }; released?: boolean; _seq?: number }
-  | { t: "convs" }                                                     // the chat list changed (a chat was created): refresh the sidebar
-  | { t: "result"; subtype: string; sessionId: string; costUsd: number; usage?: TurnUsage; _seq?: number }
-  | { t: "notice"; kind: "task" | "peer" | "info" | "skill" | "error"; text: string; full?: string; from?: string; status?: string; quotes?: UserQuote[]; _seq?: number } // full: the whole text, when text is a cut line
-  | { t: "busy"; busy: boolean; _seq?: number }
-  | { t: "error"; message: string; _seq?: number }
-  | { t: "plan_reauth"; plan: string; name: string; provider?: string; _seq?: number } // this chat's plan needs a sign-in
-  | { t: "closed"; _seq?: number }
-  | { t: "hello"; epoch: string; seq: number; resync: boolean }        // first frame of every stream: the log's identity + cursor
-  | { t: "hb" }                                                        // liveness, every 15s while the socket is up
-  | { t: "status"; phase: Phase; since: number; detail?: string; _seq?: number } // what the runner is doing, from the SDK's own events
-  | { t: "block_end"; bid: string; _seq?: number }                     // a streamed block finished (exact end of a thinking timer)
-  | { t: "context"; used: number; max?: number; _seq?: number }        // context occupancy, from the usage on each assistant message
-  | { t: "model"; model: string; _seq?: number }                       // the model this conversation runs on
-  | { t: "pick"; plan?: string; model?: string; effort?: string; _seq?: number } // the chat switched itself: from its next turn
-  | { t: "plan"; plan: string; _seq?: number }                         // the plan the live process runs on
-  | { t: "effort"; effort: string; _seq?: number }                     // the Claude effort pick a turn started on
-  | { t: "agent_done"; id: string; status: "completed" | "failed" | "stopped"; summary?: string; _seq?: number }; // a background subagent finished
-type Phase = "starting" | "waiting" | "thinking" | "writing" | "tool" | "retrying" | "limited" | "compacting" | "idle";
-
-type TurnUsage = { input: number; output: number; thinking: number; cacheCreate: number; cacheRead: number; context: number; total: number; costUsd: number; durationMs: number };
 
 // claude.ai subscription rate-limit windows (the real "session limit"), from the SDK /usage API.
 type SubscriptionWin = { utilization: number | null; resetsAt: string | null };
 type Subscription = { available: boolean; subscription: string | null; fiveHour: SubscriptionWin | null; sevenDay: SubscriptionWin | null } | null;
 
-type Item =
-  | { kind: "user"; text: string; at?: number; copied?: boolean; midTurn?: boolean; uuid?: string; held?: boolean; wait?: "compact"; ranOn?: { model: string; plan: string } } // wait: held for a compaction; held: waiting for the running answer to end, then runs on the new model or plan pick
-  | { kind: "assistant"; by?: string; text: string; at?: number; usage?: TurnUsage; bid?: string; thought?: Extract<Item, { kind: "thinking" }> } // thought: view only, see showStatusThoughts
-  | { kind: "thinking"; text: string; at?: number; tokens?: number; started?: number; elapsed?: number; _peak?: number; _base?: number; bid?: string }
-  | { kind: "tool"; id: string; name: string; input: unknown; result?: unknown; isError?: boolean; progress?: { tokens?: number; toolUses?: number; durationMs?: number; lastTool?: string }; done?: "completed" | "failed" | "stopped" }
-  | { kind: "ask"; askId: string; question: string; options: { label: string; description?: string }[]; multiSelect?: boolean; allowText?: boolean; code?: string; approval?: boolean; answered?: string }
-  | { kind: "widget"; widgetId: string; plugin: string; widget: string; props: Record<string, unknown>; title?: string; result?: { data: unknown } | { cancelled: true } }
-  | { kind: "notice"; noticeKind: "task" | "peer" | "info" | "skill" | "error"; text: string; full?: string; from?: string; status?: string; quotes?: UserQuote[] }
-  | { kind: "reauth"; plan: string; name: string; provider?: string } // sign-in card for a plan whose token died
-  | { kind: "ration"; text: string; provider: string; model: string; body: SendBody } // a message the ration refused: the owner's Bypass card
-  | { kind: "compact"; savedTokens?: number; durationMs?: number; pctBefore?: number; pctAfter?: number };
 // #endregion
 
 // The model the CLI/SDK reports for a conversation is the RESOLVED id (claude-fable-5-1), but a
@@ -316,8 +269,6 @@ function prettyModel(id: string): string {
 
 // #region api
 const J = (r: Response) => r.json();
-// What a send carries, kept with a refused message so a bypass can send it again.
-type SendBody = { text: string; resume?: string; model?: string; effort?: string; plan?: string; cwd?: string; cid?: string; voice?: boolean; circle?: string };
 // A provider's ration refusal; `bypass`: this server lets the person switch it off.
 type Refusal = { error?: unknown; code?: string; provider?: string; model?: string; bypass?: boolean };
 // The App sends a refused message again (the card sits far below it).
@@ -473,27 +424,6 @@ type SearchHit = { sessionId: string; title: string; snippet: string; count: num
 type SearchResult = { results?: SearchHit[]; titles?: Conv[]; indexing?: boolean; progress?: number; error?: string };
 // #endregion
 
-// Strip machine-added noise from a user turn before it's shown or compared: the hidden voice-mode
-// directive we append to voice turns, and the harness's "[Image: original …]" attachment note. Done
-// on the client so the directive never leaks into a bubble and so optimistic vs echoed turns match
-// for dedup, regardless of whether the server build already strips them.
-function sanitizeUserText(t: string): string {
-  return (t || "")
-    .replace(HIDDEN_STRIP, "")
-    .replace(/\s*\[Image[^\]]*\]\s*/g, " ")
-    .trim();
-}
-
-// A loaded skill is injected as a user message starting with "Base directory for this skill:
-// <path>/<name>". Pull the skill name out so we can show a small card instead of the raw file.
-function skillLoadName(txt: string): string | null {
-  if (!txt || !txt.startsWith("Base directory for this skill:")) return null;
-  const m = /^Base directory for this skill:\s*(.+)$/m.exec(txt);
-  if (!m) return null;
-  const p = m[1].trim().replace(/[/\\]+$/, "");
-  return p.split(/[/\\]/).pop() || p;
-}
-
 // Context window size (tokens) cached PER CONVERSATION. The window is a property of the model, so a
 // single global value was wrong: reopening a 200k chat after a 1M one divided the real tokens by the
 // stale 1M window and badly under-read the ring (e.g. 17% for a chat that was ~88% full). We cache
@@ -515,153 +445,6 @@ function ctxMaxSet(id: string, max: number): void {
     localStorage.setItem(CTXMAX_KEY, JSON.stringify(m));
   } catch { /* */ }
 }
-// The active conversation's real window, so a compaction card (reduced in applyEvent, which has no
-// conversation id in scope) shows a sensible percentage. Updated whenever the active gauge refreshes.
-let activeCtxMax = DEFAULT_CTX;
-
-// Freeze every live thinking block (one with a start and no end). The normal path is an exact
-// block_end from the stream; this covers the turn ending or the socket dying without one.
-function freezeOpen(items: Item[], all = false): Item[] {
-  let out: Item[] | null = null;
-  for (let i = items.length - 1; i >= 0 && (all || i >= items.length - 20); i--) {
-    const it = items[i];
-    if (it.kind === "thinking" && it.started && it.elapsed == null) { out = out || items.slice(); out[i] = { ...it, elapsed: Date.now() - it.started }; }
-  }
-  return out || items;
-}
-// Index of the streamed block with this id, searching back from the end. Blocks are addressed as
-// <message id>:<block index> straight from the API stream, so a delta always finds ITS block no
-// matter what landed after it: a tool card, a task notice, a message from another device. Nothing
-// can split a paragraph any more, because nothing else is that block. That single property retires
-// the queued-message pinning, the "async notice" skip and the "which item is open" guessing that
-// used to live here.
-function findBlock(items: Item[], bid: string): number {
-  for (let i = items.length - 1; i >= 0 && i >= items.length - 40; i--) {
-    const it = items[i];
-    if ((it.kind === "assistant" || it.kind === "thinking") && it.bid === bid) return i;
-  }
-  return -1;
-}
-
-// The one fold from events to items. Pure and order-preserving: everything appends, deltas grow
-// their own block by id, and the few events that update an existing item (tool results, subagent
-// progress, ask answers, usage stamps) find it by its own id.
-function applyEvent(items: Item[], e: AppEvent): Item[] {
-  const out = foldEvent(items, e);
-  // A message carried over from another chat (server: provider-handoff.ts) is marked: read-only.
-  const last = out[out.length - 1];
-  const { copied, by } = e as { copied?: boolean; by?: string };
-  if (copied && out.length > items.length && last.kind === "user") out[out.length - 1] = { ...last, copied: true };
-  if (by && out.length > items.length && last.kind === "assistant") out[out.length - 1] = { ...last, by }; // not this chat's provider wrote it
-  return out;
-}
-const when = (e: { at?: number }) => (e.at ? { at: e.at } : {});
-function foldEvent(items: Item[], e: AppEvent): Item[] {
-  switch (e.t) {
-    case "user": {
-      // A loaded skill arrives as a user message that dumps the whole skill file. Render a compact card.
-      const sk = skillLoadName(e.text);
-      if (sk) return [...items, { kind: "notice", noticeKind: "skill", text: sk }];
-      return [...items, { kind: "user", text: sanitizeUserText(e.text), ...when(e), ...(e.midTurn ? { midTurn: true } : {}), ...(e.uuid ? { uuid: e.uuid } : {}), ...(e.held ? { held: true } : {}), ...(e.held && e.wait ? { wait: e.wait } : {}), ...(e.ranOn ? { ranOn: e.ranOn } : {}) }];
-    }
-    case "text":
-    case "text_delta": {
-      if (e.bid) {
-        const i = findBlock(items, e.bid);
-        if (i >= 0) { const c = items.slice(); const it = c[i] as Extract<Item, { kind: "assistant" }>; c[i] = { ...it, text: it.text + e.text, ...when(e) }; return c; }
-        return [...freezeOpen(items), { kind: "assistant", text: e.text, bid: e.bid, ...when(e) }];
-      }
-      // No block id (synthetic text, or an older producer): grow the last bubble if it is one.
-      const last = items[items.length - 1];
-      if (e.t === "text_delta" && last && last.kind === "assistant") { const c = items.slice(); c[c.length - 1] = { ...last, text: last.text + e.text, ...when(e) }; return c; }
-      return [...freezeOpen(items), { kind: "assistant", text: e.text, ...when(e) }];
-    }
-    case "thinking_delta": {
-      const i = e.bid ? findBlock(items, e.bid) : (items[items.length - 1]?.kind === "thinking" ? items.length - 1 : -1);
-      if (i >= 0) { const c = items.slice(); const it = c[i] as Extract<Item, { kind: "thinking" }>; c[i] = { ...it, text: it.text + e.text, ...when(e) }; return c; }
-      return [...freezeOpen(items), { kind: "thinking", text: e.text, started: Date.now(), bid: e.bid, ...when(e) }];
-    }
-    case "thinking_progress": {
-      // estimated_tokens resets across thinking sub-segments (goes up, then drops back on a new
-      // segment). Track the running peak per segment and carry a base of prior peaks so the
-      // displayed count is a monotonic total for the whole block, not the instantaneous reading.
-      const v = e.tokens || 0;
-      const i = e.bid ? findBlock(items, e.bid) : (items[items.length - 1]?.kind === "thinking" ? items.length - 1 : -1);
-      if (i >= 0) {
-        const it = items[i] as Extract<Item, { kind: "thinking" }>;
-        const peak = it._peak || 0, base = it._base || 0;
-        const nextBase = v < peak ? base + peak : base; // reset detected -> bank the last peak
-        const c = items.slice(); c[i] = { ...it, _base: nextBase, _peak: v, tokens: nextBase + v }; return c;
-      }
-      return [...freezeOpen(items), { kind: "thinking", text: "", tokens: v, _base: 0, _peak: v, started: Date.now(), bid: e.bid }];
-    }
-    case "thinking": return [...freezeOpen(items), { kind: "thinking", text: e.text, bid: e.bid, ...when(e) }];
-    case "tool_use": return [...freezeOpen(items), { kind: "tool", id: e.id, name: e.name, input: e.input }];
-    case "agent_progress": {
-      // Attach live subagent progress to its Task tool card (matched by tool_use id).
-      for (let i = items.length - 1; i >= 0; i--) {
-        const it = items[i];
-        if (it.kind === "tool" && it.id === e.id) { const c = items.slice(); c[i] = { ...it, progress: { tokens: e.tokens, toolUses: e.toolUses, durationMs: e.durationMs, lastTool: e.lastTool } }; return c; }
-      }
-      return items; // the Task tool_use card hasn't arrived yet -> ignore
-    }
-    case "agent_done": {
-      for (let i = items.length - 1; i >= 0; i--) {
-        const it = items[i];
-        if (it.kind === "tool" && it.id === e.id) { const c = items.slice(); c[i] = { ...it, done: e.status }; return c; }
-      }
-      return items;
-    }
-    case "tool_result": {
-      for (let i = items.length - 1; i >= 0; i--) {
-        const it = items[i];
-        if (it.kind === "tool" && it.id === e.id && it.result === undefined) {
-          const c = items.slice(); c[i] = { ...it, result: e.content, isError: e.isError }; return c;
-        }
-      }
-      return items;
-    }
-    case "compact": {
-      // Build the persistent "freed Nk tokens" card straight from the SDK's compact_metadata (works
-      // for manual AND auto compaction, live or replayed — no fragile post-hoc context diffing).
-      const saved = e.preTokens != null && e.postTokens != null ? Math.max(0, e.preTokens - e.postTokens) : 0;
-      const max = activeCtxMax;
-      const pctBefore = max && e.preTokens != null ? (e.preTokens / max) * 100 : undefined;
-      const pctAfter = max && e.postTokens != null ? (e.postTokens / max) * 100 : undefined;
-      return [...items, { kind: "compact", savedTokens: saved || undefined, durationMs: e.durationMs, pctBefore, pctAfter }];
-    }
-    case "notice": return [...items, { kind: "notice", noticeKind: e.kind, text: e.text, ...(e.full ? { full: e.full } : {}), ...(e.quotes ? { quotes: e.quotes } : {}), from: e.from, status: e.status }];
-    case "plan_reauth": return [...items, { kind: "reauth", plan: e.plan, name: e.name, ...(e.provider ? { provider: e.provider } : {}) }];
-    case "result": {
-      // Stamp the turn's real token usage onto the most recent assistant block so the summary can
-      // show it (output = tokens Claude actually generated, incl. thinking + tool-call args).
-      const done = freezeOpen(items);
-      if (!e.usage) return done;
-      for (let i = done.length - 1; i >= 0; i--) { if (done[i].kind === "assistant") { const c = done.slice(); c[i] = { ...(c[i] as Extract<Item, { kind: "assistant" }>), usage: e.usage }; return c; } }
-      return done;
-    }
-    case "ask": {
-      if (items.some((it) => it.kind === "ask" && it.askId === e.askId)) return items; // de-dupe (transcript + live)
-      return [...items, { kind: "ask", askId: e.askId, question: e.question, options: e.options, multiSelect: e.multiSelect, allowText: e.allowText, code: e.code, approval: e.approval }];
-    }
-    case "ask_done": {
-      const idx = items.findIndex((it) => it.kind === "ask" && it.askId === e.askId);
-      if (idx < 0) return items;
-      const c = items.slice(); c[idx] = { ...(c[idx] as Extract<Item, { kind: "ask" }>), answered: e.answer }; return c;
-    }
-    case "widget": {
-      if (items.some((it) => it.kind === "widget" && it.widgetId === e.widgetId)) return items; // de-dupe (transcript + live)
-      return [...items, { kind: "widget", widgetId: e.widgetId, plugin: e.plugin, widget: e.widget, props: e.props || {}, ...(e.title ? { title: e.title } : {}) }];
-    }
-    case "widget_done": {
-      const idx = items.findIndex((it) => it.kind === "widget" && it.widgetId === e.widgetId);
-      if (idx < 0) return items;
-      const c = items.slice(); c[idx] = { ...(c[idx] as Extract<Item, { kind: "widget" }>), result: e.result }; return c;
-    }
-    default: return items; // init/busy/status/context/model/hello/hb/compacting/closed/error/tool_start carry no item
-  }
-}
-
 const contentToText = (c: unknown): string =>
   typeof c === "string" ? c : Array.isArray(c) ? c.map((b: any) => (typeof b === "string" ? b : b?.type === "text" ? b.text : b?.text || "")).join("\n") : c == null ? "" : JSON.stringify(c, null, 2);
 
@@ -935,8 +718,9 @@ class ConvStore {
   private loads = 0;
   loadSince: number | null = null;
   loadFailed = "";
-  loadStart() { if (!this.loads++) this.loadSince = Date.now(); this.loadFailed = ""; this.signal(); }
-  loadEnd() { if (!--this.loads) this.loadSince = null; this.signal(); }
+  private opened: (() => void) | null = null; // lets the pre-load go on again
+  loadStart() { if (!this.loads++) { this.loadSince = Date.now(); this.opened = preload.opening(); } this.loadFailed = ""; this.signal(); }
+  loadEnd() { if (!--this.loads) { this.loadSince = null; this.opened?.(); this.opened = null; } this.signal(); }
   // A socket that has not carried a heartbeat or an event in this long is dead, whatever the browser
   // thinks. Reconnect resumes from `seq`, so nothing is lost. Replaces the stall watchdog, which had
   // to guess from silence and reloaded the whole conversation with no cursor when it guessed wrong.
@@ -1063,19 +847,29 @@ class ConvStore {
   private cacheable() { return !!this.id && !this.id.startsWith("pending-") && !this.id.startsWith("new-"); }
   private scheduleCache() {
     if (!this.cacheable() || this.cacheTimer) return;
+    if (this.loadSince !== null) { this.saveSoon(); return; } // nothing is stored between an answer and its first rows
     const since = Date.now() - this.lastWrite;
     const run = () => { this.cacheTimer = null; this.lastWrite = Date.now(); this.writeCache(); };
     if (since >= 1000) run(); else this.cacheTimer = setTimeout(run, 1000 - since);
   }
-  // After a load: once the chat is on screen, not while it is drawn.
-  private saveSoon() { if (this.cacheable() && !this.cacheTimer) this.cacheTimer = setTimeout(() => { this.cacheTimer = null; this.lastWrite = Date.now(); this.writeCache(); }, 1500); }
+  // After a load, and for a chat being left: once what is opened is on screen, in time the browser has free.
+  saveSoon() {
+    if (!this.cacheable() || this.cacheTimer) return;
+    const timer = setTimeout(() => void idle().then(() => {
+      if (this.cacheTimer !== timer) return; // written or dropped meanwhile
+      this.cacheTimer = null;
+      if (preload.loading) { this.saveSoon(); return; }
+      this.lastWrite = Date.now(); this.writeCache();
+    }), 1500);
+    this.cacheTimer = timer;
+  }
   flushCache() { if (this.cacheTimer) { clearTimeout(this.cacheTimer); this.cacheTimer = null; } if (this.cacheable()) { this.lastWrite = Date.now(); this.writeCache(); } }
   private writeCache() {
     const its = this.items; if (!its.length) return;
     const prev = this.cachedItems, n = Math.min(prev.length, its.length);
     let i = 0; while (i < n && its[i] === prev[i]) i++;
     this.cachedItems = its;
-    // "" means "no trustworthy cursor": the next reader (this app, the prewarm, or the service worker)
+    // "" means "no trustworthy cursor": the next reader (this app, the pre-load, or the service worker)
     // does one full fetch and re-establishes it, rather than folding a delta onto items that already
     // contain it.
     void offline.saveConvItems(this.id, its, i, { busy: this.busy, cwd: this.cwd, live: this.busy, cur: this.evDirty ? "" : this.cur });
@@ -1114,9 +908,10 @@ class ConvManager {
   }
   // Background pool: keep busy, non-active conversations streaming into cache, capped by bandwidth.
   reconcileBackground(statuses: Record<string, { busy: boolean }>, activeId: string | null, budget: number) {
-    const busyIds = Object.keys(statuses).filter((id) => statuses[id]?.busy && id !== activeId && !id.startsWith("pending-"));
+    const busyIds = Object.keys(statuses).filter((id) => statuses[id]?.busy && id !== activeId && !id.startsWith("pending-") && this.stores.get(id)?.hydrated);
     const want = new Set(budget > 0 ? busyIds.slice(0, budget) : []);
-    for (const id of want) { const s = this.ensure(id); if (!s.connected) { s.connect(true); void this.seed(s); } }
+    // Only a chat this page holds is kept streaming: reading one nobody opened is the pre-load's, which has limits.
+    for (const id of want) { const s = this.stores.get(id); if (s?.hydrated && !s.connected) s.connect(true); }
     for (const [id, s] of this.stores) { if (id !== activeId && s.connected && !want.has(id)) s.disconnect(); }
     this.evict(activeId);
   }
@@ -1742,7 +1537,6 @@ function CompactionBanner({ start }: { start: number }) {
   );
 }
 
-const DEFAULT_CTX = 200_000; // fallback window for the estimated context gauge
 // What the thread renders: reasoning text without its title tag or doubled blank lines
 // (thought-text.ts), and a status thought (status-thought.ts) as a message from Claude. The block it
 // came from rides along so its thinking time and tokens still count in the turn footer.
@@ -1849,7 +1643,6 @@ function thinkingRun(items: Item[], i: number, liveIdx: number): { merged: Think
 }
 
 // #region user quote: the person's own words that came with another chat's message (user-quotes.ts)
-type UserQuote = { user: string; words: string; context?: string; asked?: boolean; at: number; chat: string; chatId?: string; via?: string[] };
 function QuoteBlock({ q, own }: { q: UserQuote; own: string | null }) {
   const at = new Date(q.at), today = at.toDateString() === new Date().toDateString();
   const time = at.toLocaleString("en-GB", { ...(today ? {} : { day: "numeric", month: "short" }), hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
@@ -2678,43 +2471,23 @@ function App() {
   // Merge conversation pages, keeping the first row seen per session id (favorites, prepended on
   // page 0, win over a later recency-page duplicate).
   const dedupeConvs = (list: Conv[]) => { const seen = new Set<string>(); const out: Conv[] = []; for (const c of list) { if (seen.has(c.sessionId)) continue; seen.add(c.sessionId); out.push(c); } return out; };
-  // Background cache warming: after the list loads, quietly fetch + cache the top conversations that
-  // aren't cached yet, one at a time and gently, so switching to any of them is instant (paints from
-  // cache) instead of showing a loader. Skips the active chat, backs off during a live turn.
+  // The most recent chats are read ahead, once the page is quiet (preload.ts).
   const prewarmedRef = useRef(false);
   const prewarmCache = useCallback((list: Conv[]) => {
-    if (typeof navigator !== "undefined" && !navigator.onLine) return;
-    const targets = list.filter((c) => !c.pending && !c.sessionId.startsWith("pending-")).slice(0, 12);
-    void (async () => {
-      for (const c of targets) {
-        if (c.sessionId === activeIdRef.current) continue;
-        if (busyRef.current) return; // don't compete with a live turn for bandwidth
-        try {
-          // Was: skip anything already cached. That froze the cache at first-write, so the most-used
-          // conversations paint instantly with STALE content and you wait for the full refetch to see
-          // what actually happened. Now a cached conversation is topped up by delta, which is cheap
-          // enough to do for all of them on every pass.
-          await idle();
-          const cached = await offline.getConv(c.sessionId).catch(() => null);
-          const d = await api.conversation(c.sessionId, cached?.cur, true);
-          const events: AppEvent[] = d.events || [];
-          if (d.delta === true && cached) {
-            if (!events.length) continue; // already current
-            const merged = await foldInSlices(events, cached.items as Item[], applyEvent);
-            if (c.sessionId === activeIdRef.current) continue; // opened meanwhile: its store writes the cache
-            await idle();
-            // applyEvent can grow the LAST existing bubble (a text_delta), so rewrite from there.
-            await offline.saveConvItems(c.sessionId, merged, Math.max(0, cached.items.length - 1), { busy: !!d.busy, cwd: d.cwd, live: !!d.live, cur: d.partial ? "" : d.cur });
-          } else {
-            const built = await foldInSlices(events, [] as Item[], applyEvent);
-            if (c.sessionId === activeIdRef.current) continue;
-            await idle();
-            await offline.saveConvItems(c.sessionId, built, 0, { busy: !!d.busy, cwd: d.cwd, live: !!d.live, cur: d.partial ? "" : d.cur });
-          }
-        } catch { /* skip this one */ }
-        await new Promise((r) => setTimeout(r, 500)); // gentle on a weak link
-      }
-    })();
+    preload.start(list.filter((c) => !c.pending && !c.sessionId.startsWith("pending-") && c.sessionId !== activeIdRef.current).map((c) => c.sessionId), {
+      now: () => performance.now(),
+      later: (fn, ms) => setTimeout(fn, ms),
+      cancel: (t) => clearTimeout(t as ReturnType<typeof setTimeout>),
+      metered,
+      blocked: () => !navigator.onLine || document.visibilityState === "hidden" || busyRef.current,
+      held: (id) => id === activeIdRef.current || !!manager.get(id)?.hydrated,
+      read: (id, budget) => readInWorker({ id, budget, ctxMax: ctxMaxGet(id) }),
+    });
+  }, []);
+  useEffect(() => {
+    const on = () => preload.input(), kinds = ["pointerdown", "pointermove", "keydown", "wheel", "touchmove"] as const;
+    for (const k of kinds) window.addEventListener(k, on, { capture: true, passive: true });
+    return () => { for (const k of kinds) window.removeEventListener(k, on, { capture: true }); };
   }, []);
   const autoPagesRef = useRef(0); // pages fetched on their own since page 0 was read or the drawer opened
   const convListRef = useRef<HTMLDivElement>(null);
@@ -2728,7 +2501,7 @@ function App() {
         setConvs((had) => kept(had, merged)); offline.cacheList(merged);
         nextOffsetRef.current = typeof d.nextOffset === "number" ? d.nextOffset : list.length;
         setHasMore(!!d.hasMore);
-        if (!prewarmedRef.current && merged.length) { prewarmedRef.current = true; setTimeout(() => prewarmCache(merged), 1500); }
+        if (!prewarmedRef.current && merged.length) { prewarmedRef.current = true; prewarmCache(merged); }
       })
       .catch(async () => { const cached = await offline.getCachedList<Conv[]>(); if (cached) setConvs(cached); }); // offline: serve the last cached list
   }, [prewarmCache]);
@@ -2780,14 +2553,14 @@ function App() {
     if (s?.ctx) {
       if (s.ctx.max) ctxMaxSet(id, s.ctx.max);
       const max = s.ctx.max || ctxMaxGet(id);
-      activeCtxMax = max;
+      foldFor(max);
       show({ percentage: Math.min(100, (s.ctx.used / max) * 100), total: s.ctx.used, max, estimated: false });
       return;
     }
     api.context(id).then((d) => {
-      if (d?.available) { ctxMaxSet(id, d.max); activeCtxMax = d.max; show({ percentage: d.percentage, total: d.total, max: d.max, estimated: false }); return; }
+      if (d?.available) { ctxMaxSet(id, d.max); foldFor(d.max); show({ percentage: d.percentage, total: d.total, max: d.max, estimated: false }); return; }
       const max = ctxMaxGet(id); // THIS conversation's window (from when it was last live), not a global
-      activeCtxMax = max;
+      foldFor(max);
       // Not live in memory: use the REAL context from the last committed turn's usage (stamped on
       // assistant items during replay), so a reopened conversation shows its true last-message context.
       let realCtx = 0;
@@ -3392,10 +3165,12 @@ function App() {
     // offline cache or a live stream have none, so a store holding any of those loads in full.
     const tail = () => (s.cur && !s.evDirty && !s.items.some((x) => x.kind === "user" && !x.midTurn && !x.copied && !x.uuid) ? s.cur : undefined);
     const read = (since?: string) => retryTimeout(() => api.conversation(id, since), () => activeStoreRef.current === s);
-    let asked = s.hydrated ? tail() : s.items.length ? undefined : offline.cursorHint(id);
+    // A tail says nothing without the copy it follows, so with none in memory all is asked for, and the rows
+    // wait on no store. Where bytes are paid for, the tail is asked and the copy waited for.
+    let asked = s.hydrated ? tail() : s.items.length || !metered() ? undefined : offline.cursorHint(id);
     const early = navigator.onLine ? read(asked) : null;
     early?.catch(() => {}); // awaited below
-    activeStoreRef.current?.flushCache(); // snapshot the conversation we're leaving so returning is instant
+    activeStoreRef.current?.saveSoon(); // the conversation we're leaving: stored later, this click is for the next one
     // A stale edit target from another conversation must not carry over, nor its attachment chips. A
     // resync is the SAME conversation catching up (app refocused): an edit in progress stays. Clearing
     // it here is what turned an edit into a plain new message on 2026-10-26.
@@ -3462,7 +3237,7 @@ function App() {
         }
       }
       whole = true;
-      void offline.clearPendingEvents(id);
+      void idle().then(() => offline.clearPendingEvents(id));
       s.adoptModel(d);
       // Delta path: the server only sent what we were missing, so fold it instead of rebuilding. Skips
       // reconcile entirely, which is safe because appending can't discard local state the way a full
@@ -4295,7 +4070,7 @@ function App() {
     const circle = "circle" in p ? p.circle : null, draft = circle ? "circle:" + circle : null;
     swapChips(draftId(), draft);
     newCircle.current = circle;
-    activeStoreRef.current?.flushCache();
+    activeStoreRef.current?.saveSoon();
     setActiveStore(null); activeStoreRef.current = null; activeIdRef.current = null;
     setEditing(null); setEditError(null); cwdRef.current = defaultCwd;
     restoreDraft(draft);

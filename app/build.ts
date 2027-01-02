@@ -28,12 +28,21 @@ mkdirSync(join(ASSETS, "katex", "fonts"), { recursive: true });
 cpSync(join(KATEX, "katex.min.css"), join(ASSETS, "katex", "katex.min.css"));
 cpSync(join(KATEX, "fonts"), join(ASSETS, "katex", "fonts"), { recursive: true });
 
+// The pre-load's worker is its own bundle; the page is built with its address.
+const mode = JSON.stringify("production");
+const worker = await Bun.build({ entrypoints: [join(APP, "preload-worker.ts")], outdir: ASSETS, minify: true, define: { "process.env.NODE_ENV": mode }, target: "browser", naming: "[name]-[hash].[ext]" });
+if (!worker.success) {
+  for (const l of worker.logs) console.error(l);
+  process.exit(1);
+}
+const workerFile = basename(worker.outputs[0]!.path);
+
 const res = await Bun.build({
   entrypoints: [join(APP, "main.tsx")],
   outdir: ASSETS,
   minify: true,
   // Production mode for React and every dependency, and the production JSX runtime (jsx, not jsxDEV).
-  define: { "process.env.NODE_ENV": JSON.stringify("production") },
+  define: { "process.env.NODE_ENV": mode, "process.env.PRELOAD_WORKER": JSON.stringify(`/app/assets/${workerFile}`) },
   target: "browser",
   naming: "[name]-[hash].[ext]",
   splitting: true, // wrapped.tsx loads on demand, as its own chunk

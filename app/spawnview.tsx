@@ -24,6 +24,7 @@
 // the styles.css variables. Nothing here imports main.tsx or agents.tsx: the data flows in as props.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HISTORY_MS } from "./read-timed";
+import { preload } from "./preload";
 import { kept } from "./same";
 import { marked } from "marked";
 
@@ -500,10 +501,12 @@ function TranscriptPane({ sessionId, entry, convId }: { sessionId: string; entry
     if (localOnly) { setBody(null); setErr(null); setLoading(false); return; }
     let live = true;
     setLoading(true); setErr(null);
+    const arrived = preload.opening();
     fetchSpawnedTranscript(sessionId, entry.key, entry.running)
+      .finally(arrived)
       .then((t) => { if (live) { setBody(t); setLoading(false); } })
       .catch((e: unknown) => { if (live) { setErr(isSpawnErr(e) ? e : { code: "bad", message: String(e) }); setLoading(false); } });
-    return () => { live = false; };
+    return () => { live = false; arrived(); };
   }, [sessionId, entry.key, entry.running, localOnly, tick]);
 
   if (localOnly) {

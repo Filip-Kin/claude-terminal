@@ -237,3 +237,14 @@ test("the copy on disk never holds the rows back", () => {
   expect(main).toContain("await Promise.race([copy, new Promise((done) => setTimeout(done, 500))]);");
 });
 // #endregion
+
+// #region what is opened wins over the pre-load
+test("a load holds the pre-load back, and no chat nobody opened is read for a stream", async () => {
+  expect(main).toContain("this.opened = preload.opening();");
+  expect(main).not.toContain("s.connect(true); void this.seed(s)");
+  expect(sub).toContain("preload.opening()");
+  const load = between("  const loadConv = useCallback", "  loadConvRef.current = loadConv;");
+  expect(load).not.toContain("flushCache(); // snapshot");
+  expect(await Bun.file(new URL("./build.ts", import.meta.url)).text()).toContain('"process.env.PRELOAD_WORKER"');
+});
+// #endregion

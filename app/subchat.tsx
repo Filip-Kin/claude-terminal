@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { ChatView, LoadLine, NoMessages, type ChatViewProps } from "./chatview";
 import { parseSub } from "./map-focus";
 import { readTimed } from "./read-timed";
+import { preload } from "./preload";
 import { POLL_MS, STATUS_EVERY, statusLine, statusOf, takeBody, type SubBody, type SubStatus } from "./sub-transcript";
 import { fromBottom, useTrail } from "./trail";
 
@@ -99,6 +100,8 @@ export function SubChat<T>({ sub, parentTitle, onParent, onGone, onClose, modelN
   const [visible, setVisible] = useState(FIRST);
   const [atBottom, setAtBottom] = useState(true);
   const [since] = useState(() => Date.now()); // when this transcript was first asked for
+  const awaited = !loaded && !read.failed;
+  useLayoutEffect(() => (awaited ? preload.opening() : undefined), [awaited]);
   const held = useRef<number | null>(null); // how far the end was, kept while rows are added above
   const opened = useRef(false), top = useRef(false), had = useRef(items.length);
   // read back from the end, new rows must not push the first mounted ones out
