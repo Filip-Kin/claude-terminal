@@ -48,12 +48,22 @@ test("every source once", () => {
   expect(all.find((f) => f.label === "jelly")!.row).toBe("branches:coc\tbranch:coc:jelly");
 });
 test("prefix first, live before past, recent before old, loose matches last", () => {
-  expect(rank(all, "jelly").map((f) => f.label)).toEqual(["jelly", "Jelly run", "Jelly sizes", "Old jelly notes", "J e l l y spread out"]);
+  expect(rank(all, "jelly").map((f) => f.label)).toEqual(["Jelly run", "jelly", "Jelly sizes", "Old jelly notes", "J e l l y spread out"]);
   expect(rank(all, "jly")[0].label).toBe("Jelly run"); // a subsequence
   expect(rank(all, "coc")[0].label).toBe("coc-bot");
   expect(rank(found({ ...map, objects: [...map.objects, o("c9", "chat", { label: "coc-bot cleanup", status: "busy", open: { chat: "c9" } })] }, new Map(), []), "coc-bot")[0].label).toBe("coc-bot"); // the name itself before what starts with it
   expect(rank(all, "coc jam").map((f) => f.label)).toEqual(["Jam"]); // project and name
   expect(rank(all, "qqq")).toEqual([]);
+});
+test("a live chat that starts with the text beats what is gone and has exactly that name; a live one with it stays first", () => {
+  const objects = [...map.objects, o("p9", "past-chat", { label: "deploy", open: { chat: "p9" } }), o("branch:coc:deploy", "branch", { label: "deploy" }), o("c9", "chat", { label: "deploy notes", status: "busy", open: { chat: "c9" } })];
+  const names = (list: typeof objects) => rank(found({ ...map, objects: list }, new Map(), []), "deploy").map((f) => `${f.what} ${f.label}`);
+  expect(names(objects)[0]).toBe("chat deploy notes");
+  expect(names([...objects, o("c8", "chat", { label: "deploy", status: "busy", open: { chat: "c8" } })]).slice(0, 2)).toEqual(["chat deploy", "chat deploy notes"]);
+});
+test("a subagent the server let go is still found", () => {
+  const gone = new Map([["sub:c1:y", o("sub:c1:y", "chat", { label: "Done helper", inner: true, status: "off", open: { chat: "c1", spawned: "sub:y" } })]]);
+  expect(rank(found(map, new Map(), [], gone), "done helper")[0]).toMatchObject({ what: "subagent", agent: "sub:y" });
 });
 test("nothing typed: the eight newest past chats", () => {
   expect(recentPast(all).map((f) => f.label)).toEqual(["Zebra", "J e l l y spread out", "Old jelly notes", "Jelly sizes", "Jam"]);

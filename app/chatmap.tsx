@@ -45,11 +45,12 @@ import { cardSides, unsent, withShared, type Shared } from "./map-shared";
 import { inUse, LAYERS, readHidden, saveHidden, withoutLayers } from "./map-layers";
 import { CardContext, CardFace, type CardEnv } from "./map-pinned.tsx";
 import { useArchived } from "./use-archive";
+import { isClosed, nudge } from "./map-archive";
 import { getRevealed, sources, watchRevealed } from "./launcher.ts";
 import { WEIGHTS, type MapData, type MapEvent, type MapItem, type MapObject, type MapStatus } from "./map-model";
 
 const TOP_BAR = 52, PILL_ROOM = 40; // the controls along the top; a pill over its window
-const SENT_MS = 120_000, NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, DOUBLE_MS = 350, DOUBLE_PX = 30, FLY_MS = 450, FLY_LEAST = 0.3, FLY_MOST = 2.4, SETTLE_MS = 450, ROW_K = 0.5, DEVICE_DOT = 22, FAR_K = 0.09, NARROW_FAR_K = 0.07, FAILS = 3, PLACES = "ct-map-places-3", PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000, FADE_MS = 2000;
+const SENT_MS = 120_000, NARROW = 640, HELD_MS = 60_000, HOME_HUB = "project:home", FOUND_MS = 2500, POLL_MS = 4000, TAIL_MS = 1500, DOUBLE_MS = 350, DOUBLE_PX = 30, FLY_MS = 450, FLY_LEAST = 0.3, FLY_MOST = 2.4, SETTLE_MS = 450, ROW_K = 0.5, DEVICE_DOT = 22, NAME_ROOM = 60, FAR_K = 0.09, NARROW_FAR_K = 0.07, FAILS = 3, PLACES = "ct-map-places-3", PULSE_MS = 600, FLASH_MS = 3000, MERGE_SHOWN_MS = 8000, FADE_MS = 2000;
 
 // the map as it is at a zoom, worked out once for each that is asked for
 const arrangements = new WeakMap<PaintInput, Map<number, ReturnType<typeof arrange>>>();
@@ -553,7 +554,12 @@ function ChatMapOverlay({ onMenu, onPanel, onStart, onView, unread, onRead, mark
   const [selected, setSelected] = useState<string | null>(null);
   const wanted = useRef<{ id: string; n: number; stay?: boolean; quiet?: boolean; plain?: boolean; row?: string } | null>(null) /* stay: the zoom is left, the view only moves to show it */;
   const panelChat = panel && "chat" in panel ? panel.chat : null;
-  const alive = useArchived(live, new Set([selected, panelChat, wanted.current?.id ?? null].filter((x): x is string => !!x)), revealed);
+  // a notice nobody has seen; with an unread result it keeps a closed chat on the map
+  const noticedSig = useNoticed();
+  const noticedChats = useMemo(() => new Map(noticedSig.split(" ").map((x) => x.split(":") as [string, string])), [noticedSig]);
+  const typing = useRef<string | null>(null); // the window being written in: it is held open and in view
+  const asks = new Set((live?.objects ?? []).filter((o) => isClosed(o) && o.open && (noticedChats.has(o.open.chat) || statusOf(o, unread) === "ready")).map((o) => o.open!.chat));
+  const { data: alive, came } = useArchived(live, new Set([selected, panel ? panelFocus(panel) : null, wanted.current?.id ?? null].filter((x): x is string => !!x)), revealed, asks, typing.current);
   const data = useMemo(() => (alive ? withoutLayers(alive, hidden) : null), [alive, hidden]);
   useEffect(() => { if (live) sources.data = live; }, [live]);
   // an old chat the map does not carry is asked for while its panel is open, and let go with it
@@ -598,7 +604,6 @@ function ChatMapOverlay({ onMenu, onPanel, onStart, onView, unread, onRead, mark
   const [member, setMember] = useState<string | null>(null); // "stack\trow": the row picked in a stack
   const pickedMember = useRef<string | null>(null);
   const picked = useRef<string | null>(null), side = useRef<ReadonlySet<string>>(new Set()); // the selection, for the painter and the handlers
-  const typing = useRef<string | null>(null); // the window being written in: it is held open and in view
   const flown = useRef<{ wire: string; from: View; to: View } | null>(null); // the last jump along a wire
   // its strength follows the view as everything else does, written straight onto it
   // Where it would lie on a window, a node or a name, it moves to the foot of the map, else it is not shown.
@@ -775,7 +780,7 @@ function ChatMapOverlay({ onMenu, onPanel, onStart, onView, unread, onRead, mark
     };
     const onEnter = (e: KeyboardEvent) => { // Enter acts on the selection, unless something else has the keys
       if (e.key !== "Enter" || !picked.current || (e.target as Element).closest("input, textarea, button, [role=button]")) return;
-      if (byId.has(picked.current)) tapRef.current(picked.current);
+      tapRef.current(picked.current); // it looks the object up as the map is now
     };
     window.addEventListener("keydown", onKey);
     window.addEventListener("keydown", onEnter);
@@ -811,8 +816,6 @@ function ChatMapOverlay({ onMenu, onPanel, onStart, onView, unread, onRead, mark
   const raw = data?.objects ?? NONE.objects, links = data?.links ?? NONE.links;
   if (typing.current && data) lastAwake.set(typing.current, serverNow());
   // asked each render: a read marker changes without new data, and a window closes by the clock
-  const noticedSig = useNoticed();
-  const noticedChats = useMemo(() => new Map(noticedSig.split(" ").map((x) => x.split(":") as [string, string])), [noticedSig]);
   const states = raw.map((o) => {
     // a notice nobody has seen asks for the person as a question does; a stack asks for what is folded in it
     const own = statusOf(o, unread), chat = chatOf(o), held = o.items?.flatMap((m) => (m.open && !m.open.artifact ? [m.open.chat] : []));
@@ -859,7 +862,7 @@ function ChatMapOverlay({ onMenu, onPanel, onStart, onView, unread, onRead, mark
   const shown = useRef<GraphLayout | undefined>(kept?.laid);
   const cardSide = useRef(new Map<string, 1 | -1>()); // map-shared.ts cardSides
   const [sent, setSent_] = useState(0), placesV = sharedPlaces?.v ?? -1, laidV = useRef(placesV);
-  const laid = useMemo(() => {
+  const truly = useMemo(() => {
     if (!shape) return { hubs: new Map(), at: new Map() } as GraphLayout;
     if (restore.current && shown.current) return shown.current; // back on the map: exactly as it was left
     let stored: GraphLayout | undefined;
@@ -878,6 +881,13 @@ function ChatMapOverlay({ onMenu, onPanel, onStart, onView, unread, onRead, mark
     if (shown.current && relaid(shown.current, out, view.current.k, new Set(all.flatMap((o) => (o.group && stage.current!.built.get(o.id) ? [o.group] : []))), all)) tween.current = { from: last.current, began: performance.now() };
     return (shown.current = out);
   }, [shape, pinned, placesV, sent]);
+  // what came back from the archive onto something else stands beside it, for the eye only (map-archive.ts)
+  const { laid, nudged } = useMemo(() => {
+    const here = came.size ? all.filter((o) => o.group && !o.card) : [];
+    const boxes = new Map(here.flatMap((o) => { const l = slotOf(o); return l ? [[o.id, came.has(o.id) ? { ...l, pad: NAME_ROOM } : l] as const] : []; })); // its name is wider than its place
+    const out = nudge(truly.at, new Set([...came].filter((id) => !pins.has(id))), boxes, new Map(here.map((o) => [o.id, o.group!])));
+    return { laid: out.nudged.length ? { ...truly, at: out.at } : truly, nudged: out.nudged };
+  }, [truly, came]);
   const fitted = useRef<boolean | null>(kept?.fitted ?? null); // the screen's shape the view was last fitted to
   const sizeFitted = useRef("");
   const aim = useRef<Aim | null>(kept?.aim ?? null), whole = useRef(kept?.whole ?? false); // aim: where a phone's first view looks, decided once and kept while upright; whole: Fit was pressed
@@ -1250,7 +1260,8 @@ function ChatMapOverlay({ onMenu, onPanel, onStart, onView, unread, onRead, mark
     const want = wanted.current;
     if (!want || !data || !laid.hubs.size) return;
     if (!want.id) { wanted.current = null; select(null, null, false); return; } // Back to where nothing was picked
-    const known = live?.objects.find((x) => x.id === want.id || (!x.card && opens(want.id, x.open)));
+    const named = (x: MapObject) => x.id === want.id || (!x.card && opens(want.id, x.open));
+    const known = live?.objects.find(named) ?? [...revealed.values()].find(named); // also one brought back that the server let go
     const o = objects.find((x) => x.id === (known?.id ?? want.id));
     // what it is of is not shown while its layer is off
     const layer = kindOf((known ?? o)?.kind ?? (want.row ? "branch-stack" : "chat")).layer;
@@ -1327,6 +1338,8 @@ function ChatMapOverlay({ onMenu, onPanel, onStart, onView, unread, onRead, mark
     const ties = [...new Set([...known.filter((l) => !byId.get(l.from)!.group && !byId.get(l.to)!.group), ...top.values(), ...known.filter((l) => !linkOf(l.kind).faint)])];
     const paintLinks: PaintLink[] = ties.map((l) => link(l.from, l.to, (l.kind === "holds" ? 0.34 : l.kind === "waits" ? 0.12 : linkOf(l.kind).faint ? 0.1 : 0.18) * (active.has(l.from) || active.has(l.to) ? 2 : 1), projectFxTint(groupOf(l.to), byId.get(groupOf(l.to))?.color, tintOf), true));
     for (const [a, b] of lit_) if (!isMembership(byId, a, b)) paintLinks.push(link(a, b, 0.32, "--accent", false)); // traffic going on: steady
+    // one that stands aside from its place is tied to its project, to say whose it is
+    for (const id of nudged) { const o = byId.get(id); if (o?.group) paintLinks.push(link(o.group, id, 0.4, projectFxTint(o.group, byId.get(o.group)?.color, tintOf), true)); }
     // a message's wire stays a minute, then only shows while one of its ends is pointed at
     for (const m of wires(data?.events ?? [])) {
       if (isMembership(byId, m.a, m.b)) continue;

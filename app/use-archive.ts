@@ -1,26 +1,37 @@
 // The map's data as the page draws it: the archive rule (map-archive.ts) over what the server says.
-import { useEffect, useMemo, useState } from "react";
-import { archive, wantsList } from "./map-archive";
-import { watchStack } from "./map-stack";
-import type { MapData, MapItem, MapObject } from "./map-model";
+import { useEffect, useMemo, useRef } from "react";
+import { NOTHING, archive, withAgents } from "./map-archive";
+import { agents } from "./launcher.ts";
+import type { MapData, MapObject } from "./map-model";
 
-const FIRST_WAIT = 4000; // ms the first picture waits for the whole lists, so that no count changes under the eyes
-const lists = new Map<string, MapItem[]>(); // kept for the session: the map comes back with what it had
+const NONE: ReadonlySet<string> = new Set();
+type Out = { data: MapData | null; came: ReadonlySet<string> /* brought back from the archive, and still there */ };
 
-export function useArchived(live: MapData | null, chats: ReadonlySet<string>, revealed: ReadonlyMap<string, MapObject>): MapData | null {
-  const [read, setRead] = useState(0), [late, setLate] = useState(false);
-  const wanted = useMemo(() => (live ? live.objects.filter((o) => wantsList(o, live.now)).map((o) => o.id).sort().join("\n") : ""), [live]);
+// `typing`: the object written in. What is read stays until the data next changes; nothing is taken away
+// while a pointer is down.
+export function useArchived(live: MapData | null, chats: ReadonlySet<string>, revealed: ReadonlyMap<string, MapObject>, asks: ReadonlySet<string>, typing: string | null): Out {
+  const down = useRef(false), shown = useRef<ReadonlySet<string>>(NONE), came = useRef<ReadonlySet<string>>(NONE);
   useEffect(() => {
-    if (!wanted) return;
-    const stops = wanted.split("\n").map((id) => watchStack(id, (items) => {
-      if (JSON.stringify(lists.get(id)) === JSON.stringify(items)) return;
-      lists.set(id, items);
-      setRead((n) => n + 1);
-    }));
-    return () => stops.forEach((stop) => stop());
-  }, [wanted]);
-  useEffect(() => { const t = setTimeout(() => setLate(true), FIRST_WAIT); return () => clearTimeout(t); }, []);
-  const waiting = !late && !!wanted && wanted.split("\n").some((id) => !lists.has(id));
+    const press = () => { down.current = true; }, lift = () => { down.current = false; };
+    const opts = { capture: true };
+    window.addEventListener("pointerdown", press, opts);
+    for (const e of ["pointerup", "pointercancel", "blur"]) window.addEventListener(e, lift, opts);
+    return () => { window.removeEventListener("pointerdown", press, opts); for (const e of ["pointerup", "pointercancel", "blur"]) window.removeEventListener(e, lift, opts); };
+  }, []);
+  // something new to read shows at once; something read leaves with the next answer
+  const used = useRef<ReadonlySet<string>>(NONE), asked = useRef(0);
+  if ([...asks].some((id) => !used.current.has(id))) asked.current++;
   const key = [...chats].sort().join();
-  return useMemo(() => (live && !waiting ? archive(live, { chats, revealed, lists }) : null), [live, key, revealed, read, waiting]);
+  return useMemo(() => {
+    used.current = asks;
+    if (!live) return { data: null, came: NONE };
+    const raw = withAgents(live, agents);
+    const stay = down.current ? shown.current : typing ? new Set([typing]) : NONE;
+    const data = archive(raw, { chats, revealed, asks, stay });
+    const plain = new Set(archive(raw, { ...NOTHING, asks, stay }).objects.map((o) => o.id));
+    const back = data.objects.map((o) => o.id).filter((id) => !plain.has(id) && (came.current.has(id) || !shown.current.has(id)));
+    if (back.length !== came.current.size || back.some((id) => !came.current.has(id))) came.current = new Set(back);
+    shown.current = new Set(data.objects.map((o) => o.id));
+    return { data, came: came.current };
+  }, [live, key, revealed, asked.current]);
 }
