@@ -548,8 +548,8 @@ async function endsMeta(path: string, next: typeof endsRead): Promise<ConvMeta> 
     if (st.size > HEAD_BYTES) for (const line of (await file.slice(Math.max(HEAD_BYTES, Number(st.size) - END_BYTES)).text()).split("\n").slice(1)) if (line) metaLine(meta, line);
     // a first line too long for the head (a pasted screenshot) still states its folder
     meta.cwd ??= /"cwd":"((?:[^"\\]|\\.)*)"/.exec(head)?.[1] ?? null;
-  } catch (e) { console.error(`[chat-map] past chat not read: ${path}`, (e as Error).message); }
-  next.set(path, { key, meta });
+    next.set(path, { key, meta }); // only what was read whole: a failed read is tried again at the next scan
+  } catch (e) { console.error(`[chat-map] past chat not read: ${path}`, (e as Error).message); return endsRead.get(path)?.meta ?? meta; }
   return meta;
 }
 const pastCache = new Map<string, { at: number; asked: number; busy: Promise<void> | null; past: Past | null }>();

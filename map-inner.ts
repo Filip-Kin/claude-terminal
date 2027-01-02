@@ -49,7 +49,7 @@ export function agentLine(a: Agent, line: string): void {
 
 const names = async (dir: string): Promise<string[]> => {
   try { return await readdir(dir); }
-  catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") failed("map-inner", dir, (e as Error).message); return []; }
+  catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return []; throw e; } // unreadable is not empty: the last list stays
 };
 const optional = async (path: string): Promise<string> => {
   try { return await readFile(path, "utf8"); }

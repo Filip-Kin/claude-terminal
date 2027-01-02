@@ -1,7 +1,7 @@
 // The server side of the chat map against commands that are missing, hang or answer rubbish, a server with
 // none of the owner's files, and what leaves the server.
 import { test, expect, afterAll } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpTracker } from "./tmpdirs";
 import { limiter, runCommand } from "./map-run";
@@ -311,3 +311,28 @@ test("a block with no words of its own is called by what was asked for", async (
   await scan.scan("a", path);
   expect(scan.list("a").map((m) => m.artifact.title)).toEqual(["show me a spinning cube"]);
 });
+
+test("a probe too slow under load keeps what it last said, and is believed only after five minutes", async () => {
+  const bin = tmp.dir("ct-bin-"), slow = join(bin, "slow");
+  const answers = (body: string) => `if [ -e ${slow} ]; then exec /bin/sleep 30; fi\n${body}`;
+  script(bin, "docker", answers(`printf 'web\\t/srv/x\\t\\t\\t\\t\\n'`));
+  script(bin, "tailscale", answers(`echo '"BackendState": "Running"'`));
+  script(bin, "cam-holder", answers("echo chat-1"));
+  symlinkSync("/bin/sh", join(bin, "sh")); // the holder command runs through it
+  const { out } = await child(`
+    const { machineStore, DEADLINE, STALE_MS } = await import("./map-machines.ts");
+    Object.assign(DEADLINE, { docker: 400, holder: 400, tailscale: 400 });
+    const { writeFileSync } = await import("fs");
+    let t = Date.now();
+    const store = machineStore({ devices: [{ id: "cam", holder: "cam-holder" }] }, { sessionsDir: "/nonexistent", clock: () => t });
+    const see = () => { const s = store.peek(); return [s.containers.map((c) => c.name), s.held.get("cam") ?? "", s.tailscale]; };
+    const step = async (ms) => { t += ms; store.read(); await Bun.sleep(900); return see(); };
+    await store.read().done; const first = await step(0);
+    writeFileSync(${JSON.stringify(slow)}, "");
+    const soon = await step(70_000), late = await step(STALE_MS);
+    console.log(JSON.stringify({ first, soon, late }));
+    process.exit(0);
+  `, { PATH: bin });
+  const full = [["web"], "chat-1", true];
+  expect(JSON.parse(out)).toEqual({ first: full, soon: full, late: [[], "", false] });
+}, 30_000);

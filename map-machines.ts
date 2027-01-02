@@ -30,6 +30,17 @@ const TOP_STAYS_MS = 120_000, TOP_MAX = 8, TOP_PROCS = 5, PER_CHAT = 5, CONTAINE
 export const EVERY = { local: 5000, containers: 15_000, ssh: 30_000, url: 15_000, holder: 5000, tailscale: 60_000 };
 export const DEADLINE = { ssh: 8000, url: 4000, docker: 10_000, holder: 3000, tailscale: 5000 };
 const LOCAL = "machine:local";
+// A source that gives no usable answer (too slow on a loaded box) keeps what it last said this long; only
+// then is its failure believed.
+export const STALE_MS = 5 * 60_000;
+export function lasting<T>(load: () => Promise<{ good: boolean; value: T }>, clock: () => number): () => Promise<T> {
+  let last: { value: T; at: number } | null = null;
+  return async () => {
+    const got = await load();
+    if (got.good) { last = { value: got.value, at: clock() }; return got.value; }
+    return last && clock() - last.at < STALE_MS ? last.value : got.value;
+  };
+}
 
 // #region pure: counters
 export type Sample = { at: number; busy: number; total: number; memUsed: number; memTotal: number; disk: number; net: number };
@@ -368,6 +379,7 @@ export type Remote = { use: Usage; containers: Container[]; procs: Running[] };
 export function remoteReader() {
   const pick = picker();
   let last: { sample: Sample; counted: Map<string, Counters>; ticks: Map<number, number>; shown: number[] } | null = null, readAt = -Infinity;
+  const called = new Map<string, Answer["names"] extends Map<string, infer N> ? N : never>(); // what docker last called each
   const counters = (r: Reading): Map<string, Counters> => new Map([...r.boxes].flatMap(([id, b]) => (b.cpuUsec === undefined || b.current === undefined ? []
     : [[id, { at: r.at, cpuUsec: b.cpuUsec, mem: Math.max(0, b.current - b.inactive), ...(b.max ? { max: b.max } : {}) }] as [string, Counters]])));
   const stale = (clock: number) => !last || clock - readAt >= EVERY.ssh * 3;
@@ -388,7 +400,9 @@ export function remoteReader() {
         const picked = pick([...byPid.values()].filter((p) => r.ticks.has(p.pid)), r.at, new Map(), () => false);
         if (final) {
           const idle = new Map([...counted].map(([id]) => [id, answer.names.get(id)]));
-          for (const [id, named] of answer.names) idle.set(id, named); // one whose cgroup is not found: listed without figures
+          for (const [id, named] of answer.names) { idle.set(id, named); called.set(id, named); } // one whose cgroup is not found: listed without figures
+          // no names this time (docker was slow there): a container still running keeps the one it had
+          if (!answer.names.size) for (const id of [...idle.keys(), ...answer.first.keys()]) idle.set(id, called.get(id));
           const containers: Container[] = [...idle].map(([id, named]) => {
             const now = counted.get(id);
             // where docker may not be asked: its first program and the start of its id
@@ -451,16 +465,16 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
     return use;
   };
 
-  const probe = async (def: MachineDef): Promise<Machine> => {
-    const key = `machine ${def.id}`, off = { def, up: false, use: {} };
+  const probe = async (def: MachineDef): Promise<{ good: boolean; value: Machine }> => {
+    const key = `machine ${def.id}`, off = { good: false, value: { def, up: false, use: {} } };
     if (def.probe?.ssh) {
       const reader = readers.get(def.id)!, mark = crypto.randomUUID();
       const command = remoteCommand(mark, PROC_FILES, reader.previous(clock()));
       // 255: ssh itself failed. Any other exit is a machine that answered.
       const r = await ask(key, ["ssh", "-C", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", def.probe.ssh, command], DEADLINE.ssh, (x) => x.code !== 255);
       if (!r) return off;
-      const answer = parseAnswer(r.out, mark);
-      return { def, up: true, use: {}, ...(answer ? reader.read(answer, clock()) ?? {} : {}) };
+      const answer = parseAnswer(r.out, mark), read = answer ? reader.read(answer, clock()) : null;
+      return { good: !!read, value: { def, up: true, use: {}, ...(read ?? {}) } };
     }
     try {
       const res = await fetch(def.probe?.url ?? "", { signal: AbortSignal.timeout(DEADLINE.url), redirect: "manual" });
@@ -470,7 +484,7 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
         try { use = jsonUsage(await res.json(), spec); } catch (e) { failed("map-machines", `${key} answer`, (e as Error).message); }
       } else await res.body?.cancel();
       ok("map-machines", key);
-      return { def, up, use };
+      return { good: true, value: { def, up, use } };
     } catch (e) { failed("map-machines", key, (e as Error).message); return off; }
   };
 
@@ -485,11 +499,12 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
     const texts = PROC_FILES.split(" ").map((f) => (existsSync(f) ? readFileSync(f, "utf8") : ""));
     return { use: measure(here.id, texts.join("\n")) ?? {}, procs: await processes(), lan: lanOf(networkInterfaces()) };
   }, clock, "map-machines local");
-  const remotes = remote.map((def) => behind(def.probe!.ssh ? EVERY.ssh : EVERY.url, () => probe(def), clock, `map-machines ${def.id}`));
+  const remotes = remote.map((def) => behind(def.probe!.ssh ? EVERY.ssh : EVERY.url, lasting(() => probe(def), clock), clock, `map-machines ${def.id}`));
   let counted = new Map<string, Counters>();
-  const list = behind(EVERY.containers, async () => {
-    if (!Bun.which("docker")) return [];
-    const ps = (await ask("docker ps", ["docker", "ps", "--no-trunc", "--format", '{{.Names}}\t{{.Label "com.docker.compose.project.working_dir"}}\t{{.Mounts}}\t{{.ID}}\t{{.Label "coolify.resourceName"}}\t{{.Label "coolify.projectName"}}'], DEADLINE.docker))?.out ?? "";
+  const list = behind(EVERY.containers, lasting(async (): Promise<{ good: boolean; value: Container[] }> => {
+    if (!Bun.which("docker")) return { good: true, value: [] };
+    const ps = (await ask("docker ps", ["docker", "ps", "--no-trunc", "--format", '{{.Names}}\t{{.Label "com.docker.compose.project.working_dir"}}\t{{.Mounts}}\t{{.ID}}\t{{.Label "coolify.resourceName"}}\t{{.Label "coolify.projectName"}}'], DEADLINE.docker))?.out;
+    if (ps === undefined) return { good: false, value: [] };
     const boxes = parseContainers(ps), next = new Map<string, Counters>(), memTotal = samples.get(here.id)?.memTotal ?? 0;
     for (const box of boxes) {
       const now = box.id ? containerCounters(box.id, clock()) : null;
@@ -498,8 +513,8 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
       Object.assign(box, containerUsage(counted.get(box.id!), now, memTotal));
     }
     counted = next;
-    return boxes;
-  }, clock, "map-machines containers");
+    return { good: true, value: boxes };
+  }, clock), clock, "map-machines containers");
   const locks: LockEvent[] = [], last = new Map<string, string>();
   // taken, released, handed on: a pulse between the device and the chat
   const noted = (device: string, holder: string) => {
@@ -510,26 +525,33 @@ export function machineStore(config: MapHosts | undefined, o: { sessionsDir: str
     if (holder) locks.push({ ts, from: holder, to, kind: "write" });
     while (locks.length && (ts - locks[0].ts > LOCKS_MS || locks.length > LOCKS_MAX)) locks.shift();
   };
-  const readDevice = async (d: DeviceDef): Promise<DeviceState> => {
+  // good: false where the holder command gave no answer at all (not: "nobody", which it says by printing nothing)
+  const readDevice = async (d: DeviceDef): Promise<{ good: boolean; value: DeviceState }> => {
     if (d.state) {
       const path = d.state.file.replace(/^(~|\$HOME)(?=\/)/, process.env.HOME ?? "");
       let text = "{}";
       // a file not there yet: nobody holds it. Anything else throws, and the last state stays.
       try { text = await readFile(path, "utf8"); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
-      return deviceState(JSON.parse(text), d.state, clock());
+      return { good: true, value: deviceState(JSON.parse(text), d.state, clock()) };
     }
-    const r = await ask(`holder of ${d.id}`, ["sh", "-c", d.holder ?? ""], DEADLINE.holder); // the owner's own command from config.json
-    return { holder: r?.out.trim().split("\n")[0].slice(0, 80) ?? "", queue: [] };
+    const r = await pool(() => runCommand(["sh", "-c", d.holder ?? ""], { timeoutMs: DEADLINE.holder })); // the owner's own command from config.json
+    if (!r.fail && r.code === 0) ok("map-machines", `holder of ${d.id}`);
+    else failed("map-machines", `holder of ${d.id}`, r.fail ?? `exit ${r.code}`);
+    return { good: !r.fail, value: { holder: r.fail || r.code !== 0 ? "" : r.out.trim().split("\n")[0].slice(0, 80), queue: [] } };
   };
-  const holders = devices.map((d) => behind(EVERY.holder, async () => {
-    const state = await readDevice(d);
-    noted(d.id, state.holder);
-    return [d.id, state] as const;
-  }, clock, `map-machines holder ${d.id}`));
-  const tailscale = behind(EVERY.tailscale, async () => {
-    if (!Bun.which("tailscale")) return false;
-    return !!(await ask("tailscale", ["tailscale", "status", "--json"], DEADLINE.tailscale))?.out.includes('"BackendState": "Running"');
-  }, clock, "map-machines tailscale");
+  const holders = devices.map((d) => {
+    const read = lasting(() => readDevice(d), clock);
+    return behind(EVERY.holder, async () => {
+      const state = await read();
+      noted(d.id, state.holder);
+      return [d.id, state] as const;
+    }, clock, `map-machines holder ${d.id}`);
+  });
+  const tailscale = behind(EVERY.tailscale, lasting(async () => {
+    if (!Bun.which("tailscale")) return { good: true, value: false };
+    const r = await ask("tailscale", ["tailscale", "status", "--json"], DEADLINE.tailscale);
+    return { good: !!r, value: !!r?.out.includes('"BackendState": "Running"') };
+  }, clock), clock, "map-machines tailscale");
   const sources = [local, ...remotes, list, ...holders, tailscale];
 
   let asked = -Infinity;
