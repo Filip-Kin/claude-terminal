@@ -1,7 +1,7 @@
 // A pinned card as it stands on the chat map: the card itself and, for when it is too small to read, its mark
 // on the project's circle. The painter (map-paint.ts) places both. Nothing here takes the focus.
 import React, { useState, useSyncExternalStore } from "react";
-import { CARD_FACE, MARK_PX, etaText, lastValue, percentText, progressText, share, spanText, sparkline, valueText, type Card } from "./map-card";
+import { CARD_FACE, etaText, lastValue, percentText, progressText, share, spanText, sparkline, valueText, type Card } from "./map-card";
 
 export type CardEnv = { now: () => number; removed: () => void };
 export const CardContext = React.createContext<CardEnv>({ now: () => Date.now(), removed: () => {} });
@@ -45,16 +45,17 @@ function Body({ card }: { card: Card }) {
   );
 }
 
-// A thin arc for progress, else a dot, in the card's tone.
+// On its project's circle: an arc round the disc for progress, a dot for a status, a short tick for a number or
+// a series. Sized and turned by the painter (--mk-*).
 function Mark({ card }: { card: Card }) {
   return (
-    <svg width={MARK_PX} height={MARK_PX} viewBox="-8 -8 16 16" aria-hidden>
+    <svg width={1} height={1} aria-hidden>
       {card.kind === "progress" ? (
         <>
-          <circle r="6" className="cc-arc-track" />
-          <circle r="6" className="cc-arc" pathLength={100} strokeDasharray={`${share(card) * 100} 100`} transform="rotate(-90)" />
+          <circle className="cc-arc-track" />
+          <circle className="cc-arc" pathLength={100} strokeDasharray={`${share(card) * 100} 100`} />
         </>
-      ) : <circle r="5" className="cc-mark-dot" />}
+      ) : card.kind === "status" ? <circle className="cc-mark-dot" /> : <line className="cc-mark-tick" x1={-4} x2={4} />}
     </svg>
   );
 }
@@ -85,7 +86,7 @@ export function CardFace({ card, object }: { card: Card; object: string }) {
         <div className="cc-chat">{failed ? <span className="cc-failed" role="alert">{failed}</span> : <><span>{card.chatTitle}</span>{card.kind === "series" && <em>{spanText(card.p)}</em>}</>}</div>
         <button type="button" className="cc-x" aria-label="Remove card" title="Remove card" disabled={busy} onMouseDown={(e) => e.preventDefault()} onClick={(e) => { e.stopPropagation(); void dismiss(); }}>×</button>
       </div>
-      <span className={"cm-card-mark" + tone} data-el="badge" data-tap={"card:" + object} title={[card.title, hint].filter(Boolean).join("\n")}><Mark card={card} /></span>
+      <span className={"cm-card-mark" + tone} data-el="badge"><Mark card={card} /></span>
     </div>
   );
 }

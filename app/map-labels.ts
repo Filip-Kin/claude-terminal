@@ -9,7 +9,7 @@ import { smooth } from "./map-zoom";
 export const NAMED_PX = 14;
 export const farNamed = (markPx: number, asks: boolean, ke: number): number => (asks || markPx >= NAMED_PX ? 1 : smooth(0.09, 0.14, ke));
 
-export type Box = { x0: number; y0: number; x1: number; y1: number; alpha: number; of?: string; round?: boolean; alt?: Box; moved?: boolean }; // on screen, px; of: whose, which it does not give way to. round: the circle in the box
+export type Box = { x0: number; y0: number; x1: number; y1: number; alpha: number; of?: string; round?: boolean; alt?: Box; moved?: boolean; to?: Box; el?: HTMLElement /* the name it is the room of */ }; // on screen, px; of: whose, which it does not give way to. round: the circle in the box. alt: the next place to try. to: the one taken, where not the first
 const CLEAR = 3, COVERED = 4; // a gap this wide is free; this deep into one another, hidden
 // how deep a name reaches into a circle
 const into = (n: Box, b: Box): number => {
@@ -19,11 +19,12 @@ const into = (n: Box, b: Box): number => {
 // `fixed` never give way. The answer: for each of `names`, in their order, the share of it to show.
 // A name that stands in its second place, as one with that place first: it is left only when that is taken.
 export const fromSecond = (box: Box): Box => ({ ...box.alt!, alt: { ...box, alt: undefined } });
-export function clearOf(names: Box[], fixed: readonly Box[]): number[] {
+// `soft`: what a name keeps off where it can. One with no place off it is shown all the same, clear of the rest.
+export function clearOf(names: Box[], fixed: readonly Box[], soft: readonly Box[] = []): number[] {
   const there = [...fixed];
-  const free = (n: Box): number => {
+  const free = (n: Box, also: readonly Box[]): number => {
     let share = 1;
-    for (const b of there) {
+    for (const b of [...there, ...also]) {
       const depth = b.round ? into(n, b) : Math.min(Math.min(n.x1, b.x1) - Math.max(n.x0, b.x0), Math.min(n.y1, b.y1) - Math.max(n.y0, b.y0));
       // half shown is shown enough to be in the way: text through text is not read at any strength
       if (depth > -CLEAR && (n.of === undefined || n.of !== b.of)) share *= 1 - smooth(-CLEAR, COVERED, depth) * Math.min(1, 2 * b.alpha);
@@ -33,9 +34,14 @@ export function clearOf(names: Box[], fixed: readonly Box[]): number[] {
   };
   return names.map((n) => {
     // a name with a second place (`alt`) goes there where the first is covered and that one is not
-    let share = free(n), at = n;
-    n.moved = false;
-    if (n.alt && share < 0.85) { const other = free(n.alt); if (other > share) { share = other; at = n.alt; n.moved = true; } }
+    const first = (also: readonly Box[]): { share: number; at: Box } => {
+      let best = { share: free(n, also), at: n };
+      for (let c = n.alt; c && best.share < 0.85; c = c.alt) { const other = free(c, also); if (other > best.share) best = { share: other, at: c }; }
+      return best;
+    };
+    let { share, at } = first(soft);
+    if (soft.length && share < 0.85) ({ share, at } = first([]));
+    n.moved = at !== n; n.to = at === n ? undefined : at;
     if (share) there.push({ ...at, alpha: at.alpha * share });
     return share;
   });

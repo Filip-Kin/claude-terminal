@@ -65,6 +65,16 @@ export function dialsOf(o: Pick<MapObject, "kind" | "sub" | "detail" | "dim">): 
 export const IO_X = 150, IO_Y = 128, IO_R = 42, DIALS_R = Math.round(Math.hypot(IO_X, IO_Y) + IO_R);
 export const DEVICE_Y = 200; // a machine's devices stand under its dials, between the two small ones
 // A machine is sized as every hub is (map-paint.ts): there is no least size for the sake of its numbers.
+// Once its circle opens, its centre is drawn as a share of that circle's radius, so that the numbers are read
+// as soon as there is a circle, up to a share of the screen; zoomed further in, the dials' own size passes that.
+export const DIAL_SHARE = 0.32;
+export const dialMost = (short: number): number => Math.min(0.3 * short, 90 + 0.05 * short); // px across: much more would lie on what runs round it
+// World radius of the centre. markR: as the far view has it; R: of the circle; open: how far the circle is one
+// (0..1); short: the screen's short side; room: what is clear round the centre (the stacks beside it).
+export function dialRadius({ markR, R, k, open, short, room = Infinity }: { markR: number; R: number; k: number; open: number; short: number; room?: number }): number {
+  const want = Math.max(markR, Math.min(DIAL_SHARE * R, dialMost(short) / 2 / k, room));
+  return markR + (want - markR) * Math.min(1, Math.max(0, open));
+}
 // What comes out as the dials grow on screen (`d`: the main ones' width in px): the arcs alone, then the
 // numbers, then their names, then disk and network, which are read as soon as they are there.
 export const SHOW = { numbers: [56, 72], names: [130, 156], io: [132, 148] } as const;
