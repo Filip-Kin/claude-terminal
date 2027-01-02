@@ -79,3 +79,23 @@ test("only rows a person typed are read", async () => {
   expect((await saidIn(file)).map((s) => s.text)).toEqual([say, "and low effort"]);
   tmp.clean();
 });
+
+// Filip 2027-01-01 19:27, the answer to a message that named coc-merge2 only
+test("that one chat: the chat the message before it named, and no other", () => {
+  const known = ["coc-merge2", "coc-phone", "economy"];
+  const say = (text: string, before: string): Said => ({ text, at: 0, before: () => before });
+  const his = "Ohhhh I see. Ok just run that one chat on shared then", named = "Move only coc-merge2 (releases) to Shared";
+  expect(ok("plan", "shared", his)).toBe(true);
+  expect(ok("plan", "w", his)).toBe(false);
+  expect(coversChat(say(his, named), "coc-merge2", known)).toBe(true);
+  expect(coversChat(say(his, named), "economy", known)).toBe(false);
+  expect(coversChat(say(his, `${named}, or economy`), "coc-merge2", known)).toBe(false);
+  expect(coversChat({ text: his, at: 0 }, "coc-merge2", known)).toBe(false); // nothing known of what stood before
+  expect(coversChat(say("switch yourself to shared", named), "coc-merge2", known)).toBe(false);
+});
+test("run or put on a plan: only where the plan's name ends the thought", () => {
+  for (const t of ["put it on shared", "run that on shared now", "just use this on Shared."]) expect(ok("plan", "shared", t)).toBe(true);
+  for (const t of ["run it on shared storage", "put the files on shared drives", "don't run it on shared"]) expect(ok("plan", "shared", t)).toBe(false);
+  expect(ok("plan", "w", "run the tests and get on work")).toBe(false);
+  expect(ok("plan", "w", "use this on work")).toBe(false);
+});

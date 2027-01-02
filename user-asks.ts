@@ -8,7 +8,7 @@ import { transcriptLines } from "./transcript-lines.ts";
 import { HIDDEN_STRIP, textOfContent } from "./user-rows.ts";
 
 export type Subject = "plan" | "model" | "effort";
-export type Said = { text: string; at: number; question?: string }; // question: the card this answers
+export type Said = { text: string; at: number; question?: string; before?: () => string }; // question: the card this answers; before: what the chat had written just before it
 // words: the whole message, for a quote of it (user-quotes.ts); reply: what the chat had written before it.
 export type Typed = { id: string; words: string; at: number; reply: () => string }; // id: the row's, part of its reference
 export type Asked = { id: string; question: string; answer: string; at: number }; // an ask_user card and what came back
@@ -38,7 +38,8 @@ async function humanRows(path: string): Promise<{ lines: string[]; rows: { conte
   return { lines, rows };
 }
 export async function saidIn(path: string): Promise<Said[]> {
-  return (await humanRows(path)).rows.flatMap((r) => { const text = typedText(textOfContent(r.content)); return text ? [{ text, at: r.at }] : []; });
+  const { lines, rows } = await humanRows(path);
+  return rows.flatMap((r) => { const text = typedText(textOfContent(r.content)); return text ? [{ text, at: r.at, before: () => replyBefore(lines, r.index) }] : []; });
 }
 
 type Block = { type?: string; text?: string };
@@ -136,6 +137,8 @@ function subjectOf(kind: Subject, choices: Choice[]): (s: string) => boolean {
     `\\bswitch\\w*\\s+(?:\\w+\\s+){0,3}${plan}\\b`,
     `\\b(?:switch\\w*|mov(?:e|ing)|chang(?:e|ing)|stay|keep|remain)\\s+(?:\\w+\\s+){0,2}(?:to|on|onto)\\s+(?:(?:the|my|your)\\s+)?["“']?(?:${n})\\b(?!\\s+(?:on|with|for|in|at|through|out)\\b)`,
     `\\bback\\s+to\\s+(?!work\\b)(?:(?:the|my|your)\\s+)?["“']?(?:${n})\\b`,
+    // "run that one on shared": the name ends the thought ("on shared storage" and "on work" are everyday words)
+    `\\b(?:run(?:ning)?|put(?:ting)?|us(?:e|ing))\\s+(?:[\\w-]+\\s+){0,5}?on\\s+(?!work\\b)["“']?(?:${n})\\b(?=["”']?\\s*(?:[.,;!?)]|$|(?:then|now|instead|please|for now)\\b))`,
   ] : kind === "model" ? [
     `(?<![\\w-])(?:${n})(?![\\w-])`,
     `\\bbetween\\s+(?:(?:the|different|claude)\\s+){0,2}models\\b`,
@@ -192,7 +195,15 @@ export function permission(said: Said[], kind: Subject, target: string, choices:
 }
 export const allowed = (said: Said[], kind: Subject, target: string, choices: Choice[]): boolean => permission(said, kind, target, choices) !== null;
 // Whether those words reach past the chat they were typed in, to one it did not start: "whatever you
-// want", "all chats", "the workers", or that chat's name.
+// want", "all chats", "the workers", that chat's name, or "that one chat" when the message they answer named
+// that chat and no other (`known`: every chat's name).
 const OTHERS = /\b(?:whatever|whichever|any(?:thing|one)?|every(?:thing|one)?|all|both|workers?|chats|sessions|agents?|helpers?|them|others?|the rest)\b/i;
-export const coversChat = (s: Said, name: string): boolean => [s.text, s.question ?? ""].some((t) => OTHERS.test(t) || names(t, { id: name, words: [name] }));
+const THAT = /\bthat\s+(?:one\s+)?(?:chat|one|session|agent|worker)\b/i;
+export function coversChat(s: Said, name: string, known: string[] = []): boolean {
+  const named = (t: string, n: string) => names(t, { id: n, words: [n] });
+  if ([s.text, s.question ?? ""].some((t) => OTHERS.test(t) || named(t, name))) return true;
+  if (!s.before || !THAT.test(s.text)) return false;
+  const before = s.before();
+  return named(before, name) && !known.some((n) => n !== name && named(before, n));
+}
 // #endregion

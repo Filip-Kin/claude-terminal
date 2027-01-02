@@ -2946,25 +2946,35 @@ function App() {
   // server's pending asks once and merge them. One fetch per change, at most every 8 s.
   const askSyncKey = useRef("");
   const askSyncAt = useRef(0);
+  const askWaiting = !!(activeId && statuses[activeId]?.waiting);
+  const [askRetry, setAskRetry] = useState(0);
+  const askOpen = items.flatMap((it) => (it.kind === "ask" && it.answered === undefined ? [it.askId] : it.kind === "widget" && !it.result ? [it.widgetId] : [])).join(",");
   useEffect(() => {
     const s = activeStoreRef.current, id = activeIdRef.current;
     if (!s || !id || id.startsWith("new-")) return;
+    // A poll that says the same renders nothing, so a try put off or failed comes back by its own timer.
+    let again: ReturnType<typeof setTimeout> | undefined;
+    const retry = (ms: number) => { clearTimeout(again); again = setTimeout(() => setAskRetry((n) => n + 1), ms); };
+    const stop = () => clearTimeout(again);
     const openIds = (st: ConvStore) => st.items.flatMap((it) => (it.kind === "ask" && it.answered === undefined ? [it.askId] : it.kind === "widget" && !it.result ? [it.widgetId] : [])).sort();
     const open = openIds(s);
     const waiting = !!statuses[id]?.waiting;
     const key = `${id}|${waiting ? 1 : 0}|${open.join(",")}`;
     if (key === askSyncKey.current) return;
     if (!waiting && !open.length) { askSyncKey.current = key; return; } // nothing open anywhere: agreed
-    if (Date.now() - askSyncAt.current < 8000) return;
+    const wait = 8000 - (Date.now() - askSyncAt.current);
+    if (wait > 0) { retry(wait + 50); return stop; }
     askSyncAt.current = Date.now();
+    let gone = false;
     void api.conversation(id, s.cur, true).then((d: any) => {
       if (activeStoreRef.current !== s) return;
       s.mergeAsks(d?.live && Array.isArray(d.pendingAsks) ? d.pendingAsks : []);
       s.mergeWidgets(d?.live && Array.isArray(d.pendingWidgets) ? d.pendingWidgets : []);
       const after = openIds(s);
       askSyncKey.current = `${id}|${waiting ? 1 : 0}|${after.join(",")}`;
-    }).catch(() => { /* next poll retries */ });
-  }, [statuses]);
+    }).catch((e) => { console.error("[asks] open questions not loaded:", e); if (!gone) retry(8050); });
+    return () => { gone = true; stop(); };
+  }, [statuses, activeId, askWaiting, askOpen, askRetry]);
   // App-icon badge: how many agents are WAITING on you. Deliberately not "how many are busy" — the
   // badge answers "does anything need me", and a working agent does not. The service worker sets the
   // same badge from a status push while the app is closed, so the two agree.
@@ -3442,6 +3452,8 @@ function App() {
         for (const w of d.pendingWidgets) serverItems.push({ kind: "widget", widgetId: w.widgetId, plugin: w.plugin, widget: w.widget, props: w.props || {}, ...(w.title ? { title: w.title } : {}) });
       }
       s.reconcile(serverItems, { busy: !!d.busy, cwd: d.cwd || defaultCwd, cur: d.cur, epoch: d.epoch, seq: d.seq, partial: !!d.partial });
+      // reconcile keeps the page's own items when they are ahead: the open questions go in either way
+      if (d.live && (d.pendingAsks?.length || d.pendingWidgets?.length)) s.openPending(d.pendingAsks || [], d.pendingWidgets || []);
       if (d.live) s.connect(true); // stream follow-up events; connect() is a no-op if already connected
     } catch (e) {
       console.error("[load] conversation", id, e);

@@ -1015,7 +1015,9 @@ async function switchTarget(ctx: AppCtx, ref: string): Promise<SwitchTarget | nu
   if (c && !c.isClosed()) return { id: c.id, name: chatName(c), provider: c.providerId(), plan: c.usable(c.planChoice), model: c.model ?? "", effort: c.effort ?? "auto" };
   if (!id || !findTranscript(ctx, id)) return null;
   const provider = chatProvider(id);
-  return { id, name: ref, provider, plan: chatPlan(provider, planChoices[id]), model: (await loadModelChoices(modelChoicesFile))[id] ?? (provider === "claude" ? unpickedModel(ctx, id) : ""), effort: effortChoice(id) ?? "auto" };
+  // by its name also when it was asked for by id: the person's words name a chat, never its id
+  const name = loadSpawned(ctx)[id] ?? chosenNames(ctx)[id] ?? `${provider}-${id.slice(0, 8)}`;
+  return { id, name, provider, plan: chatPlan(provider, planChoices[id]), model: (await loadModelChoices(modelChoicesFile))[id] ?? (provider === "claude" ? unpickedModel(ctx, id) : ""), effort: effortChoice(id) ?? "auto" };
 }
 async function switchChat(ctx: AppCtx, t: SwitchTarget, o: SwitchPicks): Promise<string | null> {
   if (o.effort && t.provider !== "claude") return "Effort not supported for this model";

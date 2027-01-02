@@ -233,7 +233,10 @@ async function quotedSaid(caller: Conversation, kind: Subject, target: string, c
 async function mayUse(caller: Conversation, kind: Subject, target: string, choices: Choice[], other?: string): Promise<boolean> {
   const own = await host!.said(currentOf(caller));
   const words = permission([...own, ...(await quotedSaid(currentOf(caller), kind, target, choices))], kind, target, choices);
-  return !!words && (other === undefined || coversChat(words, other));
+  if (!words || other === undefined) return !!words;
+  // the running chat notes a message too, without what stood before it: its transcript row has that
+  const known = [...Object.values(host!.names()), ...host!.open().map(chatName)];
+  return [words, ...own.filter((s) => s.before && s.text === words.text && Math.abs(s.at - words.at) < 120_000)].some((s) => coversChat(s, other, known));
 }
 
 export type SwitchArgs = { chat?: string; plan?: string; model?: string; effort?: EffortChoice; next?: string };
