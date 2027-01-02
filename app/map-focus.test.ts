@@ -34,6 +34,12 @@ test("the five ways in all go through the one selection, which tells the sidebar
   expect(main).toContain('(c.sessionId === focused ? " active" : "")');
 });
 
+test("Enter on a selection asks the map as it is now, not as it was when the key listener was set", () => {
+  const enter = map.slice(map.indexOf("const onEnter = "), map.indexOf("window.addEventListener(\"keydown\", onKey);", map.indexOf("const onEnter = ")));
+  expect(enter).toContain("tapRef.current(picked.current)");
+  expect(enter).not.toContain("byId");
+});
+
 test("Back steps through what was picked; the panel turns with it and closes where it opened", () => {
   const h = browser(), nav = createNav(h);
   nav.start(null, "/app");

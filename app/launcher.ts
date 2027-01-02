@@ -1,6 +1,7 @@
 // The launcher's logic (launcher.tsx): what can be found, in which order, and what its keys do. No DOM at import.
 import { kindOf } from "./map-kinds";
 import type { LinkedChat } from "./chat-links";
+import type { Agents } from "./map-archive";
 import type { MapData, MapItem, MapObject } from "./map-model";
 
 export type What = "chat" | "subagent" | "past" | "branch" | "project" | "machine" | "container" | "card" | "note" | "artifact";
@@ -21,8 +22,12 @@ const STACKED: Record<string, What> = { "past-stack": "past", "branch-stack": "b
 const ON_MAP: Record<string, What> = { branch: "branch", project: "project", machine: "machine", container: "container", card: "card", note: "note", artifact: "artifact" };
 const iconOf = (kind: string, sub?: string): string => kindOf(kind).bySub?.[sub ?? ""] ?? kindOf(kind).icon;
 
-export function found(data: MapData | null, lists: ReadonlyMap<string, readonly MapItem[]>, chats: readonly LinkedChat[]): Found[] {
-  const out = new Map<string, Found>(), objects = data?.objects ?? [];
+// the subagents this page has seen, also those the server has let go (map-archive.ts withAgents)
+export const agents: Agents = new Map();
+
+export function found(data: MapData | null, lists: ReadonlyMap<string, readonly MapItem[]>, chats: readonly LinkedChat[], ended: Agents = agents): Found[] {
+  const out = new Map<string, Found>(), here = new Set(data?.objects.map((o) => o.id));
+  const objects = [...(data?.objects ?? []), ...[...ended.values()].filter((o) => !here.has(o.id))];
   const names = new Map(objects.filter((o) => !o.group).map((o) => [o.id, o.label]));
   const title = new Map(chats.map((c) => [c.id, c]));
   const add = (f: Omit<Found, "key">) => { const key = f.chat && !f.agent && (f.what === "chat" || f.what === "past") ? "chat:" + f.chat : f.what + ":" + f.id; if (!out.has(key)) out.set(key, { ...f, key }); };
@@ -30,7 +35,7 @@ export function found(data: MapData | null, lists: ReadonlyMap<string, readonly 
     const project = names.get(o.group ?? "") ?? "", base = { id: o.id, label: o.label, project, at: o.at };
     if (o.kind === "chat" || o.kind === "past-chat") {
       if (!o.open) continue;
-      if (o.inner) add({ ...base, what: "subagent", icon: iconOf("chat"), live: o.status !== "off", chat: o.open.chat, agent: o.open.spawned });
+      if (o.inner) add({ ...base, what: "subagent", icon: iconOf("chat"), live: o.status !== "off", chat: o.open.chat, agent: o.open.spawned, object: o });
       else {
         const live = o.kind === "chat" && o.status !== "off";
         add({ ...base, what: live ? "chat" : "past", icon: iconOf(live ? "chat" : "past-chat"), live, chat: o.open.chat });
@@ -82,8 +87,10 @@ export function tier(label: string, project: string, query: string): number | nu
 }
 const newest = (a: Found, b: Found): number => (b.at ?? 0) - (a.at ?? 0) || a.label.localeCompare(b.label) || (a.key < b.key ? -1 : 1);
 export const MOST = 50, RECENT = 8;
+// A live chat that starts with the text goes ahead of what is gone and bears exactly that name.
+const lead = (f: Found, t: number): number => (t === -1 ? (f.live ? -1 : -0.5) : t === 0 && f.live && f.what === "chat" ? -0.75 : t);
 export function rank(all: readonly Found[], query: string): Found[] {
-  return all.flatMap((f) => { const t = tier(f.label, f.project, query); return t === null ? [] : [{ f, t }]; })
+  return all.flatMap((f) => { const t = tier(f.label, f.project, query); return t === null ? [] : [{ f, t: lead(f, t) }]; })
     .sort((a, b) => a.t - b.t || Number(b.f.live) - Number(a.f.live) || newest(a.f, b.f))
     .slice(0, MOST).map((x) => x.f);
 }

@@ -50,7 +50,6 @@ import { MapComposer, useMapDrop, type PanelAt } from "./map-composer";
 import { ChatView, type ChatBox, type ChatViewProps } from "./chatview";
 import { rowPick } from "./map-row";
 import { Launcher } from "./launcher.tsx";
-import { fresh } from "./map-archive";
 import { reveal, type Found } from "./launcher.ts";
 import { createReadPusher } from "./reads";
 import { choosePlan, needsSignIn, renewedSignin } from "./pick";
@@ -4372,10 +4371,10 @@ function App() {
     if (f.chat && !f.agent) { pickChat(f.chat, f.note ? query : undefined); return; }
     if (f.agent && chatShownRef.current) { pickChat(f.chat!); return; }
     if (chatShownRef.current) showMap();
-    // an archived branch comes back as itself; one that is active stays in its stack, its row picked
-    if (f.object && (!f.row || !fresh(f.at, Date.now()))) reveal(f.object);
+    // a branch or a finished subagent comes back as itself, where the map does not show it
+    if (f.object) reveal(f.object);
     setDrawer(false);
-    setMapGo((go) => ({ id: f.id, n: (go?.n ?? 0) + 1, plain: true, row: f.row }));
+    setMapGo((go) => ({ id: f.id, n: (go?.n ?? 0) + 1, plain: true, row: f.object ? undefined : f.row }));
     if (f.agent && panelOn) setMapSpawned({ chat: f.chat!, agent: f.agent });
   };
   // #endregion
