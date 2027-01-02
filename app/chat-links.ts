@@ -109,6 +109,7 @@ const changed = (): void => { version++; for (const f of watchers) f(); };
 export const watchChats = (f: () => void): (() => void) => { watchers.add(f); return () => { watchers.delete(f); }; };
 export const chatsVersion = (): number => version;
 export const chatMatcher = (): Matcher => matcher; // a new object only when a title or a name changes
+export const allChats = (): LinkedChat[] => [...chats.values()];
 export const linkedChat = (id: string): LinkedChat | undefined => chats.get(id);
 export const chatByName = (name: string): string | null => matcher.names.get(name) ?? null;
 export function setChats(list: LinkedChat[]): void {

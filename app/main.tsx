@@ -49,6 +49,9 @@ import { loadDraft, onDraft, pastedImages, saveDraft, setAttached } from "./comp
 import { MapComposer, useMapDrop, type PanelAt } from "./map-composer";
 import { ChatView, type ChatBox, type ChatViewProps } from "./chatview";
 import { rowPick } from "./map-row";
+import { Launcher } from "./launcher.tsx";
+import { fresh } from "./map-archive";
+import { reveal, type Found } from "./launcher.ts";
 import { createReadPusher } from "./reads";
 import { choosePlan, needsSignIn, renewedSignin } from "./pick";
 import { intoList, mayScrollList } from "./map-focus";
@@ -2360,7 +2363,7 @@ function App() {
   const closeSpawned = useCallback(() => setMapSpawned(null), []);
   const [mapAt, setMapAt] = useState<{ view: View; n: number } | null>(null); // where Back or Forward puts it
   // Over the map a chat row in the sidebar flies the map to it (map-row.ts).
-  const [mapGo, setMapGo] = useState<{ id: string; n: number; quiet?: boolean } | null>(null);
+  const [mapGo, setMapGo] = useState<{ id: string; n: number; quiet?: boolean; plain?: boolean; row?: string } | null>(null);
   const [mapEnter, setMapEnter] = useState(0);
   // Wrapped: the season's year comes from the server (wrappedSeason in wrapped.ts), as does whether it was already opened or dismissed.
   const [wrappedYear, setWrappedYear] = useState<number | null>(null);
@@ -4364,6 +4367,18 @@ function App() {
     setChatShown(true);
     void loadConv(id, find);
   };
+  // #region launcher (launcher.tsx): a chat goes where its sidebar row goes; anything else is shown on the map
+  const launch = (f: Found, query: string) => {
+    if (f.chat && !f.agent) { pickChat(f.chat, f.note ? query : undefined); return; }
+    if (f.agent && chatShownRef.current) { pickChat(f.chat!); return; }
+    if (chatShownRef.current) showMap();
+    // an archived branch comes back as itself; one that is active stays in its stack, its row picked
+    if (f.object && (!f.row || !fresh(f.at, Date.now()))) reveal(f.object);
+    setDrawer(false);
+    setMapGo((go) => ({ id: f.id, n: (go?.n ?? 0) + 1, plain: true, row: f.row }));
+    if (f.agent && panelOn) setMapSpawned({ chat: f.chat!, agent: f.agent });
+  };
+  // #endregion
   // #region chat links (chat-links.ts)
   const [linkMiss, setLinkMiss] = useState("");
   useEffect(() => listenForChatLinks({ open: (id) => openChatRef.current(id), missing: setLinkMiss }), []);
@@ -4753,6 +4768,7 @@ function App() {
   const ui = (
     <div className={"app" + (drawer ? " drawer-open" : "")} onTouchStart={onAppTouchStart} onTouchMove={onAppTouchMove} onTouchEnd={onAppTouchEnd}>
       {linkMiss && <div className="chat-miss" role="status">{linkMiss}</div>}
+      <Launcher search={api.search} onGo={launch} />
       <NoticeToasts open={mapOpen ? (panelOn && mapPanel && "chat" in mapPanel ? mapPanel.chat : null) : activeId} onOpen={openNotice} />
       {updateAvail && (
         <div className="update-toast" role="status">
