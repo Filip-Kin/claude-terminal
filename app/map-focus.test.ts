@@ -15,7 +15,7 @@ function browser() {
   };
 }
 
-test("a chat object or a stack's row is the focus; a project, a machine, a note or a subagent is none", () => {
+test("a chat object or a stack's row is the focus; a project, a machine or a note is none", () => {
   const chat = { kind: "chat", open: { chat: "a" } };
   expect(chatFocus(chat)).toBe("a");
   expect(chatFocus(undefined, { open: { chat: "old" } })).toBe("old");
@@ -28,9 +28,9 @@ test("the five ways in all go through the one selection, which tells the sidebar
   expect(map).toContain('if (want === "ready") { const done'); // the Waiting or Done jump, which ends in select(id)
   expect(map).toContain("else if (o.group) { zoomTo(o.group, o.id); select(o.id, null, !want.quiet); }"); // a sidebar row
   expect(map.slice(map.indexOf("const along = "), map.indexOf("const openObject = "))).toContain("select(o.id);"); // a wire
-  expect(main).toContain("const openNotice = (id: string) => { setMapSpawned(null); pickChat(id);"); // a toast
+  expect(main).toContain("const openNotice = (id: string) => { pickChat(id);"); // a toast
   expect(main).toContain("onFocus={focusChat}");
-  expect(main).toContain("showPanel({ chat })"); // an open panel turns to it at once
+  expect(main).toContain("showPanel(panelFor(chat))"); // an open panel turns to it at once
   expect(main).toContain('(c.sessionId === focused ? " active" : "")');
 });
 
