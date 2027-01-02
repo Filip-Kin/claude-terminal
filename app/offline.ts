@@ -135,12 +135,23 @@ export async function saveConvItems(cid: string, items: any[], fromIdx: number, 
       for (let i = start; i < items.length; i++) is.put({ cid, idx: i, item: items[i], size: sizeOf(items[i]), at: now });
       is.delete(IDBKeyRange.bound([cid, items.length], [cid, []])); // prune leftovers if the list shrank
       t.objectStore(CONVMETA_STORE).put({ cid, count: items.length, busy: !!meta.busy, cwd: meta.cwd ?? null, live: !!meta.live, cur: meta.cur ?? "", at: now });
-      t.oncomplete = () => resolve();
+      t.oncomplete = () => { setCursorHint(cid, meta.cur); resolve(); };
       t.onerror = () => reject(t.error);
       t.onabort = () => reject(t.error);
     });
     void enforceConvCap();
   } catch { /* storage full / private mode — best effort */ }
+}
+
+// The copy's cursor, also where it can be read without waiting: a history request starts at the click, and
+// the database answers seconds later while other chats are being written to it. Only a hint: the copy's own
+// cursor decides whether a tail fits.
+const HINT = "ct-cur:";
+export function cursorHint(cid: string): string | undefined {
+  try { return localStorage.getItem(HINT + cid) || undefined; } catch { return undefined; }
+}
+function setCursorHint(cid: string, cur: string | undefined): void {
+  try { if (cur) localStorage.setItem(HINT + cid, cur); else localStorage.removeItem(HINT + cid); } catch { /* no storage: the request asks for all */ }
 }
 
 export const wholeCopy = (rows: { idx: number }[], count: number) => rows.length === count && rows.every((r, i) => r.idx === i);
@@ -194,6 +205,7 @@ export async function hasConv(cid: string): Promise<boolean> {
 }
 
 export async function deleteConvCache(cid: string): Promise<void> {
+  setCursorHint(cid, "");
   try {
     const db = await openDB();
     await new Promise<void>((resolve) => {

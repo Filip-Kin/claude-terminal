@@ -49,6 +49,7 @@ import { loadDraft, onDraft, pastedImages, saveDraft, setAttached } from "./comp
 import { MapComposer, useMapDrop, type PanelAt } from "./map-composer";
 import { SubChat } from "./subchat";
 import { MsgMenuItems } from "./msg-menu";
+import { readTimed, retryTimeout } from "./read-timed";
 import { ChatView, EmptyThread, LoadStatus, type ChatBox, type ChatViewProps } from "./chatview";
 import { rowPick } from "./map-row";
 import { Launcher } from "./launcher.tsx";
@@ -415,11 +416,11 @@ const api = {
   convMeta: (id: string) => withTimeout(fetch(`/app/api/conversation/${encodeURIComponent(id)}?meta=1`).then(J)),
   // `store`: the answer goes into the cache with its cursor, so without the half-written reply.
   conversation: (id: string, since?: string, store?: boolean) =>
-    withTimeout(fetch(`/app/api/conversation/${encodeURIComponent(id)}?${new URLSearchParams({ ...(since ? { since } : {}), ...(store ? { src: "sw" } : {}) })}`).then(async (r) => {
+    readTimed(`/app/api/conversation/${encodeURIComponent(id)}?${new URLSearchParams({ ...(since ? { since } : {}), ...(store ? { src: "sw" } : {}) })}`, async (r) => {
       const d = await r.json().catch(() => null);
       if (!r.ok || !d) throw new Error(d?.error || `HTTP ${r.status}`); // an error body is not an empty history
       return d;
-    })),
+    }),
   start: (b: { text: string; resume?: string; model?: string; effort?: string; cwd?: string; cid?: string; voice?: boolean; circle?: string }) =>
     fetch("/app/api/start", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...b, human: true, tz: clientTz() }) }).then(J),
   send: (b: { id: string; text: string; cid?: string }) =>
@@ -3382,8 +3383,18 @@ function App() {
   // continuously, so a switch is a pointer change — no reconnect, no re-fetch when it's already in memory.
   // `resync`: a same-conversation catch-up (coming back to the app). Fetch what this device missed
   // and reconnect, without the side effects of OPENING a chat (drawer, search, read-aloud, spinner).
-  const loadConv = useCallback(async (id: string, highlight?: string, opts?: { resync?: boolean; panel?: boolean }) => { // panel: into the composer over the map, no move
-    const resync = !!opts?.resync && activeIdRef.current === id;
+  const loadConv = useCallback(async (id: string, highlight?: string, opts?: { resync?: boolean; panel?: boolean; retry?: boolean }) => { // panel: into the composer over the map, no move
+    const resync = !!(opts?.resync || opts?.retry) && activeIdRef.current === id;
+    const shown = !resync || !!opts?.retry; // the view says it is on its way: an open, or Retry
+    // The history is asked for first: nothing may be awaited before it. The copy on this device is read beside it.
+    const s = manager.ensure(id);
+    // Every user bubble must carry its transcript id (edit and delete act on it). Bubbles from the
+    // offline cache or a live stream have none, so a store holding any of those loads in full.
+    const tail = () => (s.cur && !s.evDirty && !s.items.some((x) => x.kind === "user" && !x.midTurn && !x.copied && !x.uuid) ? s.cur : undefined);
+    const read = (since?: string) => retryTimeout(() => api.conversation(id, since), () => activeStoreRef.current === s);
+    let asked = s.hydrated ? tail() : s.items.length ? undefined : offline.cursorHint(id);
+    const early = navigator.onLine ? read(asked) : null;
+    early?.catch(() => {}); // awaited below
     activeStoreRef.current?.flushCache(); // snapshot the conversation we're leaving so returning is instant
     // A stale edit target from another conversation must not carry over, nor its attachment chips. A
     // resync is the SAME conversation catching up (app refocused): an edit in progress stays. Clearing
@@ -3395,7 +3406,6 @@ function App() {
     const switching = activeIdRef.current !== id; // a real switch (not a same-conv reconnect/reload)
     if (switching && !opts?.panel) { setChatShown(true); setMapPanel(null); } // from wherever a chat is opened, the chat shows
     if (switching) { swapChips(draftId(), id); newCircle.current = null; }
-    const s = manager.ensure(id);
     setActiveStore(s); activeStoreRef.current = s;
     activeIdRef.current = id;
     if (switching) restoreDraft(id); // swap the composer to this conversation's saved draft
@@ -3409,36 +3419,50 @@ function App() {
     // (stall-watchdog resync, stream reconnect, offline-queue drain) must not force-scroll, or it yanks
     // you back to the bottom every few seconds while you're scrolled up reading.
     if (highlight) highlightRef.current = highlight; else if (switching) { highlightRef.current = ""; forceBottom.current = true; }
-    if (!resync) s.loadStart(); // before the cache is read: that takes seconds on a busy machine
+    if (shown) s.loadStart(); // before the cache is read: that takes seconds on a busy machine
     // Instant paint: if the store isn't already hydrated in memory, fill it from the offline cache.
-    if (!s.hydrated && !s.items.length) {
-      const cached = await offline.getConv(id).catch(() => null);
-      if (cached && activeStoreRef.current === s) s.hydrate(cached.items, { busy: cached.busy, cwd: cached.cwd, cur: cached.cur }, true);
-    }
-    // Fold anything the service worker pulled in while the app was closed. This is the payoff of the
-    // background cache: the turns that landed while you were away are already on disk, so they paint
-    // with no network at all. Done before the fetch below so the screen is complete immediately.
-    if (activeStoreRef.current === s) {
-      // Without the items they follow, the parked events are only a tail: the full load below has them.
-      const parked = s.hydrated ? await offline.takePendingEvents(id).catch(() => null) : null;
-      if (parked && activeStoreRef.current === s) {
+    let whole = false; // the server's answer is all that is needed: what is parked is in it
+    const copy = (async () => {
+      if (!s.hydrated && !s.items.length) {
+        const cached = await offline.getConv(id).catch(() => null);
+        if (cached && !whole && activeStoreRef.current === s && !s.hydrated && !s.items.length) s.hydrate(cached.items, { busy: cached.busy, cwd: cached.cwd, cur: cached.cur }, true);
+      }
+      // Fold anything the service worker pulled in while the app was closed. This is the payoff of the
+      // background cache: the turns that landed while you were away are already on disk, so they paint
+      // with no network at all.
+      if (activeStoreRef.current !== s || !s.hydrated || whole) return; // without the items they follow, the parked events are only a tail: the full load has them
+      const parked = await offline.takePendingEvents(id).catch(() => null);
+      if (parked && !whole && activeStoreRef.current === s) {
         s.applyDelta(parked.events as AppEvent[], parked.cur);
         s.flushCache();                          // persist the folded result before dropping the parked copy
         void offline.clearPendingEvents(id);
       }
+    })().catch((e) => console.error("[load] cached copy", id, e));
+    if (!early) { // offline
+      await copy;
+      if (!s.items.length) s.showItems([{ kind: "assistant", text: "_This conversation isn't cached for offline viewing._" }]);
+      if (shown) s.loadEnd();
+      return;
     }
-    if (!navigator.onLine) { if (!s.items.length) s.showItems([{ kind: "assistant", text: "_This conversation isn't cached for offline viewing._" }]); if (!resync) s.loadEnd(); return; }
     try {
-      // Every user bubble must carry its transcript id (edit and delete act on it). Bubbles from the
-      // offline cache or a live stream have none, so a store holding any of those loads in full.
-      const missingIds = s.items.some((x) => x.kind === "user" && !x.midTurn && !x.copied && !x.uuid);
-      const useDelta = !!s.cur && !s.evDirty && !missingIds;
-      const asked = s.cur;
-      let d = await api.conversation(id, useDelta ? s.cur : undefined);
-      // Live events or another answer reached this store while the tail was on its way: folding it now would show them twice.
-      if (d.delta === true && (s.evDirty || s.cur !== asked)) d = await api.conversation(id);
+      let d = await early;
       s.loadFailed = "";
       if (activeStoreRef.current !== s) return; // user switched away while we fetched
+      // A tail needs the rows it follows. The copy gets half a second: a database busy writing can take many seconds,
+      // and the whole history is then the faster way.
+      if (d.delta === true && tail() !== asked) {
+        await Promise.race([copy, new Promise((done) => setTimeout(done, 500))]);
+        // Live events or another answer reached this store while the tail was on its way: folding it now would show them twice.
+        if (tail() !== asked) {
+          whole = true;
+          asked = tail();
+          d = await read(asked);
+          if (d.delta === true && (s.evDirty || s.cur !== asked)) d = await read();
+          if (activeStoreRef.current !== s) return;
+        }
+      }
+      whole = true;
+      void offline.clearPendingEvents(id);
       s.adoptModel(d);
       // Delta path: the server only sent what we were missing, so fold it instead of rebuilding. Skips
       // reconcile entirely, which is safe because appending can't discard local state the way a full
@@ -3469,9 +3493,10 @@ function App() {
     } catch (e) {
       console.error("[load] conversation", id, e);
       // a catch-up over rows that are shown is the connection line's matter: a "failed" there would outlast it
-      if (navigator.onLine) { if (!resync || !s.items.length) s.loadFailed = (e as Error)?.message || String(e); }
+      if (!navigator.onLine) await copy;
+      if (navigator.onLine) { if (shown || !s.items.length) s.loadFailed = (e as Error)?.message || String(e); }
       else if (!s.items.length) s.showItems([{ kind: "assistant", text: "_This conversation isn't cached for offline viewing._" }]);
-    } finally { if (resync) s.signal(); else s.loadEnd(); }
+    } finally { if (shown) s.loadEnd(); else s.signal(); }
   }, [defaultCwd]);
 
   // Coming back to the app (phone unlocked, tab refocused) after using another device: the list
@@ -4817,7 +4842,7 @@ function App() {
       },
       bars: noPlan ? null : ownPlanLabel !== null ? <PlanLimitsBar name={ownPlanLabel} u={planUsage} /> : <><UsageNotesBar /><RationBar fableSelected={fableSelected} own={null} /></>,
       status: (<>
-        <LoadStatus since={loadSince} failed={loadFailed} rows={items.length > 0 || !!heldHere} />
+        <LoadStatus since={loadSince} failed={loadFailed} rows={items.length > 0 || !!heldHere} onRetry={() => { if (activeId) void loadConv(activeId, undefined, { retry: true }); }} />
         {(!online || !reachable || queued > 0) && (
           <div className={"net-banner" + (!online ? "" : !reachable ? " warn" : " sending")}>
             {!online

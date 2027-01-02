@@ -23,6 +23,7 @@
 // Styles are injected from here under the `sv-` prefix (verified unused elsewhere in app/), reusing
 // the styles.css variables. Nothing here imports main.tsx or agents.tsx: the data flows in as props.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { HISTORY_MS } from "./read-timed";
 import { kept } from "./same";
 import { marked } from "marked";
 
@@ -276,9 +277,9 @@ const isSpawnErr = (e: unknown): e is SpawnErr => {
 
 const TIMEOUT_MS = 12_000;
 
-async function getJson(url: string): Promise<unknown> {
+async function getJson(url: string, ms = TIMEOUT_MS): Promise<unknown> {
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), TIMEOUT_MS);
+  const timer = setTimeout(() => ac.abort(), ms);
   try {
     const r = await fetch(url, { signal: ac.signal, headers: { accept: "application/json" } });
     // 404/501 = this build's server does not have the route. That is the expected state until the
@@ -294,7 +295,7 @@ async function getJson(url: string): Promise<unknown> {
     return await r.json();
   } catch (e: unknown) {
     if (isSpawnErr(e)) throw e;
-    const msg = e instanceof Error ? (e.name === "AbortError" ? "Timed out after 12s." : e.message) : String(e);
+    const msg = e instanceof Error ? (e.name === "AbortError" ? `Timed out after ${ms / 1000}s.` : e.message) : String(e);
     const err: SpawnErr = { code: "network", message: "Could not reach the server. " + msg };
     throw err;
   } finally {
@@ -313,7 +314,7 @@ const tCache = new Map<string, SpawnTranscriptBody>();
 export async function fetchSpawnedTranscript(sessionId: string, key: string, running: boolean): Promise<SpawnTranscriptBody> {
   const ck = sessionId + " " + key;
   if (!running) { const hit = tCache.get(ck); if (hit) return hit; }
-  const body = await getJson("/app/api/spawned/transcript?id=" + encodeURIComponent(sessionId) + "&key=" + encodeURIComponent(key));
+  const body = await getJson("/app/api/spawned/transcript?id=" + encodeURIComponent(sessionId) + "&key=" + encodeURIComponent(key), HISTORY_MS);
   const t = normalizeEvents(body);
   if (!t) { const err: SpawnErr = { code: "bad", message: "The transcript response had no events array." }; throw err; }
   if (!running) tCache.set(ck, t);

@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ChatView, LoadLine, NoMessages, type ChatViewProps } from "./chatview";
 import { parseSub } from "./map-focus";
+import { readTimed } from "./read-timed";
 import { POLL_MS, STATUS_EVERY, statusLine, statusOf, takeBody, type SubBody, type SubStatus } from "./sub-transcript";
 import { fromBottom, useTrail } from "./trail";
 
@@ -30,17 +31,17 @@ function useSubTranscript<T>(sub: string, fold: (events: unknown[], from?: T[]) 
           const ran = now.current.status?.state === "running";
           let status = now.current.status;
           if (!status || (ran && polls % STATUS_EVERY === 0)) {
-            const list = await fetch(`/app/api/spawned?${q}`);
-            if (list.ok) status = statusOf(await list.json(), key) ?? { state: "ended" };
+            const list = await readTimed(`/app/api/spawned?${q}`, async (res) => (res.ok ? { body: (await res.json()) as unknown } : null));
+            if (list) status = statusOf(list.body, key) ?? { state: "ended" };
           }
           polls++;
           const since = now.current.since;
-          const r = await fetch(`/app/api/spawned/transcript?${q}&key=${encodeURIComponent(key)}${since ? `&since=${since}` : ""}`);
+          const r = await readTimed(`/app/api/spawned/transcript?${q}&key=${encodeURIComponent(key)}${since ? `&since=${since}` : ""}`,
+            async (res) => ({ ok: res.ok, status: res.status, body: (await res.json().catch(() => null)) as (SubBody & { error?: string }) | null }));
           if (!live) return;
           if (r.status === 404 || r.status === 400) { kept.delete(sub); away.current(); return; }
-          if (!r.ok) throw new Error(((await r.json().catch(() => null)) as { error?: string } | null)?.error || `HTTP ${r.status}`);
-          const body = (await r.json()) as SubBody;
-          if (!live) return;
+          const body = r.body;
+          if (!r.ok || !body) throw new Error(body?.error || `HTTP ${r.status}`);
           if (!body.bytes && !body.delta && (body.events[0] as { t?: string } | undefined)?.t === "error") { kept.delete(sub); away.current(); return; }
           const { fresh, model, since: next } = takeBody(body), had = body.delta ? now.current.items : [];
           const items = body.delta && !fresh.length ? had : fold(fresh, had);
