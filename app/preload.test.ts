@@ -1,5 +1,5 @@
 import { test, expect, describe } from "bun:test";
-import { LIMITS, Preloader, metered, type Deps, type Job } from "./preload";
+import { LIMITS, Preloader, knownTooLong, metered, rememberTooLong, type Deps, type Job } from "./preload";
 
 function world(over: Partial<Deps> = {}) {
   let now = 0;
@@ -93,4 +93,14 @@ describe("how much", () => {
     const w = world({ metered: () => true }); w.p.start(ids, w.deps); w.to(60_000);
     expect(w.read).toHaveLength(0);
   });
+});
+
+test("a chat that did not fit is not read again with that much or less", () => {
+  const had = globalThis.localStorage, kept = new Map<string, string>();
+  (globalThis as { localStorage: unknown }).localStorage = { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, v) };
+  try {
+    expect(knownTooLong("a", 10_000_000)).toBe(false);
+    rememberTooLong("a", 2_000_000);
+    expect([knownTooLong("a", 1_000_000), knownTooLong("a", 2_000_000), knownTooLong("a", 10_000_000), knownTooLong("b", 1)]).toEqual([true, true, false, false]);
+  } finally { (globalThis as { localStorage: unknown }).localStorage = had; }
 });

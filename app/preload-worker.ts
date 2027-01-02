@@ -27,7 +27,7 @@ async function read({ id, budget, ctxMax }: Ask): Promise<Said> {
   const res = await fetch(`/app/api/conversation/${encodeURIComponent(id)}?${q}`);
   if (!res.ok) return { bytes, done: true, error: `HTTP ${res.status}` };
   const text = await body(res, budget, (n) => { bytes = n; page.postMessage({ bytes }); });
-  if (text === null) return { bytes: budget, done: true };
+  if (text === null) return { bytes: budget, over: true, done: true };
   const d = JSON.parse(text) as { events?: AppEvent[]; delta?: boolean; cur?: string; busy?: boolean; cwd?: string | null; live?: boolean; partial?: boolean };
   const events = d.events ?? [], tail = d.delta === true && !!cached;
   if (tail && !events.length) return { bytes, done: true };

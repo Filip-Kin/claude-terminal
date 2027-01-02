@@ -96,11 +96,18 @@ export const preload = new Preloader();
 declare const process: { env: Record<string, string | undefined> };
 // #region the worker
 export type Ask = { id: string; budget: number; ctxMax: number };
-export type Said = { bytes: number; done?: boolean; saved?: string; cur?: string; error?: string };
+export type Said = { bytes: number; over?: boolean; done?: boolean; saved?: string; cur?: string; error?: string };
 const workerUrl = (): string => { try { return process.env.PRELOAD_WORKER ?? ""; } catch { return ""; } }; // set by app/build.ts
+
+// A chat that did not fit is not asked for again with that much or less: it only grows, and each try reads
+// the allowance for nothing (31 MB was the most recent chat here).
+const LONG = "ct-long:";
+export const knownTooLong = (id: string, budget: number): boolean => { try { return Number(localStorage.getItem(LONG + id) ?? 0) >= budget; } catch { return false; } };
+export const rememberTooLong = (id: string, budget: number): void => { try { localStorage.setItem(LONG + id, String(budget)); } catch { /* no storage: asked again next load */ } };
 
 // One worker per chat: ending it is what aborts the request and any write half made.
 export function readInWorker(ask: Ask): Job {
+  if (knownTooLong(ask.id, ask.budget)) return { done: Promise.resolve(), used: () => 0, abort: () => {} };
   const url = workerUrl();
   let bytes = 0, worker: Worker | null = null, end = () => {};
   const done = new Promise<void>((resolve, reject) => {
@@ -111,6 +118,7 @@ export function readInWorker(ask: Ask): Job {
       const m = e.data;
       bytes = m.bytes;
       if (m.saved) offline.setCursorHint(m.saved, m.cur);
+      if (m.over) rememberTooLong(ask.id, ask.budget);
       if (m.error) console.error("[preload]", ask.id, m.error);
       if (m.done) end();
     };
