@@ -1626,6 +1626,13 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-s: 52%; --cm-l: 43%; --cm-p
   .mc-head .rename-btn:hover { background: var(--bg-3); }
   .mc-head .rename-btn:focus-visible { opacity: 1; }
 }
+/* a subagent: its chat as a link under its name, and one line where a chat has its box */
+.mc-head .topbar-title.mc-sub { flex-direction: column; align-items: flex-start; gap: 0; }
+.mc-sub .mc-title, .mc-parent { max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.mc-parent { font: inherit; font-size: 12px; font-weight: 400; color: var(--accent); background: none; border: 0; padding: 2px 0; cursor: pointer; text-align: left; }
+@media (pointer: coarse) { .mc-parent { padding: 7px 0; } }
+.sub-state { text-align: center; font-size: 12px; color: var(--text-3); }
+.mc-panel .scroll:focus { outline: none; }
 .mc-head .icon-btn.browser-btn, .mc-head .icon-btn.terminal-btn { margin-left: 0; }
 .mc-model { flex: none; max-width: 40%; font-size: 12px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mc-close { flex: none; width: 36px; height: 36px; border: 0; border-radius: 8px; background: none; color: var(--text-2); font-size: 22px; line-height: 1; }
