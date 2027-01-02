@@ -103,12 +103,13 @@ export type ChatHeadProps = {
   browser?: { open: boolean; toggle: () => void };   // absent: no browser here
   terminal?: { open: boolean; toggle: () => void };
   model: string;                     // panel only
+  parent?: { title: string; onOpen: () => void }; // panel only: a subagent's chat, under its name
   onMenu: () => void;                // page only: the sidebar
   onFull?: () => void;               // panel only: to the page view
   onClose: () => void;               // panel only
 };
 
-function ChatHead({ box, title, renaming, onRename, browser, terminal, model, onMenu, onFull, onClose }: ChatHeadProps & { box: ChatBox }) {
+function ChatHead({ box, title, renaming, onRename, browser, terminal, model, parent, onMenu, onFull, onClose }: ChatHeadProps & { box: ChatBox }) {
   const panel = box === "panel";
   return (
     <div className={panel ? "mc-head" : "topbar"}>
@@ -123,8 +124,9 @@ function ChatHead({ box, title, renaming, onRename, browser, terminal, model, on
           onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); renaming.onSave(); } else if (e.key === "Escape") { e.preventDefault(); renaming.onCancel(); } }}
           onBlur={renaming.onSave} placeholder="Conversation name" />
       ) : (
-        <div className="topbar-title">
+        <div className={panel && parent ? "topbar-title mc-sub" : "topbar-title"}>
           <span className={panel ? "tt-text mc-title" : "tt-text"}>{title}</span>
+          {panel && parent && <button type="button" className="mc-parent" onClick={parent.onOpen}>{parent.title}</button>}
           {onRename && (
             <button className="rename-btn" onClick={onRename} title="Rename conversation" aria-label="Rename">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M12 20h9" /><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z" /></svg>

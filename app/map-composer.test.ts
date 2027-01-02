@@ -16,7 +16,7 @@ const row = (chat: string) => renderToStaticMarkup(React.createElement(SayContex
 
 test("the panel holds the chat view's own list and box, so a file goes out by the one send path", () => {
   const panel = main.slice(main.indexOf("<MapComposer"), main.indexOf("</MapComposer>"));
-  expect(panel).toContain('{chatView("panel")}');
+  expect(panel).toContain(': chatView("panel")}');
   expect(main.match(/onClick=\{doSend\}/g)).toHaveLength(1);
   expect(main).toContain('{!panelOn && chatView("full")}'); // one box on the page, never two
   expect(main).toContain('if (live.length) text = "Attached files:\\n"');

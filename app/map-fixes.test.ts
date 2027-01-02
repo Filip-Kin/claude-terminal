@@ -21,7 +21,7 @@ test("a window is selected by its first tap and opens the composer by the next, 
   const past = { ...chat, kind: "past-chat" };
   expect([tapStep(null, past.id, "object", past).act, tapStep(past.id, past.id, "object", past).act?.do]).toEqual([null, "panel"]);
   const sub: MapObject = { ...chat, inner: true, open: { chat: "a", spawned: "sub:1" } }; // its transcript, over the map
-  expect([tapStep(null, sub.id, "object", sub).act, tapStep(sub.id, sub.id, "object", sub).act?.do]).toEqual([null, "spawned"]);
+  expect([tapStep(null, sub.id, "object", sub).act, tapStep(sub.id, sub.id, "object", sub).act?.do]).toEqual([null, "panel"]);
   expect(tapAction(chat).do).toBe("panel");
 });
 

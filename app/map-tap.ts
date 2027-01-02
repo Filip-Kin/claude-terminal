@@ -36,8 +36,7 @@ export function noteRows(o: Pick<MapObject, "label" | "sub" | "detail">): { labe
   return rows.length > 1 ? [{ label: o.label, value: "" }, ...rows] : rows;
 }
 export type TapAction =
-  | { do: "panel"; chat: string; at?: number; name: string } // the composer over the map: the map is never left
-  | { do: "spawned"; chat: string; key: string } // a subagent's own transcript, never a chat of the sidebar
+  | { do: "panel"; chat: string; sub?: string; at?: number; name: string } // the panel beside the map, which is never left. sub: a subagent of the chat, by its transcript's key
   | { do: "view"; chat: string; artifact: string; label: string }
   | { do: "info"; rows: { label: string; value: string }[] }
   | { do: "zoom" };
@@ -45,13 +44,13 @@ export type TapAction =
 export function tapAction(o: Pick<MapObject, "kind" | "label" | "sub" | "detail" | "open" | "at" | "card">): TapAction {
   if (o.card) return { do: "panel", chat: o.card.chat, name: o.card.chatTitle };
   const what = kindOf(o.kind).tap;
-  if (o.open?.spawned) return { do: "spawned", chat: o.open.chat, key: o.open.spawned };
+  if (o.open?.spawned) return { do: "panel", chat: o.open.chat, sub: o.open.spawned, name: o.label };
   if (what === "open" && o.open) return { do: "panel", chat: o.open.chat, at: o.at, name: o.label };
   if (what === "view" && o.open?.artifact) return { do: "view", chat: o.open.chat, artifact: o.open.artifact, label: o.label };
   return what === "info" ? { do: "info", rows: noteRows(o) } : { do: "zoom" };
 }
 // A window's title is an open control of its own: where it names something to open, one tap does it.
-export const titleOpens = (o: Parameters<typeof tapAction>[0]): boolean => { const a = tapAction(o).do; return a === "panel" || a === "spawned"; };
+export const titleOpens = (o: Parameters<typeof tapAction>[0]): boolean => tapAction(o).do === "panel";
 // A tap on an object or on a window's title, with `selected` what is selected. The first selects, the next
 // does what the object does; a title that names something to open does it at once.
 export function tapStep(selected: string | null, id: string, on: "object" | "title", o: Parameters<typeof tapAction>[0]): { selected: string; act: TapAction | null } {

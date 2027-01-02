@@ -2,8 +2,8 @@ import { test, expect } from "bun:test";
 import { stackCount, slotOf } from "./chatmap-layout";
 import { holdsKind, itemObject, tapAction } from "./map-tap";
 
-test("a subagent's tap opens its transcript, never a chat of the sidebar", () => {
-  expect(tapAction({ kind: "chat", label: "a", open: { chat: "c", spawned: "sub:1" } })).toEqual({ do: "spawned", chat: "c", key: "sub:1" });
+test("a subagent's tap opens the panel on its transcript, never on its parent's chat", () => {
+  expect(tapAction({ kind: "chat", label: "a", open: { chat: "c", spawned: "sub:1" } })).toEqual({ do: "panel", chat: "c", sub: "sub:1", name: "a" });
 });
 
 test("the notes' stack, sent as a branch stack, holds notes", () => {

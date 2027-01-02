@@ -16,11 +16,9 @@
 //   GET /app/api/spawned/transcript?id=<sessionId>&key=  -> that item's events, in the SAME
 //                                                           normalized AppEvent shape as
 //                                                           /app/api/conversation
-// Because the transcript arrives in that shape, this module does NOT own a second event reducer. It
-// asks main.tsx (via registerTranscriptRenderer) for the real fold + block renderer and uses those,
-// so a subagent transcript renders exactly like the main thread. Until that registration happens it
-// falls back to SimpleTranscript below, which is deliberately dumb rather than a second copy of
-// applyEvent - a forked reducer would drift.
+// Because the transcript arrives in that shape, this module does NOT own a second event reducer: it
+// draws with the transcript component main.tsx hands it (registerTranscriptRenderer), the same rows as
+// the main thread and the panel beside the map (subchat.tsx).
 //
 // Styles are injected from here under the `sv-` prefix (verified unused elsewhere in app/), reusing
 // the styles.css variables. Nothing here imports main.tsx or agents.tsx: the data flows in as props.
@@ -394,88 +392,23 @@ export function useSpawnedList(sessionId: string | null, local: SpawnedEntry[], 
 // #endregion
 
 // #region transcript rendering - main.tsx's real machinery, injected
-export interface TranscriptBlockProps { items: unknown[]; i: number; convId: string | null }
-
-// main.tsx owns applyEvent + MessageBlock (both module-private there). Rather than fork them, it
-// hands them over once at startup. See the report for the exact registration snippet.
-export interface TranscriptRenderer {
-  fold: (events: unknown[]) => unknown[];
-  Block: React.ComponentType<TranscriptBlockProps>;
-}
+// main.tsx owns the fold and the rows (module-private there): it hands its transcript component over once.
+export type TranscriptRenderer = React.ComponentType<{ events: unknown[]; convId: string | null }>;
 
 let RENDERER: TranscriptRenderer | null = null;
 
 export function registerTranscriptRenderer(r: TranscriptRenderer): void { RENDERER = r; }
-export function hasTranscriptRenderer(): boolean { return !!RENDERER; }
 
-const oneLine = (v: unknown): string => {
-  if (v == null) return "";
-  const s = typeof v === "string" ? v : JSON.stringify(v);
-  return s.length > 160 ? s.slice(0, 160) + "..." : s;
-};
-const escapeHtml = (s: string): string =>
-  s.replace(/[&<>"]/g, (c) => (({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" } as Record<string, string>)[c] || c));
-const safeMd = (s: string): string => { try { return marked.parse(s) as string; } catch { return escapeHtml(s); } };
-
-// The fallback. NOT a second reducer: it walks the raw events and prints them, with none of
-// applyEvent's queueing / thinking-peak / compaction / result-merge logic. It exists only so the
-// viewer is readable before the registration lands, and it says so on screen.
-function SimpleTranscript({ events }: { events: unknown[] }): React.JSX.Element {
-  const rows = useMemo(() => {
-    const out: { k: string; text: string; md?: boolean }[] = [];
-    // Deltas must NOT be trimmed: the whitespace between two chunks is part of the sentence.
-    const raw_text = (e: Record<string, unknown>): string => (typeof e.text === "string" ? e.text : "");
-    for (const raw of events) {
-      const e = rec(raw);
-      const t = str(e.t) ?? str(e.type);
-      const prev = out[out.length - 1];
-      if (t === "user") out.push({ k: "user", text: raw_text(e) });
-      else if (t === "text" || t === "text_delta") {
-        if (prev && prev.k === "assistant") prev.text += raw_text(e);
-        else out.push({ k: "assistant", text: raw_text(e), md: true });
-      } else if (t === "thinking" || t === "thinking_delta") {
-        if (prev && prev.k === "thinking") prev.text += raw_text(e);
-        else out.push({ k: "thinking", text: raw_text(e) });
-      } else if (t === "tool_use") {
-        out.push({ k: "tool", text: (str(e.name) || "tool") + " " + oneLine(e.input) });
-      } else if (t === "notice" || t === "error") {
-        out.push({ k: "notice", text: str(e.text) ?? str(e.message) ?? "" });
-      }
-    }
-    return out.filter((r) => r.text.trim());
-  }, [events]);
-
-  return (
-    <div className="sv-simple">
-      <div className="sv-simple-note">Simple view: the full message renderer is not wired into this build.</div>
-      {rows.map((r, i) =>
-        r.md
-          ? <div key={i} className={"sv-row sv-row-" + r.k} dangerouslySetInnerHTML={{ __html: safeMd(r.text) }} />
-          : <div key={i} className={"sv-row sv-row-" + r.k}>{r.text}</div>
-      )}
-    </div>
-  );
-}
-
-// Renders a spawned transcript with main.tsx's fold + block when registered, else the simple view.
-export function SpawnTranscript({ events, convId }: { events: unknown[]; convId: string | null }): React.JSX.Element {
-  // The hook runs unconditionally (RENDERER is set once at module load, so this never reorders).
-  const folded = useMemo(() => {
-    const r = RENDERER;
-    if (!r) return null;
-    try { return r.fold(events); } catch { return null; }
-  }, [events]);
+export function SpawnTranscript({ events, convId }: { events: unknown[]; convId: string | null }): React.JSX.Element | null {
   const R = RENDERER;
-  if (R && folded && folded.length) {
-    const Block = R.Block;
-    return <>{folded.map((_, i) => <Block key={i} items={folded} i={i} convId={convId} />)}</>;
-  }
-  if (folded && !folded.length) return <div className="sv-empty">This transcript replayed to nothing.</div>;
-  return <SimpleTranscript events={events} />;
+  return R ? <R events={events} convId={convId} /> : null;
 }
 // #endregion
 
 // #region small presentational bits
+const escapeHtml = (s: string): string =>
+  s.replace(/[&<>"]/g, (c) => (({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" } as Record<string, string>)[c] || c));
+const safeMd = (s: string): string => { try { return marked.parse(s) as string; } catch { return escapeHtml(s); } };
 const fmtTok = (n: number): string => (n >= 1000 ? (n / 1000).toFixed(n >= 10_000 ? 0 : 1) + "k" : String(n));
 const fmtBytes = (n: number): string =>
   n >= 1024 * 1024 ? (n / 1024 / 1024).toFixed(1) + " MB" : n >= 1024 ? Math.round(n / 1024) + " kB" : n + " B";
@@ -625,6 +558,7 @@ export interface SpawnSheetProps {
   onClose: () => void;
   onJump?: (toolUseId: string) => void;             // scroll the main thread to the inline tool card
   onOpenConversation?: (sessionId: string) => void; // kind "tab" -> switch conversation
+  onOpenSubagent?: (key: string) => void;           // present where the map shows: a subagent opens beside it
 }
 
 // Full-height sheet. One history entry for the whole sheet, so the Android back gesture closes it;
@@ -640,7 +574,7 @@ function findEntry(key: string, pool: SpawnedEntry[]): SpawnedEntry | undefined 
   return undefined;
 }
 
-export function SpawnSheet({ sessionId, list, loading, err, onReload, openKey, onClose, onJump, onOpenConversation }: SpawnSheetProps): React.JSX.Element {
+export function SpawnSheet({ sessionId, list, loading, err, onReload, openKey, onClose, onJump, onOpenConversation, onOpenSubagent }: SpawnSheetProps): React.JSX.Element {
   injectSpawnCss();
   // The drill-in path is held as keys + the entry we had at push time. Every render re-resolves each
   // key against the current list, so an item opened from the strip (key "local:<toolUseId>", no
@@ -705,8 +639,14 @@ export function SpawnSheet({ sessionId, list, loading, err, onReload, openKey, o
       setStack((s) => [...s, { key: e.key, entry: e }]); // nothing to switch to -> show what we know
       return;
     }
+    if (e.kind === "subagent" && onOpenSubagent && !isLocalKey(e.key)) {
+      // the sheet's own history step is gone back over before the panel takes one
+      close();
+      window.addEventListener("popstate", () => setTimeout(() => onOpenSubagent(e.key), 0), { once: true });
+      return;
+    }
     setStack((s) => [...s, { key: e.key, entry: e }]);
-  }, [closeThen, onJump, onOpenConversation]);
+  }, [close, closeThen, onJump, onOpenConversation, onOpenSubagent]);
 
   // Re-resolve the trail against the live list (children included), falling back to the entry as it
   // was pushed so a level can never vanish under the user.
@@ -906,13 +846,6 @@ function injectSpawnCss(): void {
   .sv-result.sv-result-err{color:var(--danger,#e0685f)}
   .sv-transcript{border-top:1px solid var(--line-2,#2c2621);padding-top:10px}
   .sv-why{font-size:11.5px;color:var(--text-3,#8a8078);margin:8px 0 0}
-  .sv-simple-note{font-size:11.5px;color:var(--text-3,#8a8078);margin-bottom:10px}
-  .sv-row{font-size:13px;line-height:1.55;padding:8px 11px;margin:0 0 7px;border-radius:10px;background:var(--bg-2,#211c18);border:1px solid var(--line-2,#2c2621);white-space:pre-wrap;word-break:break-word}
-  .sv-row-user{background:var(--user-bg,#2c2925);border-color:transparent}
-  .sv-row-assistant{background:transparent;border-color:transparent;padding:2px 0;white-space:normal}
-  .sv-row-thinking{color:var(--text-3,#8a8078);font-style:italic}
-  .sv-row-tool{font-family:var(--mono);font-size:11.5px;color:var(--text-3,#8a8078)}
-  .sv-row-notice{color:var(--text-3,#8a8078)}
   @media (max-width:620px){.sv-body{padding-left:10px;padding-right:10px}.sv-head-sub{font-size:11px}}
   @media (prefers-reduced-motion:reduce){.sv-spin{animation-duration:2.4s}.sv-disc-chev{transition:none}}
   `;
