@@ -1442,3 +1442,5 @@ a.chat-chip, .md a.chat-chip { text-decoration: none; color: inherit; background
 .cc-mark-dot { fill: var(--tone, var(--tint)); }
 .cm-ghost.cm-slot .cm-card { pointer-events: none; }
 /* #endregion */
+/* on a phone's far view discs stand a few px apart: where no place is free of them, the name of one that asks or works lies over them */
+@media (max-width: 640px) { .cm-root .cm-slot:has(> .cm-hub:is(.waiting, .ready, .busy)) { z-index: 16 !important; } }
