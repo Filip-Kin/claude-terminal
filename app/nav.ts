@@ -3,6 +3,7 @@
 // names the chat, /app is the map.
 import type { View } from "./chatmap-layout";
 import type { PanelAt } from "./map-composer";
+import { panelFocus, panelFor } from "./map-focus";
 
 export type Entry = { chat: string | null; view?: View; panel?: PanelAt; focus?: string | null; opened?: boolean }; // chat: null the map, "" a chat not started yet; panel: the composer open over the map; focus: the chat selected on the map; opened: this step opened the panel
 type Log = Pick<History, "state" | "pushState" | "replaceState">;
@@ -30,11 +31,11 @@ export function createNav(log: Log) {
     jump(from: View, to: View, chat?: string | null): void { // chat: what the jump selects, part of the same step
       const at = current(), focus = chat === undefined ? at?.focus : chat, panel = at?.panel;
       replace({ ...at, chat: null, view: from });
-      push({ chat: null, view: to, panel: panel && chat ? { chat } : panel, focus });
+      push({ chat: null, view: to, panel: panel && chat ? panelFor(chat) : panel, focus });
     },
     // the composer over the map: one entry, so Back closes it first; another chat in it takes the same entry
     panel(panel: PanelAt): void {
-      const at = current(), focus = "chat" in panel ? panel.chat : at?.focus;
+      const at = current(), focus = panelFocus(panel) ?? at?.focus;
       if (at?.panel) replace({ chat: null, focus, panel, opened: at.opened }); else push({ chat: null, focus, panel, opened: true });
     },
     // the panel shut where its opening is not the step before
@@ -43,7 +44,7 @@ export function createNav(log: Log) {
     focus(chat: string | null, view?: View | null): void {
       const at = current();
       if (!at || at.chat !== null || (at.focus ?? null) === chat) return;
-      const panel = at.panel && chat ? { chat } : at.panel;
+      const panel = at.panel && chat ? panelFor(chat) : at.panel;
       if (view) replace({ ...at, view });
       push({ chat: null, focus: chat, panel });
     },

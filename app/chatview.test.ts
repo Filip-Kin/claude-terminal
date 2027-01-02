@@ -3,6 +3,7 @@
 import { test, expect, describe } from "bun:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { subViewProps } from "./subchat";
 import { ChatView, threadKey, type ChatBox, type ChatViewProps, type KeyPress, type KeyWhere, type ScrollAct } from "./chatview";
 
 const main = await Bun.file(new URL("./main.tsx", import.meta.url)).text();
@@ -120,7 +121,7 @@ const WIRED: [string, string, string][] = [
   ["held messages", thread, "<HeldSends"],
   ["compaction banner", thread, "<CompactionBanner"],
   ["turn phase line", thread, "<PhaseLine"],
-  ["message menu", main, "onMenu={onMsgMenu}"],
+  ["message menu", main, "onMenu: onMsgMenu"],
   ["artifacts open", main, "onOpenArtifact={setArtifact}"],
   ["question cards", main, "onAnswer={answerAsk}"],
 ];
@@ -128,10 +129,40 @@ test.each(WIRED)("in both containers: %s", (_name, source, mark) => expect(sourc
 test("one view, mounted by both containers", () => {
   expect(main.match(/<ChatView /g)).toHaveLength(1);
   expect(main).toContain('{!panelOn && chatView("full")}');
-  expect(between("<MapComposer", "</MapComposer>")).toContain('{chatView("panel")}');
+  expect(between("<MapComposer", "</MapComposer>")).toContain('{"sub" in mapPanel ? subView(mapPanel.sub) : chatView("panel")}');
   expect(main).not.toContain('addEventListener("keydown", onKey);\n    return () => document.removeEventListener("keydown", onKey);\n  }, [jumpToTop'); // the keys are the view's own
 });
 test("the panel stops no touch: a swipe on the sheet opens the sidebar, as on the page view", async () => {
   expect(await Bun.file(new URL("./map-composer.tsx", import.meta.url)).text()).not.toContain("onTouchStart={(e) => e.stopPropagation()}");
 });
+// #endregion
+
+// #region a subagent's container: the same view, over a transcript that takes no message
+const subProps = (line = "Running", jump: (() => void) | null = noop) => subViewProps({ title: "Lag hunt", model: "Sonnet", parent: { title: "Long chat", onOpen: noop }, onClose: noop,
+  bars: props("panel").bars, status: props("panel").status, thread: props("panel").thread, keys: props("panel").keys, line, jump });
+describe("subagent view draws", () => {
+  const html = renderToStaticMarkup(React.createElement(ChatView, subProps()));
+  test.each(["Lag hunt", "Sonnet", "Long chat", 'class="mc-parent"', 'aria-label="Close"', 'class="ration-bars"', 'class="net-banner"', 'class="scroll"', 'aria-label="Jump to latest"', ">Running<"])("%s", (mark) => expect(html).toContain(mark));
+  test.each(["<textarea", "composer-foot", 'aria-label="Rename"', 'aria-label="Browser"', 'aria-label="Terminal"', 'aria-label="Full view"', 'aria-label="Menu"'])("no %s", (mark) => expect(html).not.toContain(mark));
+  test("ended: the time, and nothing to jump to at the end", () => {
+    const over = renderToStaticMarkup(React.createElement(ChatView, subProps("Ended 18:42", null)));
+    expect(over).toContain(">Ended 18:42<");
+    expect(over).not.toContain("Jump to latest");
+  });
+});
+const sub = await Bun.file(new URL("./subchat.tsx", import.meta.url)).text();
+const subRows = between("// #region thread rows", "// #region thread chunk"), subWiring = between("  const subView = (", "  const ui = (");
+const SUB_WIRED: [string, string, string][] = [
+  ["tool groups", subRows, "<ToolGroup"],
+  ["thinking rows", subRows, "<ThinkingCard"],
+  ["the chat's own message blocks", subRows, "<MessageBlock"],
+  ["the chat's rows", subRows, "threadRows({ view, busy, convId"],
+  ["message menu", subWiring, "onMenu={onSubMenu}"],
+  ["read aloud mark", subWiring, "reading={reading}"],
+  ["artifacts open", subWiring, "onOpenArtifact={setArtifact}"],
+  ["older rows on scroll up", sub, "onScroll={onScroll}"],
+  ["follow new text until scrolled up", sub, "{...trail.handlers}"],
+  ["scroll keys", sub, "keys: { covered: false, list, box, trail, toTop, toLatest }"],
+];
+test.each(SUB_WIRED)("for a subagent: %s", (_name, source, mark) => expect(source).toContain(mark));
 // #endregion

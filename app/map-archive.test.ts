@@ -32,6 +32,7 @@ test("a finished subagent of a live chat stays ten minutes", () => {
   expect(show(chat("c"), NOW - AGENT_STAY_MS - 1)).toEqual(["c"]);
   expect(show(chat("c", "off"), NOW - 1000)).toEqual([]);
   expect(ids(archive(data([chat("c"), agent("sub:c:x", "off", 0)]), held({ chats: new Set(["c"]) })))).toEqual(["c"]); // its chat picked holds no subagent
+  for (const id of ["sub:c:x", "sub|c|sub:sub:c:x"]) expect(ids(archive(data([chat("c"), agent("sub:c:x", "off", 0)]), held({ chats: new Set([id]) })))).toEqual(["c", "sub:c:x"]);
 });
 test("a finished subagent the server let go is still there, ended when it was last seen", () => {
   const seen: Agents = new Map();

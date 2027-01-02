@@ -3,7 +3,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { panelWidth, readWidth, WIDTH_KEY } from "./map-width";
 
-export type PanelAt = { chat: string; name?: string } | { circle: string; name: string }; // a chat (name: until the list has its title), or a new one in a project
+export type PanelAt = { chat: string; name?: string } | { circle: string; name: string } | { sub: string }; // a chat (name: until the list has its title), a new one in a project, or a subagent (map-focus.ts subFocus)
 
 const PHONE = "(max-width: 820px)"; // as in styles.css
 const SHEET = 0.72; // of the screen; with the keyboard up the sheet takes all that is left

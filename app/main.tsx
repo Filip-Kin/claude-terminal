@@ -47,20 +47,21 @@ const WrappedOverlay = React.lazy(() => import("./wrapped")); // its own chunk: 
 const ChatMapOverlay = React.lazy(() => import("./chatmap"));
 import { loadDraft, onDraft, pastedImages, saveDraft, setAttached } from "./composer-store";
 import { MapComposer, useMapDrop, type PanelAt } from "./map-composer";
+import { SubChat } from "./subchat";
+import { MsgMenuItems } from "./msg-menu";
 import { ChatView, type ChatBox, type ChatViewProps } from "./chatview";
 import { rowPick } from "./map-row";
 import { Launcher } from "./launcher.tsx";
 import { reveal, type Found } from "./launcher.ts";
 import { createReadPusher } from "./reads";
 import { choosePlan, needsSignIn, renewedSignin } from "./pick";
-import { intoList, mayScrollList } from "./map-focus";
+import { intoList, mayScrollList, panelFocus, panelFor, parseSub, subFocus } from "./map-focus";
 import { answersAsk, askScroll, openAskAt, writing } from "./map-ask";
 import { sendOutcome, type SayApi } from "./map-say";
 import { opensChat } from "./landing";
 import { createNav, type Entry } from "./nav";
 import { listenForChatLinks, loadChats, setChatLook } from "./chat-links";
 import { ChatChip, ChatName } from "./chat-chip";
-import { SpawnSheet, useSpawnedList, type SpawnedEntry } from "./spawnview";
 import type { View } from "./chatmap-layout";
 import { foldInSlices, idle } from "./slice-fold";
 
@@ -1132,12 +1133,6 @@ const nav = createNav(history);
 // #endregion
 
 // #region small components
-// A subagent tapped on the map: its transcript, in the chat view's spawned-work sheet.
-const NO_LOCAL: SpawnedEntry[] = [];
-function MapSpawned({ chat, agent, onClose, onOpenConversation }: { chat: string; agent: string; onClose: () => void; onOpenConversation: (id: string) => void }) {
-  const { list, loading, err, reload } = useSpawnedList(chat, NO_LOCAL, true);
-  return <SpawnSheet sessionId={chat} list={list} loading={loading} err={err} onReload={reload} openKey={agent} onClose={onClose} onOpenConversation={onOpenConversation} />;
-}
 // Rough token estimate for a tool (its call args + returned result). The SDK doesn't attribute
 // tokens per tool, but tool RESULTS are what fill the context, so ~chars/4 gives a useful sense of
 // which tools are expensive. Clearly labelled "~".
@@ -2218,6 +2213,82 @@ const VIS_FIRST = 60;
 const VIS_STEP = 30;
 const GROW_AHEAD = 2;
 
+// #region thread rows
+// The rows of a message list: tool runs in one group, back-to-back thoughts in one row, everything else a
+// MessageBlock. The chat's thread and a subagent's transcript are both built here.
+type RowsEnv = {
+  view: Item[]; busy: boolean; convId: string | null; role?: string;
+  onAnswer: (askId: string, answer: string) => void;
+  onMenu?: (x: number, y: number, text: string, kind: "user" | "assistant", i: number, extra?: { link?: string; code?: string }) => void;
+  onOpenArtifact?: (a: Artifact) => void;
+  reading?: { i: number; phase: "generating" | "playing" } | null;
+  sending?: ConvStore["sendState"];
+  note?: (i: number) => string | undefined;
+  onSendNow?: () => void;
+  after?: (run: Item[], key: number, nodes: React.ReactNode[]) => void; // what a run of tools leaves under it
+};
+function threadRows({ view, busy, convId, role, onAnswer, onMenu, onOpenArtifact, reading, sending, note, onSendNow, after }: RowsEnv) {
+  // Plain tools collapse into an accordion; subagent/workflow (Task) tools stay standalone (rich activity
+  // card); TodoWrite is hidden here (the pinned checklist replaces it). A spawn call stays standalone so its
+  // tab button shows. Thinking is not a tool and stays its own row (thinkingRun); so do task lines.
+  const isWork = (t: Item) => t.kind === "tool" && !isAgentTool(t.name, t.input) && !isTodoTool(t.name) && !isSpawnTabTool(t.name, t.input);
+  let lastUserIdx = -1; for (let k = view.length - 1; k >= 0; k--) if (view[k].kind === "user") { lastUserIdx = k; break; }
+  const liveThinkIdx = busy && view[view.length - 1]?.kind === "thinking" ? view.length - 1 : -1; // the block still streaming
+  // A task's "started" line once a later line reports how it ended: only the outcome is shown.
+  const settled = new Set<number>();
+  { const done = new Set<string>();
+    for (let k = view.length - 1; k >= 0; k--) { const t = view[k]; if (t.kind !== "notice" || t.noticeKind !== "task") continue;
+      const key = taskLabel(t.text); if (t.status && t.status !== "started") done.add(key); else if (done.has(key)) settled.add(k); } }
+  const firstCopied = view.findIndex((x) => x.kind === "user" && x.copied);
+  const day = new Date().toDateString();
+  const build = (from: number, to: number): React.ReactNode[] => {
+    const nodes: React.ReactNode[] = [];
+    for (let i = from; i < to; i++) {
+      const cur = view[i]!;
+      if (cur.kind === "tool" && isTodoTool(cur.name)) continue; // pinned checklist replaces the inline card
+      if (cur.kind === "notice" && cur.noticeKind === "task" && settled.has(i)) continue; // superseded by its finished line
+      if (isWork(cur)) {
+        // A run of back-to-back tool calls (a TodoWrite in the middle is hidden, not a break).
+        let j = i; const run: { it: Item; i: number }[] = [];
+        while (j < view.length) {
+          const it = view[j]!;
+          if (!isWork(it) && !(it.kind === "tool" && isTodoTool(it.name))) break;
+          if (isWork(it)) run.push({ it, i: j });
+          j++;
+        }
+        const live = busy && j === view.length;
+        if (run.length >= 2) {
+          const render = (k: number) => <MessageBlock items={view} i={k} busy={busy && to === view.length} day={day} role={role} onAnswer={onAnswer} convId={convId} onMenu={onMenu} onOpenArtifact={onOpenArtifact} />;
+          nodes.push(<ToolGroup key={"tg" + i} entries={run} live={live} render={render} />);
+          after?.(run.map((x) => x.it), i, nodes);
+          i = j - 1; continue;
+        }
+      }
+      const tr = thinkingRun(view, i, liveThinkIdx);
+      if (tr) { nodes.push(<ThinkingCard key={"th" + i} it={tr.merged} isLast={false} busy={false} />); i = tr.end - 1; continue; }
+      if (i === firstCopied) nodes.push(<div key="copied" className="copied-label">Copied</div>);
+      nodes.push(<MessageBlock key={i} items={view} i={i} busy={busy && to === view.length} day={day} role={role} onAnswer={onAnswer} convId={convId} onMenu={onMenu} onOpenArtifact={onOpenArtifact} sendStatus={i === lastUserIdx ? sending : null} reading={reading?.i === i ? reading.phase : undefined} note={note?.(i)} onSendNow={onSendNow} />);
+      after?.([cur], i, nodes);
+    }
+    return nodes;
+  };
+  return { build, settled, lastUserIdx, firstCopied };
+}
+const foldEvents = (events: unknown[], from: Item[] = []): Item[] => (events as AppEvent[]).reduce((a, e) => applyEvent(a, e), from);
+
+// A subagent's rows: the tail of its transcript in whole chunks, as the chat's thread mounts them.
+function SubRows({ items, busy, convId, visible, onMenu, onOpenArtifact, reading }: { items: Item[]; busy: boolean; convId: string | null; visible: number } & Pick<RowsEnv, "onMenu" | "onOpenArtifact" | "reading">) {
+  const nodes = useMemo(() => {
+    const view = showStatusThoughts(items);
+    const starts = chunkStarts(view.length, (i) => view[i]!.kind !== "user" && view[i]!.kind !== "assistant");
+    const from = starts[chunkOf(starts, Math.max(0, view.length - visible))] ?? 0;
+    return threadRows({ view, busy, convId, onAnswer: noAnswer, onMenu, onOpenArtifact, reading }).build(from, view.length);
+  }, [items, busy, convId, visible, onMenu, onOpenArtifact, reading]);
+  return <div className="thread">{nodes}</div>;
+}
+const noAnswer = () => {}; // a subagent asks nothing of the person
+// #endregion
+
 // #region thread chunk
 // One chunk of the thread (thread-chunks.ts). Far from the screen the browser skips its layout and paint
 // (content-visibility), so the cost of a frame does not grow with the length of the chat. The skipped
@@ -2241,12 +2312,11 @@ function ThreadChunk({ tail, children }: { tail: boolean; children: React.ReactN
 }
 // #endregion
 
-// The spawned-work viewer renders a subagent's transcript with the same applyEvent fold and
-// MessageBlock the main thread uses. Registered rather than imported because both live in this file;
-// a second copy of applyEvent would drift the moment either changed.
-registerTranscriptRenderer({
-  fold: (events) => showStatusThoughts((events as AppEvent[]).reduce((a, e) => applyEvent(a, e), [] as Item[])),
-  Block: ({ items, i, convId }) => <MessageBlock items={items as Item[]} i={i} convId={convId} onAnswer={() => {}} />,
+// The spawned-work sheet draws a transcript with the same rows. Registered rather than imported because
+// they live in this file.
+registerTranscriptRenderer(function SheetTranscript({ events, convId }) {
+  const items = useMemo(() => foldEvents(events), [events]);
+  return <SubRows items={items} busy={false} convId={convId} visible={Number.POSITIVE_INFINITY} />;
 });
 
 function App() {
@@ -2358,8 +2428,6 @@ function App() {
   // #endregion
   const [mapFit, setMapFit] = useState(0); // Map pressed on the map: everything in view
   const mapView = useRef<View | null>(null); // where the map stands now
-  const [mapSpawned, setMapSpawned] = useState<{ chat: string; agent: string } | null>(null);
-  const closeSpawned = useCallback(() => setMapSpawned(null), []);
   const [mapAt, setMapAt] = useState<{ view: View; n: number } | null>(null); // where Back or Forward puts it
   // Over the map a chat row in the sidebar flies the map to it (map-row.ts).
   const [mapGo, setMapGo] = useState<{ id: string; n: number; quiet?: boolean; plain?: boolean; row?: string } | null>(null);
@@ -2498,7 +2566,7 @@ function App() {
   const [queuedIds, setQueuedIds] = useState<Set<string>>(new Set());
   const lastReadRef = useRef<Record<string, number>>(loadLastRead());
   const [readTick, setReadTick] = useState(0); // bump to re-render unread dots after marking read
-  const [msgMenu, setMsgMenu] = useState<{ x: number; y: number; text: string; kind: "user" | "assistant"; i: number; link?: string; code?: string } | null>(null);
+  const [msgMenu, setMsgMenu] = useState<{ x: number; y: number; text: string; kind: "user" | "assistant"; i: number; link?: string; code?: string; readOnly?: boolean } | null>(null);
   // Editing a past user turn: its item index + original text. Set by the message "Edit" action;
   // on submit the turn is rewound-and-rerun (full rollback) instead of appended as a new turn.
   const [editing, setEditing] = useState<{ uuid: string; orig: string } | null>(null); // the message being edited, by id
@@ -3100,7 +3168,7 @@ function App() {
   // visible "scrolls from the top again" jump when opening a cached conversation).
   useLayoutEffect(() => {
     const el = scrollRef.current; if (!el) return;
-    const at = panelOn ? mapPanel : null, list = at ? ("chat" in at ? "panel:" + at.chat : "circle:" + at.circle) : chatShown ? "page" : null;
+    const at = panelOn ? mapPanel : null, list = at ? ("chat" in at ? "panel:" + at.chat : "circle" in at ? "circle:" + at.circle : null) : chatShown ? "page" : null; // a subagent has a list of its own
     if (listIn.current !== list) { listIn.current = list; if (list) forceBottom.current = true; landAsk.current = at && "chat" in at ? Date.now() + ASK_LAND_MS : 0; } // the list moved into or out of the panel
     // Written in: the view is left where it is, whatever arrives (a switch of chat still goes to its end).
     const open = items[openAskAt(items)], ask = open?.kind === "ask" ? open.askId : open?.kind === "widget" ? open.widgetId : null;
@@ -3697,6 +3765,7 @@ function App() {
 
   // #region context menus (long-press / right-click): message copy+edit, conversation rename+delete
   const onMsgMenu = useCallback((x: number, y: number, text: string, kind: "user" | "assistant", i: number, extra?: { link?: string; code?: string }) => setMsgMenu({ x, y, text, kind, i, ...extra }), []);
+  const onSubMenu = useCallback((x: number, y: number, text: string, kind: "user" | "assistant", i: number, extra?: { link?: string; code?: string }) => setMsgMenu({ x, y, text, kind, i, readOnly: true, ...extra }), []);
   // Clipboard API first; the hidden-textarea fallback covers browsers/contexts where it is missing.
   const copyText = (t: string) => {
     const fallback = () => { try { const ta = document.createElement("textarea"); ta.value = t; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0"; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove(); } catch { /* */ } };
@@ -4162,19 +4231,21 @@ function App() {
   // #region map composer: open, close, and what the entry of a Back or Forward says
   const showPanel = (p: PanelAt) => {
     parkedChips.current ??= new Map();
-    setSide(null); setMapSpawned(null); setDrawer(false); setMenuOpen(false); setEffortMenuOpen(false); setPlanMenuOpen(false);
+    setSide(null); setDrawer(false); setMenuOpen(false); setEffortMenuOpen(false); setPlanMenuOpen(false);
     setMapPanel(p);
     if ("chat" in p) {
       restoreDraft(p.chat);
       void loadConv(p.chat, undefined, { panel: true });
       return;
     }
-    swapChips(draftId(), "circle:" + p.circle);
-    newCircle.current = p.circle;
+    // a new chat's box, or a subagent: no chat is open then
+    const circle = "circle" in p ? p.circle : null, draft = circle ? "circle:" + circle : null;
+    swapChips(draftId(), draft);
+    newCircle.current = circle;
     activeStoreRef.current?.flushCache();
     setActiveStore(null); activeStoreRef.current = null; activeIdRef.current = null;
     setEditing(null); setEditError(null); cwdRef.current = defaultCwd;
-    restoreDraft("circle:" + p.circle);
+    restoreDraft(draft);
   };
   const dropPanel = () => {
     setMapPanel(null);
@@ -4185,6 +4256,13 @@ function App() {
   };
   // the step that opened it is undone; a panel turned to other chats since is shut where it is
   const closePanel = () => { const at = nav.current(); if (at?.panel && at.opened) history.back(); else { nav.unpanel(); dropPanel(); } };
+  // A subagent's parent link, and a subagent picked in its chat's strip: a step of its own, as a tap on the
+  // map is, and the map's selection goes there.
+  const focusInPanel = (id: string) => {
+    nav.focus(id, mapView.current);
+    composeRef.current(panelFor(id));
+    setMapGo((go) => ({ id, n: (go?.n ?? 0) + 1, quiet: true }));
+  };
   // The panel's chat in the chat view; Back returns to the map with the panel as it was.
   const fullView = (chat: string) => { nav.open(chat, null); setChatShown(true); };
   const composeRef = useRef<(p: PanelAt, files?: File[]) => void>(() => {});
@@ -4347,7 +4425,7 @@ function App() {
     if (!byPerson) return;
     nav.focus(chat, mapView.current);
     const p = mapPanelRef.current;
-    if (chat && panelOn && p && !("chat" in p && p.chat === chat)) { const find = highlightRef.current; showPanel({ chat }); if (find) highlightRef.current = find; }
+    if (chat && panelOn && p && panelFocus(p) !== chat) { const find = highlightRef.current; showPanel(panelFor(chat)); if (find) highlightRef.current = find; }
   };
   const focused = mapOpen ? mapFocus : activeId;
   // its row is brought into the list if it is off it, once per change, and never while a box is written in
@@ -4374,8 +4452,9 @@ function App() {
     // a branch or a finished subagent comes back as itself, where the map does not show it
     if (f.object) reveal(f.object);
     setDrawer(false);
-    setMapGo((go) => ({ id: f.id, n: (go?.n ?? 0) + 1, plain: true, row: f.object ? undefined : f.row }));
-    if (f.agent && panelOn) setMapSpawned({ chat: f.chat!, agent: f.agent });
+    // a subagent is a chat of its own: selected on the map, and an open panel turns to it
+    const id = f.agent ? subFocus(f.chat!, f.agent) : f.id;
+    setMapGo((go) => ({ id, n: (go?.n ?? 0) + 1, plain: true, row: f.object ? undefined : f.row }));
   };
   // #endregion
   // #region chat links (chat-links.ts)
@@ -4398,7 +4477,7 @@ function App() {
     });
   }, [statuses, readTick, activeId, models, moreModels]);
   // #endregion
-  const openNotice = (id: string) => { setMapSpawned(null); pickChat(id); setDrawer(false); }; // over the map, as a sidebar row
+  const openNotice = (id: string) => { pickChat(id); setDrawer(false); }; // over the map, as a sidebar row
   // A chat link goes where a sidebar row goes: pickChat. Over the map its flight selects the chat, and the
   // focus owner (focusChat) takes it from there: the history step, the open panel, the lit row.
   const openChatRef = useRef(openNotice);
@@ -4461,69 +4540,28 @@ function App() {
   const threadNodes = useMemo(() => {
     const view = showStatusThoughts(items); // same length and indices as the store
     const ranNoteAt = ranNotes.split("\n");
-    // Plain tools collapse into an accordion; subagent/workflow (Task) tools stay standalone
-    // (rich activity card); TodoWrite is hidden here (the pinned checklist replaces it).
-    const isPlainTool = (t: Item) => t.kind === "tool" && !isAgentTool((t as Extract<Item, { kind: "tool" }>).name, (t as Extract<Item, { kind: "tool" }>).input) && !isTodoTool((t as Extract<Item, { kind: "tool" }>).name) && !isSpawnTabTool((t as Extract<Item, { kind: "tool" }>).name, (t as Extract<Item, { kind: "tool" }>).input); // a spawn call stays standalone so its tab button shows
-    let lastUserIdx = -1; for (let k = view.length - 1; k >= 0; k--) if (view[k].kind === "user") { lastUserIdx = k; break; }
-    const liveThinkIdx = busy && view[view.length - 1]?.kind === "thinking" ? view.length - 1 : -1; // the block still streaming
-    // What collapses into a "Used N tools" row: tool calls only. Thinking is not a tool and stays its
-    // own row (back-to-back thoughts merge, see thinkingRun); so do task lines. The count in the
-    // header is the number of rows inside it.
-    const isWork = (t: Item) => isPlainTool(t);
-    // A task's "started" line once a later line reports how it ended: only the outcome is shown.
-    const settledTasks = new Set<number>();
-    { const done = new Set<string>();
-      for (let k = view.length - 1; k >= 0; k--) { const t = view[k]; if (t.kind !== "notice" || t.noticeKind !== "task") continue;
-        const key = taskLabel(t.text); if (t.status && t.status !== "started") done.add(key); else if (done.has(key)) settledTasks.add(k); } }
-    const firstCopied = view.findIndex((x) => x.kind === "user" && x.copied);
+    const rows = threadRows({
+      view, busy, convId: activeId, role: roleLabel, onAnswer: answerAsk, onMenu: onMsgMenu, onOpenArtifact: setArtifact, reading, sending: sendState,
+      note: (i) => { const cur = view[i]!; return cur.kind !== "user" ? undefined : cur.held ? (cur.wait ? "Queued until compaction ends" : heldNote) : cur.ranOn ? ranNoteAt[i] : undefined; },
+      onSendNow: sendHeldNow,
+      after: (run, key, nodes) => {
+        const browser = run.flatMap((x) => (x.kind === "tool" && isBrowserTool(x.name) ? [x] : []));
+        if (browser.length && browserReady) {
+          const url = browser.map((x) => (x.input as { url?: unknown } | null)?.url).filter((u) => typeof u === "string").at(-1) as string | undefined;
+          nodes.push(<BrowserCard key={"br" + key} page={(url ?? "").replace(/^https?:\/\/(www\.)?/, "").slice(0, 80)} onOpen={() => setSide({ browser: { chat: activeId } })} />);
+        }
+        const term = run.flatMap((x) => (x.kind === "tool" && isTerminalTool(x.name) ? [x] : []));
+        if (term.length && terminalReady) {
+          const command = term.map((x) => (x.input as { command?: unknown } | null)?.command).filter((u) => typeof u === "string").at(-1) as string | undefined;
+          nodes.push(<TerminalCard key={"te" + key} command={(command ?? "").split("\n")[0].slice(0, 80)} onOpen={() => setSide({ terminal: { chat: activeId } })} />);
+        }
+      },
+    });
+    const { build: buildChunk, settled: settledTasks, lastUserIdx, firstCopied } = rows;
     const day = new Date().toDateString();
     // A chunk starts at a message: runs of tools and thoughts draw as one row, and the gap above a
     // message is the same everywhere (styles.css .chunk).
     const starts = chunkStarts(view.length, (i) => view[i]!.kind !== "user" && view[i]!.kind !== "assistant");
-    const buildChunk = (from: number, to: number): React.ReactNode[] => {
-      const nodes: React.ReactNode[] = [];
-      const browserCard = (run: Item[], key: number) => {
-        const used = run.flatMap((x) => (x.kind === "tool" && isBrowserTool(x.name) ? [x] : []));
-        if (!used.length || !browserReady) return;
-        const url = used.map((x) => (x.input as { url?: unknown } | null)?.url).filter((u) => typeof u === "string").at(-1) as string | undefined;
-        nodes.push(<BrowserCard key={"br" + key} page={(url ?? "").replace(/^https?:\/\/(www\.)?/, "").slice(0, 80)} onOpen={() => setSide({ browser: { chat: activeId } })} />);
-      };
-      const terminalCard = (run: Item[], key: number) => {
-        const used = run.flatMap((x) => (x.kind === "tool" && isTerminalTool(x.name) ? [x] : []));
-        if (!used.length || !terminalReady) return;
-        const command = used.map((x) => (x.input as { command?: unknown } | null)?.command).filter((u) => typeof u === "string").at(-1) as string | undefined;
-        nodes.push(<TerminalCard key={"te" + key} command={(command ?? "").split("\n")[0].slice(0, 80)} onOpen={() => setSide({ terminal: { chat: activeId } })} />);
-      };
-      for (let i = from; i < to; i++) {
-        const cur = view[i];
-        if (cur.kind === "tool" && isTodoTool((cur as Extract<Item, { kind: "tool" }>).name)) continue; // pinned checklist replaces the inline card
-        if (cur.kind === "notice" && cur.noticeKind === "task" && settledTasks.has(i)) continue; // superseded by its finished line
-        if (isWork(cur)) {
-          // A run of back-to-back tool calls (a TodoWrite in the middle is hidden, not a break).
-          let j = i; const run: { it: Item; i: number }[] = [];
-          while (j < view.length && (isWork(view[j]) || (view[j].kind === "tool" && isTodoTool((view[j] as Extract<Item, { kind: "tool" }>).name)))) {
-            const it = view[j];
-            if (isWork(it)) run.push({ it, i: j });
-            j++;
-          }
-          const live = busy && j === view.length;
-          if (run.length >= 2) {
-            const render = (k: number) => <MessageBlock items={view} i={k} busy={busy && to === view.length} day={day} role={roleLabel} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={setArtifact} />;
-            nodes.push(<ToolGroup key={"tg" + i} entries={run} live={live} render={render} />);
-            browserCard(run.map((x) => x.it), i);
-            terminalCard(run.map((x) => x.it), i);
-            i = j - 1; continue;
-          }
-        }
-        const tr = thinkingRun(view, i, liveThinkIdx);
-        if (tr) { nodes.push(<ThinkingCard key={"th" + i} it={tr.merged} isLast={false} busy={false} />); i = tr.end - 1; continue; }
-        if (i === firstCopied) nodes.push(<div key="copied" className="copied-label">Copied</div>);
-        nodes.push(<MessageBlock key={i} items={view} i={i} busy={busy && to === view.length} day={day} role={roleLabel} onAnswer={answerAsk} convId={activeId} onMenu={onMsgMenu} onOpenArtifact={setArtifact} sendStatus={i === lastUserIdx ? sendState : null} reading={reading?.i === i ? reading.phase : undefined} note={cur.kind !== "user" ? undefined : cur.held ? (cur.wait ? "Queued until compaction ends" : heldNote) : cur.ranOn ? ranNoteAt[i] : undefined} onSendNow={sendHeldNow} />);
-        browserCard([cur], i);
-        terminalCard([cur], i);
-      }
-      return nodes;
-    };
     // Only the tail is mounted, in whole chunks. Blocks still read their neighbours out of the FULL
     // array, so the role label and turn-final footer stay correct at the window edge.
     const shared = [day, activeId, roleLabel, answerAsk, onMsgMenu, setArtifact, heldNote, sendHeldNow, browserReady, terminalReady];
@@ -4570,7 +4608,7 @@ function App() {
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 5v14M6 13l6 6 6-6" /></svg>
         </button>
       )}
-      <SpawnedWork items={items} sessionId={activeId} onJump={jumpToAgent} onOpenConversation={openHere} />
+      <SpawnedWork items={items} sessionId={activeId} onJump={jumpToAgent} onOpenConversation={openHere} onOpenSubagent={mapOpen && activeId ? (key) => focusInPanel(subFocus(activeId, key)) : undefined} />
       {todos && <TodoChecklist todos={todos} />}
       {typingNow && pendingAsk && (
         // the bar over the box: a press keeps the focus, the click goes to the card
@@ -4731,7 +4769,7 @@ function App() {
     </div>
   );
   const titleNow = panelOn && mapPanel && "circle" in mapPanel ? `New chat · ${mapPanel.name}`
-    : activeId ? convs.find((c) => c.sessionId === activeId)?.title || (panelOn && mapPanel?.name) || "Conversation" : "New chat";
+    : activeId ? convs.find((c) => c.sessionId === activeId)?.title || (panelOn && mapPanel && "chat" in mapPanel && mapPanel.name) || "Conversation" : "New chat";
   // The chat view, for the page and for the panel over the map (chatview.tsx).
   const chatView = (box: ChatBox) => {
     const props: ChatViewProps = {
@@ -4763,6 +4801,17 @@ function App() {
       keys: { covered: box === "full" && mapOpen, list: scrollRef, box: taRef, trail, toTop: jumpToTop, toLatest: jumpToLatest },
     };
     return <ChatView {...props} />;
+  };
+  const subView = (id: string) => {
+    const at = parseSub(id)!;
+    return (
+      <SubChat key={id} sub={id} parentTitle={convs.find((c) => c.sessionId === at.chat)?.title || "Chat"} onParent={() => focusInPanel(at.chat)} onClose={closePanel}
+        onGone={() => composeRef.current({ chat: at.chat })} /* the same step: Back does not meet it again */
+        modelName={shortModel} fold={foldEvents}
+        bars={noPlan ? null : <><UsageNotesBar /><RationBar fableSelected={false} own={null} /></>}
+        status={!online || !reachable ? <div className={"net-banner" + (!online ? "" : " warn")}>{!online ? "Offline" : "Connection unstable"}</div> : null}
+        rows={(items, busy, visible) => <SubRows items={items} busy={busy} convId={at.chat} visible={visible} onMenu={onSubMenu} onOpenArtifact={setArtifact} reading={reading} />} />
+    );
   };
   const ui = (
     <div className={"app" + (drawer ? " drawer-open" : "")} onTouchStart={onAppTouchStart} onTouchMove={onAppTouchMove} onTouchEnd={onAppTouchEnd}>
@@ -4996,16 +5045,15 @@ function App() {
       <main className="main">
         {mapOpen && (
           <React.Suspense fallback={null}>
-            <ChatMapOverlay onSpawned={(chat, agent) => setMapSpawned({ chat, agent })} markOf={providerMark} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} onFocus={focusChat} panel={panelOn ? mapPanel : null} onCompose={(circle, name, files) => composeRef.current({ circle, name }, files)} fit={mapFit} viewRef={mapView} at={mapAt} onJump={(from, to, chat) => nav.jump(from, to, chat)} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)} onRead={(chats) => { for (const c of chats) markRead(c.chat, [{ sessionId: c.chat, title: "", cwd: null, mtime: c.at }]); }}
-              onPanel={(id, mtime, name) => { if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); composeRef.current({ chat: id, name }); }} />
+            <ChatMapOverlay markOf={providerMark} say={mapSay} onStart={startInCircle} onView={viewArtifact} goTo={mapGo} onFocus={focusChat} panel={panelOn ? mapPanel : null} onCompose={(circle, name, files) => composeRef.current({ circle, name }, files)} fit={mapFit} viewRef={mapView} at={mapAt} onJump={(from, to, chat) => nav.jump(from, to, chat)} query={search} enter={mapEnter} onMenu={() => setDrawer((d) => !d)} unread={(id, mtime) => isUnread(id, mtime, lastReadRef.current, null)} onRead={(chats) => { for (const c of chats) markRead(c.chat, [{ sessionId: c.chat, title: "", cwd: null, mtime: c.at }]); }}
+              onPanel={(id, mtime, name) => { if (parseSub(id)) { composeRef.current({ sub: id }); return; } if (mtime) markRead(id, [{ sessionId: id, title: "", cwd: null, mtime }]); composeRef.current({ chat: id, name }); }} />
           </React.Suspense>
         )}
-        {mapSpawned && <MapSpawned chat={mapSpawned.chat} agent={mapSpawned.agent} onClose={closeSpawned} onOpenConversation={(id) => { if (mapOpen) { closeSpawned(); composeRef.current({ chat: id }); return; } nav.open(id, mapView.current); setChatShown(true); void loadConv(id); }} />}
         {!panelOn && chatView("full")}
       </main>
       {panelOn && mapPanel && (
-        <MapComposer chat={"chat" in mapPanel ? mapPanel.chat : null} beside={!!side} onClose={closePanel} onFiles={(files) => void addFiles(files)}>
-          {chatView("panel")}
+        <MapComposer chat={"chat" in mapPanel ? mapPanel.chat : null} beside={!!side} onClose={closePanel} onFiles={(files) => { if (!("sub" in mapPanel)) void addFiles(files); }}>
+          {"sub" in mapPanel ? subView(mapPanel.sub) : chatView("panel")}
         </MapComposer>
       )}
       {side && (() => {
@@ -5040,13 +5088,15 @@ function App() {
                 });
               }}>Read aloud</button>
             )}
-            {msgMenu.link && <button onClick={() => { copyText(msgMenu.link!); setMsgMenu(null); }}>Copy link</button>}
-            {msgMenu.link && <button onClick={() => { window.open(msgMenu.link!, "_blank", "noopener"); setMsgMenu(null); }}>Open link</button>}
-            {msgMenu.code !== undefined && <button onClick={() => { copyText(msgMenu.code!); setMsgMenu(null); }}>Copy code</button>}
-            <button onClick={() => { copyText(msgMenu.text); setMsgMenu(null); }}>Copy text</button>
-            {msgMenu.kind === "user" && !isCopied(msgMenu.i) && (activeStore?.items[msgMenu.i] as { uuid?: string } | undefined)?.uuid && <button onClick={() => { copyText(`ct-msg:${activeId}/${(activeStore!.items[msgMenu.i] as { uuid: string }).uuid}`); setMsgMenu(null); }}>Copy reference</button>}
-            {canRewind && msgMenu.kind === "user" && !isCopied(msgMenu.i) && !(activeStore?.items[msgMenu.i] as { midTurn?: boolean } | undefined)?.midTurn && <button onClick={() => startEdit(msgMenu.i, msgMenu.text)}>Edit &amp; rerun</button>}
-            {canRewind && msgMenu.kind === "user" && !isCopied(msgMenu.i) && activeStore && !(activeStore.items[msgMenu.i] as { midTurn?: boolean } | undefined)?.midTurn && !isFirstTurn(activeStore.items, msgMenu.i) && !busy && <button className="ctx-danger" onClick={() => void deleteFrom(msgMenu.i)}>Delete from here</button>}
+            <MsgMenuItems readOnly={!!msgMenu.readOnly}
+              link={msgMenu.link} code={msgMenu.code}
+              onLink={() => { copyText(msgMenu.link!); setMsgMenu(null); }}
+              onOpenLink={() => { window.open(msgMenu.link!, "_blank", "noopener"); setMsgMenu(null); }}
+              onCode={() => { copyText(msgMenu.code!); setMsgMenu(null); }}
+              onText={() => { copyText(msgMenu.text); setMsgMenu(null); }}
+              onReference={msgMenu.kind === "user" && !isCopied(msgMenu.i) && (activeStore?.items[msgMenu.i] as { uuid?: string } | undefined)?.uuid ? () => { copyText(`ct-msg:${activeId}/${(activeStore!.items[msgMenu.i] as { uuid: string }).uuid}`); setMsgMenu(null); } : undefined}
+              onEdit={canRewind && msgMenu.kind === "user" && !isCopied(msgMenu.i) && !(activeStore?.items[msgMenu.i] as { midTurn?: boolean } | undefined)?.midTurn ? () => startEdit(msgMenu.i, msgMenu.text) : undefined}
+              onDelete={canRewind && msgMenu.kind === "user" && !isCopied(msgMenu.i) && activeStore && !(activeStore.items[msgMenu.i] as { midTurn?: boolean } | undefined)?.midTurn && !isFirstTurn(activeStore.items, msgMenu.i) && !busy ? () => void deleteFrom(msgMenu.i) : undefined} />
           </div>
         </>
       )}

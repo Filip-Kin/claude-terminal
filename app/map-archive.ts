@@ -2,13 +2,14 @@
 // branch only while it is active; the rest is found with the launcher (launcher.tsx). Applied where the data
 // enters the page, before layout: what is hidden costs no layout, no element and no drawing, and its stored
 // place is not touched (map-places.ts keeps it).
+import { subFocus } from "./map-focus";
 import type { MapData, MapItem, MapLink, MapObject } from "./map-model";
 
 export const ACTIVE_MS = 6 * 3_600_000;  // a branch nobody works in stays this long after its last change
 export const BRANCH_CAP = 6;             // at most so many of those per project, and of the worked-in ones before they stack
 export const AGENT_STAY_MS = 10 * 60_000; // a finished subagent of a live chat, so that its result is seen coming in
 export type Held = {
-  chats: ReadonlySet<string>;               // picked, open or being gone to: chat ids, and a subagent's object id
+  chats: ReadonlySet<string>;               // picked, open or being gone to: chat ids, a subagent's object id or panel id (map-focus.ts)
   revealed: ReadonlyMap<string, MapObject>; // brought back with the launcher, by object id
   asks: ReadonlySet<string>;                // chats with a result or a notice nobody has read
   stay: ReadonlySet<string>;                // object ids that are not taken away now: a finger is down, or one is written in
@@ -83,7 +84,8 @@ export function archive(data: MapData, held: Held = NOTHING): MapData {
       if (kept(o.id) || held.chats.has(chat) || held.asks.has(chat)) objects.push(o); else gone.add(o.id);
     } else if (o.inner && o.status === "off") {
       const lately = liveIds.has(o.open?.chat ?? "") && data.now - Math.max(o.at ?? 0, ended.get(o.id) ?? 0) <= AGENT_STAY_MS;
-      if (lately || kept(o.id) || held.chats.has(o.id)) objects.push(o); else gone.add(o.id);
+      const open = held.chats.has(o.id) || held.chats.has(subFocus(o.open?.chat ?? "", o.open?.spawned ?? "")); // picked, or the panel is on it
+      if (lately || open || kept(o.id)) objects.push(o); else gone.add(o.id);
     } else if (o.kind === "branch" && o.group) {
       if (own.has(o.id)) objects.push(o); else gone.add(o.id);
     } else if (isBranchStack(o)) gone.add(o.id); // made anew below, from what qualifies

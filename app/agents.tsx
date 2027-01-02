@@ -26,12 +26,12 @@ import {
   SpawnSheet, useSpawnedList, KindIcon, KIND_LABEL, spawnMeta, normPhases,
   registerTranscriptRenderer,
   fetchSpawnedList,
-  type SpawnedEntry, type SpawnKind, type SpawnPhase, type TranscriptRenderer, type TranscriptBlockProps,
+  type SpawnedEntry, type SpawnKind, type SpawnPhase, type TranscriptRenderer,
 } from "./spawnview";
 
 // Re-exported so main.tsx has ONE import for this feature.
 export { registerTranscriptRenderer };
-export type { SpawnedEntry, SpawnKind, SpawnPhase, TranscriptRenderer, TranscriptBlockProps };
+export type { SpawnedEntry, SpawnKind, SpawnPhase, TranscriptRenderer };
 
 // #region detection
 // A tool_use as the chat store holds it. Structurally a superset of main.tsx's
@@ -644,12 +644,13 @@ export interface SpawnedWorkProps {
   sessionId: string | null;                         // the open conversation id, for the API calls
   onJump?: (toolUseId: string) => void;             // scroll the thread to the inline Task card
   onOpenConversation?: (sessionId: string) => void; // a spawned tab IS a conversation: switch to it
+  onOpenSubagent?: (key: string) => void;           // present where the map shows: a subagent opens beside it
 }
 
 // The whole feature, so main.tsx mounts one element: the pinned strip, plus the full-height viewer it
 // opens. Kind decides what a tap does — subagent and workflow open the sheet (transcript / phases +
 // children), a tab switches conversation and never opens a viewer.
-export function SpawnedWork({ items, sessionId, onJump, onOpenConversation }: SpawnedWorkProps): React.JSX.Element | null {
+export function SpawnedWork({ items, sessionId, onJump, onOpenConversation, onOpenSubagent }: SpawnedWorkProps): React.JSX.Element | null {
   const local = useMemo(() => localSpawned(items), [items]);
   const [openKey, setOpenKey] = useState<string | null>(null);
   const [sheet, setSheet] = useState(false);
@@ -664,9 +665,10 @@ export function SpawnedWork({ items, sessionId, onJump, onOpenConversation }: Sp
       if (e.sessionId && onOpenConversation) { onOpenConversation(e.sessionId); return; }
       // No conversation id for it yet -> open the sheet so the user sees why, rather than nothing.
     }
+    if (e.kind === "subagent" && onOpenSubagent && !e.key.startsWith("local:")) { onOpenSubagent(e.key); return; }
     setOpenKey(e.key);
     setSheet(true);
-  }, [onOpenConversation]);
+  }, [onOpenConversation, onOpenSubagent]);
 
   const openIndex = useCallback(() => { setOpenKey(null); setSheet(true); }, []);
   const close = useCallback(() => { setSheet(false); setOpenKey(null); }, []);
@@ -688,6 +690,7 @@ export function SpawnedWork({ items, sessionId, onJump, onOpenConversation }: Sp
           onClose={close}
           onJump={onJump}
           onOpenConversation={onOpenConversation}
+          onOpenSubagent={onOpenSubagent}
         />
       )}
     </>
