@@ -4,7 +4,7 @@ import { test, expect, describe } from "bun:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { subViewProps } from "./subchat";
-import { ChatView, threadKey, type ChatBox, type ChatViewProps, type KeyPress, type KeyWhere, type ScrollAct } from "./chatview";
+import { ChatView, EmptyThread, LoadStatus, SLOW_MS, loadText, threadKey, type ChatBox, type ChatViewProps, type KeyPress, type KeyWhere, type ScrollAct } from "./chatview";
 
 const main = await Bun.file(new URL("./main.tsx", import.meta.url)).text();
 const between = (from: string, to: string) => main.slice(main.indexOf(from), main.indexOf(to, main.indexOf(from)));
@@ -165,4 +165,46 @@ const SUB_WIRED: [string, string, string][] = [
   ["scroll keys", sub, "keys: { covered: false, list, box, trail, toTop, toLatest }"],
 ];
 test.each(SUB_WIRED)("for a subagent: %s", (_name, source, mark) => expect(source).toContain(mark));
+// #endregion
+
+// #region history on its way
+const line = (p: { since: number | null; failed?: string; panelChat?: boolean; rows?: boolean }) => {
+  const since = p.since, failed = p.failed ?? "", rows = !!p.rows;
+  return renderToStaticMarkup(React.createElement(React.Fragment, null,
+    React.createElement(LoadStatus, { since, failed, rows }),
+    rows ? React.createElement("div", { className: "thread" }) : React.createElement(EmptyThread, { since, failed, panelChat: p.panelChat ?? true, children: React.createElement("div", { className: "empty" }, "What can I help with?") })));
+};
+describe("history on its way", () => {
+  test("pending: one line in the body", () => {
+    const html = line({ since: Date.now() });
+    expect(html).toContain(">Loading conversation<");
+    expect(html).not.toContain("load-bar");
+    expect(html).not.toContain("What can I help with?");
+  });
+  test("past 15 s the same line says so", () => {
+    expect(line({ since: Date.now() - SLOW_MS })).toContain(">Loading conversation: over 15 s<");
+    expect(loadText(SLOW_MS - 1)).toBe("Loading conversation");
+  });
+  test("the first rows clear it", () => expect(line({ since: null, rows: true })).toBe('<div class="thread"></div>'));
+  test("rows read again keep the bar, and say when it takes long", () => {
+    expect(line({ since: Date.now(), rows: true })).toContain('class="load-bar"');
+    expect(line({ since: Date.now() - SLOW_MS, rows: true })).toContain("over 15 s");
+  });
+  test("failed: one line with the reason, and no welcome", () => {
+    expect(line({ since: null, failed: "timeout", panelChat: false })).toBe('<div class="net-banner warn" role="alert">Load failed: timeout</div>');
+  });
+  test("loaded with nothing: said in the panel, the welcome on the page", () => {
+    expect(line({ since: null })).toContain(">No messages<");
+    expect(line({ since: null, panelChat: false })).toContain("What can I help with?");
+  });
+  test("wired: the thread, the status line, and the load marked before the cache is read", () => {
+    expect(thread).toContain("<EmptyThread since={loadSince} failed={loadFailed}");
+    expect(main).toContain("<LoadStatus since={loadSince} failed={loadFailed}");
+    const load = between("  const loadConv = useCallback", "  loadConvRef.current = loadConv;");
+    expect(load.indexOf("s.loadStart()")).toBeGreaterThan(0);
+    expect(load.indexOf("s.loadStart()")).toBeLessThan(load.indexOf("offline.getConv"));
+    expect(main).toContain("if (!r.ok || !d) throw new Error"); // an error answer is not an empty history
+  });
+  test("a subagent's transcript has the line until it is there", () => expect(sub).toContain("read.failed ? null : <LoadLine since={since} />"));
+});
 // #endregion

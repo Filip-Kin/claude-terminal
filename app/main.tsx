@@ -49,7 +49,7 @@ import { loadDraft, onDraft, pastedImages, saveDraft, setAttached } from "./comp
 import { MapComposer, useMapDrop, type PanelAt } from "./map-composer";
 import { SubChat } from "./subchat";
 import { MsgMenuItems } from "./msg-menu";
-import { ChatView, type ChatBox, type ChatViewProps } from "./chatview";
+import { ChatView, EmptyThread, LoadStatus, type ChatBox, type ChatViewProps } from "./chatview";
 import { rowPick } from "./map-row";
 import { Launcher } from "./launcher.tsx";
 import { reveal, type Found } from "./launcher.ts";
@@ -330,7 +330,7 @@ function withTimeout<T>(p: Promise<T>, ms = 12000): Promise<T> {
   });
 }
 // Every READ goes through withTimeout. A weak link that HANGS rather than fails never settles a bare
-// fetch, so loadConv's await would sit inside setLoadingConv(true) forever and the app looked like it
+// fetch, so loadConv's await would stay "loading" forever and the app looked like it
 // was "waiting for the connection" with no way out. Failing fast lets us fall back to the cached view.
 // #region Web Push enable/disable (the /app Settings row)
 // The terminal overlay has had this for a while, but only there: on mobile its bell is hidden and the
@@ -415,7 +415,11 @@ const api = {
   convMeta: (id: string) => withTimeout(fetch(`/app/api/conversation/${encodeURIComponent(id)}?meta=1`).then(J)),
   // `store`: the answer goes into the cache with its cursor, so without the half-written reply.
   conversation: (id: string, since?: string, store?: boolean) =>
-    withTimeout(fetch(`/app/api/conversation/${encodeURIComponent(id)}?${new URLSearchParams({ ...(since ? { since } : {}), ...(store ? { src: "sw" } : {}) })}`).then(J)),
+    withTimeout(fetch(`/app/api/conversation/${encodeURIComponent(id)}?${new URLSearchParams({ ...(since ? { since } : {}), ...(store ? { src: "sw" } : {}) })}`).then(async (r) => {
+      const d = await r.json().catch(() => null);
+      if (!r.ok || !d) throw new Error(d?.error || `HTTP ${r.status}`); // an error body is not an empty history
+      return d;
+    })),
   start: (b: { text: string; resume?: string; model?: string; effort?: string; cwd?: string; cid?: string; voice?: boolean; circle?: string }) =>
     fetch("/app/api/start", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...b, human: true, tz: clientTz() }) }).then(J),
   send: (b: { id: string; text: string; cid?: string }) =>
@@ -926,6 +930,12 @@ class ConvStore {
   beginCompact() { this.compacting = true; this.compactStart = Date.now(); this.signal(); }
   endCompactFallback() { if (this.compacting) { this.compacting = false; this.compactStart = 0; this.signal(); } }
   showItems(items: Item[]) { this.items = items; this.signal(); } // transient placeholder view (offline note / queued)
+  // An open of this chat on its way: the view says so until the rows are there, or why they are not.
+  private loads = 0;
+  loadSince: number | null = null;
+  loadFailed = "";
+  loadStart() { if (!this.loads++) this.loadSince = Date.now(); this.loadFailed = ""; this.signal(); }
+  loadEnd() { if (!--this.loads) this.loadSince = null; this.signal(); }
   // A socket that has not carried a heartbeat or an event in this long is dead, whatever the browser
   // thinks. Reconnect resumes from `seq`, so nothing is lost. Replaces the stall watchdog, which had
   // to guess from silence and reloaded the whole conversation with no cursor when it guessed wrong.
@@ -2338,6 +2348,7 @@ function App() {
   const busy = activeStore?.busy ?? false;
   const todos = useMemo(() => latestTodos(items), [items]); // current task checklist (latest TodoWrite), pinned above the composer
   const compacting = activeStore?.compacting ?? false;
+  const loadSince = activeStore?.loadSince ?? null, loadFailed = activeStore?.loadFailed ?? "";
   const phase: Phase = activeStore?.phase ?? "idle";
   const phaseSince = activeStore?.phaseSince ?? 0;
   const phaseDetail = activeStore?.phaseDetail;
@@ -2554,7 +2565,6 @@ function App() {
   const contextRef = useRef<typeof context>(null); // mirror, so the compact handler can read the pre-compaction context
   useEffect(() => { contextRef.current = context; }, [context]);
   const itemsRef = useRef<Item[]>([]);
-  const [loadingConv, setLoadingConv] = useState(false);
   const [usage5h, setUsage5h] = useState<{ output5h: number; url: string } | null>(null);
   const [subscription, setSubscription] = useState<Subscription>(null);
   // Shared subscription session-limit warning toast (5h limit high AND the box is contended).
@@ -3208,7 +3218,7 @@ function App() {
     // The first upward input turns the trail off (app/trail.ts) and this stops moving the view.
     trail.pin(el, items.length);
     syncJump(el);
-  }, [items, busy, compacting, visible, heldHere, loadingConv, mapPanel, panelOn, chatShown, typingNow, askTap]);
+  }, [items, busy, compacting, visible, heldHere, loadSince, mapPanel, panelOn, chatShown, typingNow, askTap]);
   // whatever the reader does in the list or the box ends the going to the question
   useEffect(() => {
     const stop = (e: Event) => { if ((e.target as Element).closest?.(".scroll, textarea")) landAsk.current = 0; };
@@ -3399,6 +3409,7 @@ function App() {
     // (stall-watchdog resync, stream reconnect, offline-queue drain) must not force-scroll, or it yanks
     // you back to the bottom every few seconds while you're scrolled up reading.
     if (highlight) highlightRef.current = highlight; else if (switching) { highlightRef.current = ""; forceBottom.current = true; }
+    if (!resync) s.loadStart(); // before the cache is read: that takes seconds on a busy machine
     // Instant paint: if the store isn't already hydrated in memory, fill it from the offline cache.
     if (!s.hydrated && !s.items.length) {
       const cached = await offline.getConv(id).catch(() => null);
@@ -3416,8 +3427,7 @@ function App() {
         void offline.clearPendingEvents(id);
       }
     }
-    if (!navigator.onLine) { if (!s.items.length) s.showItems([{ kind: "assistant", text: "_This conversation isn't cached for offline viewing._" }]); return; }
-    if (!resync) setLoadingConv(true);
+    if (!navigator.onLine) { if (!s.items.length) s.showItems([{ kind: "assistant", text: "_This conversation isn't cached for offline viewing._" }]); if (!resync) s.loadEnd(); return; }
     try {
       // Every user bubble must carry its transcript id (edit and delete act on it). Bubbles from the
       // offline cache or a live stream have none, so a store holding any of those loads in full.
@@ -3427,6 +3437,7 @@ function App() {
       let d = await api.conversation(id, useDelta ? s.cur : undefined);
       // Live events or another answer reached this store while the tail was on its way: folding it now would show them twice.
       if (d.delta === true && (s.evDirty || s.cur !== asked)) d = await api.conversation(id);
+      s.loadFailed = "";
       if (activeStoreRef.current !== s) return; // user switched away while we fetched
       s.adoptModel(d);
       // Delta path: the server only sent what we were missing, so fold it instead of rebuilding. Skips
@@ -3457,8 +3468,10 @@ function App() {
       if (d.live) s.connect(true); // stream follow-up events; connect() is a no-op if already connected
     } catch (e) {
       console.error("[load] conversation", id, e);
-      if (!s.items.length && activeStoreRef.current === s) s.showItems([{ kind: "assistant", text: navigator.onLine ? `_Load failed: ${(e as Error)?.message || e}_` : "_This conversation isn't cached for offline viewing._" }]);
-    } finally { if (activeStoreRef.current === s) setLoadingConv(false); }
+      // a catch-up over rows that are shown is the connection line's matter: a "failed" there would outlast it
+      if (navigator.onLine) { if (!resync || !s.items.length) s.loadFailed = (e as Error)?.message || String(e); }
+      else if (!s.items.length) s.showItems([{ kind: "assistant", text: "_This conversation isn't cached for offline viewing._" }]);
+    } finally { if (resync) s.signal(); else s.loadEnd(); }
   }, [defaultCwd]);
 
   // Coming back to the app (phone unlocked, tab refocused) after using another device: the list
@@ -4600,10 +4613,12 @@ function App() {
   const thread = (
     <div className="scroll" onPointerDownCapture={(e) => { if ((e.target as Element).closest("[data-open-ask]")) tapAsk(); }} ref={scrollRef} onScroll={onThreadScroll} {...trail.handlers}>
       {items.length === 0 && !heldHere ? (
-        <div className="empty">
-          <h2>What can I help with?</h2>
-          <div>Ask anything. This drives Claude Code in {cwdRef.current || "your project"}.</div>
-        </div>
+        <EmptyThread since={loadSince} failed={loadFailed} panelChat={panelOn && !!mapPanel && "chat" in mapPanel}>
+          <div className="empty">
+            <h2>What can I help with?</h2>
+            <div>Ask anything. This drives Claude Code in {cwdRef.current || "your project"}.</div>
+          </div>
+        </EmptyThread>
       ) : (
         <div className="thread">
           {threadNodes}
@@ -4802,7 +4817,7 @@ function App() {
       },
       bars: noPlan ? null : ownPlanLabel !== null ? <PlanLimitsBar name={ownPlanLabel} u={planUsage} /> : <><UsageNotesBar /><RationBar fableSelected={fableSelected} own={null} /></>,
       status: (<>
-        {loadingConv && <div className="load-bar" aria-label="Loading conversation" />}
+        <LoadStatus since={loadSince} failed={loadFailed} rows={items.length > 0 || !!heldHere} />
         {(!online || !reachable || queued > 0) && (
           <div className={"net-banner" + (!online ? "" : !reachable ? " warn" : " sending")}>
             {!online

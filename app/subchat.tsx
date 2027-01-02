@@ -1,7 +1,7 @@
 // A subagent in the panel beside the map: the chat view (chatview.tsx) over its transcript. It takes no
 // message from the person, so where a chat has its box there is one line: running, or when it ended.
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ChatView, type ChatViewProps } from "./chatview";
+import { ChatView, LoadLine, NoMessages, type ChatViewProps } from "./chatview";
 import { parseSub } from "./map-focus";
 import { POLL_MS, STATUS_EVERY, statusLine, statusOf, takeBody, type SubBody, type SubStatus } from "./sub-transcript";
 import { fromBottom, useTrail } from "./trail";
@@ -38,7 +38,7 @@ function useSubTranscript<T>(sub: string, fold: (events: unknown[], from?: T[]) 
           const r = await fetch(`/app/api/spawned/transcript?${q}&key=${encodeURIComponent(key)}${since ? `&since=${since}` : ""}`);
           if (!live) return;
           if (r.status === 404 || r.status === 400) { kept.delete(sub); away.current(); return; }
-          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          if (!r.ok) throw new Error(((await r.json().catch(() => null)) as { error?: string } | null)?.error || `HTTP ${r.status}`);
           const body = (await r.json()) as SubBody;
           if (!live) return;
           if (!body.bytes && !body.delta && (body.events[0] as { t?: string } | undefined)?.t === "error") { kept.delete(sub); away.current(); return; }
@@ -97,6 +97,7 @@ export function SubChat<T>({ sub, parentTitle, onParent, onGone, onClose, modelN
   const trail = useTrail();
   const [visible, setVisible] = useState(FIRST);
   const [atBottom, setAtBottom] = useState(true);
+  const [since] = useState(() => Date.now()); // when this transcript was first asked for
   const held = useRef<number | null>(null); // how far the end was, kept while rows are added above
   const opened = useRef(false), top = useRef(false), had = useRef(items.length);
   // read back from the end, new rows must not push the first mounted ones out
@@ -135,14 +136,14 @@ export function SubChat<T>({ sub, parentTitle, onParent, onGone, onClose, modelN
 
   const thread = (
     <div className="scroll" ref={list} tabIndex={-1} onScroll={onScroll} {...trail.handlers}>
-      {items.length ? rows(items, busy, visible) : loaded ? <div className="empty">No messages</div> : null}
+      {items.length ? rows(items, busy, visible) : loaded ? <NoMessages /> : read.failed ? null : <LoadLine since={since} />}
     </div>
   );
   return (
     <ChatView {...subViewProps({
       title: read.label || "Subagent", model: read.model ? modelName(read.model) : "", parent: { title: parentTitle, onOpen: onParent }, onClose,
       bars, thread, line: read.status ? statusLine(read.status) : "",
-      status: <>{!loaded && !read.failed && <div className="load-bar" aria-label="Loading conversation" />}{read.failed && <div className="net-banner warn">{read.failed}</div>}{status}</>,
+      status: <>{read.failed && <div className="net-banner warn">{read.failed}</div>}{status}</>,
       jump: !atBottom && items.length ? toLatest : null,
       keys: { covered: false, list, box, trail, toTop, toLatest },
     })} />
