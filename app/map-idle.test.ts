@@ -4,6 +4,8 @@ import { nextData, sameAnswer } from "./map-share";
 import { kept } from "./same";
 import { relaid, type GraphLayout } from "./chatmap-layout";
 import { calling, sameHub } from "./chatmap";
+import { createEase } from "./map-ease";
+import { paint, type PaintHub, type PaintInput, type PaintLink } from "./map-paint";
 import type { MapData, MapObject } from "./map-model";
 
 const hub: MapObject = { id: "project:a", kind: "project", label: "a", weight: 0.5, detail: { rows: [{ label: "CPU", value: "3%" }] } } as MapObject;
@@ -78,5 +80,17 @@ describe("what the map calls", () => {
     onMenu();
     expect(seen).toBe("second");
     expect(calls.onMenu).toBe(onMenu);
+  });
+});
+
+// two wires between one pair (a message just sent, and traffic going on) once kept the map painting for ever
+describe("the painter rests", () => {
+  test("two links of different strength between the same two ends", () => {
+    const hubs: PaintHub[] = [0, 1].map((n) => ({ id: "project:" + n, x: n * 2400, y: 0, r: 900, top: 0, chars: 6, count: 0, weight: 0.5, status: "idle", lively: false, ring: false, dials: false }));
+    const wire = (alpha: number): PaintLink => ({ a: "project:0", b: "project:1", tint: "--accent", alpha, width: 1.1, tie: false, cross: true, focused: false });
+    const ease = createEase(), size = { w: 1440, h: 900 };
+    const input: PaintInput = { items: [], hubs, links: [wire(0.14), wire(0.32)], sparks: [], marked: new Set(), active: new Set(), size, narrow: false, now: 0, held: 60_000, at: 0, rest: false, ease };
+    const moving = [1, 2, 3, 4, 5].map((i) => { paint({ ...input, at: i * 1000 }, { x: -1000, y: -3000, k: 0.15 }, new Map(), new Map()); return ease.turn(); });
+    expect(moving.at(-1)).toBe(false);
   });
 });

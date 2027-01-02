@@ -607,6 +607,8 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
 
   const stub = smooth(...STUB, k);
   const tied = new Map<string, Wire>(), linked = new Set<string>();
+  // two links between one pair are one wire, the last one's: eased once, or its two strengths chase each other for ever
+  const drawing = new Map<string, { wire: Wire; alpha: number; width: number }>();
   const marked_ = new Set<string>(); // pairs of ends that already have their wire, where a closed circle is one end
   for (const l of input.links) {
     const key = `${l.a}\t${l.b}\t${l.tie}`;
@@ -625,8 +627,11 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
     const curve = l.back ? { a: q.b, c: q.c, b: q.a } : q, from = l.back ? l.b : l.a, to = l.back ? l.a : l.b;
     const cut = l.cross && !l.focused ? stub : 0; // zoomed into a project, a wire to another draws back to its ends
     const dim = 1 - 0.5 * cut;
-    const shade = eased("sel\n" + key, l.alpha) / (l.alpha || 1), wide = eased("sel\nw" + key, l.width);
-    tied.set(key, { from, to, curve, tint: l.tint, alphaA: alpha * dim * shade, alphaB: alpha * dim * shade, width: wide, stub: cut });
+    drawing.set(key, { wire: { from, to, curve, tint: l.tint, alphaA: alpha * dim, alphaB: alpha * dim, width: l.width, stub: cut }, alpha: l.alpha, width: l.width });
+  }
+  for (const [key, { wire, alpha, width }] of drawing) {
+    const shade = eased("sel\n" + key, alpha) / (alpha || 1);
+    tied.set(key, { ...wire, alphaA: wire.alphaA * shade, alphaB: wire.alphaB * shade, width: eased("sel\nw" + key, width) });
   }
   for (const l of leaders) {
     const a = round.get(l.hub)!, b = round.get(l.id)!, key = `${l.hub}\t${l.id}\tcard`;
