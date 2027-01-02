@@ -52,12 +52,26 @@ test("only the selected object's wires carry names, along the wire and never ups
   expect([flipped({ x: 0, y: 0 }, { x: -5, y: 3 }), flipped({ x: 0, y: 0 }, { x: 5, y: -3 })]).toEqual([true, false]);
 });
 
-test("a name is cut to its wire, a short wire has none, and two do not lie on one another", () => {
+test("a name is whole or not there, a short wire has none, and two do not lie on one another", () => {
   const mine = (id: string) => id === "sel";
-  expect(alongNames([wire("sel", "a-very-long-name-that-cannot-fit", [100, 400], [200, 400])], [], v, size, mine, names)[0].text).toMatch(/…$/);
-  expect(alongNames([wire("sel", "b", [100, 400], [140, 400])], [], v, size, mine, names)).toEqual([]);
+  expect(alongNames([wire("sel", "a-very-long-name-that-cannot-fit", [100, 400], [200, 400])], [], v, size, mine, names)).toEqual([]);
+  expect(alongNames([wire("sel", "a-very-long-name-that-cannot-fit", [100, 400], [600, 400])], [], v, size, mine, names)[0].text).toBe("a-very-long-name-that-cannot-fit");
+  expect(alongNames([wire("sel", "b", [100, 400], [120, 400])], [], v, size, mine, names)).toEqual([]);
   const twins = alongNames([wire("sel", "first", [100, 400], [700, 400]), wire("sel", "second", [100, 400], [700, 402])], [], v, size, mine, names);
-  expect(new Set(twins.map((t) => +t.d.slice(1).split(" ")[0])).size).toBe(twins.length);
+  expect(new Set(twins.map((t) => t.d.split("L")[0])).size).toBe(2);
+});
+
+test("a name slides to a stretch clear of other objects' names, keeps its place, and is hidden where there is none", () => {
+  const out = [wire("sel", "runner-cleanup", [100, 300], [900, 300])], mine = (id: string) => id === "sel";
+  const label = (x0: number, x1: number) => ({ x0, y0: 270, x1, y1: 330, alpha: 1 });
+  const start = (d: string) => Number(d.slice(1).split(" ")[0]);
+  const clear = (blocked: ReturnType<typeof label>[], kept?: Map<string, number>) => alongNames(out, [], v, size, mine, names, null, false, blocked, kept);
+  const slid = clear([label(150, 300)]);
+  expect(start(slid[0].d)).toBeGreaterThanOrEqual(300);
+  expect(clear([label(100, 450), label(520, 900)])).toEqual([]); // no stretch holds the whole of it
+  const kept = new Map<string, number>();
+  const first = clear([label(150, 300)], kept)[0].d;
+  expect(clear([], kept)[0].d).toBe(first); // what was in the way has gone: it stays where it went
 });
 
 test("a tap on a folded stack shows its list", () => {
