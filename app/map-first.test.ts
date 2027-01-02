@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { firstHubs, type FirstHub } from "./map-first";
+import { firstAim, firstHubs, firstSeeds, zoomFloor, FIRST_ZOOM, type FirstHub } from "./map-first";
 import { farNamed, clearOf, NAMED_PX } from "./map-labels";
 import { nearestDisc, HIT_DISC } from "./map-tap";
 
@@ -31,4 +31,42 @@ test("a tap takes the nearest disc within reach of a finger, and none beyond it"
   expect(nearestDisc({ x: 0, y: HIT_DISC }, discs)).toBe("a");
   expect(nearestDisc({ x: 0, y: HIT_DISC + 1 }, discs)).toBeNull();
   expect(nearestDisc({ x: 265, y: 0 }, discs)).toBe("big"); // inside a disc larger than the reach
+});
+
+const size = { w: 390, h: 744 }, floor = 0.06, max = 0.07;
+const still = (hubs: readonly FirstHub[]) => () => new Map(hubs.map((h) => [h.id, { x: h.x, y: h.y }]));
+test("waiting comes before busy before done, then the heavier", () => {
+  expect(firstSeeds([hub("done", 0, "ready"), hub("light", 0, "busy"), hub("heavy", 0, "busy", 0.9), hub("asks", 0, "waiting"), hub("quiet", 0)]).map((h) => h.id)).toEqual(["asks", "heavy", "light", "done"]);
+});
+test("a first view goes no further out than the floor: spread calls put the most urgent in the middle, or at the edge with the map beside it", () => {
+  const spread = [hub("done", -6000, "ready"), hub("asks", 6000, "waiting"), hub("near", 5500)];
+  expect(firstAim(spread, still(spread), size, floor, max)).toEqual({ x: 6000 + 48 / floor - size.w / 2 / floor, y: 0, k: floor }); // at the edge: the screen stays on the map
+  const inside = [hub("done", -20000, "ready"), hub("asks", 0, "waiting"), hub("far", 20000)];
+  expect(firstAim(inside, still(inside), size, floor, max)).toEqual({ x: 0, y: 0, k: floor });
+});
+test("calls that fit without their neighbours stay all in view, and calls close together are zoomed to", () => {
+  const apart = [hub("a", -2000, "busy"), hub("b", 2000, "busy"), hub("c", -9000), hub("d", 9000)];
+  expect(firstAim(apart, still(apart), size, floor, max)).toEqual({ x: 0, y: 0, k: floor });
+  const close = [hub("a", 100, "busy"), hub("b", 300)];
+  expect(firstAim(close, still(close), size, floor, max)).toEqual({ x: 200, y: 0, k: max });
+});
+test("the floor is 1.5x of what is seen, also while the map spreads with the zoom", () => {
+  expect(zoomFloor((k) => k, 0.02, max)).toBeCloseTo(0.02 * FIRST_ZOOM, 6);
+  expect(zoomFloor((k) => Math.max(0.03, k), 0.02, max)).toBeCloseTo(0.045, 6); // spread: nothing moves apart until 0.03
+  expect(zoomFloor((k) => k, 0.06, max)).toBe(max);
+});
+test("a name takes the first of its places that is free", () => {
+  const at = (x0: number) => ({ x0, y0: 0, x1: x0 + 60, y1: 16, alpha: 1 });
+  const name = { ...at(0), alt: { ...at(100), alt: at(200) } };
+  expect(clearOf([name], [at(0), at(100)])).toEqual([1]);
+  expect((name as { to?: { x0: number } }).to?.x0).toBe(200);
+});
+test("a disc is kept off where there is a place off it, and never costs the name", () => {
+  const at = (x0: number) => ({ x0, y0: 0, x1: x0 + 60, y1: 16, alpha: 1 });
+  const two = () => ({ ...at(0), alt: at(100) });
+  const off = two(), none = two();
+  expect(clearOf([off], [], [at(0)])).toEqual([1]);
+  expect((off as { moved?: boolean }).moved).toBe(true);
+  expect(clearOf([none], [], [at(0), at(100)])).toEqual([1]);
+  expect((none as { moved?: boolean }).moved).toBe(false);
 });

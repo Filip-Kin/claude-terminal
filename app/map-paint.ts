@@ -257,7 +257,7 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
   // Names wait for all places. A project that asks or works is named first; then the other projects, where
   // there is room beside the discs and badges; a member's badge stays off all of those; then the names of the
   // members, off every window and every other dot, and last the small lines under them.
-  type Name = { el: HTMLElement; shows: number; box: Box; rank: string; key: string; place?: [string, string]; swapped?: boolean }; // place: its transform at the box and at the box's second place
+  type Name = { el: HTMLElement; shows: number; box: Box; rank: string; key: string; place?: string[]; swapped?: boolean }; // place: its transform at the box and at the box's second place
   const machines: Name[] = [], urgent: Name[] = [], quiet: Name[] = [], badges: Name[] = [], names: Name[] = [], kinds: Name[] = [];
   const hubTaken: Box[] = [], taken: Box[] = [], hubPills: Box[] = []; // hubPills: the projects' own, also in hubTaken
   // a badge keeps its size on screen
@@ -350,7 +350,17 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
       // where the place under a pilled mark is taken, over the pill: the pill and the name are both taller than their boxes
       const spare = pilled ? y + over - 26 * badge - tall : below;
       if (second) box.alt = { ...boxAt(h.x + dx * u, spare, across, deep, born), of: h.id, el: p.label };
-      (h.dials ? machines : asks ? urgent : quiet).push({ el: p.label, shows: (1 - alpha) * named, box, ...(second ? { place: [at(dx * u, top - y, ls), at(dx * u, spare - y, ls)] as [string, string] } : {}), key: h.id + "\nc", rank: `${h.status === "waiting" ? 0 : h.status === "ready" ? 1 : h.lively ? 2 : 3}${narrow ? (1 - h.weight).toFixed(4) : ""}${String(1e6 - h.count).padStart(7, "0")}${h.id}` });
+      const place = second ? [at(dx * u, top - y, ls), at(dx * u, spare - y, ls)] : undefined;
+      // on a narrow screen one that asks or works has two more places to go, beside its disc, so that no other disc is under it
+      if (place && narrow && asks) for (const dir of [1, -1]) {
+        const off = dir * (markR * k + across / 2 + 2), side_ = boxAt(h.x + off * u, y - Math.min(markR, 12 * u), across, deep, born);
+        if (side_.x0 < 0 || side_.x1 > size.w) continue;
+        let last: Box = box; while (last.alt) last = last.alt;
+        last.alt = { ...side_, of: h.id, el: p.label };
+        place.push(at(off * u, -Math.min(markR, 12 * u), ls));
+      }
+      // a machine that asks is named as a project that asks is: off every disc
+      (h.dials && !(narrow && asks) ? machines : asks ? urgent : quiet).push({ el: p.label, shows: (1 - alpha) * named, box, ...(place ? { place } : {}), key: h.id + "\nc", rank: `${h.status === "waiting" ? 0 : h.status === "ready" ? 1 : h.lively ? 2 : 3}${narrow ? (1 - h.weight).toFixed(4) : ""}${String(1e6 - h.count).padStart(7, "0")}${h.id}` });
     }
     put(p.badge, "transform", at(0, over, badge));
     if (p.hit) { put(p.hit, "display", narrow ? "" : "none"); put(p.hit, "transform", at(0, top - y, u)); }
@@ -462,26 +472,28 @@ export function paint(input: PaintInput, v: View, els: Elements, fresh: Readonly
 
   const byRank = (a: Name, b: Name) => (a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : 0);
   // what gives way does so as far as it is covered; a change of who wins takes a moment, not a frame
-  const settle = (list: Name[], fixed: Box[], always = false): Box[] => { // always: where neither place is free it stays in the first
+  const settle = (list: Name[], fixed: Box[], always = false, soft: Box[] = []): Box[] => { // always: where neither place is free it stays in the first
     list.sort(byRank);
     // a name stays on the side it went to for as long as that is free: it does not jump back and forth as things come and go
     const side = input.keep?.side;
-    for (const n of list) if (n.box.alt && n.place && side?.has(n.key)) { n.box = fromSecond(n.box); n.place = [n.place[1], n.place[0]]; n.swapped = true; }
-    const clear = clearOf(list.map((n) => n.box), fixed);
+    for (const n of list) if (n.box.alt && n.place?.length === 2 && side?.has(n.key)) { n.box = fromSecond(n.box); n.place = [n.place[1], n.place[0]]; n.swapped = true; }
+    const clear = clearOf(list.map((n) => n.box), fixed, soft);
     return list.map((n, j) => {
       const share = ease.toward(n.key, always && clear[j] < 0.85 ? 1 : smooth(0.4, 0.85, clear[j]), now); // shown to be read, or not at all
-      if (always && clear[j] < 0.85) n.box.moved = false;
+      if (always && clear[j] < 0.85) { n.box.moved = false; n.box.to = undefined; }
       fade(n.el, n.shows * share);
       if (n.place) {
-        put(n.el, "transform", n.place[Number(n.box.moved)]);
-        if (!!n.swapped !== !!n.box.moved) side?.add(n.key); else side?.delete(n.key);
+        let at_ = 0;
+        if (n.box.moved) for (let c: Box | undefined = n.box; c && c !== n.box.to; c = c.alt) at_++;
+        put(n.el, "transform", n.place[at_]);
+        if (n.place.length === 2 && !!n.swapped !== !!n.box.moved) side?.add(n.key); else side?.delete(n.key);
       }
-      return { ...(n.box.moved ? n.box.alt! : n.box), alpha: n.box.alpha * share };
+      return { ...((n.box.moved ? n.box.to : undefined) ?? n.box), alpha: n.box.alpha * share };
     });
   };
   // a machine is always named: over or under its dials, whichever is free of marks and dials
   const named_ = settle(machines, narrow ? hubPills : hubTaken, !narrow); // narrow: no name lies on another, a machine's neither
-  const first = settle(urgent, [...hubTaken.filter((b) => b.round), ...(narrow ? hubPills : []), ...named_]), hubs = [...named_, ...first, ...hubTaken]; // no name lies on a dial
+  const first = settle(urgent, [...hubTaken.filter((b) => b.round), ...(narrow ? hubPills : []), ...named_], false, narrow ? hubTaken.filter((b) => !b.round) : []), hubs = [...named_, ...first, ...hubTaken]; // no name lies on a dial; on a narrow screen on no other disc where there is a place off them all
   hubs.push(...settle(quiet, hubs));
   const pills = settle(badges, hubs);
   // #region pinned cards (map-card.ts)
