@@ -348,10 +348,11 @@ export function useSpawnedList(sessionId: string | null, local: SpawnedEntry[], 
   const [tick, setTick] = useState(0);
   const dead = useRef(false);   // route missing -> never ask again
   const fails = useRef(0);
+  const listed = useRef(false); // something is shown: a later ask says nothing about asking
   const reload = useCallback(() => { dead.current = false; fails.current = 0; setTick((t) => t + 1); }, []);
 
   // A new conversation is a clean slate, including the "this build has no route" verdict.
-  useEffect(() => { dead.current = false; fails.current = 0; setRemote([]); setErr(null); }, [sessionId]);
+  useEffect(() => { dead.current = false; fails.current = 0; listed.current = false; setRemote([]); setErr(null); }, [sessionId]);
 
   const anyRunning = local.some((e) => e.running);
 
@@ -362,11 +363,12 @@ export function useSpawnedList(sessionId: string | null, local: SpawnedEntry[], 
 
     const run = async () => {
       if (!live || dead.current) return;
-      setLoading(true);
+      if (!listed.current) setLoading(true);
       try {
         const r = await fetchSpawnedList(sessionId);
         if (!live) return;
         fails.current = 0;
+        listed.current = r.length > 0;
         setRemote((had) => kept(had, r)); setErr(null);
       } catch (e: unknown) {
         if (!live) return;
