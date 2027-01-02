@@ -20,7 +20,9 @@ import { chatMatcher, linkChats, watchChats } from "./chat-links";
 import { useChatChips } from "./chat-chip";
 import { extractMath } from "./mathrender";
 import hljs from "highlight.js/lib/common";
-import { parseAssistant, type Artifact, type ArtifactKind, type Segment } from "./artifact-parse";
+import { LoadFailed, LoadLine } from "./load-line";
+import { readTimed } from "./read-timed";
+import { parseAssistant, shortHash, type Artifact, type ArtifactKind, type Segment } from "./artifact-parse";
 
 // Defensive: match main.tsx's marked config so the module renders identically if used on its own.
 marked.setOptions({ gfm: true, breaks: true });
@@ -342,13 +344,37 @@ export const BackToPanelButton = ({ onClick }: { onClick: () => void }) => (
 );
 type Tab = "preview" | "source";
 
+// An artifact that names a file (`src`) and not yet its text: read here, so the viewer is there at the tap
+// and closing it ends the matter. Asked again each time the file is opened.
+type FileRead = { of: Artifact | null; code: string | null; failed: string; since: number };
+function useFile(a: Artifact) {
+  const [tries, setTries] = useState(0);
+  const fresh = (): FileRead => ({ of: a, code: null, failed: "", since: Date.now() });
+  const [read, setRead] = useState<FileRead>(fresh);
+  useEffect(() => {
+    if (!a.src) return;
+    let live = true;
+    const start = fresh();
+    setRead(start);
+    readTimed(a.src, async (r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.text(); })
+      .then((code) => { if (live) setRead({ ...start, code }); })
+      .catch((e: unknown) => { console.error("[viewer] file not read:", e); if (live) setRead({ ...start, failed: e instanceof Error ? e.message : String(e) }); });
+    return () => { live = false; };
+  }, [a, tries]);
+  const now = read.of === a ? read : { code: null, failed: "", since: Date.now() }; // not the file before this one
+  return { code: now.code, failed: now.failed, since: now.since, retry: () => setTries((n) => n + 1) };
+}
+
 // The live renderer. Works as an embedded right-hand panel (mode="panel", fills its container) or as
 // a full-screen sheet (mode="sheet"). main.tsx chooses which based on viewport width.
-export function ArtifactViewer({ artifact, mode, onClose, onOpen, onPopOut, onBack }: { artifact: Artifact; mode: ArtifactViewerMode; onClose?: () => void; onOpen?: (a: Artifact) => void; onPopOut?: () => void; onBack?: (() => void) | null }) {
+export function ArtifactViewer({ artifact: asked, mode, onClose, onOpen, onPopOut, onBack }: { artifact: Artifact; mode: ArtifactViewerMode; onClose?: () => void; onOpen?: (a: Artifact) => void; onPopOut?: () => void; onBack?: (() => void) | null }) {
   const [tab, setTab] = useState<Tab>("preview");
   const [doc, setDoc] = useState<string>("");
   const [err, setErr] = useState<string | null>(null);
   const [building, setBuilding] = useState(true);
+  const file = useFile(asked);
+  const artifact = useMemo(() => (asked.src ? { ...asked, code: file.code ?? "" } : asked), [asked, file.code]);
+  const unread = !!asked.src && file.code === null; // on its way, or failed
 
   useEffect(() => {
     let live = true;
@@ -393,10 +419,10 @@ export function ArtifactViewer({ artifact, mode, onClose, onOpen, onPopOut, onBa
         </div>
         <div className="ct-av-title" title={artifact.title}>{artifact.title}</div>
         <div className="ct-av-actions">
-          <CopyButton text={artifact.code} className="ct-av-btn" />
-          <button className="ct-av-btn" onClick={download} title="Download source"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3v12" /><path d="M7 11l5 5 5-5" /><path d="M5 21h14" /></svg>Save</button>
+          {!unread && <CopyButton text={artifact.code} className="ct-av-btn" />}
+          <button className="ct-av-btn" onClick={download} title="Download source" disabled={unread}><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3v12" /><path d="M7 11l5 5 5-5" /><path d="M5 21h14" /></svg>Save</button>
           {onPopOut ? <PopOutButton onClick={onPopOut} /> : (
-              <button className="ct-av-btn" onClick={openInTab} disabled={!doc} title="Open preview in a new tab"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M14 4h6v6" /><path d="M20 4l-9 9" /><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" /></svg></button>
+              <button className="ct-av-btn" onClick={openInTab} disabled={!doc || unread} title="Open preview in a new tab"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M14 4h6v6" /><path d="M20 4l-9 9" /><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" /></svg></button>
           )}
           {onBack && <BackToPanelButton onClick={onBack} />}
           {onClose && (
@@ -407,7 +433,9 @@ export function ArtifactViewer({ artifact, mode, onClose, onOpen, onPopOut, onBa
         </div>
       </div>
       <div className={"ct-av-body" + (artifact.kind === "markdown" && tab === "preview" ? " ct-av-mdbody" : "")}>
-        {tab === "preview" && artifact.kind === "markdown" ? (
+        {unread ? (
+          file.failed ? <LoadFailed why={file.failed} onRetry={file.retry} /> : <LoadLine since={file.since} what="file" />
+        ) : tab === "preview" && artifact.kind === "markdown" ? (
           // Rendered with the app's own markdown styles: dark theme, KaTeX, and .md links inside the
           // note open the next note in this same viewer.
           <div className="ct-av-md md-root"><Markdown text={artifact.code} convId={artifact.convId ?? null} baseDir={artifact.baseDir} onOpenArtifact={onOpen} /></div>
@@ -443,7 +471,7 @@ function Markdown({ text, convId, v, baseDir, onOpenArtifact }: { text: string; 
   useChatChips(root, inner);
   // Tapping a .md link fetches the file and opens it in the artifact viewer (split panel on a wide
   // screen, full-screen sheet on a phone). Without this the link is a download, which on iOS leaves
-  // the PWA. fetch() ignores the route's Content-Disposition, so no server change is needed to read.
+  // the PWA. The viewer reads it: fetch() ignores the route's Content-Disposition.
   const onClick = useCallback((e: React.MouseEvent) => {
     // A plug-in viewer for this file type opens it in a panel instead of downloading it.
     const loc = (e.target as HTMLElement).closest?.("a[data-local]") as HTMLAnchorElement | null;
@@ -459,19 +487,16 @@ function Markdown({ text, convId, v, baseDir, onOpenArtifact }: { text: string; 
     // tab is the old behaviour and keeps the chat where it is.
     if (!onOpenArtifact) { window.open(a.href, "_blank", "noopener"); return; }
     const path = a.getAttribute("data-md") || "";
-    const href = a.href;
-    fetch(href)
-      .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))))
-      .then((code) => onOpenArtifact({
-        id: `md-${shortHash(path)}`,
-        kind: "markdown",
-        lang: "markdown",
-        code,
-        title: path.split("/").pop() || "note.md",
-        convId,
-        baseDir: path.includes("/") ? path.replace(/\/[^/]*$/, "") : null,
-      }))
-      .catch(() => { window.open(href, "_blank", "noopener"); }); // unreadable path — fall back to the download
+    onOpenArtifact({
+      id: `md-${shortHash(path)}`,
+      kind: "markdown",
+      lang: "markdown",
+      code: "",
+      src: a.href,
+      title: path.split("/").pop() || "note.md",
+      convId,
+      baseDir: path.includes("/") ? path.replace(/\/[^/]*$/, "") : null,
+    });
   }, [onOpenArtifact, convId]);
   return <div className="md" ref={root} onClick={onClick} dangerouslySetInnerHTML={inner} />;
 }

@@ -9,6 +9,7 @@ export interface Artifact {
   kind: ArtifactKind;
   lang: string;        // the original fence info-string language token (lowercased)
   code: string;        // the raw fenced body
+  src?: string;        // a file not read yet: the viewer fetches it into `code`
   title: string;       // detected title (title, heading, first words, component name) or a kind label
   // Set only for "markdown" artifacts, which come from a .md file opened out of the chat rather
   // than from a fence: the conversation whose download route serves the file, and the note's own
@@ -27,7 +28,7 @@ export type Segment =
 
 // #region parsing
 // A tiny content hash (djb2) for artifact ids — not cryptographic, just stable per body.
-function shortHash(s: string): string {
+export function shortHash(s: string): string {
   let h = 5381;
   for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
   return (h >>> 0).toString(36);

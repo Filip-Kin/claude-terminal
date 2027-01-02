@@ -168,10 +168,11 @@ test.each(SUB_WIRED)("for a subagent: %s", (_name, source, mark) => expect(sourc
 // #endregion
 
 // #region history on its way
+const artifacts = await Bun.file(new URL("./artifacts.tsx", import.meta.url)).text();
 const line = (p: { since: number | null; failed?: string; panelChat?: boolean; rows?: boolean }) => {
   const since = p.since, failed = p.failed ?? "", rows = !!p.rows;
   return renderToStaticMarkup(React.createElement(React.Fragment, null,
-    React.createElement(LoadStatus, { since, failed, rows }),
+    React.createElement(LoadStatus, { since, failed, rows, onRetry: noop }),
     rows ? React.createElement("div", { className: "thread" }) : React.createElement(EmptyThread, { since, failed, panelChat: p.panelChat ?? true, children: React.createElement("div", { className: "empty" }, "What can I help with?") })));
 };
 describe("history on its way", () => {
@@ -191,7 +192,7 @@ describe("history on its way", () => {
     expect(line({ since: Date.now() - SLOW_MS, rows: true })).toContain("over 15 s");
   });
   test("failed: one line with the reason, and no welcome", () => {
-    expect(line({ since: null, failed: "timeout", panelChat: false })).toBe('<div class="net-banner warn" role="alert">Load failed: timeout</div>');
+    expect(line({ since: null, failed: "timeout", panelChat: false })).toBe('<div class="net-banner warn" role="alert">Load failed: timeout<button type="button" class="load-retry">Retry</button></div>');
   });
   test("loaded with nothing: said in the panel, the welcome on the page", () => {
     expect(line({ since: null })).toContain(">No messages<");
@@ -204,6 +205,21 @@ describe("history on its way", () => {
     expect(load.indexOf("s.loadStart()")).toBeGreaterThan(0);
     expect(load.indexOf("s.loadStart()")).toBeLessThan(load.indexOf("offline.getConv"));
     expect(main).toContain("if (!r.ok || !d) throw new Error"); // an error answer is not an empty history
+  });
+  test("Retry asks again and shows the line", () => {
+    expect(main).toContain("loadConv(activeId, undefined, { retry: true })");
+    expect(main).toContain("const shown = !resync || !!opts?.retry;");
+  });
+  test("the history is read with the long limit and asked again once", () => {
+    expect(main).toContain("retryTimeout(() => api.conversation(id, since)");
+    expect(main).toContain("readTimed(`/app/api/conversation/");
+    expect(sub).toContain("readTimed(`/app/api/spawned/transcript?");
+  });
+  test("a .md link: the viewer opens at the tap and has the line until the file is read", () => {
+    expect(artifacts).toContain("src: a.href");
+    expect(artifacts).toContain('<LoadLine since={file.since} what="file" />');
+    expect(loadText(0, "file")).toBe("Loading file");
+    expect(loadText(SLOW_MS, "file")).toBe("Loading file: over 15 s");
   });
   test("a subagent's transcript has the line until it is there", () => expect(sub).toContain("read.failed ? null : <LoadLine since={since} />"));
 });

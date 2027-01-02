@@ -79,6 +79,7 @@ test("a number never stands without its name, and the name is 8px or more", () =
   expect(px(size(".cm-slot.cap-one .cm-dials .cm-over"), from)).toBeGreaterThanOrEqual(8);
   expect(px(size(".cm-slot.cap-stack .cm-dials .cm-over"), SHOW.stack)).toBeGreaterThanOrEqual(8);
   expect(px(size(".cm-dials .cm-cap"), SHOW.names[0])).toBeGreaterThanOrEqual(8);
+  expect(SHOW.numbers[1]).toBe(64); // not faint for long
   // alone, it is the first number: the processor
   expect(css).toContain(".cm-slot.cap-one .cm-dials .first ~ .second { display: none; }");
 });
