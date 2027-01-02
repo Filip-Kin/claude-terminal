@@ -1286,9 +1286,19 @@ body.theme-light .cm-root { --cm-disc: #fffdfa; --cm-s: 52%; --cm-l: 43%; --cm-p
 .cm-slot.named .cm-dials .cm-num.second { font-size: 33px; translate: 0 -8px; }
 .cm-dials .cm-num.warm { fill: #e3a33c; }
 .cm-dials .cm-num.hot { fill: #ec5a4f; }
-.cm-dials .cm-cap { font-size: 17px; font-weight: 600; fill: var(--text-2); }
+.cm-dials .cm-cap { font-size: 19px; font-weight: 600; fill: var(--text-2); }
 .cm-dials .cm-num .cm-cap { display: none; }
 .cm-slot.named .cm-dials .cm-num .cm-cap { display: inline; }
+/* smaller than that: the name over its number, in the icon's place; smaller still, the first number alone */
+.cm-dials .cm-over { display: none; }
+.cm-slot.cap-stack .cm-dials .cm-over, .cm-slot.cap-one .cm-dials .cm-over { display: inline; }
+.cm-slot.cap-stack .cm-dials:has(.cm-num) .cm-dials-icon, .cm-slot.cap-one .cm-dials:has(.cm-num) .cm-dials-icon { display: none; }
+.cm-slot.cap-stack .cm-dials .cm-over { font-size: 30px; }
+.cm-slot.cap-stack .cm-dials .cm-num { font-size: 40px; }
+.cm-slot.cap-stack .cm-dials .cm-num.first { translate: 0 -26px; }
+.cm-slot.cap-one .cm-dials .cm-over { font-size: 44px; translate: 0 30px; }
+.cm-slot.cap-one .cm-dials .cm-num { font-size: 60px; translate: 0 26px; }
+.cm-slot.cap-one .cm-dials .first ~ .second { display: none; }
 .cm-dials .cm-io-n { font-size: 29px; }
 .cm-dials .cm-io-u { font-size: 18px; font-weight: 600; fill: var(--text); }
 .cm-dials [data-el="io"] .cm-cap { font-size: 22px; fill: var(--text); }
