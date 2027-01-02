@@ -308,6 +308,7 @@ function ItemView({ object, status, label, pile, onTap, lit, into, found, picked
         onKeyDown={(e) => { if (e.key === "Enter") onTap(object.id); }}>
         {window_ && !!(level & FRAME) && (
           <div className="cm-frame" data-el="frame" style={{ width: full.w, height: full.h, left: -full.w / 2, top: -full.h / 2 }}>
+            <div className="cm-body">
             <div className="cm-head" data-drag={drag} {...(titleOpens(object) ? { "data-tap": "title:" + object.id } : {})}>
               <span className="cm-mini"><Icon object={object} /></span>
               <span className="cm-name">{object.label}</span>
@@ -316,6 +317,7 @@ function ItemView({ object, status, label, pile, onTap, lit, into, found, picked
             {<Lines lines={unseen.length ? [...server, ...unseen.map((m) => m.text)] : server} ops={unseen.length ? [...server.map((_, i) => object.detail?.ops?.[i] ?? ""), ...unseen.map(() => "you")] : object.detail?.ops} />}
             <div className={"cm-phase" + (status === "waiting" ? (noticed ? " noticed" : " waiting") : "")}>{status === "waiting" ? (noticed ? "Notice" : "Waiting") : rows.map((r) => [r.label, r.value].filter(Boolean).join(" · ")).join("  ")}</div>
             {canSay(object) && <Say chat={object.open!.chat} id={object.id} status={own} onSent={(text, ok) => setSent((s) => (ok ? [...s.slice(-4), { text, at: Date.now() }] : s.filter((m) => m.text !== text)))} />}
+            </div>
           </div>
         )}
         <span className="cm-face" data-el="face" data-drag={drag}>
@@ -1270,7 +1272,7 @@ function ChatMapOverlay({ onMenu, onPanel, onStart, onView, onSpawned, unread, o
       if (!look || !c) return [];
       const window_ = look.shape === "window", r = roleOf.get(o.id)!, full = slotOf(o)!;
       return [{ o, look, id: o.id, hub: o.group!, chars: o.label.length, kindChars: subOf(o).length, role: r.role, from: r.from, live: inUse(o) || ((!!o.open || !!o.inner) && o.kind === "chat" && !o.dim && (o.status === "busy" || o.status === "waiting" || o.status === "ready")), dot: inUse(o) ? DEVICE_DOT : undefined, x: c.x, y: c.y, w: full.w, h: full.h, window: window_, morph: full.shape === "window",
-        ring: o.load !== undefined, circle: look.circle ? look.w / 2 : undefined, disc: (kind.node?.disc ?? 0) * (o.inner ? INNER : 1) || look.disc || 44, grow: look.grow[0] + (look.grow[1] - look.grow[0]) * o.weight, weight: o.weight, ...(o.card ? { card: o.card.importance, side: cardSide.current.get(o.id) } : {}), dim: !!o.dim, status: o.status, noticed: o.noticed, ...(look.circle ? { held: stackCount(o) } : {}) }];
+        ring: o.load !== undefined, circle: look.circle ? look.w / 2 : undefined, disc: (kind.node?.disc ?? 0) * (o.inner ? INNER : 1) || look.disc || 44, grow: look.grow[0] + (look.grow[1] - look.grow[0]) * o.weight, weight: o.weight, ...(o.card ? { card: o.card.importance, arc: o.card.kind === "progress", side: cardSide.current.get(o.id) } : {}), dim: !!o.dim, status: o.status, noticed: o.noticed, ...(look.circle ? { held: stackCount(o) } : {}) }];
     });
     const piles = new Set(items.filter((i) => i.from && (i.role === "worker" || i.role === "deep")).map((i) => i.from!));
     // a branch just merged: how far it is from the branch that took it

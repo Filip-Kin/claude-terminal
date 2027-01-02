@@ -9,7 +9,7 @@ import { smooth } from "./map-zoom";
 export const NAMED_PX = 14;
 export const farNamed = (markPx: number, asks: boolean, ke: number): number => (asks || markPx >= NAMED_PX ? 1 : smooth(0.09, 0.14, ke));
 
-export type Box = { x0: number; y0: number; x1: number; y1: number; alpha: number; of?: string; round?: boolean; alt?: Box; moved?: boolean }; // on screen, px; of: whose, which it does not give way to. round: the circle in the box
+export type Box = { x0: number; y0: number; x1: number; y1: number; alpha: number; of?: string; round?: boolean; alt?: Box; moved?: boolean; el?: HTMLElement /* the name it is the room of */ }; // on screen, px; of: whose, which it does not give way to. round: the circle in the box
 const CLEAR = 3, COVERED = 4; // a gap this wide is free; this deep into one another, hidden
 // how deep a name reaches into a circle
 const into = (n: Box, b: Box): number => {
